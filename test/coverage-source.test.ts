@@ -533,3 +533,44 @@ test("baseline ruling (3): a new loss closes coverage again though records_lost 
     "nothing reopens without a fresh baseline",
   );
 });
+
+// 🌫's review 6100583167 at 6776980.
+
+test("F1: a malformed or unknown record between a new run's hello and its landing voids that baseline; the landing can't open", () => {
+  for (const between of ["malformed", "unknown"] as const) {
+    const r = rig();
+    r.client.start();
+    let seq = joinHealthy(r);
+    r.send(frame(++seq, 1, r.clock.now()));
+    r.send(R("hello", 1, {}, "e"));
+    let next = 2;
+    if (between === "malformed") {
+      r.advance(10);
+      r.sock().emit("data", "{not json\n");
+    } else r.send(R("weird_new_type", next++, {}, "e"));
+    r.send(R("landing_state", next++, { mute: null, breaker: "closed" }, "e"));
+    r.send(
+      R(
+        "health",
+        next++,
+        { last_datagram_at: r.clock.now(), reasons: [] },
+        "e",
+      ),
+    );
+    r.send(
+      R(
+        "health",
+        next++,
+        { last_datagram_at: r.clock.now(), reasons: [] },
+        "e",
+      ),
+    );
+    assert.equal(r.client.consumer.run, "e");
+    assert.deepEqual(
+      r.intervals().map((x) => x.state),
+      ["closed"],
+      between,
+    );
+    assert.equal(r.page().rows[0]!.coverage, "unknown", between);
+  }
+});

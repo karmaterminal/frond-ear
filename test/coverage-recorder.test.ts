@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
 import {
@@ -892,4 +893,130 @@ test("baseline ruling (2), the recorder's rule: a baseline seen on one connectio
   // Only that connection's own baseline opens it.
   const own = r.record({ condition: { ...OK, conn: 2 }, fresh: true });
   assert.equal(r.intervals().at(-1)!.from, iso(own.at));
+});
+
+// 🌫's review 6100583167 at 6776980.
+
+test("F2: a one-second backwards wall step (under the skew tolerance) closes the interval; no export ever shows from after through", () => {
+  const r = rig();
+  r.step({ cause: "tune", tune: { gloss: ["ops:a"] } });
+  const opened = r.record();
+  r.record({ at: opened.at - 1_000, dt: 10 });
+  const rows = r.intervals();
+  for (const row of rows) {
+    assert.ok(String(row.from) <= String(row.through), JSON.stringify(row));
+  }
+  assert.equal(rows[0]!.state, "closed");
+  assert.equal(rows[0]!.close_reason, "clock_jump");
+  assert.equal(rows[0]!.through, iso(opened.at));
+  assert.equal(r.subjectRow("ops:a").coverage, "unknown");
+});
+
+test("F2: an open interval whose last certified step is past the horizon is not evidence, and never exports from after through", () => {
+  const day = 24 * 60 * 60 * 1_000;
+  const r = rig();
+  r.step({ cause: "tune", tune: { gloss: ["ops:a"] } });
+  r.record();
+  r.step({ dt: 8 * day }); // healthy words, nothing processed, for 8 days
+  const doc = r.page();
+  for (const row of doc.rows.filter((x) => x.kind === "interval")) {
+    assert.ok(String(row.from) <= String(row.through), JSON.stringify(row));
+  }
+  assert.equal(r.subjectRow("ops:a").coverage, "unknown");
+});
+
+test("F3: a connection-generation change refuses the old view's cursor at once, before the new connection is healthy", () => {
+  const r = rig({ bounds: { pageRows: 1 } });
+  r.step({ cause: "tune", tune: { gloss: ["ops:a", "ops:b"] } });
+  r.record();
+  const first = r.page();
+  const cursor = String(first.page.next);
+  const same = r.rec.exportPage({ ear: "gloss", cursor });
+  assert.ok(same.ok, "same generation: served");
+  const view2 = r.page();
+  r.step({
+    cause: "close",
+    condition: { ...OK, state: "backoff", listener: "not listening" },
+  });
+  r.step({ cause: "connect", condition: { ...OK, conn: 2, landed: false } });
+  const refused = r.rec.exportPage({
+    ear: "gloss",
+    cursor: String(view2.page.next),
+  });
+  assert.equal(refused.ok, false);
+  assert.equal(!refused.ok && refused.reason, "generation_changed");
+  const fresh = r.page();
+  assert.equal(
+    ((fresh.source as Row).generation as Row).conn,
+    2,
+    "the export names the observed connection, healthy or not",
+  );
+});
+
+test("accounting: byte caches follow every stored change (key binding, drops); a restart recomputing from the file agrees", () => {
+  const r = rig({ bounds: { perSubject: 2 } });
+  r.step({ cause: "tune", tune: { gloss: ["ops:a"] } });
+  r.record();
+  r.record({
+    admissions: [{ station: "ops", stream: "a", key: "f6eecf2f43082a97" }],
+  });
+  for (let i = 0; i < 3; i++) {
+    r.record({
+      breaks: [{ reason: "live_overflow", station: "ops", stream: "a" }],
+    });
+    r.record();
+  }
+  r.step({
+    cause: "stop",
+    condition: { ...OK, state: "stopped", listener: "not listening" },
+    breaks: [{ reason: "clean_stop" }],
+  });
+  r.rec.checkpoint();
+  const before = (r.page().accounting as Row).bytes;
+  r.rec.close();
+  const again = rig({ path: r.path, bounds: { perSubject: 2 } });
+  assert.equal((again.page().accounting as Row).bytes, before);
+});
+
+test("accounting: after the store recovers, the file matches memory again, deletions included", () => {
+  class Flaky extends CoverageStore {
+    fail = false;
+    override saveIntervals(
+      rows: Parameters<CoverageStore["saveIntervals"]>[0],
+    ) {
+      if (this.fail) throw new Error("disk full");
+      super.saveIntervals(rows);
+    }
+    override saveCounters(c: Record<string, number>) {
+      if (this.fail) throw new Error("disk full");
+      super.saveCounters(c);
+    }
+    override deleteIntervals(ids: readonly number[]) {
+      if (this.fail) throw new Error("disk full");
+      super.deleteIntervals(ids);
+    }
+  }
+  const day = 24 * 60 * 60 * 1_000;
+  const path = join(mkdtempSync(join(tmpdir(), "fe-cov-")), "coverage.db");
+  const store = new Flaky(path);
+  const r = rig({ path, store });
+  r.step({ cause: "tune", tune: { gloss: ["ops:a", "ops:b"] } });
+  r.record();
+  r.record({
+    breaks: [{ reason: "live_overflow", station: "ops", stream: "a" }],
+  });
+  store.fail = true;
+  r.rec.checkpoint();
+  r.step({ dt: 8 * day }); // the horizon passes ops:a's closed interval while writes fail
+  r.rec.checkpoint(); // retention drops it in memory; its delete can't be written
+  store.fail = false;
+  r.rec.checkpoint(); // recovery
+  assert.equal(r.rec.durable, true);
+  const held = r.page().rows.filter((x) => x.kind === "interval").length;
+  const db = new DatabaseSync(path);
+  const onDisk = (
+    db.prepare("SELECT COUNT(*) AS n FROM intervals").get() as { n: number }
+  ).n;
+  db.close();
+  assert.equal(onDisk, held);
 });
