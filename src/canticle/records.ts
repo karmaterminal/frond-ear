@@ -651,12 +651,16 @@ export class RecordConsumer {
 
   #count(name: string, n = 1): void {
     this.counts[name] = (this.counts[name] ?? 0) + n;
-    if (this.#cov === undefined || NO_COVERAGE_BREAK.has(name)) return;
     if (
+      NO_COVERAGE_BREAK.has(name) ||
       name.startsWith("not_deliverable_") ||
       /^(snapshot|bootstrap)_/u.test(name)
     )
       return; // well-formed but not deliverable; or counted with malformed_record too
+    // A break between a run's hello and its landing voids that baseline (🌫 F1 on #152):
+    // the landing can't certify what the broken record may have meant.
+    this.#runFromHello = false;
+    if (this.#cov === undefined) return;
     this.#covBreak(COVERAGE_BREAK_BY_COUNT[name] ?? "unclassified_event");
   }
 

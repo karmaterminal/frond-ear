@@ -123,6 +123,7 @@ export const CLOSE_REASONS = [
   "connection_changed",
   "clean_stop",
   "daemon_restart",
+  "retention_expired",
   "clock_jump",
   "recorder_gap",
   "recorder_invariant",
@@ -460,6 +461,59 @@ export class CoverageStore {
     }
   }
 
+  /** Replace every subject and interval row with these, in one transaction. */
+  replaceAll(
+    subjects: ReadonlyArray<Omit<Subject, "open" | "closed" | "bytes">>,
+    intervals: readonly Interval[],
+  ): void {
+    this.#db.exec("BEGIN");
+    try {
+      this.#db.exec("DELETE FROM intervals; DELETE FROM subjects;");
+      const sub = this.#db.prepare(
+        `INSERT INTO subjects (id, ear, station, stream, key, tracked_since, dropped, dropped_through)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      for (const s of subjects)
+        sub.run(
+          s.id,
+          s.ear,
+          s.station,
+          s.stream,
+          s.key,
+          s.trackedSince,
+          s.dropped,
+          s.droppedThrough,
+        );
+      const put = this.#db.prepare(
+        `INSERT INTO intervals (id, subject, boot, run, conn, policy, key, from_at, from_mono,
+           trimmed, through_at, through_mono, through_rec_seq, closed_at, reason)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      for (const i of intervals)
+        put.run(
+          i.id,
+          i.subject,
+          i.boot,
+          i.run,
+          i.conn,
+          i.policy,
+          i.key,
+          i.fromAt,
+          i.fromMono,
+          i.trimmed ? 1 : 0,
+          i.throughAt,
+          i.throughMono,
+          i.throughRecSeq,
+          i.closedAt,
+          i.reason,
+        );
+      this.#db.exec("COMMIT");
+    } catch (error) {
+      this.#db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
   deleteIntervals(ids: readonly number[]): void {
     const del = this.#db.prepare("DELETE FROM intervals WHERE id = ?");
     for (const id of ids) del.run(id);
@@ -661,6 +715,10 @@ export class CoverageRecorder implements CoverageHooks {
       all = "recorder_invariant";
     } else if (s.seq !== last.seq + 1) {
       all = "recorder_gap";
+    } else if (s.at < last.at) {
+      // Any backwards wall step, under the skew tolerance too, would let `through` fall
+      // before `from` (🌫 F2 on #152): close, never carry a reversed range.
+      all = "clock_jump";
     } else if (
       Math.abs(s.at - last.at - (s.mono - last.mono)) > this.bounds.clockSkewMs
     ) {
@@ -721,7 +779,9 @@ export class CoverageRecorder implements CoverageHooks {
     if (!verdict.ok && NEEDS_BASELINE.has(verdict.reason)) transport = true;
     if (transport) this.#needsBaseline = true;
     else if (s.baseline === true) this.#needsBaseline = false;
-    if (verdict.ok) this.#generation = generation;
+    // The transport as observed, healthy or not: a cursor from before a move is refused at
+    // once, not when the new connection is healthy (🌫 F3 on #152).
+    this.#generation = generation;
     if (s.progress === undefined || !verdict.ok || all !== undefined) return;
     if (this.#needsBaseline) return;
     if (!this.#durable) return;
@@ -830,8 +890,12 @@ export class CoverageRecorder implements CoverageHooks {
       if (subject.key !== null) {
         this.#count("break_subject_rebound");
         close(subject, "subject_rebound");
-      } else if (subject.open !== null) subject.open.key = a.key;
+      } else if (subject.open !== null) {
+        subject.open.key = a.key;
+        this.#resize(subject.open);
+      }
       subject.key = a.key;
+      this.#resizeSubject(subject);
       this.#write(() => this.#store.saveSubject(subject));
     }
   }
@@ -922,6 +986,7 @@ export class CoverageRecorder implements CoverageHooks {
     );
     this.#rows -= 1;
     this.#bytes -= gone.bytes;
+    this.#resizeSubject(subject);
     this.#count("dropped_intervals");
     this.#write(() => {
       this.#store.deleteIntervals([gone.id]);
@@ -956,6 +1021,10 @@ export class CoverageRecorder implements CoverageHooks {
     const horizon = at - this.bounds.retentionMs;
     const trimmed: Interval[] = [];
     for (const subject of [...this.#subjects.values()]) {
+      // An open interval whose last certified step is past the horizon has no retained
+      // evidence left: it closes, and goes with the rest (never a trimmed, reversed range).
+      if (subject.open !== null && subject.open.throughAt < horizon)
+        this.#close(subject, "retention_expired", at);
       while (
         subject.closed[0] !== undefined &&
         subject.closed[0].throughAt < horizon
@@ -970,6 +1039,7 @@ export class CoverageRecorder implements CoverageHooks {
         if (i.fromAt < horizon) {
           i.fromAt = horizon;
           i.trimmed = true;
+          this.#resize(i);
           trimmed.push(i);
         }
       }
@@ -1002,14 +1072,12 @@ export class CoverageRecorder implements CoverageHooks {
     const wasDurable = this.#durable;
     const ok = this.#write(() => {
       if (!wasDurable) {
-        // Writes were skipped while the store failed: write everything held, so the file
-        // matches memory again before anything may open.
-        for (const s of this.#subjects.values()) this.#store.saveSubject(s);
-        this.#store.saveIntervals(
-          [...this.#subjects.values()].flatMap((s) => [
-            ...s.closed,
-            ...(s.open ? [s.open] : []),
-          ]),
+        // Writes (deletions too) were skipped while the store failed: replace the file's
+        // rows with exactly what memory holds before anything may open.
+        const subjects = [...this.#subjects.values()];
+        this.#store.replaceAll(
+          subjects,
+          subjects.flatMap((s) => [...s.closed, ...(s.open ? [s.open] : [])]),
         );
       } else this.#store.saveIntervals(dirty);
       this.#store.saveCounters(this.#counters);
@@ -1017,10 +1085,10 @@ export class CoverageRecorder implements CoverageHooks {
     if (ok) {
       for (const i of dirty) {
         i.dirty = false;
-        this.#bytes -= i.bytes;
-        i.bytes = this.#intervalBytes(i);
-        this.#bytes += i.bytes;
+        this.#resize(i);
       }
+      // A row grows a little as `through` moves: keep the byte bound after it.
+      this.#makeRoom(0, 0);
       // A write worked again: intervals may open on the next certified step, never before.
       if (!wasDurable) this.#durable = true;
     }
@@ -1043,6 +1111,7 @@ export class CoverageRecorder implements CoverageHooks {
           subject.open = null;
           open.closedAt = Math.max(at, open.throughAt);
           open.reason = "durability_failed";
+          this.#resize(open);
           subject.closed.push(open);
         }
       }
@@ -1052,6 +1121,19 @@ export class CoverageRecorder implements CoverageHooks {
 
   #count(name: string): void {
     this.#counters[name] = (this.#counters[name] ?? 0) + 1;
+  }
+
+  /** Re-account one row's stored JSON after it changed. */
+  #resize(i: Interval): void {
+    this.#bytes -= i.bytes;
+    i.bytes = this.#intervalBytes(i);
+    this.#bytes += i.bytes;
+  }
+
+  #resizeSubject(s: Subject): void {
+    this.#bytes -= s.bytes;
+    s.bytes = this.#subjectBytes(s);
+    this.#bytes += s.bytes;
   }
 
   #intervalBytes(i: Interval): number {
@@ -1194,26 +1276,29 @@ export class CoverageRecorder implements CoverageHooks {
       const coverage =
         this.#contract !== "host-daemon/1"
           ? { coverage: "unknown", unknown_reason: "source_unproven" }
-          : open === null
-            ? {
-                coverage: "unknown",
-                // What keeps it shut now, before why the last interval closed.
-                unknown_reason: !this.#durable
-                  ? "durability_failed"
-                  : !this.#tuned(s)
-                    ? "untuned"
-                    : this.#needsBaseline
-                      ? "awaiting_baseline"
-                      : (s.closed.at(-1)?.reason ?? "no_interval_yet"),
-              }
-            : {
-                coverage: "evidence",
-                evidence: {
-                  from: iso(open.fromAt),
-                  through: iso(open.throughAt),
-                  through_rec_seq: open.throughRecSeq,
-                },
-              };
+          : open !== null && open.fromAt > open.throughAt
+            ? // Never evidence for a reversed range, however it came about (🌫 F2).
+              { coverage: "unknown", unknown_reason: "invalid_range" }
+            : open === null
+              ? {
+                  coverage: "unknown",
+                  // What keeps it shut now, before why the last interval closed.
+                  unknown_reason: !this.#durable
+                    ? "durability_failed"
+                    : !this.#tuned(s)
+                      ? "untuned"
+                      : this.#needsBaseline
+                        ? "awaiting_baseline"
+                        : (s.closed.at(-1)?.reason ?? "no_interval_yet"),
+                }
+              : {
+                  coverage: "evidence",
+                  evidence: {
+                    from: iso(open.fromAt),
+                    through: iso(open.throughAt),
+                    through_rec_seq: open.throughRecSeq,
+                  },
+                };
       rows.push({
         kind: "subject",
         subject: name,
