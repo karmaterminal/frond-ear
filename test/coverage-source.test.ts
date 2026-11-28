@@ -437,3 +437,99 @@ test("the embedded source states only its tune, as an unproven source", () => {
   assert.equal(steps[0]!.condition.source, "embedded");
   assert.deepEqual(steps[0]!.tune, { gloss: ["ops:a"] });
 });
+
+// 🌫's ruling on the fresh-baseline rule (#152): a fresh baseline may start a new interval
+// prospectively despite a standing sticky loss word, but clearing the word is no proof.
+
+test("baseline ruling (1): the old break stays in the recorded history after a fresh baseline opens a new interval", () => {
+  const r = rig();
+  r.client.start();
+  let seq = joinHealthy(r);
+  r.send(frame(++seq, 1, r.clock.now()));
+  seq += 3;
+  r.send(health(++seq, r.clock.now())); // a forward gap: records_lost
+  r.sock().hangUp();
+  r.timers.advance(40_000);
+  joinHealthy(r, seq + 1); // same run: a rejoin, records_lost still standing
+  r.send(health(seq + 3, r.clock.now()));
+  assert.ok(r.client.consumer.healthReasons.includes("records_lost"));
+  const rows = r.intervals();
+  assert.deepEqual(
+    rows.map((x) => [x.state, x.close_reason, (x.generation as Row).conn]),
+    [
+      ["closed", "sequence_gap", 1],
+      ["open", null, 2],
+    ],
+  );
+  assert.ok(String(rows[1]!.from) > String(rows[0]!.closed_at));
+  const acc = r.page().accounting as Row & { breaks: Record<string, number> };
+  assert.ok(acc.breaks.sequence_gap! >= 1);
+});
+
+test("baseline ruling (2): a complete snapshot from an earlier connection can't open the next one", () => {
+  const r = rig();
+  r.client.start();
+  let seq = joinHealthy(r); // connection 1: complete snapshot, coverage
+  r.send(frame(++seq, 1, r.clock.now()));
+  assert.equal(r.intervals().length, 1);
+  r.sock().hangUp();
+  r.timers.advance(40_000);
+  // Connection 2's daemon doesn't serve the snapshot: connection 1's doesn't count for it.
+  r.connect();
+  r.send(R("hello", 1), landing(seq + 2));
+  r.send(health(seq + 3, r.clock.now()), health(seq + 4, r.clock.now()));
+  const rows = r.intervals();
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0]!.state, "closed");
+  assert.equal(r.page().rows[0]!.unknown_reason, "awaiting_baseline");
+});
+
+test("baseline ruling (2): another run's hello can't vouch for this run; only this run's own hello and landing can", () => {
+  const r = rig();
+  r.client.start();
+  let seq = joinHealthy(r); // run a1b2 over the bootstrap
+  r.send(frame(++seq, 1, r.clock.now()));
+  // Run b: its hello is read, then run c's records begin before b ever lands.
+  r.send(R("hello", 1, {}, "b"));
+  r.send(R("landing_state", 1, { mute: null, breaker: "closed" }, "c"));
+  r.send(R("health", 2, { last_datagram_at: r.clock.now(), reasons: [] }, "c"));
+  r.send(R("health", 3, { last_datagram_at: r.clock.now(), reasons: [] }, "c"));
+  assert.equal(r.client.consumer.run, "c");
+  assert.deepEqual(
+    r.intervals().map((x) => x.state),
+    ["closed"],
+    "run c was never read from its own hello",
+  );
+  // Positive control: run d read from its own hello, then its landing, is a baseline.
+  r.send(R("hello", 1, {}, "d"));
+  r.send(R("landing_state", 2, { mute: null, breaker: "closed" }, "d"));
+  r.send(R("health", 3, { last_datagram_at: r.clock.now(), reasons: [] }, "d"));
+  const rows = r.intervals();
+  assert.equal(rows.length, 2);
+  assert.equal(rows[1]!.state, "open");
+  assert.match(String((rows[1]!.generation as Row).run), /^run:[0-9a-f]{8}$/u);
+});
+
+test("baseline ruling (3): a new loss closes coverage again though records_lost already stands; the event counts, not the word", () => {
+  const r = rig();
+  r.client.start();
+  let seq = joinHealthy(r);
+  r.send(frame(++seq, 1, r.clock.now()));
+  r.sock().hangUp();
+  r.timers.advance(40_000);
+  seq = joinHealthy(r, seq + 1); // a rejoin: records_lost raised and standing
+  r.send(health(++seq, r.clock.now()));
+  assert.ok(r.client.consumer.healthReasons.includes("records_lost"));
+  assert.equal(r.intervals().at(-1)!.state, "open");
+  seq += 4; // a second, new forward gap while the word already stands
+  r.send(health(++seq, r.clock.now()));
+  r.send(health(++seq, r.clock.now()));
+  const last = r.intervals().at(-1)!;
+  assert.equal(last.state, "closed");
+  assert.equal(last.close_reason, "sequence_gap");
+  assert.equal(
+    r.intervals().length,
+    2,
+    "nothing reopens without a fresh baseline",
+  );
+});
