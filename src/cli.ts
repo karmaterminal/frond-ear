@@ -46,6 +46,7 @@ import type { DaemonMessage } from "./protocol.ts";
 import { EAR_PROTOCOL_VERSION, LineConnection } from "./protocol.ts";
 import { HttpDiscordRest, RecordingRest } from "./rest.ts";
 import { runSend } from "./send.ts";
+import { runStatus } from "./status-cli.ts";
 import { listenTcp, listenUnix } from "./server.ts";
 import { ancestorPids, ChannelShim, TOOLS } from "./shim.ts";
 import { EventStore } from "./store.ts";
@@ -911,11 +912,13 @@ async function main(): Promise<void> {
     case "shim":
       runShim();
       return;
-    case "status": {
-      const result = await request({ type: "status" });
-      process.stdout.write(`${result.text}\n`);
+    case "status":
+      process.exitCode = await runStatus(rest, {
+        stdout: process.stdout,
+        stderr: process.stderr,
+        env: process.env,
+      });
       return;
-    }
     case "send":
       process.exitCode = await runSend(rest, {
         stdout: process.stdout,
