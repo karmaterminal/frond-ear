@@ -865,3 +865,31 @@ test("withheld names: an identity-shaped station or stream is left out of the vi
   );
   assert.equal(doc.accounting.withheld_subjects, 1);
 });
+
+test("baseline ruling (2), the recorder's rule: a baseline seen on one connection doesn't carry to the next, however healthy its words read", () => {
+  const r = rig();
+  r.step({ cause: "tune", tune: { gloss: ["ops:a"] } });
+  r.record(); // connection 1's baseline
+  r.step({
+    cause: "close",
+    condition: { ...OK, state: "backoff", listener: "not listening" },
+  });
+  // Connection 2 reads healthy, snapshot word "complete" and all, but brings no baseline.
+  r.record({ condition: { ...OK, conn: 2 } });
+  r.record({ condition: { ...OK, conn: 2 } });
+  assert.equal(r.intervals().length, 1);
+  assert.equal(r.subjectRow("ops:a").unknown_reason, "awaiting_baseline");
+  // Another run on the same connection: the same.
+  const other = rig();
+  other.step({ cause: "tune", tune: { gloss: ["ops:a"] } });
+  other.record();
+  other.step({ condition: { ...OK, run: "run-b", landed: false } });
+  other.record({ condition: { ...OK, run: "run-b" } });
+  assert.deepEqual(
+    other.intervals().map((x) => [x.state, x.close_reason]),
+    [["closed", "awaiting_landing"]],
+  );
+  // Only that connection's own baseline opens it.
+  const own = r.record({ condition: { ...OK, conn: 2 }, fresh: true });
+  assert.equal(r.intervals().at(-1)!.from, iso(own.at));
+});
