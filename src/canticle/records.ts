@@ -1153,6 +1153,9 @@ export class RecordConsumer {
     this.#endRun();
     this.run = run;
     this.#lastSeq = undefined;
+    // A hello read for another run vouches for nothing in this one (🌫's ruling on #152):
+    // only this run's own hello, read in order, makes its landing_state a fresh baseline.
+    this.#runFromHello = false;
     this.#byeSeen = false;
     this.#failedHere = false;
   }
