@@ -71,6 +71,10 @@ export class GuardedEmbedded implements CanticleSource {
     this.#probe = probe;
   }
 
+  // RED stub (frond-ear#150): coverage hooks accepted and ignored.
+  readonly coverageContract = "unproven" as const;
+  setCoverageHooks(_hooks: unknown): void {}
+
   /** Resolves once decided; start() calls it without awaiting. */
   async decide(): Promise<void> {
     const present = await this.#probe(this.#config.hostSocket);

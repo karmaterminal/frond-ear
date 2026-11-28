@@ -55,6 +55,11 @@ export class RecordClient {
     this.#timers = options.timers ?? systemTimers;
   }
 
+  // RED stub (frond-ear#150): coverage hooks accepted and ignored.
+  readonly coverageContract = "host-daemon/1" as const;
+  coverageHookErrors = 0;
+  setCoverageHooks(_hooks: unknown): void {}
+
   start(): void {
     this.#connect();
   }

@@ -607,6 +607,12 @@ export class RecordConsumer {
     this.counts[name] = (this.counts[name] ?? 0) + n;
   }
 
+  // RED stub (frond-ear#150): nothing is collected for coverage.
+  trackCoverage(): void {}
+  takeCoverage(): undefined {
+    return undefined;
+  }
+
   /** One line from the transport. Never throws. */
   feedLine(line: string, nowMs: number): void {
     if (Buffer.byteLength(line) > MAX_LINE_BYTES) {
