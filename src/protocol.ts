@@ -23,7 +23,8 @@ export type ClientMessage =
     }
   | { type: "offered"; batchId: number }
   | { type: "call"; id: number; tool: string; args: Record<string, unknown> }
-  | { type: "status"; id: number }
+  /** `ear` (#151): only that ear's view; an ear the daemon doesn't serve refuses. */
+  | { type: "status"; id: number; ear?: string }
   | { type: "inject"; id: number; message: unknown }
   | { type: "session"; sessionId: string; source?: string }
   /** A seat's SessionStart hook: release the ear's letters (#88). */

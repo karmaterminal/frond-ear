@@ -193,6 +193,18 @@ claude --resume <session id> --dangerously-load-development-channels server:fron
 | Letters across a compaction  | `leave_letter`, then a `SessionStart` hook running `release --hook` (and a `PreCompact` hook running `precompact --hook`), below |
 | Wakes that outlive a session | `schedule`, `wake_on`, `schedules`; the same `SessionStart` hook with `clear` in its matcher, below                              |
 
+**One ear's status.** `frond-ear status --ear <name>` (#151) prints only what a reader asking
+about that ear needs, for a watcher that reads one ear: `ear` (the scope), that ear's row in
+`ears` (the same row `status` shows), and the daemon-wide fields that are not about another ear.
+`paused`, `gateway` and `catchUp.running` are kept whole. `canticle` is also kept whole, except that
+`appliedTune` keeps only this ear's tune. `ambiguousSends` keeps only sends made by this ear's
+sessions, so a script's send shows only in plain `status`. `catchUp.owed`, `botLoopCooling` and
+`ambientWakeCooling` count only chats routed to this ear. `counters` keeps only this ear's own
+(`<counter>.<ear>`): each daemon total sums every ear's traffic, so it is left out. An ear the
+daemon doesn't serve, an unknown or extra argument, or a daemon older than #151 (it ignores
+`--ear` and would send everything) refuses with exit 1 and nothing on stdout. The refusal names no
+ear. Plain `status` is unchanged.
+
 **Posting from a script.** `frond-ear send --chat <id> <text…>` posts the text as the daemon's
 bot, for scripts such as a watchdog that posts an outage alert when a host goes down. It finds
 the daemon the way `status` does: `FROND_EAR_SOCKET` (default

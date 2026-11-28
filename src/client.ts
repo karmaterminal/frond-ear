@@ -38,7 +38,7 @@ export function connectToDaemon(env: NodeJS.ProcessEnv): () => Socket {
 }
 
 export type CliRequest =
-  | { type: "status" }
+  | { type: "status"; ear?: string }
   | { type: "inject"; message: DiscordMessage }
   | { type: "call"; tool: string; args: Record<string, unknown> }
   | { type: "release"; ear: string; source?: string; sessionId?: string }

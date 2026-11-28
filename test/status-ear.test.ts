@@ -291,9 +291,7 @@ test("status --ear: a daemon that answers without scoping to the ear (an older o
     assert.match(unscoped.err.join(""), /did not scope/u);
     assert.ok(!unscoped.err.join("").includes("bravo"));
     // A scoped answer for another ear is no answer for this one.
-    const other = io(() =>
-      f.request({ type: "status", ear: "bravo" } as never),
-    );
+    const other = io(() => f.request({ type: "status", ear: "bravo" }));
     assert.equal(await runStatus(["--ear", "alpha"], other.io), 1);
     assert.deepEqual(other.out, []);
     // Text that isn't a status document.
