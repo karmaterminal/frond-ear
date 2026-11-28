@@ -151,6 +151,12 @@ export interface CanticleConfig {
   roomPolicy: RoomPolicy;
   /** The exposure ledger (#117): off by default, and off it writes nothing. */
   exposure: CanticleExposureConfig;
+  /**
+   * Receiver coverage intervals (#150): off by default, and off nothing is recorded or
+   * written. On, the daemon keeps coverage.db beside its database, read by
+   * `frond-ear coverage-export`. Read at the daemon's start only.
+   */
+  coverage?: { enabled: boolean };
 }
 
 /**
@@ -440,7 +446,23 @@ function parseCanticle(
     derivedPublication: value.derivedPublication === true,
     roomPolicy: roomPolicy as RoomPolicy,
     exposure: parseExposure(value.exposure),
+    ...(value.coverage !== undefined
+      ? { coverage: parseCoverage(value.coverage) }
+      : {}),
   };
+}
+
+function parseCoverage(value: unknown): { enabled: boolean } {
+  if (!isObject(value)) throw new Error("canticle.coverage must be an object");
+  for (const key of Object.keys(value)) {
+    if (key !== "enabled")
+      throw new Error(
+        `canticle.coverage.${key}: unknown key (it takes enabled)`,
+      );
+  }
+  if (value.enabled !== undefined && typeof value.enabled !== "boolean")
+    throw new Error("canticle.coverage.enabled must be true or false");
+  return { enabled: value.enabled === true };
 }
 
 /** A station key id: SHA-256(public key)[0:8] in hex, the `key=` of a banner (§5.1). */

@@ -253,7 +253,7 @@ test("a host daemon that doesn't serve join snapshots never gives coverage (join
     health(12, r.clock.now()),
   );
   assert.equal(r.intervals().length, 0);
-  assert.equal(r.page().rows[0]!.unknown_reason, "no_interval_yet");
+  assert.equal(r.page().rows[0]!.unknown_reason, "awaiting_baseline");
   // Positive control: the same records from a daemon that serves the snapshot do open.
   const served = rig();
   served.client.start();
