@@ -5631,7 +5631,8 @@ export class Daemon {
    *   link) and `catchUp.running` (one read-back for every chat);
    * - `canticle`: the one source's own state and health whole; what it keeps by station
    *   or `station:stream` for every ear together (`appliedTune`, `stations`, `liveSet`)
-   *   cut to this ear's tune (canticleStatusFor says how, and why);
+   *   cut to this ear's tune; every tally of every station's records left out
+   *   (canticleStatusFor says how, and why);
    * - `ambiguousSends`: only sends this ear's sessions made, as its attach shows them
    *   (#49); a script's send is no session's and stays in `status` alone;
    * - `catchUp.owed`, `botLoopCooling`, `ambientWakeCooling`: only chats routed to this

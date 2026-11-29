@@ -6,9 +6,9 @@
 import { tunes } from "./tune.ts";
 
 /**
- * The source's own state and health, which name no ear, station or stream: kept whole.
- * RecordClient (host-daemon) gives the first group, the embedded receptor the second, and a
- * refused or disabled source the last.
+ * The source's own state and health, which name no ear, station or stream and count no
+ * station's traffic: kept whole. RecordClient (host-daemon) gives the first group, the
+ * embedded receptor the second, and a refused or disabled source the last.
  */
 const WHOLE = new Set([
   "source",
@@ -19,26 +19,62 @@ const WHOLE = new Set([
   "reasons",
   "lastFailure",
   "joinSnapshot",
-  "joinSnapshotFrames",
-  "joinSnapshotOmitted",
   "run",
   "mute",
   "breaker",
   "bind",
   "binding",
   "health",
-  "onAir",
-  "journal",
-  "evidence",
   "reason",
 ]);
 
 /**
- * Counts that add up drops over every ear's tuned shares. Beside this ear's own `omitted`
- * totals they would give the other ears' drops by subtraction. Receive health still says
- * `live_overflow_tuned` while it holds.
+ * The `counts` kept: the source's own link, protocol and durability health. None of them
+ * tallies one station's records, so none can be split by ear: a malformed or out-of-order
+ * line names no station that can be trusted, and an untuned drop is no ear's record.
+ * Every other count is left out, and so is any name added later: each of `datagrams`,
+ * `items`, `withdrawn`, `superseded`, `expired`, `evidence`, `expired_on_arrival`,
+ * `not_deliverable_*`, `snapshot_frames`, `live_overflow` and `live_overflow_tuned` adds
+ * up records from every station, so it moves with another ear's traffic (🪨 on #153).
  */
-const UNION_COUNTS = new Set(["live_overflow", "live_overflow_tuned"]);
+const HEALTH_COUNTS = new Set([
+  // embedded receptor
+  "saveFailures",
+  // record v1 consumer (host-daemon): lines and records it couldn't read
+  "malformed_record",
+  "unknown_type",
+  "line_too_long",
+  "depth_exceeded",
+  "rec_seq_regression",
+  "presence_overflow",
+  // receive health reasons, each time it was raised, and a sender's `fatal`
+  "records_lost",
+  "joined_late",
+  "run_restarted_without_bye",
+  "live_overflow_untuned",
+  "exit_without_bye",
+  "record_version",
+  "fatal",
+  "malformed_bootstrap",
+  "malformed_snapshot",
+  // what a bootstrap or join snapshot got wrong
+  "bootstrap_not_hello",
+  "bootstrap_not_landing_state",
+  "bootstrap_run_mismatch",
+  "bootstrap_seq_order",
+  "bootstrap_landing_state_fields",
+  "snapshot_interrupted",
+  "snapshot_unsolicited",
+  "snapshot_before_bootstrap",
+  "snapshot_after_end",
+  "snapshot_run_mismatch",
+  "snapshot_watermark_behind",
+  "snapshot_watermark_changed",
+  "snapshot_seq",
+  "snapshot_over_cap",
+  "snapshot_entry",
+  "snapshot_end_mismatch",
+]);
 
 /** The share every untuned station:stream is admitted under (records.ts). */
 const UNTUNED = "untuned";
@@ -61,7 +97,13 @@ function pick(value: unknown, keep: (key: string) => boolean): Obj {
 
 /**
  * The canticle source's status (`status`'s `canticle`) as one ear may read it:
- * - the source's own state and health (`WHOLE`), and its `counts` but `UNION_COUNTS`;
+ * - the source's own state and health (`WHOLE`), and of its `counts` only
+ *   `HEALTH_COUNTS`. Left out because each counts every station's records, so it would move
+ *   with another ear's traffic: the embedded `onAir` (records on air), `journal` (guard
+ *   records journaled since the last checkpoint) and `evidence` (refused datagrams by
+ *   reason), and the host-daemon `joinSnapshotFrames` and `joinSnapshotOmitted` (records a
+ *   join snapshot brought or left out). The state words stay: `joinSnapshot`, and
+ *   `joined_late` in `reasons`;
  * - `appliedTune`: only this ear's tune;
  * - `stations`: only stations this ear's tune admits (a pattern for any station, `*:`, or
  *   for that one), the rule the embedded source's `hear` already scopes them by;
@@ -90,7 +132,7 @@ export function canticleStatusFor(status: object, ear: string): Obj {
   for (const [key, value] of Object.entries(source)) {
     if (WHOLE.has(key)) out[key] = value;
     else if (key === "counts")
-      out[key] = pick(value, (name) => !UNION_COUNTS.has(name));
+      out[key] = pick(value, (name) => HEALTH_COUNTS.has(name));
     else if (key === "appliedTune")
       out[key] = mine === undefined ? {} : { [ear]: mine };
     else if (key === "stations")
