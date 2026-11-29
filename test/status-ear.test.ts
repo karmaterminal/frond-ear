@@ -59,7 +59,10 @@ const logger = new StructuredLogger(() => {});
  * `quiet-station` (nobody's). The live set overflows, so alpha's stream, bravo's two and
  * the untuned share each lose records, and `omitted` names each tuned one.
  */
-function hostSource(clock: { now(): number }): RecordClient {
+function hostSource(
+  clock: { now(): number },
+  traffic: Traffic = { flood: true, bravo: 1 },
+): RecordClient {
   const client = new RecordClient({
     socketPath: "/nonexistent/canticle.sock",
     tune: { alpha: ALPHA_TUNE, bravo: BRAVO_TUNE },
@@ -87,15 +90,44 @@ function hostSource(clock: { now(): number }): RecordClient {
       state,
     });
   }
-  const sing = (n: number, station: string, stream: string) =>
-    feed("frame", host.fields(n, { station, stream, ttlMs: 3_600_000 }));
+  const sing = (
+    n: number,
+    station: string,
+    stream: string,
+    o: Parameters<Host["fields"]>[1] = {},
+  ) =>
+    feed("frame", host.fields(n, { station, stream, ttlMs: 3_600_000, ...o }));
   for (let n = 1; n <= 5; n++) sing(n, "quiet-station", "chatter");
-  for (let n = 1; n <= MAX_LIVE + 5; n++) sing(n, "ops", "ops.fleet");
-  for (let n = 1; n <= MAX_LIVE / 2 + 10; n++) {
-    sing(n, "bravo-station", "bravo-stream");
+  if (traffic.flood) {
+    for (let n = 1; n <= MAX_LIVE + 5; n++) sing(n, "ops", "ops.fleet");
+    for (let n = 1; n <= MAX_LIVE / 2 + 10; n++) {
+      sing(n, "bravo-station", "bravo-stream");
+    }
+    for (let n = 1; n <= MAX_LIVE / 2 + 10; n++) sing(n, "ops", "ops.bravo");
+    return client;
   }
-  for (let n = 1; n <= MAX_LIVE / 2 + 10; n++) sing(n, "ops", "ops.bravo");
+  // No contention: alpha's three records, and bravo's `traffic.bravo` of each kind on each
+  // of its streams: deliverable, refused by the host, and expired on arrival.
+  for (let n = 1; n <= 3; n++) sing(n, "ops", "ops.fleet");
+  for (const [station, stream] of [
+    ["bravo-station", "bravo-stream"],
+    ["ops", "ops.bravo"],
+  ] as const) {
+    for (let n = 1; n <= traffic.bravo; n++) {
+      sing(n, station, stream);
+      sing(100 + n, station, stream, { admission: "over_quota" });
+      sing(200 + n, station, stream, {
+        times: { local_expiry_at: clock.now() - 1 },
+      });
+    }
+  }
   return client;
+}
+
+/** The host's traffic: a flooded live set, or none, with `bravo` records of each kind. */
+interface Traffic {
+  flood: boolean;
+  bravo: number;
 }
 
 interface Fixture {
@@ -109,7 +141,7 @@ interface Fixture {
  * Two ears, each with something of its own in every field status can carry one in: its row,
  * an applied tune, an unconfirmed send, a cooling chat, an owed read-back and a counter.
  */
-async function twoEars(): Promise<Fixture> {
+async function twoEars(traffic?: Traffic): Promise<Fixture> {
   let source: RecordClient | undefined;
   const h = harness(
     testConfig({
@@ -139,7 +171,7 @@ async function twoEars(): Promise<Fixture> {
       canticleGuide: (ear) => source!.guideView(ear),
     },
   );
-  source = hostSource(h.clock);
+  source = hostSource(h.clock, traffic);
   const alpha = h.attach("alpha");
   const bravo = h.attach("bravo");
   const script = h.attach(undefined, { role: "cli" }); // what `frond-ear send` is
@@ -466,7 +498,7 @@ test("status --ear alpha, host-daemon source: canticle keeps alpha's own station
         },
       },
       appliedTune: { alpha: ALPHA_TUNE },
-      // The source's own counts, but the two that sum drops over every ear's tuned shares.
+      // The source's own counts, but those that tally records over every ear's streams.
       counts: Object.fromEntries(
         Object.entries(full.counts as Obj).filter(
           ([key]) => key !== "live_overflow" && key !== "live_overflow_tuned",
@@ -545,7 +577,13 @@ class MemoryStore {
   }
 }
 
-test("status --ear alpha, embedded source: canticle keeps the stations alpha's tune admits, and names nothing of bravo's", async () => {
+/** A daemon over a real embedded receptor that hears alpha's test1 and bravo's test2. */
+async function embeddedRun(bravo: number): Promise<{
+  full: Obj;
+  fullText: string;
+  text: string;
+  doc: Obj;
+}> {
   const raw = {
     botUserId: BOT,
     principals: [PRINCIPAL],
@@ -581,24 +619,26 @@ test("status --ear alpha, embedded source: canticle keeps the stations alpha's t
     await new Promise((r) => bound!.once("listening", r));
     const { port } = bound!.address();
     const sender = createSocket("udp4");
-    for (const [station, seq] of [
-      ["test1", 1],
-      ["test2", 1],
-    ] as const) {
+    // alpha's one item; bravo's `bravo` items, and as many with a broken signature.
+    const tampered = (seq: number) => {
+      const bytes = datagram("test2", seq);
+      bytes[bytes.length - 1]! ^= 0xff;
+      return bytes;
+    };
+    const datagrams = [datagram("test1", 1)];
+    for (let n = 1; n <= bravo; n++) {
+      datagrams.push(datagram("test2", n), tampered(100 + n));
+    }
+    for (const bytes of datagrams) {
       const arrived = new Promise((r) =>
         bound!.once("message", () => setImmediate(r)),
       );
-      sender.send(datagram(station, seq), port, "127.0.0.1");
+      sender.send(bytes, port, "127.0.0.1");
       await arrived;
     }
     sender.close();
-    // Positive control: the source's status names bravo's station.
     const full = (h.daemon.status() as { canticle: Obj }).canticle;
-    assert.deepEqual(Object.keys(full.stations as Obj).sort(), [
-      "test1",
-      "test2",
-    ]);
-    assert.ok(JSON.stringify(h.daemon.status()).includes("test2"));
+    const fullText = JSON.stringify(h.daemon.status());
     const cli = h.attach(undefined, { role: "cli" });
     let id = 0;
     const { text, doc } = await alphaView(async (msg) => {
@@ -607,16 +647,86 @@ test("status --ear alpha, embedded source: canticle keeps the stations alpha's t
       const result = cli.connection.results().find((r) => r.id === at)!;
       return { ok: result.ok, text: result.text };
     });
-    assert.ok(!text.includes("test2"), "--ear alpha names bravo's station");
-    assert.ok(!text.includes("bravo"), "--ear alpha names bravo");
-    const canticle = doc.canticle as Obj;
-    assert.deepEqual(canticle, {
-      ...full,
-      stations: { test1: (full.stations as Obj).test1 },
-      appliedTune: { alpha: ["test1:chatter"] },
-    });
+    return { full, fullText, text, doc };
   } finally {
     receptor.stop();
     h.dispose();
   }
+}
+
+test("status --ear alpha, embedded source: canticle keeps the stations alpha's tune admits and the source's health, and names nothing of bravo's", async () => {
+  const { full, fullText, text, doc } = await embeddedRun(1);
+  // Positive control: the source's status names bravo's station.
+  assert.deepEqual(Object.keys(full.stations as Obj).sort(), [
+    "test1",
+    "test2",
+  ]);
+  assert.ok(fullText.includes("test2"));
+  assert.ok(!text.includes("test2"), "--ear alpha names bravo's station");
+  assert.ok(!text.includes("bravo"), "--ear alpha names bravo");
+  assert.deepEqual(doc.canticle, {
+    ...Object.fromEntries(
+      Object.entries(full).filter(
+        ([key]) =>
+          ![
+            "stations",
+            "appliedTune",
+            "counts",
+            "onAir",
+            "journal",
+            "evidence",
+          ].includes(key),
+      ),
+    ),
+    stations: { test1: (full.stations as Obj).test1 },
+    appliedTune: { alpha: ["test1:chatter"] },
+    // Only the source's own durability count: every other one tallies datagrams or items
+    // from any station, so it moves with bravo's traffic.
+    counts: { saveFailures: (full.counts as Obj).saveFailures },
+  });
+});
+
+/** A status text with the per-run random parts (send nonces) masked. */
+const masked = (text: string) =>
+  text.replace(/"nonce": "[0-9a-f]+"/gu, '"nonce": "…"');
+
+test("status --ear alpha, embedded source: no number in alpha's view moves with bravo's traffic (1 or 5 of bravo's items and broken datagrams)", async () => {
+  // embedded: bravo's items and broken datagrams.
+  const embedded = [await embeddedRun(1), await embeddedRun(5)];
+  assert.notEqual(
+    embedded[0]!.fullText,
+    embedded[1]!.fullText,
+    "positive control: plain status moves with bravo's traffic",
+  );
+  assert.equal(
+    embedded[0]!.text,
+    embedded[1]!.text,
+    "embedded: alpha's view moves with bravo's traffic",
+  );
+});
+
+test("status --ear alpha, host-daemon source: no number in alpha's view moves with bravo's traffic (1 or 5 of bravo's deliverable, refused and expired records)", async () => {
+  // host-daemon, no contention: bravo's deliverable, refused and expired records.
+  const host: Array<{ full: string; alpha: string }> = [];
+  for (const bravo of [1, 5]) {
+    const f = await twoEars({ flood: false, bravo });
+    try {
+      host.push({
+        full: masked(JSON.stringify(f.h.daemon.status())),
+        alpha: masked((await alphaView(f.request)).text),
+      });
+    } finally {
+      f.dispose();
+    }
+  }
+  assert.notEqual(
+    host[0]!.full,
+    host[1]!.full,
+    "positive control: plain status moves with bravo's traffic",
+  );
+  assert.equal(
+    host[0]!.alpha,
+    host[1]!.alpha,
+    "host-daemon: alpha's view moves with bravo's traffic",
+  );
 });
