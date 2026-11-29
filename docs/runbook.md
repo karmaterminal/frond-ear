@@ -969,10 +969,16 @@ hold after every recorded step, every checkpoint (every 5 s, and at a clean stop
 after an abrupt end, whose closing of the intervals left open (`daemon_restart`) grows their rows, and while writes are
 failing. One growth waits for the next checkpoint: an open row gets a little longer as `through` moves, and the
 checkpoint accounts that and holds the bounds before it writes. If subject markers alone are past a bound, nothing
-opens or is admitted and `over_budget` counts it. Retention is judged against the last recorded step, so after a start it applies from the first step. A drop is in
-`coverage.db` against its subject at once, and in the aggregate counters (`accounting`) from the next checkpoint, which
-writes them after its own bound pass. After a write failure (`durable: false`), nothing opens until a checkpoint has
-written back exactly what memory holds, bounds already held.
+opens or is admitted and `over_budget` counts it. Retention is judged against the last recorded step, so after a start
+it applies from the first step. Every write to `coverage.db` is one transaction that carries the aggregate counters
+(`accounting`) as they stand: a close or a drop is in the file with its counts, or neither is, even if the daemon dies
+right after a failed write. A count made with no row change (a break with nothing open, a refusal, `over_budget`)
+reaches the file with the next write, at the latest the next checkpoint (an abrupt end before that loses only such
+counts, never one that goes with a mark in the file). After a write failure (`durable: false`),
+nothing opens until a checkpoint has written back exactly what memory holds, bounds already held. If the start cannot
+read `coverage.db` (`source.restored: false`, every subject `unknown` with `restore_failed`), coverage writes nothing at
+all: no history it has not read is replaced, and nothing is recorded under a boot it has not read. Each checkpoint
+tries to read it again; the first that does carries on from the stored history and boot (frond-ear#162).
 
 ### Delivery modes
 
