@@ -24,7 +24,12 @@ import {
   createCanticleSource,
   type CanticleSource,
 } from "./canticle/source.ts";
-import { CoverageRecorder, CoverageStore } from "./canticle/coverage.ts";
+import {
+  coverageOwner,
+  CoverageOwnerError,
+  CoverageRecorder,
+  CoverageStore,
+} from "./canticle/coverage.ts";
 import { runCoverageExport } from "./canticle/coverage-cli.ts";
 import { runExposure } from "./canticle/exposure-cli.ts";
 import { runHeldExport } from "./canticle/held-cli.ts";
@@ -164,15 +169,37 @@ async function runDaemon(argv: string[]): Promise<void> {
   // file beside the database; the source's ordered steps are its only input.
   const coveragePath = join(dirname(runtime.databasePath), "coverage.db");
   let coverage: CoverageRecorder | undefined;
+  /** Why coverage was refused at this start, when its file belongs to another daemon. */
+  let coverageRefused: string | undefined;
   if (canticle && config.canticle?.coverage?.enabled) {
-    coverage = new CoverageRecorder({
-      store: new CoverageStore(coveragePath),
-      contract: canticle.coverageContract,
-      ears: Object.keys(config.ears),
-      withhold: (name) => identityShape(name) !== null,
+    // The file is this daemon's alone (🌿 on #152): its database and endpoint name it.
+    const endpointTcp = tcpTarget(env);
+    const owner = coverageOwner({
+      databasePath: runtime.databasePath,
+      endpoint: endpointTcp
+        ? `${endpointTcp.host}:${endpointTcp.port}`
+        : runtime.socketPath,
     });
-    canticle.setCoverageHooks(coverage);
-    coverage.start();
+    let coverageStore: CoverageStore | undefined;
+    try {
+      coverageStore = new CoverageStore(coveragePath, owner);
+    } catch (error) {
+      if (!(error instanceof CoverageOwnerError)) throw error;
+      coverageRefused = error.message;
+      logger.log("error", "canticle.coverage_refused", {
+        reason: error.message,
+      });
+    }
+    if (coverageStore !== undefined) {
+      coverage = new CoverageRecorder({
+        store: coverageStore,
+        contract: canticle.coverageContract,
+        ears: Object.keys(config.ears),
+        withhold: (name) => identityShape(name) !== null,
+      });
+      canticle.setCoverageHooks(coverage);
+      coverage.start();
+    }
   }
   const rest = runtime.dryRun
     ? new RecordingRest(
@@ -234,6 +261,14 @@ async function runDaemon(argv: string[]): Promise<void> {
       ? {
           canticleHear: (ear: string) => canticle!.hearView(ear),
           canticleGuide: (ear: string) => canticle!.guideView(ear),
+        }
+      : {}),
+    ...(coverageRefused !== undefined
+      ? {
+          canticleCoverage: () => ({
+            ok: false,
+            text: `coverage was refused at the daemon's start: ${coverageRefused}`,
+          }),
         }
       : {}),
     ...(coverage
