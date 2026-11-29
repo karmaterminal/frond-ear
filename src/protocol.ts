@@ -33,6 +33,14 @@ export type ClientMessage =
       subject?: string;
       cursor?: string;
     }
+  /** `frond-ear coverage-signals` (#150 slice 2): one page of a window's admission cursor. */
+  | {
+      type: "coverage_signals";
+      id: number;
+      ear: string;
+      subject: string;
+      after?: string;
+    }
   | { type: "inject"; id: number; message: unknown }
   | { type: "session"; sessionId: string; source?: string }
   /** A seat's SessionStart hook: release the ear's letters (#88). */

@@ -154,7 +154,9 @@ export interface CanticleConfig {
   /**
    * Receiver coverage intervals (#150): off by default, and off nothing is recorded or
    * written. On, the daemon keeps coverage.db beside its database, read by
-   * `frond-ear coverage-export`. Read at the daemon's start only.
+   * `frond-ear coverage-export`. Read at the daemon's start only. `signals` (#150 slice 2,
+   * needs `enabled`) adds signal accounting, the admission cursor: the export becomes
+   * coverage-export/1, and `frond-ear coverage-signals` reads one window's cursor.
    */
   coverage?: { enabled: boolean; signals?: boolean };
 }
@@ -460,12 +462,21 @@ function parseCoverage(value: unknown): {
   for (const key of Object.keys(value)) {
     if (key !== "enabled" && key !== "signals")
       throw new Error(
-        `canticle.coverage.${key}: unknown key (it takes enabled)`,
+        `canticle.coverage.${key}: unknown key (it takes enabled and signals)`,
       );
   }
   if (value.enabled !== undefined && typeof value.enabled !== "boolean")
     throw new Error("canticle.coverage.enabled must be true or false");
-  return { enabled: value.enabled === true };
+  if (value.signals !== undefined && typeof value.signals !== "boolean")
+    throw new Error("canticle.coverage.signals must be true or false");
+  if (value.signals === true && value.enabled !== true)
+    throw new Error(
+      "canticle.coverage.signals needs canticle.coverage.enabled: signal accounting rides on the intervals",
+    );
+  return {
+    enabled: value.enabled === true,
+    ...(value.signals !== undefined ? { signals: value.signals === true } : {}),
+  };
 }
 
 /** A station key id: SHA-256(public key)[0:8] in hex, the `key=` of a banner (§5.1). */

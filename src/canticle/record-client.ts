@@ -133,6 +133,7 @@ export class RecordClient {
       condition: this.coverageCondition(),
       breaks: [...taken.breaks, ...extra],
       admissions: taken.admissions,
+      ...(taken.arrivals.length > 0 ? { arrivals: taken.arrivals } : {}),
       ...(taken.progress !== undefined ? { progress: taken.progress } : {}),
       ...(taken.baseline === true ? { baseline: true as const } : {}),
       ...more,

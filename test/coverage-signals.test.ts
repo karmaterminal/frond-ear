@@ -32,7 +32,7 @@ import type { CliRequest } from "../src/client.ts";
 import { parseConfig } from "../src/config.ts";
 import { StructuredLogger } from "../src/logger.ts";
 import { frameFields, runScenario } from "./coverage-scenario.ts";
-import { FakeClock, FakeTimers } from "./helpers.ts";
+import { FakeClock, FakeTimers, harness } from "./helpers.ts";
 
 type Row = Record<string, unknown>;
 type Doc = Row & { rows: Row[] };
@@ -453,6 +453,7 @@ test("eligibility change mid-window: tune A→B→A (policy_changed) and a rebou
   r.frame("a", 3, { key: KEY2 });
   r.health();
   r.frame("a", 1, { key: KEY2 });
+  r.frame("a", 3, { key: KEY2 });
   const all = r.windows("ops:a");
   [w1, w2] = all;
   assert.equal(all.length, 3);
@@ -932,7 +933,7 @@ test("pin 5, overrun recovery: freeing a full set doesn't restore the window; a 
   assert.equal(q.signals("ops:a")!.unknown_reason, "dedup_overrun");
 });
 
-test("pin 5, seq without precision loss, and late within an epoch: 2^53 and 2^53+1 are two identities in order; an epoch's reset is not late, an older epoch is", () => {
+test("pin 5, seq without precision loss: 2^53 and 2^53+1 are two identities, in order; 2^64-1 too; 007 and 7 are one", () => {
   const r = rig();
   r.client.start();
   r.join(10);
@@ -942,10 +943,13 @@ test("pin 5, seq without precision loss, and late within an epoch: 2^53 and 2^53
   r.frame("a", "18446744073709551614");
   r.frame("a", "007");
   r.frame("a", 7);
-  let s = r.signals("ops:a")!;
+  const s = r.signals("ops:a")!;
   assert.equal(s.novel, 5);
   assert.equal(s.repeats, 1, "007 and 7 are one seq");
   assert.equal(s.late, 3);
+});
+
+test("pin 5, late within an epoch: a new epoch starting low is not late; an older epoch's item is", () => {
   const q = rig();
   q.client.start();
   q.join(10);
@@ -954,12 +958,12 @@ test("pin 5, seq without precision loss, and late within an epoch: 2^53 and 2^53
   q.frame("a", 2, { epoch: 8 });
   q.frame("a", 6, { epoch: 7 }); // an older epoch: late
   q.frame("a", 1, { epoch: 9 });
-  s = q.signals("ops:a")!;
+  const s = q.signals("ops:a")!;
   assert.equal(s.novel, 5);
   assert.equal(s.late, 1);
 });
 
-test("pin 6, a cursor is bound to its subject, key, boot and window: another ear, subject or a rebound key refuses it", () => {
+test("pin 6, a cursor is bound to its subject, key, boot and window: another ear or subject refuses it, and a rebound closes its window, which never takes the new key's items", () => {
   const r = rig({ tune: { g: ["ops:a", "ops:b"], h: ["ops:a"] } });
   r.client.start();
   r.join(10);
@@ -1066,4 +1070,56 @@ test("pin 8, /1 is its own kind: a /0 reader refuses it and prints nothing; the 
     1,
   );
   assert.deepEqual(wrong.out, []);
+});
+
+test("daemon: coverage_signals is answered from the recorder when signals are on, and refused plainly when they are off", async () => {
+  const off = harness();
+  const cli = off.attach(undefined, { role: "cli" });
+  await cli.send({
+    type: "coverage_signals",
+    id: 1,
+    ear: "g",
+    subject: "ops:a",
+  });
+  const refused = cli.connection.results().find((x) => x.id === 1)!;
+  assert.equal(refused.ok, false);
+  assert.match(refused.text, /signal accounting is not enabled/u);
+  off.dispose();
+  const r = rig();
+  r.client.start();
+  r.join(10);
+  r.frame("a", 1);
+  const on = harness(undefined, {
+    canticleSignals: (request) => {
+      const x = r.recorder.signalsPage(request);
+      return x.ok
+        ? { ok: true, text: JSON.stringify(x.doc) }
+        : { ok: false, text: x.text };
+    },
+  });
+  const c = on.attach(undefined, { role: "cli" });
+  await c.send({ type: "coverage_signals", id: 2, ear: "g", subject: "ops:a" });
+  const answer = c.connection.results().find((x) => x.id === 2)!;
+  assert.equal(answer.ok, true);
+  const doc = JSON.parse(answer.text) as Doc;
+  assert.equal(doc.kind, "coverage-signals/1");
+  assert.equal(doc.rows.length, 1);
+  await c.send({
+    type: "coverage_signals",
+    id: 3,
+    ear: "g",
+    subject: "ops:a",
+    after: "junk",
+  });
+  assert.match(
+    c.connection.results().find((x) => x.id === 3)!.text,
+    /cursor_malformed/u,
+  );
+  // A recorder with signals off refuses the cursor by name.
+  const plain = rig({ signals: false });
+  assert.equal(
+    refusal(plain.recorder.signalsPage({ ear: "g", subject: "ops:a" })),
+    "signals_off",
+  );
+  on.dispose();
 });
