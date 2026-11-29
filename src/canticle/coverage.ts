@@ -82,9 +82,40 @@ import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
+import type { CoverageArrival } from "./coverage-arrival.ts";
 import { tunes } from "./tune.ts";
 
 export const COVERAGE_EXPORT_KIND = "coverage-export/0";
+/** The export with signal accounting (slice 2): a separate kind, so a /0 reader refuses it. */
+export const COVERAGE_EXPORT_KIND_SIGNALS = "coverage-export/1";
+/** One page of one window's admission cursor. */
+export const COVERAGE_SIGNALS_KIND = "coverage-signals/1";
+
+/** The admission cursor's bounds (slice 2), whichever is reached first. */
+export interface SignalBounds {
+  /** Identities each subject's dedup set holds. */
+  dedupPerSubject: number;
+  /** Identities all subjects' dedup sets hold together. */
+  dedupGlobal: number;
+  /** Rows each subject's log ring keeps. */
+  logPerSubject: number;
+  /** Accounted bytes of log rows and dedup entries, apart from the intervals' budget. */
+  bytes: number;
+  retentionMs: number;
+  /** An identity is held until its local expiry plus this (delivery's tombstone rule). */
+  tombstoneMs: number;
+  pageRows: number;
+}
+
+export const DEFAULT_SIGNAL_BOUNDS: SignalBounds = {
+  dedupPerSubject: 1_024,
+  dedupGlobal: 16_384,
+  logPerSubject: 256,
+  bytes: 1024 * 1024,
+  retentionMs: 7 * 24 * 60 * 60 * 1_000,
+  tombstoneMs: 5_000,
+  pageRows: 128,
+};
 /** The contract a source states: it can vouch for its path, or it can't. */
 export type CoverageContract = "host-daemon/1" | "unproven";
 
@@ -212,6 +243,8 @@ export interface CoverageStep {
   breaks: CoverageBreak[];
   /** Records admitted to the live set in this step: identity metadata only. */
   admissions: Array<{ station: string; stream: string; key: string }>;
+  /** Verified surface items this step read, in order with its breaks (slice 2). */
+  arrivals?: readonly CoverageArrival[];
   /** A record processed in rec_seq order, or the join snapshot's end, in this step. */
   progress?: { recSeq: number };
   /**
@@ -613,6 +646,9 @@ export interface CoverageRecorderOptions {
   /** Every configured ear (an ear with no tune has no subjects). */
   ears: readonly string[];
   bounds?: Partial<CoverageBounds>;
+  /** Signal accounting, the admission cursor (slice 2, `canticle.coverage.signals`): off by default. */
+  signals?: boolean;
+  signalBounds?: Partial<SignalBounds>;
   /**
    * A station or stream name the export must not print (the daemon passes house-export's
    * identity check): its subject is left out of the view and counted as withheld.
@@ -1362,6 +1398,15 @@ export class CoverageRecorder implements CoverageHooks {
         rows,
       },
     };
+  }
+
+  /** One page of a window's admission cursor (`coverage-signals/1`). */
+  signalsPage(_request: {
+    ear: string;
+    subject: string;
+    after?: string;
+  }): CoverageExportResult {
+    return refuse("signals_off", "signal accounting is off");
   }
 
   #capture(ear: string, only: string | null, mono: number): View {

@@ -47,6 +47,7 @@
 
 import { createHash } from "node:crypto";
 
+import type { CoverageArrival } from "./coverage-arrival.ts";
 import type { CloseReason, CoverageBreak } from "./coverage.ts";
 import type { HeardProvenance, SourceTuple } from "./exposure.ts";
 import { EXPIRED_SHOWN_MS, expiryIsNews } from "./ids.ts";
@@ -124,6 +125,11 @@ const MAX_STEP_ADMISSIONS = MAX_SNAPSHOT_ENTRIES + 1;
 export interface ConsumerCoverage {
   breaks: CoverageBreak[];
   admissions: Array<{ station: string; stream: string; key: string }>;
+  /**
+   * Every verified surface item this step read, projected at the validated boundary before
+   * its expiry and live-set decisions (frond-ear#150 slice 2): identity metadata only.
+   */
+  arrivals: CoverageArrival[];
   progress?: { recSeq: number };
   /** A fresh baseline: a complete join snapshot, or a new run's landing read from its hello. */
   baseline?: true;
@@ -666,14 +672,14 @@ export class RecordConsumer {
 
   /** Collect coverage steps from now on (frond-ear#150); `takeCoverage` reads them. */
   trackCoverage(): void {
-    this.#cov ??= { breaks: [], admissions: [] };
+    this.#cov ??= { breaks: [], admissions: [], arrivals: [] };
   }
 
   /** What the step since the last take produced; undefined unless tracking. */
   takeCoverage(): ConsumerCoverage | undefined {
     const taken = this.#cov;
     if (taken === undefined) return undefined;
-    this.#cov = { breaks: [], admissions: [] };
+    this.#cov = { breaks: [], admissions: [], arrivals: [] };
     return taken;
   }
 

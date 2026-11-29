@@ -156,7 +156,7 @@ export interface CanticleConfig {
    * written. On, the daemon keeps coverage.db beside its database, read by
    * `frond-ear coverage-export`. Read at the daemon's start only.
    */
-  coverage?: { enabled: boolean };
+  coverage?: { enabled: boolean; signals?: boolean };
 }
 
 /**
@@ -452,10 +452,13 @@ function parseCanticle(
   };
 }
 
-function parseCoverage(value: unknown): { enabled: boolean } {
+function parseCoverage(value: unknown): {
+  enabled: boolean;
+  signals?: boolean;
+} {
   if (!isObject(value)) throw new Error("canticle.coverage must be an object");
   for (const key of Object.keys(value)) {
-    if (key !== "enabled")
+    if (key !== "enabled" && key !== "signals")
       throw new Error(
         `canticle.coverage.${key}: unknown key (it takes enabled)`,
       );

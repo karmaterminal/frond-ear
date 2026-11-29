@@ -71,9 +71,18 @@ export function offVocabulary(doc: unknown): string | null {
   return walk(doc, "");
 }
 
+/** `frond-ear coverage-signals` (slice 2): one page of a window's admission cursor. */
+export async function runCoverageSignals(
+  _argv: string[],
+  _io: CoverageIo,
+): Promise<number> {
+  return 1;
+}
+
 export async function runCoverageExport(
   argv: string[],
   io: CoverageIo,
+  _accept: readonly string[] = [COVERAGE_EXPORT_KIND],
 ): Promise<number> {
   let values: { ear?: string; subject?: string; cursor?: string };
   try {
