@@ -52,13 +52,18 @@
 //   4 MiB of accounted metadata (each row's JSON as stored). The oldest closed interval goes
 //   first, always counted against its own subject (`dropped`, `retained_from`). An open
 //   interval older than the horizon has its start trimmed to it, never kept as a loophole.
-// - Export (`coverage-export/0`): one captured, read-only view per first page, at cut T, the
+// - Ownership (🌿 on #152): coverage.db carries its daemon's identity (`coverageOwner`: the
+//   resolved database path and the endpoint). A file another daemon owns, or one with rows
+//   and no owner, is refused at open, so two daemons sharing a state directory never take
+//   each other's intervals as their own.
+// - Export (`coverage-export/0`): one captured view per first page, at cut T, the
 //   time of the last step the recorder processed. Every later page is served from that same
 //   captured view, so changes after T can't splice into it; a source generation or applied
 //   tune that moved since T refuses the page instead, and so does an expired view. Times,
 //   reasons and counters only: no payload, key ids, paths or run ids (a run is a short tag).
 
 import { createHash } from "node:crypto";
+import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 import { tunes } from "./tune.ts";
@@ -320,13 +325,34 @@ export interface CoverageSnapshot {
 }
 
 /**
- * The recorder's own SQLite file. Every method throws on a failed write; the recorder turns
- * that into `durability_failed`.
+ * One daemon's coverage identity: its database (resolved) and its endpoint (the unix socket,
+ * resolved, or TCP host:port). Two daemons sharing a state directory differ in both.
+ */
+export function coverageOwner(daemon: {
+  databasePath: string;
+  endpoint: string;
+}): string {
+  const endpoint =
+    daemon.endpoint.startsWith("/") || daemon.endpoint.startsWith(".")
+      ? resolve(daemon.endpoint)
+      : daemon.endpoint;
+  return createHash("sha256")
+    .update(JSON.stringify([resolve(daemon.databasePath), endpoint]), "utf8")
+    .digest("hex")
+    .slice(0, 32);
+}
+
+/** coverage.db belongs to another daemon, or to none that can be known. */
+export class CoverageOwnerError extends Error {}
+
+/**
+ * The recorder's own SQLite file, owned by one daemon (`owner`). Every method throws on a
+ * failed write; the recorder turns that into `durability_failed`.
  */
 export class CoverageStore {
   readonly #db: DatabaseSync;
 
-  constructor(path: string) {
+  constructor(path: string, owner: string) {
     this.#db = new DatabaseSync(path);
     this.#db.exec(`PRAGMA journal_mode = WAL;
       CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
@@ -340,6 +366,41 @@ export class CoverageStore {
         from_mono REAL NOT NULL, trimmed INTEGER NOT NULL, through_at INTEGER NOT NULL,
         through_mono REAL NOT NULL, through_rec_seq INTEGER NOT NULL, closed_at INTEGER,
         reason TEXT);`);
+    const held = this.#db
+      .prepare("SELECT v FROM meta WHERE k = 'owner'")
+      .get() as { v: string } | undefined;
+    if (held === undefined) {
+      const used =
+        (
+          this.#db.prepare("SELECT COUNT(*) AS n FROM meta").get() as {
+            n: number;
+          }
+        ).n > 0 ||
+        (
+          this.#db.prepare("SELECT COUNT(*) AS n FROM subjects").get() as {
+            n: number;
+          }
+        ).n > 0 ||
+        (
+          this.#db.prepare("SELECT COUNT(*) AS n FROM intervals").get() as {
+            n: number;
+          }
+        ).n > 0;
+      if (used) {
+        this.#db.close();
+        throw new CoverageOwnerError(
+          "coverage.db has rows but no owner (written before owners): refusing to claim it",
+        );
+      }
+      this.#db
+        .prepare("INSERT INTO meta (k, v) VALUES ('owner', ?)")
+        .run(owner);
+    } else if (held.v !== owner) {
+      this.#db.close();
+      throw new CoverageOwnerError(
+        "coverage.db belongs to another daemon (another database or endpoint): refusing to open it",
+      );
+    }
   }
 
   /** Bump the boot counter and read everything back. */
@@ -741,6 +802,7 @@ export class CoverageRecorder implements CoverageHooks {
     }
     if (s.tune !== undefined) this.#applyTune(s.tune, s.at, close);
     for (const a of s.admissions) this.#admit(a, s.at, close);
+    if (s.admissions.length > 0) this.#holdBound(s.at);
     for (const b of s.breaks) {
       const reason: CloseReason = REASON_SET.has(b.reason)
         ? b.reason
@@ -1016,6 +1078,31 @@ export class CoverageRecorder implements CoverageHooks {
     return true;
   }
 
+  /**
+   * The row and byte bounds hold after rows grew in place (🌫's named limit on #152): drop
+   * closed rows first; with none left, close the oldest open interval (`limit_event`) so it
+   * can go too. Only subject markers left over the bound can't give way: that is counted
+   * (`over_budget`), and no subject is admitted while it lasts.
+   */
+  #holdBound(at: number): void {
+    while (!this.#makeRoom(0, 0)) {
+      let oldest: Subject | undefined;
+      for (const s of this.#subjects.values()) {
+        if (
+          s.open !== null &&
+          (oldest === undefined || s.open.fromAt < oldest.open!.fromAt)
+        )
+          oldest = s;
+      }
+      if (oldest === undefined) {
+        this.#count("over_budget");
+        return;
+      }
+      this.#count("break_limit_event");
+      this.#close(oldest, "limit_event", at);
+    }
+  }
+
   /** The horizon moved: drop what ended before it, and trim what started before it. */
   #retain(at: number): void {
     const horizon = at - this.bounds.retentionMs;
@@ -1058,8 +1145,10 @@ export class CoverageRecorder implements CoverageHooks {
         this.#write(() => this.#store.deleteSubject(subject.id));
       }
     }
-    if (trimmed.length > 0)
+    if (trimmed.length > 0) {
       this.#write(() => this.#store.saveIntervals(trimmed));
+      this.#holdBound(at);
+    }
   }
 
   /** Write `through` for open intervals and the counters. Never moves `through`. */
@@ -1088,7 +1177,7 @@ export class CoverageRecorder implements CoverageHooks {
         this.#resize(i);
       }
       // A row grows a little as `through` moves: keep the byte bound after it.
-      this.#makeRoom(0, 0);
+      this.#holdBound(this.#last?.at ?? this.#now());
       // A write worked again: intervals may open on the next certified step, never before.
       if (!wasDurable) this.#durable = true;
     }

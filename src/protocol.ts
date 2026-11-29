@@ -23,7 +23,8 @@ export type ClientMessage =
     }
   | { type: "offered"; batchId: number }
   | { type: "call"; id: number; tool: string; args: Record<string, unknown> }
-  | { type: "status"; id: number }
+  /** `ear` (#151): only that ear's view; an ear the daemon doesn't serve refuses. */
+  | { type: "status"; id: number; ear?: string }
   /** `frond-ear coverage-export` (#150): one read-only page of coverage-export/0. */
   | {
       type: "coverage_export";

@@ -25,7 +25,12 @@ import {
   createCanticleSource,
   type CanticleSource,
 } from "./canticle/source.ts";
-import { CoverageRecorder, CoverageStore } from "./canticle/coverage.ts";
+import {
+  coverageOwner,
+  CoverageOwnerError,
+  CoverageRecorder,
+  CoverageStore,
+} from "./canticle/coverage.ts";
 import { runCoverageExport } from "./canticle/coverage-cli.ts";
 import { runExposure } from "./canticle/exposure-cli.ts";
 import { runHeldExport } from "./canticle/held-cli.ts";
@@ -49,6 +54,7 @@ import type { DaemonMessage } from "./protocol.ts";
 import { EAR_PROTOCOL_VERSION, LineConnection } from "./protocol.ts";
 import { HttpDiscordRest, RecordingRest } from "./rest.ts";
 import { runSend } from "./send.ts";
+import { runStatus } from "./status-cli.ts";
 import { listenTcp, listenUnix } from "./server.ts";
 import { ancestorPids, ChannelShim, TOOLS } from "./shim.ts";
 import { EventStore } from "./store.ts";
@@ -66,7 +72,11 @@ usage:
                                       or --config, --token-file; init prints the env to use)
   frond-ear daemon [--dry-run]        run the gateway daemon (config: FROND_EAR_CONFIG, default ./frond-ear.json)
   frond-ear shim                      run the Claude Code channel shim (stdio MCP; launched by Claude Code)
-  frond-ear status                    print daemon status as JSON
+  frond-ear status [--ear <name>]     print daemon status as JSON; --ear: only that ear's row and the
+                                      daemon-wide fields that aren't about another ear (#151); an unknown
+                                      ear or argument refuses with nothing on stdout. A presentation
+                                      scope, not an access boundary: no caller identity, so anyone who
+                                      can reach the daemon socket can ask for any ear's view
   frond-ear send --chat <id> <text…>  post text as the daemon's bot, from a script (e.g. an alert); only to
                                       chats an ear serves; marks nothing seen; exit 0 once Discord confirmed it
   frond-ear copilot-extension --ear <name> [--dir <path>]
@@ -165,15 +175,37 @@ async function runDaemon(argv: string[]): Promise<void> {
   // file beside the database; the source's ordered steps are its only input.
   const coveragePath = join(dirname(runtime.databasePath), "coverage.db");
   let coverage: CoverageRecorder | undefined;
+  /** Why coverage was refused at this start, when its file belongs to another daemon. */
+  let coverageRefused: string | undefined;
   if (canticle && config.canticle?.coverage?.enabled) {
-    coverage = new CoverageRecorder({
-      store: new CoverageStore(coveragePath),
-      contract: canticle.coverageContract,
-      ears: Object.keys(config.ears),
-      withhold: (name) => identityShape(name) !== null,
+    // The file is this daemon's alone (🌿 on #152): its database and endpoint name it.
+    const endpointTcp = tcpTarget(env);
+    const owner = coverageOwner({
+      databasePath: runtime.databasePath,
+      endpoint: endpointTcp
+        ? `${endpointTcp.host}:${endpointTcp.port}`
+        : runtime.socketPath,
     });
-    canticle.setCoverageHooks(coverage);
-    coverage.start();
+    let coverageStore: CoverageStore | undefined;
+    try {
+      coverageStore = new CoverageStore(coveragePath, owner);
+    } catch (error) {
+      if (!(error instanceof CoverageOwnerError)) throw error;
+      coverageRefused = error.message;
+      logger.log("error", "canticle.coverage_refused", {
+        reason: error.message,
+      });
+    }
+    if (coverageStore !== undefined) {
+      coverage = new CoverageRecorder({
+        store: coverageStore,
+        contract: canticle.coverageContract,
+        ears: Object.keys(config.ears),
+        withhold: (name) => identityShape(name) !== null,
+      });
+      canticle.setCoverageHooks(coverage);
+      coverage.start();
+    }
   }
   const rest = runtime.dryRun
     ? new RecordingRest(
@@ -232,6 +264,14 @@ async function runDaemon(argv: string[]): Promise<void> {
       gateway?.status() ?? { state: runtime.dryRun ? "dry-run" : "disabled" },
     canticleStatus: () => canticle?.status() ?? { state: "disabled" },
     ...(canticle ? canticleViews(canticle) : {}),
+    ...(coverageRefused !== undefined
+      ? {
+          canticleCoverage: () => ({
+            ok: false,
+            text: `coverage was refused at the daemon's start: ${coverageRefused}`,
+          }),
+        }
+      : {}),
     ...(coverage
       ? {
           canticleCoverage: (request: {
@@ -946,11 +986,13 @@ async function main(): Promise<void> {
     case "shim":
       runShim();
       return;
-    case "status": {
-      const result = await request({ type: "status" });
-      process.stdout.write(`${result.text}\n`);
+    case "status":
+      process.exitCode = await runStatus(rest, {
+        stdout: process.stdout,
+        stderr: process.stderr,
+        env: process.env,
+      });
       return;
-    }
     case "send":
       process.exitCode = await runSend(rest, {
         stdout: process.stdout,
