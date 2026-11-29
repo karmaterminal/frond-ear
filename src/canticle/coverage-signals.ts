@@ -494,8 +494,10 @@ export class SignalLedger {
   ): Deferral {
     const sub = this.#sub(subject);
     this.#purge(sub, at);
-    if (a.localExpiryAt === null) {
-      // No valid local expiry: not an observation, and not accounted for either.
+    // No valid local expiry: not an observation, and not accounted for either. One no Date
+    // can hold (records.ts takes any safe integer for an item expired on arrival) is no valid
+    // one: it could never be printed (frond-ear#164, 🌿 on #166).
+    if (a.localExpiryAt === null || Math.abs(a.localExpiryAt) > 8.64e15) {
       this.count("unaccounted");
       return { refused: "arrival_unaccounted" };
     }

@@ -979,12 +979,49 @@ lost together). After a write failure (`durable: false`), nothing opens until a 
 what memory holds, bounds already held. If the start cannot read the history in `coverage.db`, a stored boot or
 counters that are not counts included (`source.restored: false`; under the host daemon's contract every subject is
 `unknown` with `restore_failed`), coverage writes nothing at all: no history it has not read is replaced, nothing is
-recorded under a boot it has not read, and the boot is taken only after everything is read and checked. Each
-checkpoint tries to read it again; the first that does carries on from the stored history and boot (frond-ear#162).
-Until then, the export's subject fields (`dropped_intervals`, `truncated`, `retained_from`) and `accounting` describe
-this start's memory, not the file. Coverage never stops the daemon from starting: a `coverage.db` that will not open
-at all (corrupt or truncated) refuses coverage for that start like another daemon's file does
+recorded under a boot it has not read, and the boot is taken only after everything is read and checked. Any stored
+row outside its column rules (a time that is not a date, a count that is not a whole number, an interval under a boot
+the file has not reached or of a subject it does not hold, a closed row with no reason) is such a failure too: one
+such row refuses the whole history, and nothing is half-applied. Each checkpoint tries to read it again; the first
+that does carries on from the stored history and boot (frond-ear#162). The first failure of each such stretch is
+logged once as `canticle.coverage_restore_failed` with a fixed `reason` (`boot_not_count`, `rows_without_boot`,
+`counters_not_json`, `counters_not_counts`, `signal_counters_not_json`, `signal_counters_not_counts`,
+`subject_row_invalid`, `interval_row_invalid`, `signal_row_invalid`, or `store_error` with SQLite's fixed `sqlite`
+word), never the file's content, and the restore that ends it as `canticle.coverage_restored` (frond-ear#164). Until
+then, the export's subject fields (`dropped_intervals`, `truncated`, `retained_from`) and `accounting` describe this
+start's memory, not the file. Coverage never stops the daemon from starting: a `coverage.db` that will not open at
+all (corrupt or truncated) refuses coverage for that start like another daemon's file does
 (`canticle.coverage_refused` with the reason; `coverage-export` says why), and the ear runs without it.
+
+#### When coverage reads `restore_failed`
+
+A refused restore does not clear by itself. Nothing writes while the file is unread, so retention can't age the bad
+row out: every subject stays `unknown` with `restore_failed` until `coverage.db` is repaired or moved aside. Each
+checkpoint retries, so a repair is picked up without a restart. Nothing else in the ear is affected.
+
+1. **See why.** `frond-ear coverage-validate`, run with the daemon's environment (or `--file <path>`), reads the file
+   read-only, takes a consistent copy (SQLite's backup: the main file and its `-wal` together), and checks the copy
+   twice. `rows:` says whether the history reads back, whoever owns the file: `OK`, or `REFUSED` with the logged
+   reason and, for a refused row, each row's table, rowid, id and failing columns, never a value. `start:` says what
+   this environment's daemon would do at its start, opening the file as itself: `would restore` with the boot it
+   would take, `would refuse coverage` (another daemon's file, or one that will not open), or `would not restore`
+   (`restore_failed`). Exit 0 only if the start would restore; 1 if it would not, even with good rows; 2 if the file
+   can't be read at all. Run it with the daemon's own environment, or the owner it computes is another daemon's. It
+   removes its copies unless `--keep`. (From 🌿 frond-scribe's probe on #166.)
+2. **Back it up** before changing anything, with the daemon still running:
+   `sqlite3 "file:<state>/coverage.db?mode=ro" ".backup '<backup>/coverage.db'"`. Never copy the main file alone: the
+   newest history may be only in `-wal`.
+3. **Then one of:**
+   - **Repair.** Stop the daemon, mend or delete the named rows in `coverage.db` (deleting an interval row loses that
+     interval's history; deleting a subject needs its intervals gone first), run `coverage-validate` until it says
+     `OK`, and start the daemon.
+   - **Move it aside.** Stop the daemon, move `coverage.db`, `coverage.db-wal` and `coverage.db-shm` aside together,
+     and start it. Coverage starts a fresh history: boot 1, no intervals, counters from zero. An earlier cursor is
+     refused, as after any restart, and nothing before the move is exported again; the moved file still holds it.
+   - **Leave it.** Coverage stays `unknown`; nothing is lost from the file, and nothing new is recorded.
+
+A file that this ear's own recorder wrote and `coverage-validate` refuses is a frond-ear bug (frond-ear#164): keep
+the backup and file an issue with the printed lines, which carry no file content.
 
 #### Signal accounting: the admission cursor (`canticle.coverage.signals`)
 
@@ -1014,8 +1051,8 @@ principal and idem never do.
   window can't account for (no valid local expiry, another key), whatever its origin, makes it `unknown`. Counts and
   times never carry from one window to the next; the dedup set does.
 - **`unknown`:** a window goes unknown, until its interval ends, on `dedup_overrun` (an identity it couldn't hold),
-  `arrival_unaccounted` (an item with no valid local expiry: not an observation, nor accounted for) or `key_unbound`
-  (an item under a key other than the subject's). A window opening while an overrun's forgotten identities could still
+  `arrival_unaccounted` (an item with no valid local expiry, or one no date can hold: not an observation, nor
+  accounted for) or `key_unbound` (an item under a key other than the subject's). A window opening while an overrun's forgotten identities could still
   be on air starts unknown.
 - **Durability:** a window's rows and counts are written only with its interval's `through`, in one transaction, so
   `through` is never in `coverage.db` ahead of an arrival it covers and nothing in it is past `through`. That holds for

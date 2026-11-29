@@ -184,6 +184,8 @@ const SHAPES: Array<{
   /** What the export says: refusing on a file it could not read, or off. */
   export: RegExp;
   refusedLog: boolean;
+  /** The reason logged once as canticle.coverage_restore_failed (#164), if the file opened. */
+  restoreFailed: string | null;
 }> = [
   {
     name: "stored counters of JSON null",
@@ -193,15 +195,17 @@ const SHAPES: Array<{
     },
     export: /"restored": ?false/u,
     refusedLog: false,
+    restoreFailed: "counters_not_counts",
   },
   {
     name: "stored counters that are not JSON",
     corrupt: (p, o) => {
       history(p, o);
-      setCounters(p, "{garbage");
+      setCounters(p, "{garbage MARK_counters_3j7");
     },
     export: /"restored": ?false/u,
     refusedLog: false,
+    restoreFailed: "counters_not_json",
   },
   {
     name: "a truncated file",
@@ -211,6 +215,37 @@ const SHAPES: Array<{
     },
     export: /coverage was refused at the daemon's start/u,
     refusedLog: true,
+    restoreFailed: null,
+  },
+  {
+    // 🌿 on #166: a SQLite message can quote the file (a trigger's text, a missing table's
+    // name); the refusal gives SQLite's fixed word instead.
+    name: "a trigger refusing the owner row, its message a marker",
+    corrupt: (p) => {
+      const db = new DatabaseSync(p);
+      db.exec(
+        "CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL); CREATE TRIGGER t BEFORE INSERT ON meta WHEN NEW.k = 'owner' BEGIN SELECT RAISE(ABORT, 'MARK_ctor_q2'); END",
+      );
+      db.close();
+    },
+    export:
+      /coverage was refused at the daemon's start: coverage\.db could not be opened \(sqlite: constraint failed\)/u,
+    refusedLog: true,
+    restoreFailed: null,
+  },
+  {
+    name: "a view over a missing table, the table's name a marker",
+    corrupt: (p) => {
+      const db = new DatabaseSync(p);
+      db.exec(
+        "CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL); CREATE TABLE MARK_gone_w8 (a); CREATE VIEW subjects AS SELECT * FROM MARK_gone_w8; DROP TABLE MARK_gone_w8",
+      );
+      db.close();
+    },
+    export:
+      /coverage was refused at the daemon's start: coverage\.db could not be opened \(sqlite: [a-zA-Z ]+\)/u,
+    refusedLog: true,
+    restoreFailed: null,
   },
 ];
 
@@ -249,6 +284,18 @@ for (const shape of SHAPES) {
     assert.equal(
       /canticle\.coverage_refused/u.test(stderr),
       shape.refusedLog,
+      stderr,
+    );
+    // #164 (2): a restore failure is in the daemon's log too, once, with a fixed reason and
+    // nothing of the file.
+    assert.doesNotMatch(stderr + out.stdout + out.stderr, /MARK_/u);
+    const failed = stderr
+      .split("\n")
+      .filter((l) => l.includes('"canticle.coverage_restore_failed"'))
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    assert.deepEqual(
+      failed.map((l) => l.reason),
+      shape.restoreFailed === null ? [] : [shape.restoreFailed],
       stderr,
     );
     child.kill("SIGTERM");

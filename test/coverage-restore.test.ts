@@ -7,7 +7,13 @@
 //    the daemon dies before recovering. The per-subject drop mark and the aggregate counters
 //    on disk must agree.
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -89,12 +95,24 @@ const OK: CoverageCondition = {
   conn: 1,
 };
 
+/** A log capture: every line the recorder logs, as the structured logger would get it. */
+class Logged {
+  readonly lines: Array<{ level: string; event: string; fields: object }> = [];
+  log(level: string, event: string, fields: object = {}): void {
+    this.lines.push({ level, event, fields });
+  }
+  of(event: string) {
+    return this.lines.filter((l) => l.event === event);
+  }
+}
+
 /** One recorder on `store`, fed ordered synthetic steps. Integer times: sizes repeat. */
 function stepRig(
   bounds: Partial<CoverageBounds> = {},
   path = dbPath(),
   store: CoverageStore = new CoverageStore(path, OWNER),
   start = 1_790_000_000_000,
+  logger?: Logged,
 ) {
   let at = start;
   let mono = 10_000;
@@ -104,6 +122,7 @@ function stepRig(
     contract: "host-daemon/1",
     ears: ["g"],
     bounds,
+    ...(logger ? { logger } : {}),
     now: () => at,
     monotonic: () => mono,
   });
@@ -455,3 +474,644 @@ test("#163 pin: restores that keep failing count durability_failed once, not onc
   assert.equal(disk(path).counters.durability_failed, before + 1);
   r.recorder.close();
 });
+
+// ---- frond-ear#164: hardening from #163's reviews (🌿's re-approval, 🌫's approval).
+
+/** Delete one `meta` row of a scratch file by hand. */
+const dropMeta = (path: string, k: string) => {
+  const db = new DatabaseSync(path);
+  db.prepare("DELETE FROM meta WHERE k = ?").run(k);
+  db.close();
+};
+
+/** A start on a corrupt file: it must take no boot, write nothing, and say restore_failed. */
+function refusedStart(path: string) {
+  const corrupt = disk(path);
+  const r = stepRig({}, path, undefined, 1_790_000_100_000);
+  r.prime(["ops:a"]);
+  r.step({ progress: { recSeq: 2 } });
+  r.recorder.checkpoint();
+  const doc = page(r.recorder, "g");
+  assert.equal(doc.source.restored, false);
+  assert.equal(subjectsOf(doc)[0]!.unknown_reason, "restore_failed");
+  assert.equal(intervalsOf(doc).length, 0);
+  r.recorder.close();
+  assert.equal(r.recorder.boot, 0, "no boot is taken");
+  assert.deepEqual(disk(path), corrupt, "nothing is written");
+}
+
+for (const v of ["", " ", "1 ", "+2", "0x2", "2.0", "1e1", "-0"]) {
+  test(`#164 (1): a stored boot of ${JSON.stringify(v)} is a restore failure, never a boot read from it`, () => {
+    const { path } = storedHistory();
+    setMeta(path, "boot", v);
+    refusedStart(path);
+  });
+}
+
+test("#164 (1): a file with rows and no stored boot is a restore failure, never boot 1 again", () => {
+  const { path } = storedHistory();
+  dropMeta(path, "boot");
+  refusedStart(path);
+});
+
+test("#164 (1) control: a stored boot of plain digits restores, and a fresh file starts at boot 1", () => {
+  const { path } = storedHistory();
+  setMeta(path, "boot", "7");
+  const r = stepRig({}, path);
+  assert.equal(r.recorder.boot, 8);
+  r.recorder.close();
+  const fresh = stepRig();
+  assert.equal(fresh.recorder.boot, 1);
+  fresh.recorder.close();
+});
+
+// (2) A restore failure is logged once per failure episode, with a fixed reason and no file
+// content: the markers below sit in the stored counters (keys, values, unparsable text), in a
+// trigger's own message and in a stored row, and must never reach the log.
+
+/** A file with history whose interval row carries a marker in its run (a valid row). */
+function markedHistory(): string {
+  const { path } = storedHistory();
+  const db = new DatabaseSync(path);
+  db.prepare("UPDATE intervals SET run = ?").run("MARK_row_run_5c1");
+  db.close();
+  return path;
+}
+
+for (const [shape, corrupt, reason, sqlite] of [
+  [
+    "counters that are not counts",
+    (p: string) =>
+      setMeta(p, "counters", '{"MARK_ctr_key_7f3":"MARK_ctr_val_9q2"}'),
+    "counters_not_counts",
+    undefined,
+  ],
+  [
+    "counters that are not JSON",
+    (p: string) => setMeta(p, "counters", "{MARK_json_4k1"),
+    "counters_not_json",
+    undefined,
+  ],
+  [
+    "a boot that is not a count",
+    (p: string) => setMeta(p, "boot", "MARK_boot_2v8"),
+    "boot_not_count",
+    undefined,
+  ],
+  [
+    "a SQLite refusal of the boot write",
+    (p: string) => {
+      const db = new DatabaseSync(p);
+      db.exec(
+        "CREATE TRIGGER block_boot BEFORE INSERT ON meta WHEN NEW.k = 'boot' BEGIN SELECT RAISE(ABORT, 'MARK_trigger_8d0'); END",
+      );
+      db.close();
+    },
+    "store_error",
+    "constraint failed",
+  ],
+] as const) {
+  test(`#164 (2): a restore failure (${shape}) is logged once as canticle.coverage_restore_failed, a fixed reason and no file content`, () => {
+    const path = markedHistory();
+    corrupt(path);
+    const logged = new Logged();
+    const r = stepRig({}, path, undefined, 1_790_000_100_000, logged);
+    r.prime(["ops:a"]);
+    for (let i = 0; i < 3; i++) r.recorder.checkpoint();
+    // The markers are in the file (a control for the check below), never in the log.
+    const file = new DatabaseSync(path, { readOnly: true });
+    assert.match(
+      JSON.stringify([
+        file.prepare("SELECT * FROM meta").all(),
+        file.prepare("SELECT sql FROM sqlite_master").all(),
+      ]),
+      /MARK_/u,
+    );
+    assert.match(
+      JSON.stringify(file.prepare("SELECT * FROM intervals").all()),
+      /MARK_row_run_5c1/u,
+    );
+    file.close();
+    assert.doesNotMatch(
+      JSON.stringify(logged.lines),
+      /MARK_/u,
+      "no file content in the log",
+    );
+    const failed = logged.of("canticle.coverage_restore_failed");
+    assert.equal(failed.length, 1, "once per failure episode, not per retry");
+    assert.equal(failed[0]!.level, "error");
+    assert.deepEqual(
+      failed[0]!.fields,
+      sqlite === undefined ? { reason } : { reason, sqlite },
+    );
+    assert.equal(page(r.recorder, "g").source.restored, false);
+    r.recorder.close();
+    assert.equal(logged.of("canticle.coverage_restore_failed").length, 1);
+  });
+}
+
+test("#164 (2): the episode ends when a restore works: canticle.coverage_restored once, and a start that restores logs nothing", () => {
+  const { path, stored } = storedHistory();
+  setMeta(path, "counters", "{MARK_json_4k1");
+  const logged = new Logged();
+  const r = stepRig({}, path, undefined, 1_790_000_100_000, logged);
+  r.recorder.checkpoint();
+  setMeta(path, "counters", stored.meta.counters!);
+  r.recorder.checkpoint();
+  r.recorder.checkpoint();
+  assert.deepEqual(
+    logged.lines.map((l) => [l.level, l.event, l.fields]),
+    [
+      [
+        "error",
+        "canticle.coverage_restore_failed",
+        { reason: "counters_not_json" },
+      ],
+      ["info", "canticle.coverage_restored", {}],
+    ],
+  );
+  r.recorder.close();
+  const quiet = new Logged();
+  stepRig({}, path, undefined, 1_790_000_200_000, quiet).recorder.close();
+  assert.deepEqual(quiet.lines, [], "a start that restores logs nothing");
+});
+
+// (3) A CoverageStore constructor that throws closes its handle on every path: counted by the
+// process's own open fds, with no GC between (an unclosed handle keeps its fd until then).
+const openFds = () => readdirSync("/proc/self/fd").length;
+const noProc = !existsSync("/proc/self/fd");
+
+for (const [shape, make, error] of [
+  [
+    "a text file",
+    (p: string) => writeFileSync(p, "not a database ".repeat(400)),
+    /file is not a database/u,
+  ],
+  [
+    "a meta table with the wrong columns",
+    (p: string) => {
+      const db = new DatabaseSync(p);
+      db.exec("CREATE TABLE meta (a TEXT, b TEXT)");
+      db.close();
+    },
+    /no such column/u,
+  ],
+  [
+    "a SQLite header and then garbage",
+    (p: string) => {
+      const db = new DatabaseSync(p);
+      db.exec("CREATE TABLE x (a); INSERT INTO x VALUES (1)");
+      db.close();
+      const bytes = Buffer.alloc(8192, 0x5a);
+      Buffer.from("SQLite format 3\0").copy(bytes);
+      writeFileSync(p, bytes);
+    },
+    /malformed|not a database/u,
+  ],
+  [
+    "another daemon's file (the owner refusal, closed on main too)",
+    (p: string) => new CoverageStore(p, "another-daemon").close(),
+    /belongs to another daemon/u,
+  ],
+] as const) {
+  test(
+    `#164 (3): a CoverageStore constructor that throws on ${shape} leaves no fd open`,
+    { skip: noProc && "no /proc/self/fd here" },
+    () => {
+      const path = dbPath();
+      make(path);
+      new CoverageStore(dbPath(), OWNER).close(); // warm: the module's own fds are open
+      const before = openFds();
+      for (let i = 0; i < 5; i++)
+        assert.throws(() => new CoverageStore(path, OWNER), error);
+      assert.equal(openFds(), before, "every failed open closed its handle");
+    },
+  );
+}
+
+test(
+  "#164 (3) control: an fd count sees an open store",
+  { skip: noProc && "no /proc/self/fd here" },
+  () => {
+    const before = openFds();
+    const store = new CoverageStore(dbPath(), OWNER);
+    assert.ok(openFds() > before, "the probe counts a live handle");
+    store.close();
+    assert.equal(openFds(), before);
+    // A directory never gets a handle: nothing to close.
+    const dir = dbPath();
+    mkdirSync(dir);
+    assert.throws(() => new CoverageStore(dir, OWNER));
+    assert.equal(openFds(), before);
+  },
+);
+
+// (4) Every stored row is checked before anything is applied: one row this can't read
+// refuses the whole restore (an ordinary restore failure), never a half-applied history.
+
+/** A file with five interval rows over three subjects, all closed, read once more at boot 2. */
+function storedMany(): { path: string; stored: ReturnType<typeof disk> } {
+  const path = dbPath();
+  const first = stepRig({}, path);
+  first.prime(["ops:a", "ops:b"]);
+  first.step({ cause: "tune", tune: { g: ["ops:a", "ops:b", "ops:c"] } });
+  first.step({ progress: { recSeq: 2 } });
+  first.recorder.close();
+  stepRig({}, path).recorder.close();
+  const stored = disk(path);
+  assert.equal(stored.intervals.length, 5, "fixture: five rows");
+  assert.equal(stored.subjects.length, 3, "fixture: three subjects");
+  return { path, stored };
+}
+
+/** Run one statement against a scratch file by hand. */
+const edit = (path: string, sql: string) => {
+  const db = new DatabaseSync(path);
+  db.exec(sql);
+  db.close();
+};
+const THIRD = "(SELECT id FROM intervals ORDER BY id LIMIT 1 OFFSET 2)";
+
+test("#164 (4) control: the five-row history restores whole", () => {
+  const { path } = storedMany();
+  const r = stepRig({}, path);
+  const doc = page(r.recorder, "g");
+  assert.equal(doc.source.restored, true);
+  assert.equal(intervalsOf(doc).length, 5);
+  r.recorder.close();
+});
+
+for (const [shape, sql, reason] of [
+  [
+    "an interval's through_at that is text",
+    `UPDATE intervals SET through_at = 'abc' WHERE id = ${THIRD}`,
+    "interval_row_invalid",
+  ],
+  [
+    "an interval's from_at that is not an integer",
+    `UPDATE intervals SET from_at = 1.5 WHERE id = ${THIRD}`,
+    "interval_row_invalid",
+  ],
+  [
+    "an interval time past what a date can hold",
+    `UPDATE intervals SET closed_at = 9000000000000000 WHERE id = ${THIRD}`,
+    "interval_row_invalid",
+  ],
+  [
+    "an interval's from_mono that is text",
+    `UPDATE intervals SET from_mono = 'x' WHERE id = ${THIRD}`,
+    "interval_row_invalid",
+  ],
+  [
+    "an interval under boot 0",
+    `UPDATE intervals SET boot = 0 WHERE id = ${THIRD}`,
+    "interval_row_invalid",
+  ],
+  [
+    "an interval under a boot the file has not reached",
+    `UPDATE intervals SET boot = 99 WHERE id = ${THIRD}`,
+    "interval_row_invalid",
+  ],
+  [
+    "an interval whose subject is not stored",
+    `UPDATE intervals SET subject = 999 WHERE id = ${THIRD}`,
+    "interval_row_invalid",
+  ],
+  [
+    "an interval's trimmed flag that is not 0 or 1",
+    `UPDATE intervals SET trimmed = 2 WHERE id = ${THIRD}`,
+    "interval_row_invalid",
+  ],
+  [
+    "a closed interval with no reason",
+    `UPDATE intervals SET reason = NULL WHERE id = ${THIRD}`,
+    "interval_row_invalid",
+  ],
+  [
+    "an open interval with a reason",
+    `UPDATE intervals SET closed_at = NULL WHERE id = ${THIRD}`,
+    "interval_row_invalid",
+  ],
+  [
+    "an interval's run that is a blob",
+    `UPDATE intervals SET run = x'00ff' WHERE id = ${THIRD}`,
+    "interval_row_invalid",
+  ],
+  [
+    "a negative connection generation",
+    `UPDATE intervals SET conn = -1 WHERE id = ${THIRD}`,
+    "interval_row_invalid",
+  ],
+  [
+    "a subject's tracked_since that is text",
+    "UPDATE subjects SET tracked_since = 'garbage' WHERE id = 2",
+    "subject_row_invalid",
+  ],
+  [
+    "a subject's negative drop count",
+    "UPDATE subjects SET dropped = -1 WHERE id = 2",
+    "subject_row_invalid",
+  ],
+  [
+    "a subject's dropped_through that is text",
+    "UPDATE subjects SET dropped_through = 'x' WHERE id = 2",
+    "subject_row_invalid",
+  ],
+  [
+    "a subject's key that is a blob",
+    "UPDATE subjects SET key = x'01' WHERE id = 2",
+    "subject_row_invalid",
+  ],
+] as const) {
+  test(`#164 (4): one bad row among good ones (${shape}) refuses the whole restore: nothing applied, restore_failed`, () => {
+    const { path } = storedMany();
+    edit(path, sql);
+    const logged = new Logged();
+    const corrupt = disk(path);
+    const r = stepRig({}, path, undefined, 1_790_000_100_000, logged);
+    r.prime(["ops:a"]);
+    r.step({ progress: { recSeq: 3 } });
+    r.recorder.checkpoint();
+    const doc = page(r.recorder, "g");
+    assert.equal(doc.source.restored, false);
+    assert.equal(intervalsOf(doc).length, 0, "no stored row is applied");
+    assert.deepEqual(
+      subjectsOf(doc).map((s) => [s.subject, s.unknown_reason]),
+      [["ops:a", "restore_failed"]],
+      "only this start's own tune is held, no stored subject",
+    );
+    r.recorder.close();
+    assert.equal(r.recorder.boot, 0, "no boot is taken");
+    assert.deepEqual(disk(path), corrupt, "nothing is written");
+    assert.deepEqual(
+      logged.of("canticle.coverage_restore_failed").map((l) => l.fields),
+      [{ reason }],
+    );
+  });
+}
+
+/** A recorder with signal accounting on, on `path`. */
+function sigRig(path: string, logger?: Logged) {
+  let at = 1_790_000_200_000;
+  return new CoverageRecorder({
+    store: new CoverageStore(path, OWNER),
+    contract: "host-daemon/1",
+    ears: ["g"],
+    signals: true,
+    ...(logger ? { logger } : {}),
+    now: () => (at += 1_000),
+    monotonic: () => 10_000,
+  });
+}
+
+test("#164 (4): stored signal counters that can't be read take no boot either, across retries", () => {
+  const { path } = storedHistory();
+  sigRig(path).close(); // the signal tables, at boot 3
+  setMeta(path, "signal_counters", "{bad");
+  const corrupt = disk(path);
+  const r = sigRig(path);
+  for (let i = 0; i < 3; i++) r.checkpoint();
+  assert.equal(r.boot, 0);
+  r.close();
+  assert.deepEqual(disk(path), corrupt, "no boot taken, nothing written");
+});
+
+for (const [shape, sql] of [
+  [
+    "a signal subject's next_adm that is text",
+    "INSERT INTO signal_subjects VALUES (1, 'x', NULL, NULL, 0)",
+  ],
+  [
+    "a signal identity's until that is text",
+    "INSERT INTO signal_dedup VALUES (1, 'id-1', 'later')",
+  ],
+] as const) {
+  test(`#164 (4): ${shape} refuses the whole restore`, () => {
+    const { path } = storedHistory();
+    sigRig(path).close();
+    edit(path, sql);
+    const corrupt = disk(path);
+    const logged = new Logged();
+    const r = sigRig(path, logged);
+    r.checkpoint();
+    assert.equal(r.boot, 0);
+    r.close();
+    assert.deepEqual(disk(path), corrupt);
+    assert.deepEqual(
+      logged.of("canticle.coverage_restore_failed").map((l) => l.fields),
+      [{ reason: "signal_row_invalid" }],
+    );
+  });
+}
+
+// (5) A callback passed to CoverageStore.atomic that catches and swallows a failed write can't
+// commit around it: the transaction refuses to commit, nothing of it lands, and no write after
+// the failure runs in autocommit. A real SQLite failure from a scratch trigger, each RAISE kind.
+
+const subjectRow = (id: number) => ({
+  id,
+  ear: "g",
+  station: "ops",
+  stream: `s${id}`,
+  key: null,
+  trackedSince: 1_790_000_000_000,
+  dropped: 0,
+  droppedThrough: null,
+});
+const blockCounters = (path: string, kind: string) =>
+  edit(
+    path,
+    `CREATE TRIGGER block_counters BEFORE INSERT ON meta WHEN NEW.k = 'counters' BEGIN SELECT RAISE(${kind}, 'injected counters refusal'); END`,
+  );
+const subjectIds = (path: string) => disk(path).subjects.map((s) => s.id);
+
+for (const kind of ["ABORT", "FAIL", "ROLLBACK"]) {
+  test(`#164 (5): a callback that swallows a RAISE(${kind}) can't commit around it, and nothing after it lands`, () => {
+    const path = dbPath();
+    const store = new CoverageStore(path, OWNER);
+    blockCounters(path, kind);
+    let swallowed = 0;
+    assert.throws(() =>
+      store.atomic(() => {
+        store.saveSubject(subjectRow(1));
+        try {
+          store.saveCounters({ a: 1 });
+        } catch {
+          swallowed += 1; // a future callback that catches and goes on
+        }
+        store.saveSubject(subjectRow(2));
+      }),
+    );
+    assert.equal(swallowed, 1, "the callback did swallow the failure");
+    assert.deepEqual(subjectIds(path), [], "nothing of the transaction lands");
+    assert.equal(disk(path).meta.counters, undefined);
+    // The store is usable after: a clean write commits.
+    edit(path, "DROP TRIGGER block_counters");
+    store.atomic(() => {
+      store.saveSubject(subjectRow(3));
+      store.saveCounters({ a: 1 });
+    });
+    assert.deepEqual(subjectIds(path), [3]);
+    store.close();
+  });
+}
+
+test("#164 (5): a callback that swallows a failure as its last act can't commit what came before it", () => {
+  const path = dbPath();
+  const store = new CoverageStore(path, OWNER);
+  blockCounters(path, "ABORT");
+  assert.throws(
+    () =>
+      store.atomic(() => {
+        store.saveSubject(subjectRow(1));
+        try {
+          store.saveCounters({ a: 1 });
+        } catch {
+          // swallowed, and nothing written after it
+        }
+      }),
+    /refusing to commit/u,
+  );
+  assert.deepEqual(subjectIds(path), []);
+  store.close();
+});
+
+test("#164 (5): a callback that swallows a failed nested write (a savepoint) can't commit the rest", () => {
+  const path = dbPath();
+  const store = new CoverageStore(path, OWNER);
+  edit(
+    path,
+    "CREATE TRIGGER block_rows BEFORE INSERT ON intervals BEGIN SELECT RAISE(ABORT, 'injected row refusal'); END",
+  );
+  const row = {
+    id: 1,
+    subject: 1,
+    boot: 1,
+    run: "r",
+    conn: 1,
+    policy: 0,
+    key: null,
+    fromAt: 1_790_000_000_000,
+    fromMono: 1,
+    trimmed: false,
+    throughAt: 1_790_000_000_000,
+    throughMono: 1,
+    throughRecSeq: 1,
+    closedAt: null,
+    reason: null,
+    bytes: 0,
+    dirty: false,
+  };
+  assert.throws(() =>
+    store.atomic(() => {
+      store.saveSubject(subjectRow(1));
+      try {
+        store.saveIntervals([row]);
+      } catch {
+        // swallowed
+      }
+      store.saveCounters({ a: 1 });
+    }),
+  );
+  assert.deepEqual(subjectIds(path), []);
+  assert.equal(disk(path).meta.counters, undefined);
+  store.close();
+});
+
+test("#164 (5) control: a callback that lets the failure through rolls back as before, and a clean one commits", () => {
+  const path = dbPath();
+  const store = new CoverageStore(path, OWNER);
+  store.atomic(() => store.saveSubject(subjectRow(1)));
+  blockCounters(path, "ABORT");
+  assert.throws(
+    () =>
+      store.atomic(() => {
+        store.saveSubject(subjectRow(2));
+        store.saveCounters({ a: 1 });
+      }),
+    /injected counters refusal/u,
+  );
+  assert.deepEqual(subjectIds(path), [1]);
+  store.close();
+});
+
+// 🌿's nits 1 and 4 on #166: pins that the later fixes masked or left open.
+
+/** A file with stored subjects and no interval rows: fix 4's boot check can't stand in. */
+function subjectsOnly(): string {
+  const { path } = storedHistory();
+  edit(path, "DELETE FROM intervals");
+  return path;
+}
+
+for (const v of ["", "-0", " "]) {
+  test(`#166 nit 1: a stored boot of ${JSON.stringify(v)} with subjects and no intervals is a restore failure`, () => {
+    const path = subjectsOnly();
+    setMeta(path, "boot", v);
+    refusedStart(path);
+  });
+}
+
+test("#166 nit 1: subjects stored with no boot and no intervals is a restore failure", () => {
+  const path = subjectsOnly();
+  dropMeta(path, "boot");
+  refusedStart(path);
+});
+
+for (const [what, table, call] of [
+  [
+    "deleteSubject",
+    "subjects",
+    (store: CoverageStore) => store.deleteSubject(1),
+  ],
+  [
+    "deleteIntervals",
+    "intervals",
+    (store: CoverageStore) => store.deleteIntervals([1]),
+  ],
+] as const) {
+  test(`#166 nit 4: a callback that swallows a failed ${what} can't commit the rest`, () => {
+    const path = dbPath();
+    const store = new CoverageStore(path, OWNER);
+    store.atomic(() => {
+      store.saveSubject(subjectRow(1));
+      store.saveIntervals([
+        {
+          id: 1,
+          subject: 1,
+          boot: 1,
+          run: "r",
+          conn: 1,
+          policy: 0,
+          key: null,
+          fromAt: 1_790_000_000_000,
+          fromMono: 1,
+          trimmed: false,
+          throughAt: 1_790_000_000_000,
+          throughMono: 1,
+          throughRecSeq: 1,
+          closedAt: null,
+          reason: null,
+          bytes: 0,
+          dirty: false,
+        },
+      ]);
+    });
+    edit(
+      path,
+      `CREATE TRIGGER block_delete BEFORE DELETE ON ${table} BEGIN SELECT RAISE(ABORT, 'injected delete refusal'); END`,
+    );
+    assert.throws(() =>
+      store.atomic(() => {
+        store.saveSubject(subjectRow(2));
+        try {
+          call(store);
+        } catch {
+          // swallowed
+        }
+      }),
+    );
+    assert.deepEqual(subjectIds(path), [1], "nothing of the transaction lands");
+    store.close();
+  });
+}

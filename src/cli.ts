@@ -35,6 +35,7 @@ import {
   runCoverageExport,
   runCoverageSignals,
 } from "./canticle/coverage-cli.ts";
+import { runCoverageValidate } from "./canticle/coverage-validate.ts";
 import { runExposure } from "./canticle/exposure-cli.ts";
 import { runHeldExport } from "./canticle/held-cli.ts";
 import { identityShape, runHouseExport } from "./canticle/house-cli.ts";
@@ -136,6 +137,12 @@ usage:
                                       print one page (128 rows) of one window's admission cursor (#150 slice 2;
                                       canticle.coverage.signals) as coverage-signals/1: each novel or expired
                                       arrival's identity metadata, never payload; a dropped row refuses the page
+  frond-ear coverage-validate [--file <coverage.db>] [--keep]
+                                      would coverage.db restore at this daemon's next start? Copies it read-only
+                                      (SQLite backup, -wal included) and checks the copy: rows (OK, or REFUSED with
+                                      each refused row's table, rowid, id and columns, never a value) and start (as
+                                      this environment's daemon: would restore, or would refuse and why) (#164).
+                                      Exit 0 the start would restore, 1 it would not, 2 unreadable
   frond-ear inject --chat <id> --author <id> [--guild <id>] [--name <n>] [--bot] [--mention] <text…>
                                       push a synthetic MESSAGE_CREATE (dry-run or FROND_EAR_ALLOW_INJECT=1)
   frond-ear connector-echo [--public-url https://<host>] [--auth none|bearer|oauth] …
@@ -207,6 +214,7 @@ async function runDaemon(argv: string[]): Promise<void> {
         ears: Object.keys(config.ears),
         withhold: (name) => identityShape(name) !== null,
         signals: config.canticle?.coverage?.signals === true,
+        logger,
       });
     } catch (error) {
       coverage = undefined;
@@ -218,7 +226,9 @@ async function runDaemon(argv: string[]): Promise<void> {
       coverageRefused =
         error instanceof CoverageOwnerError
           ? error.message
-          : `coverage.db could not be opened (${error instanceof Error ? error.message : String(error)})`;
+          : // SQLite's fixed word for the result code, never its message: a message can quote
+            // the file (a trigger's text, a table's name; 🌿 on #166, frond-ear#164).
+            `coverage.db could not be opened (${coverageErrorWord(error)})`;
       logger.log("error", "canticle.coverage_refused", {
         reason: coverageRefused,
       });
@@ -996,6 +1006,13 @@ function runCopilotExtension(argv: string[]): void {
   );
 }
 
+/** What a coverage open failure may say: SQLite's fixed word, or the error's kind. Never its text. */
+function coverageErrorWord(error: unknown): string {
+  const errstr = (error as { errstr?: unknown } | null)?.errstr;
+  if (typeof errstr === "string") return `sqlite: ${errstr}`;
+  return error instanceof Error ? error.name : "error";
+}
+
 async function main(): Promise<void> {
   const [command, ...rest] = process.argv.slice(2);
   switch (command) {
@@ -1101,6 +1118,13 @@ async function main(): Promise<void> {
       return;
     case "coverage-signals":
       process.exitCode = await runCoverageSignals(rest, {
+        stdout: process.stdout,
+        stderr: process.stderr,
+        env: process.env,
+      });
+      return;
+    case "coverage-validate":
+      process.exitCode = await runCoverageValidate(rest, {
         stdout: process.stdout,
         stderr: process.stderr,
         env: process.env,

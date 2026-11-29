@@ -60,7 +60,8 @@
 //   recovering checkpoint replaces the file's rows with exactly what memory holds, bounds
 //   already held, and only then is the store durable again. A start whose restore fails
 //   (`restored: false`, `restore_failed`), a stored boot or counters that aren't counts
-//   included, writes nothing at all, so no history it never read is replaced and no row is
+//   included, and any stored row outside its column rules (one bad row refuses them all,
+//   frond-ear#164), writes nothing at all, so no history it never read is replaced and no row is
 //   made under a boot it never read; the boot is taken only after everything is read and
 //   checked, in one transaction. Each checkpoint tries the restore again, and the first that
 //   reads the file recovers from that history (frond-ear#162, 🌫 on #161). Until then the
@@ -100,6 +101,7 @@ import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
+import type { StructuredLogger } from "../logger.ts";
 import { CoverageArrival } from "./coverage-arrival.ts";
 import {
   type Deferral,
@@ -378,6 +380,8 @@ export interface CoverageSnapshot {
   counters: Record<string, number>;
   subjects: Array<Omit<Subject, "open" | "closed" | "bytes">>;
   intervals: Array<Omit<Interval, "bytes" | "dirty">>;
+  /** Signal accounting's rows, when the restore was asked for them. */
+  signals?: SignalSnapshot;
 }
 
 /**
@@ -398,17 +402,271 @@ export function coverageOwner(daemon: {
     .slice(0, 32);
 }
 
-/** The stored counters: absent is none; anything but an object of counts is refused. */
-function readCounters(text: string | undefined): Record<string, number> {
+/**
+ * Why a restore refused the file, as a fixed word (frond-ear#164): what the log and the
+ * export may say. The message is fixed text too; neither ever carries the file's content.
+ */
+export type CoverageRestoreReason =
+  | "boot_not_count"
+  | "rows_without_boot"
+  | "counters_not_json"
+  | "counters_not_counts"
+  | "signal_counters_not_json"
+  | "signal_counters_not_counts"
+  | "subject_row_invalid"
+  | "interval_row_invalid"
+  | "signal_row_invalid";
+
+/** The stored account can't be read back: an ordinary restore failure. */
+export class CoverageRestoreError extends Error {
+  readonly reason: CoverageRestoreReason;
+  constructor(reason: CoverageRestoreReason, message: string) {
+    super(message);
+    this.reason = reason;
+  }
+}
+
+// What a stored row's column may hold (frond-ear#164, 🌫 on #163). A row with any column
+// outside its rule refuses the whole restore: nothing coerces it, nothing half-applies it.
+type ColumnRule = (v: unknown) => boolean;
+const safeInt = (v: unknown): v is number =>
+  typeof v === "number" && Number.isSafeInteger(v);
+const isInt: ColumnRule = safeInt;
+const isCount: ColumnRule = (v) => safeInt(v) && v >= 0;
+const isId: ColumnRule = (v) => safeInt(v) && v >= 1;
+/** Wall-clock ms the export can print: inside what a Date holds. */
+const isTime: ColumnRule = (v) => safeInt(v) && v >= 0 && v <= 8.64e15;
+const isMono: ColumnRule = (v) => typeof v === "number" && Number.isFinite(v);
+const isText: ColumnRule = (v) => typeof v === "string";
+const isFlag: ColumnRule = (v) => v === 0 || v === 1;
+const orNull =
+  (rule: ColumnRule): ColumnRule =>
+  (v) =>
+    v === null || rule(v);
+
+const SUBJECT_ROW: Record<string, ColumnRule> = {
+  id: isId,
+  ear: isText,
+  station: isText,
+  stream: isText,
+  key: orNull(isText),
+  tracked_since: isTime,
+  dropped: isCount,
+  dropped_through: orNull(isTime),
+};
+// `boot` and `subject` are checked against the file too (no later boot, a stored subject).
+// A reason word this build doesn't know is read as recorder_invariant, the stricter reading.
+// Every rule takes at least what the recorder writes from input it accepts, or a file it wrote
+// could never be read again (🌿 on #166): `through_rec_seq` is the host's rec_seq, which the
+// record client takes as any safe integer, negatives included.
+const INTERVAL_ROW: Record<string, ColumnRule> = {
+  id: isId,
+  subject: isId,
+  boot: isId,
+  run: orNull(isText),
+  conn: isCount,
+  policy: isCount,
+  key: orNull(isText),
+  from_at: isTime,
+  from_mono: isMono,
+  trimmed: isFlag,
+  through_at: isTime,
+  through_mono: isMono,
+  through_rec_seq: isInt,
+  closed_at: orNull(isTime),
+  reason: orNull(isText),
+};
+// Signal rows: every number a safe integer, every local time a date; words this build can't
+// read are already read as the stricter one (readSignals), and a row whose window or subject
+// is gone is the ledger's to drop and count. `local_expiry_at` is the record's own, which can be
+// any safe integer for an item expired on arrival (records.ts): this build accounts only one a
+// Date can hold, but an older one may have stored any, and its window is closed, never printed.
+const SIGNAL_ROWS: Record<string, Record<string, ColumnRule>> = {
+  signal_subjects: {
+    subject: isInt,
+    next_adm: isInt,
+    overrun_until: orNull(isInt),
+    overrun_reason: orNull(isText),
+    log_dropped: isInt,
+  },
+  signal_windows: {
+    interval: isInt,
+    subject: isInt,
+    adm_base: isInt,
+    state: isText,
+    reason: orNull(isText),
+    novel: isInt,
+    repeats: isInt,
+    seeded: isInt,
+    late: isInt,
+    expired: isInt,
+    last_novel_at: orNull(isTime),
+    adm_from: orNull(isInt),
+    adm_through: orNull(isInt),
+    hi_epoch: orNull(isInt),
+    hi_seq: orNull(isText),
+  },
+  signal_rows: {
+    subject: isInt,
+    adm: isInt,
+    win: isInt,
+    observed_at: isTime,
+    rec_seq: orNull(isInt),
+    epoch: isInt,
+    seq: isText,
+    origin: isText,
+    late: isFlag,
+    expired: isFlag,
+    local_expiry_at: isInt,
+  },
+  signal_dedup: { subject: isInt, id: isText, until: isInt },
+};
+
+/** Every row read against its rule; any row outside it refuses the restore, as `reason`. */
+function checkRows(
+  rows: ReadonlyArray<Record<string, unknown>>,
+  rule: Record<string, ColumnRule>,
+  reason: CoverageRestoreReason,
+  table: string,
+): void {
+  for (const row of rows) {
+    if (badColumns(row, rule).length > 0)
+      throw new CoverageRestoreError(
+        reason,
+        `coverage.db: a stored ${table} row is not valid`,
+      );
+  }
+}
+
+/** The columns of `row` outside `rule`: their names, never their values. */
+function badColumns(
+  row: Record<string, unknown>,
+  rule: Record<string, ColumnRule>,
+): string[] {
+  return Object.entries(rule)
+    .filter(([column, ok]) => !ok(row[column]))
+    .map(([column]) => column);
+}
+
+/**
+ * What an interval row gets wrong against the rest of the file: a boot later than the stored
+ * one (`held`, when that is a count), a subject the file doesn't hold, a close without a
+ * reason or a reason without a close. Names only.
+ */
+function intervalFaults(
+  r: Record<string, unknown>,
+  held: number | null,
+  subjectIds: ReadonlySet<unknown>,
+): string[] {
+  const out: string[] = [];
+  if (held !== null && typeof r.boot === "number" && r.boot > held)
+    out.push("boot (later than the stored boot)");
+  if (!subjectIds.has(r.subject)) out.push("subject (not a stored subject)");
+  if ((r.closed_at === null) !== (r.reason === null))
+    out.push("closed_at/reason (one without the other)");
+  return out;
+}
+
+/** One stored row outside its rules, as `coverage-validate` prints it. */
+export interface CoverageRowFault {
+  table: string;
+  rowid: number;
+  /** The row's `id`, for the subjects and intervals tables. */
+  id: number | null;
+  columns: string[];
+}
+
+/**
+ * Every stored row outside the restore's own rules (frond-ear#164; 🌿's finder on #166): the
+ * table, the rowid, the id and the failing columns, never a value. Read-only; the verdict is
+ * still the restore's, this only says where to look.
+ */
+export function coverageRowFaults(db: DatabaseSync): CoverageRowFault[] {
+  const tables = new Set(
+    (
+      db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .all() as Array<{
+        name: string;
+      }>
+    ).map((t) => t.name),
+  );
+  const boot = (
+    db.prepare("SELECT v FROM meta WHERE k = 'boot'").get() as
+      | { v: unknown }
+      | undefined
+  )?.v;
+  const held =
+    typeof boot === "string" &&
+    /^\d+$/u.test(boot) &&
+    Number.isSafeInteger(Number(boot))
+      ? Number(boot)
+      : null;
+  const rows = (table: string) =>
+    tables.has(table)
+      ? (db
+          .prepare(`SELECT rowid AS rowid_, * FROM ${table} ORDER BY rowid`)
+          .all() as Array<Record<string, unknown>>)
+      : [];
+  const subjectRows = rows("subjects");
+  const subjectIds = new Set(subjectRows.map((r) => r.id));
+  const faults: CoverageRowFault[] = [];
+  const add = (
+    table: string,
+    r: Record<string, unknown>,
+    columns: string[],
+  ) => {
+    if (columns.length > 0)
+      faults.push({
+        table,
+        rowid: Number(r.rowid_),
+        id:
+          (table === "subjects" || table === "intervals") &&
+          typeof r.id === "number"
+            ? r.id
+            : null,
+        columns,
+      });
+  };
+  for (const r of subjectRows) add("subjects", r, badColumns(r, SUBJECT_ROW));
+  for (const r of rows("intervals"))
+    add("intervals", r, [
+      ...badColumns(r, INTERVAL_ROW),
+      ...intervalFaults(r, held, subjectIds),
+    ]);
+  for (const [table, rule] of Object.entries(SIGNAL_ROWS))
+    for (const r of rows(table)) add(table, r, badColumns(r, rule));
+  return faults;
+}
+
+/**
+ * Stored counts: absent is none; anything but an object of counts is refused. A parse error
+ * is replaced, never passed on: its message can quote the stored text.
+ */
+function readCounts(
+  text: string | undefined,
+  what: "counters" | "signal_counters",
+): Record<string, number> {
   if (text === undefined) return {};
-  const value: unknown = JSON.parse(text);
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    throw new CoverageRestoreError(
+      `${what}_not_json`,
+      `coverage.db: the stored ${what} are not JSON`,
+    );
+  }
   if (
     typeof value !== "object" ||
     value === null ||
     Array.isArray(value) ||
     !Object.values(value).every((n) => Number.isSafeInteger(n) && n >= 0)
   )
-    throw new Error("coverage.db: the stored counters are not counts");
+    throw new CoverageRestoreError(
+      `${what}_not_counts`,
+      `coverage.db: the stored ${what} are not counts`,
+    );
   return value as Record<string, number>;
 }
 
@@ -423,9 +681,27 @@ export class CoverageStore {
   readonly #db: DatabaseSync;
   /** How many `atomic` calls are running (the outermost owns the transaction). */
   #depth = 0;
+  /** A write in the running transaction failed: it can't commit, and nothing more runs. */
+  #failed = false;
 
   constructor(path: string, owner: string) {
     this.#db = new DatabaseSync(path);
+    // Every throw after the open closes the handle (🌿's nit C on #163, frond-ear#164): an
+    // unreachable one keeps its fd until GC.
+    try {
+      this.#init(owner);
+    } catch (error) {
+      try {
+        this.#db.close();
+      } catch {
+        // Not open after all: nothing to release.
+      }
+      throw error;
+    }
+  }
+
+  /** Make the tables, then claim the file for `owner` or refuse it. */
+  #init(owner: string): void {
     this.#db.exec(`PRAGMA journal_mode = WAL;
       CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS subjects (
@@ -459,7 +735,6 @@ export class CoverageStore {
           }
         ).n > 0;
       if (used) {
-        this.#db.close();
         throw new CoverageOwnerError(
           "coverage.db has rows but no owner (written before owners): refusing to claim it",
         );
@@ -468,7 +743,6 @@ export class CoverageStore {
         .prepare("INSERT INTO meta (k, v) VALUES ('owner', ?)")
         .run(owner);
     } else if (held.v !== owner) {
-      this.#db.close();
       throw new CoverageOwnerError(
         "coverage.db belongs to another daemon (another database or endpoint): refusing to open it",
       );
@@ -479,35 +753,72 @@ export class CoverageStore {
    * Bump the boot counter and read everything back, in one transaction: if any of it fails,
    * the file is as it was (frond-ear#162).
    */
-  restore(): CoverageSnapshot {
+  restore(signals = false): CoverageSnapshot {
     let snap: CoverageSnapshot | undefined;
     this.atomic(() => {
-      snap = this.#read();
+      snap = this.#read(signals);
     });
     return snap!;
   }
 
-  #read(): CoverageSnapshot {
+  #read(signals: boolean): CoverageSnapshot {
     const row = this.#db
       .prepare("SELECT v FROM meta WHERE k = 'boot'")
       .get() as { v: string } | undefined;
-    const held = row === undefined ? 0 : Number(row.v);
     // Read and check everything before the boot is taken (🌿's P3 on #163): a stored account
     // this can't read is a restore failure, rolled back, never a start that throws after it.
-    if (!Number.isSafeInteger(held) || held < 0)
-      throw new Error("coverage.db: the stored boot is not a count");
-    const counters = readCounters(
+    // The boot is always written as plain digits; anything else (`""`, which Number reads as
+    // 0, a sign, a space, an exponent) is not one read back (🌿 on #163, frond-ear#164).
+    const notCount = () =>
+      new CoverageRestoreError(
+        "boot_not_count",
+        "coverage.db: the stored boot is not a count",
+      );
+    if (row !== undefined && !/^\d+$/u.test(row.v)) throw notCount();
+    const held = row === undefined ? 0 : Number(row.v);
+    if (!Number.isSafeInteger(held)) throw notCount();
+    // No boot with rows present: the boot those rows were made under is unknown, so taking
+    // boot 1 again could repeat one.
+    if (
+      row === undefined &&
+      (
+        this.#db
+          .prepare(
+            "SELECT EXISTS (SELECT 1 FROM subjects) OR EXISTS (SELECT 1 FROM intervals) AS n",
+          )
+          .get() as { n: number }
+      ).n !== 0
+    )
+      throw new CoverageRestoreError(
+        "rows_without_boot",
+        "coverage.db: rows are stored with no boot",
+      );
+    const counters = readCounts(
       (
         this.#db.prepare("SELECT v FROM meta WHERE k = 'counters'").get() as
           | { v: string }
           | undefined
       )?.v,
+      "counters",
     );
-    const subjects = (
-      this.#db.prepare("SELECT * FROM subjects ORDER BY id").all() as Array<
-        Record<string, unknown>
-      >
-    ).map((r) => ({
+    // Every row is checked before any is used (frond-ear#164): one bad row refuses all.
+    const subjectRows = this.#db
+      .prepare("SELECT * FROM subjects ORDER BY id")
+      .all() as Array<Record<string, unknown>>;
+    checkRows(subjectRows, SUBJECT_ROW, "subject_row_invalid", "subjects");
+    const intervalRows = this.#db
+      .prepare("SELECT * FROM intervals ORDER BY id")
+      .all() as Array<Record<string, unknown>>;
+    checkRows(intervalRows, INTERVAL_ROW, "interval_row_invalid", "intervals");
+    const subjectIds = new Set(subjectRows.map((r) => r.id));
+    for (const r of intervalRows) {
+      if (intervalFaults(r, held, subjectIds).length > 0)
+        throw new CoverageRestoreError(
+          "interval_row_invalid",
+          "coverage.db: a stored intervals row is not valid",
+        );
+    }
+    const subjects = subjectRows.map((r) => ({
       id: Number(r.id),
       ear: String(r.ear),
       station: String(r.station),
@@ -518,11 +829,7 @@ export class CoverageStore {
       droppedThrough:
         r.dropped_through === null ? null : Number(r.dropped_through),
     }));
-    const intervals = (
-      this.#db.prepare("SELECT * FROM intervals ORDER BY id").all() as Array<
-        Record<string, unknown>
-      >
-    ).map((r) => ({
+    const intervals = intervalRows.map((r) => ({
       id: Number(r.id),
       subject: Number(r.subject),
       boot: Number(r.boot),
@@ -544,35 +851,52 @@ export class CoverageStore {
             : "recorder_invariant"
           : (String(r.reason) as CloseReason),
     }));
+    // Signal accounting's rows are read in the same transaction, before the boot is taken:
+    // a file whose signals can't be read is as unread as one whose intervals can't.
+    let signalSnap: SignalSnapshot | undefined;
+    if (signals) {
+      this.signalTables();
+      signalSnap = this.readSignals();
+    }
     const boot = held + 1;
     this.#db
       .prepare("INSERT OR REPLACE INTO meta (k, v) VALUES ('boot', ?)")
       .run(String(boot));
-    return { boot, counters, subjects, intervals };
+    return {
+      boot,
+      counters,
+      subjects,
+      intervals,
+      ...(signalSnap ? { signals: signalSnap } : {}),
+    };
   }
 
   saveSubject(s: Omit<Subject, "open" | "closed" | "bytes">): void {
-    this.#db
-      .prepare(
-        `INSERT INTO subjects (id, ear, station, stream, key, tracked_since, dropped, dropped_through)
+    this.atomic(() =>
+      this.#db
+        .prepare(
+          `INSERT INTO subjects (id, ear, station, stream, key, tracked_since, dropped, dropped_through)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (id) DO UPDATE SET key = excluded.key, dropped = excluded.dropped,
            dropped_through = excluded.dropped_through`,
-      )
-      .run(
-        s.id,
-        s.ear,
-        s.station,
-        s.stream,
-        s.key,
-        s.trackedSince,
-        s.dropped,
-        s.droppedThrough,
-      );
+        )
+        .run(
+          s.id,
+          s.ear,
+          s.station,
+          s.stream,
+          s.key,
+          s.trackedSince,
+          s.dropped,
+          s.droppedThrough,
+        ),
+    );
   }
 
   deleteSubject(id: number): void {
-    this.#db.prepare("DELETE FROM subjects WHERE id = ?").run(id);
+    this.atomic(() =>
+      this.#db.prepare("DELETE FROM subjects WHERE id = ?").run(id),
+    );
   }
 
   saveIntervals(rows: readonly Interval[]): void {
@@ -653,28 +977,45 @@ export class CoverageStore {
   }
 
   deleteIntervals(ids: readonly number[]): void {
-    const del = this.#db.prepare("DELETE FROM intervals WHERE id = ?");
-    for (const id of ids) del.run(id);
+    this.atomic(() => {
+      const del = this.#db.prepare("DELETE FROM intervals WHERE id = ?");
+      for (const id of ids) del.run(id);
+    });
   }
 
   saveCounters(counters: Record<string, number>): void {
-    this.#db
-      .prepare("INSERT OR REPLACE INTO meta (k, v) VALUES ('counters', ?)")
-      .run(JSON.stringify(counters));
+    this.atomic(() =>
+      this.#db
+        .prepare("INSERT OR REPLACE INTO meta (k, v) VALUES ('counters', ?)")
+        .run(JSON.stringify(counters)),
+    );
   }
 
   /**
    * Run `fn`'s writes as one transaction: all of them land, or none (a nested call is a
    * savepoint). The recorder writes every change with the counters as they stand (#162).
+   *
+   * Every write method runs through here, so a failed write marks the transaction failed
+   * even when a callback catches the error and goes on (🌫 on #163, frond-ear#164). Each call
+   * checks after its callback, and refuses to commit or release: an outer call rolls all of
+   * it back, and a write after a RAISE(ROLLBACK) or an I/O error ended the transaction (its
+   * SAVEPOINT a new transaction of its own) is rolled back with its savepoint, never left to
+   * autocommit.
    */
   atomic(fn: () => void): void {
     const outer = this.#depth === 0;
     this.#db.exec(outer ? "BEGIN" : "SAVEPOINT coverage_write");
+    if (outer) this.#failed = false;
     this.#depth += 1;
     try {
       fn();
+      if (this.#failed || !this.#db.isTransaction)
+        throw new Error(
+          "coverage.db: a write in this transaction failed and was caught; refusing to commit",
+        );
       this.#db.exec(outer ? "COMMIT" : "RELEASE coverage_write");
     } catch (error) {
+      this.#failed = true;
       // A RAISE(ROLLBACK) or a failed I/O may have ended the transaction already.
       if (this.#db.isTransaction) {
         if (outer) this.#db.exec("ROLLBACK");
@@ -714,19 +1055,18 @@ export class CoverageStore {
   readSignals(): SignalSnapshot {
     const all = (sql: string) =>
       this.#db.prepare(sql).all() as Array<Record<string, unknown>>;
+    for (const [table, rule] of Object.entries(SIGNAL_ROWS))
+      checkRows(
+        all(`SELECT * FROM ${table}`),
+        rule,
+        "signal_row_invalid",
+        table,
+      );
     const num = (v: unknown) => (v === null ? null : Number(v));
     const counters = this.#db
       .prepare("SELECT v FROM meta WHERE k = 'signal_counters'")
       .get() as { v: string } | undefined;
-    const parsed: unknown =
-      counters === undefined ? {} : JSON.parse(counters.v);
-    if (
-      typeof parsed !== "object" ||
-      parsed === null ||
-      Array.isArray(parsed) ||
-      !Object.values(parsed).every((n) => Number.isSafeInteger(n) && n >= 0)
-    )
-      throw new Error("coverage.db: the stored signal counters are not counts");
+    const parsed = readCounts(counters?.v, "signal_counters");
     const reasons = new Set([
       "dedup_overrun",
       "arrival_unaccounted",
@@ -734,7 +1074,7 @@ export class CoverageStore {
       "limits_reduced",
     ]);
     return {
-      counters: parsed as Record<string, number>,
+      counters: parsed,
       subjects: all("SELECT * FROM signal_subjects ORDER BY subject").map(
         (r) => ({
           subject: Number(r.subject),
@@ -933,6 +1273,11 @@ export interface CoverageRecorderOptions {
    * identity check): its subject is left out of the view and counted as withheld.
    */
   withhold?: (name: string) => boolean;
+  /**
+   * Where a restore failure is told, once per failure episode (frond-ear#164): a fixed
+   * reason, never the file's content.
+   */
+  logger?: Pick<StructuredLogger, "log">;
   /** The recorder's own monotonic clock, to judge a step's lag. */
   monotonic?: () => number;
   now?: () => number;
@@ -983,6 +1328,9 @@ export class CoverageRecorder implements CoverageHooks {
   readonly #now: () => number;
   readonly #timers: NonNullable<CoverageRecorderOptions["timers"]>;
   readonly #withhold: (name: string) => boolean;
+  readonly #logger: Pick<StructuredLogger, "log"> | undefined;
+  /** A restore failure has been logged and no restore has worked since. */
+  #restoreFailLogged = false;
   #timer: unknown;
   #boot = 0;
   readonly #subjects = new Map<string, Subject>();
@@ -1027,6 +1375,7 @@ export class CoverageRecorder implements CoverageHooks {
       clearTimeout: (h: unknown) => clearTimeout(h as NodeJS.Timeout),
     };
     this.#withhold = options.withhold ?? (() => false);
+    this.#logger = options.logger;
     this.#sig =
       options.signals === true
         ? new SignalLedger({
@@ -1077,19 +1426,36 @@ export class CoverageRecorder implements CoverageHooks {
     let snap: CoverageSnapshot;
     let signals: SignalSnapshot | undefined;
     try {
-      snap = this.#store.restore();
-      // Signal accounting's own rows are read in the same attempt: a file whose signals can't
-      // be read is as unread as one whose intervals can't.
-      if (this.#sig !== undefined) {
-        this.#store.signalTables();
-        signals = this.#store.readSignals();
-      }
-    } catch {
+      // Signal accounting's own rows are read in the same transaction, before the boot.
+      snap = this.#store.restore(this.#sig !== undefined);
+      signals = snap.signals;
+    } catch (error) {
       if (this.#durable) {
         this.#durable = false;
         this.#count("durability_failed");
       }
+      if (!this.#restoreFailLogged) {
+        // Once per failure episode, with a fixed reason: an error's own message can quote the
+        // file (a parse error, a trigger's text), so it is never logged.
+        this.#restoreFailLogged = true;
+        const errstr = (error as { errstr?: unknown } | null)?.errstr;
+        this.#logger?.log("error", "canticle.coverage_restore_failed", {
+          reason:
+            error instanceof CoverageRestoreError
+              ? error.reason
+              : "store_error",
+          // SQLite's fixed text for the result code (sqlite3_errstr), never its message.
+          ...(typeof errstr === "string" &&
+          !(error instanceof CoverageRestoreError)
+            ? { sqlite: errstr }
+            : {}),
+        });
+      }
       return false;
+    }
+    if (this.#restoreFailLogged) {
+      this.#restoreFailLogged = false;
+      this.#logger?.log("info", "canticle.coverage_restored", {});
     }
     // While the file was unread nothing opened, so memory holds only subject markers (from
     // a tune or an admission) and counts: the markers are tracked again below, after the
