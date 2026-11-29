@@ -806,7 +806,7 @@ test("pin 1, the boundary: an item evicted after its admission stays counted; th
   assert.equal(a.novel, 2);
 });
 
-test("pin 2, expired on arrival: an observed arrival, never freshness; a missing or invalid local_expiry_at is not an observation and makes the window unknown", () => {
+test("pin 2, expired on arrival: an observed arrival, never freshness", () => {
   const r = rig();
   r.client.start();
   r.join(10);
@@ -824,11 +824,17 @@ test("pin 2, expired on arrival: an observed arrival, never freshness; a missing
   const rows = ok(r.read("ops:a")).rows as Row[];
   assert.equal(rows.length, 1);
   assert.equal(rows[0]!.expired, true);
-  // No valid local expiry: not an arrival, and the window can't account for it.
+});
+
+test("pin 2, a missing or invalid local_expiry_at is not an observation: never counted as expired, and the window can't account for it", () => {
+  const r = rig();
+  r.client.start();
+  r.join(10);
+  r.frame("a", 1, { ttl: -1 });
   r.frame("a", 2, {
     patch: (x) => delete (x.times as Row).local_expiry_at,
   });
-  s = r.signals("ops:a")!;
+  const s = r.signals("ops:a")!;
   assert.equal(s.expired_on_arrival, 1, "not counted as an expired arrival");
   assert.equal(s.state, "unknown");
   assert.equal(s.unknown_reason, "arrival_unaccounted");
@@ -1070,6 +1076,54 @@ test("pin 8, /1 is its own kind: a /0 reader refuses it and prints nothing; the 
     1,
   );
   assert.deepEqual(wrong.out, []);
+});
+
+test("pin 4, order in the opening step: a live arrival in the step that opens a window is that window's, at its from", () => {
+  const r = rig();
+  r.client.start();
+  r.join(10);
+  r.frame("a", 1);
+  r.retune({ g: ["ops:b"] });
+  r.retune({ g: ["ops:a"] });
+  // No record between: this frame's step is the one that opens the new window.
+  r.frame("a", 2);
+  const [w1, w2] = r.windows("ops:a");
+  assert.equal(w1!.novel, 1);
+  assert.equal(w2!.novel, 1, "item 2 opened the window and is its own");
+  const interval = r
+    .page()
+    .rows.filter((x) => x.kind === "interval")
+    .at(-1)!;
+  assert.equal(w2!.last_novel_at, interval.from, "at the window's from");
+  assert.equal(
+    (r.page().signals as Row & { accounting: Row }).accounting.unattributed,
+    0,
+  );
+});
+
+test("pin 3, a discarded join snapshot seeds nothing: its entries count only when it is applied", () => {
+  const r = rig();
+  r.client.start();
+  r.join(10);
+  r.sockets.at(-1)!.hangUp();
+  r.timers.advance(40_000);
+  r.clock.advance(10);
+  r.sockets.at(-1)!.emit("connect");
+  r.send(rec("hello", 1, { join_snapshot: true }));
+  r.send(rec("landing_state", 40, { mute: null, breaker: "closed" }));
+  r.send(
+    rec("snapshot", 40, {
+      snap_seq: 1,
+      entry: frameFields(r.clock.now(), "ops", "a", 9),
+    }),
+  );
+  // A live record between snapshot entries: the snapshot is not what the daemon cut.
+  r.send(rec("health", 41, { last_datagram_at: r.clock.now(), reasons: [] }));
+  r.reconnect(60);
+  r.frame("a", 9);
+  const s = r.signals("ops:a")!;
+  assert.equal(s.novel, 1, "never seeded by the discarded snapshot");
+  assert.equal(s.repeats, 0);
 });
 
 test("daemon: coverage_signals is answered from the recorder when signals are on, and refused plainly when they are off", async () => {
