@@ -1016,8 +1016,14 @@ checkpoint retries, so a repair is picked up without a restart. Nothing else in 
      interval's history; deleting a subject needs its intervals gone first), run `coverage-validate` until it says
      `OK`, and start the daemon.
    - **Move it aside.** Stop the daemon, move `coverage.db`, `coverage.db-wal` and `coverage.db-shm` aside together,
-     and start it. Coverage starts a fresh history: boot 1, no intervals, counters from zero. An earlier cursor is
-     refused, as after any restart, and nothing before the move is exported again; the moved file still holds it.
+     and start it. Coverage starts a fresh history: boot 1, no intervals, counters from zero, and subject and
+     window ids from 1, so boots, view numbers, window ids and even whole rows can repeat the moved file's. Every
+     cursor carries its daemon start's own tag (128 random bits, never stored), so an earlier one is refused
+     whatever else matches: an export cursor reads `view_expired`, even when this start holds a view of that
+     number with the same rows, and a signal cursor reads `cursor_generation_changed`, even at the new boot 1
+     (frond-ear#167). Two starts share a tag only by a 128-bit random collision. Nothing before the move is
+     exported again; the moved file still holds it. A `coverage-export/1` reader that keeps windows by boot and
+     window id starts over at the move: the new `w1` at boot 1 is not the moved file's.
    - **Leave it.** Coverage stays `unknown`; nothing is lost from the file, and nothing new is recorded.
 
 A file that this ear's own recorder wrote and `coverage-validate` refuses is a frond-ear bug (frond-ear#164): keep
@@ -1071,9 +1077,11 @@ reader that knows only /0 refuses it rather than misread it; with `signals` off 
 when none is open). Each row is a novel or expired arrival: `adm_seq` (per subject, rising), `observed_at`, `rec_seq`,
 `epoch`, `seq`, `origin`, `late`, `expired`, `local_expiry_at`. At most 128 rows a page, oldest first; `page.next`
 reads on from the last row, `more` says whether rows above it exist now, and an empty page is an answer (nothing newer),
-not a refusal. A cursor names its boot, window and `since`, and is bound to the ear, subject, key and window (run,
-connection and policy through the interval). It reads its own window to the end, open or closed, and never runs into
-the next. Refused by name: `cursor_malformed`, `cursor_generation_changed` (another daemon start), `cursor_mismatch`
+not a refusal. A cursor names its boot and daemon start, window and `since`, and is bound to the ear, subject, key and
+window (run, connection and policy through the interval). It reads its own window to the end, open or closed, and never
+runs into the next. Refused by name: `cursor_malformed`, `cursor_generation_changed` (another daemon start, even at the
+same boot, as after a move-aside: its 128-bit start tag; a cursor printed before frond-ear#167 has none and reads so too),
+`cursor_mismatch`
 (another ear, subject, key or window, or a `since` outside the window), `window_gone` (dropped by a bound or
 retention), and `cursor_overrun` (rows above `since` fell out of the 256-row ring: never a short list). `ring.tail` and
 `ring.head` say what the window still holds. A seq of 17 digits or more reads as identity-shaped and refuses the page,
