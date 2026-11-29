@@ -54,10 +54,17 @@ function disk(path: string) {
     subjects,
     meta,
     boot: Number(meta.boot),
-    counters: (meta.counters === undefined
-      ? {}
-      : JSON.parse(meta.counters)) as Record<string, number>,
+    counters: readCounters(meta.counters),
   };
+}
+
+/** The stored counters, or {} when they are missing or not JSON (a corrupt file). */
+function readCounters(v: string | undefined): Record<string, number> {
+  try {
+    return (v === undefined ? {} : JSON.parse(v)) as Record<string, number>;
+  } catch {
+    return {};
+  }
 }
 
 const page = (rec: CoverageRecorder, ear: string): Doc => {
@@ -339,5 +346,112 @@ test("#162: a key admitted while the file was unread is bound after the restore,
   assert.equal(file.subjects[0]!.id, stored.subjects[0]!.id);
   assert.equal(file.subjects[0]!.key, "k1");
   assert.equal(file.counters.break_subject_rebound, 1);
+  r.recorder.close();
+});
+
+// ---- 🌿's review of #163 (6101577330): a corrupt stored account is a restore failure, and
+// the parts of the restore that had no test.
+
+/** Set one `meta` value of a scratch file by hand, as a corruption would. */
+const setMeta = (path: string, k: string, v: string) => {
+  const db = new DatabaseSync(path);
+  db.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)").run(k, v);
+  db.close();
+};
+
+/** A file with history: one closed interval at boot 1, read once more at boot 2. */
+function storedHistory(): { path: string; stored: ReturnType<typeof disk> } {
+  const path = dbPath();
+  const first = stepRig({}, path);
+  first.prime(["ops:a"]);
+  first.recorder.close();
+  stepRig({}, path).recorder.close();
+  return { path, stored: disk(path) };
+}
+
+for (const [shape, v] of [
+  ["null", "null"],
+  ["an array", "[1]"],
+  ["a number", "7"],
+  ["a string", '"x"'],
+  ["a non-number count", '{"break_daemon_restart":"1"}'],
+  ["unparsable JSON", "{bad"],
+] as const) {
+  test(`#163 P3: stored counters of ${shape} are a restore failure: nothing written, no boot taken, the export says why`, () => {
+    const { path } = storedHistory();
+    setMeta(path, "counters", v);
+    const corrupt = disk(path);
+    const r = stepRig({}, path, undefined, 1_790_000_100_000);
+    assert.equal(r.recorder.durable, false);
+    r.prime(["ops:a"]);
+    r.recorder.checkpoint();
+    r.recorder.checkpoint();
+    assert.deepEqual(
+      disk(path),
+      corrupt,
+      "the boot is not bumped, nothing is written",
+    );
+    const doc = page(r.recorder, "g");
+    assert.equal(doc.source.restored, false);
+    assert.equal(subjectsOf(doc)[0]!.unknown_reason, "restore_failed");
+    r.recorder.close();
+    assert.deepEqual(disk(path), corrupt);
+  });
+}
+
+test("#163 P3: a stored boot that is not a count is a restore failure, never a row under it", () => {
+  const { path } = storedHistory();
+  setMeta(path, "boot", "two");
+  const corrupt = disk(path);
+  const r = stepRig({}, path, undefined, 1_790_000_100_000);
+  r.prime(["ops:a"]);
+  r.step({ progress: { recSeq: 2 } });
+  r.recorder.close();
+  assert.equal(r.recorder.boot, 0);
+  assert.deepEqual(disk(path), corrupt);
+});
+
+test("#163 pin: a restore that fails after reading leaves the boot as it was, across retries (one step when it works)", () => {
+  const { path, stored } = storedHistory();
+  const good = stored.meta.counters!;
+  setMeta(path, "counters", "{bad");
+  const r = stepRig({}, path, undefined, 1_790_000_100_000);
+  r.recorder.checkpoint();
+  r.recorder.checkpoint();
+  assert.equal(disk(path).boot, 2, "three failed restores took no boot");
+  setMeta(path, "counters", good);
+  r.recorder.checkpoint();
+  assert.equal(r.recorder.durable, true);
+  assert.equal(disk(path).boot, 3, "the one that worked took one");
+  r.recorder.close();
+});
+
+test("#163 pin: counts made while the file was unread are added to the file's, never put in their place", () => {
+  const path = dbPath();
+  const first = stepRig({}, path);
+  first.prime(["ops:a"]);
+  first.step({ cause: "tune", tune: { g: ["ops:a", "ops:b"] } }); // one policy change
+  first.recorder.close();
+  assert.equal(disk(path).counters.break_policy_changed, 1);
+  blockBoot(path);
+  const r = stepRig({}, path, undefined, 1_790_000_100_000);
+  r.prime(["ops:a"]);
+  r.step({ cause: "tune", tune: { g: ["ops:a", "ops:c"] } }); // another, while unread
+  unblockBoot(path);
+  r.recorder.checkpoint();
+  assert.equal(r.recorder.durable, true);
+  assert.equal(disk(path).counters.break_policy_changed, 2);
+  r.recorder.close();
+});
+
+test("#163 pin: restores that keep failing count durability_failed once, not once per retry", () => {
+  const { path, stored } = storedHistory();
+  const before = stored.counters.durability_failed ?? 0;
+  blockBoot(path);
+  const r = stepRig({}, path, undefined, 1_790_000_100_000);
+  for (let i = 0; i < 3; i++) r.recorder.checkpoint();
+  unblockBoot(path);
+  r.recorder.checkpoint();
+  assert.equal(disk(path).counters.durability_failed, before + 1);
   r.recorder.close();
 });
