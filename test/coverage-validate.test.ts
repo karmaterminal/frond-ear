@@ -6,15 +6,17 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import test from "node:test";
+import test, { after } from "node:test";
 
 import {
   type CoverageCondition,
@@ -38,14 +40,21 @@ const OK_CONDITION: CoverageCondition = {
   conn: 1,
 };
 
+// Everything this file writes is under one temp dir, removed when the file is done: each seat's
+// own directory, and the validator's copies under the seat's own TMPDIR (frond-ear#167).
+const ROOT = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "fe-covval-"));
+after(() => rmSync(ROOT, { recursive: true, force: true }));
+
 /** A state directory whose daemon owns `coverage.db` there, with history: 2 subjects, 3 rows. */
 function seat() {
-  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "fe-covval-"));
+  const dir = mkdtempSync(join(ROOT, "seat-"));
   const database = join(dir, "frond-ear.db");
   const socket = join(dir, "d.sock");
+  const tmp = join(dir, "tmp");
+  mkdirSync(tmp);
   const env: NodeJS.ProcessEnv = {
     PATH: process.env.PATH,
-    TMPDIR: process.env.TMPDIR ?? tmpdir(),
+    TMPDIR: tmp,
     FROND_EAR_DATABASE: database,
     FROND_EAR_SOCKET: socket,
   };
@@ -239,6 +248,13 @@ test("coverage-validate: a missing or non-database file can't be read (exit 2); 
   const kept = run(s.env, "--file", s.path, "--keep");
   const copy = /^copy: (.+)$/mu.exec(kept.out)?.[1];
   assert.ok(copy !== undefined && existsSync(copy), kept.out);
+  // The kept copy is under this seat's own TMPDIR, so the file's cleanup removes it.
+  const inside = relative(s.env.TMPDIR!, copy);
+  assert.ok(
+    inside !== "" && !inside.startsWith(`..${sep}`) && inside !== "..",
+    `${copy} is not under ${s.env.TMPDIR}`,
+  );
+  assert.equal(copies(s.env), 1);
 });
 
 // 🕯 on #166: the verdict is a real start's, under this environment's owner, never the file's

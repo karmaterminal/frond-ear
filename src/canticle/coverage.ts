@@ -97,7 +97,7 @@
 //   nothing durable is past it. Off, nothing of it runs, no table is made, and the export is
 //   /0 byte for byte.
 
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
@@ -1333,6 +1333,13 @@ export class CoverageRecorder implements CoverageHooks {
   #restoreFailLogged = false;
   #timer: unknown;
   #boot = 0;
+  /**
+   * This daemon start's own tag, never stored. A signal cursor carries it, so one from another
+   * start is refused even when the boot numbers match: a file moved aside starts a fresh
+   * history at boot 1, and its window ids, run, connection and policy can all repeat the moved
+   * file's (frond-ear#167).
+   */
+  readonly #start = randomBytes(4).toString("hex");
   readonly #subjects = new Map<string, Subject>();
   #nextSubject = 1;
   #nextInterval = 1;
@@ -2387,7 +2394,8 @@ export class CoverageRecorder implements CoverageHooks {
    * - At most `pageRows` rows, oldest first. `more` says rows above the last one exist now;
    *   `next` carries the last row's adm_seq (an empty page repeats `since`: nothing newer is an
    *   answer, not a refusal).
-   * - Refused, by name: `cursor_malformed`; `cursor_generation_changed` (another boot);
+   * - Refused, by name: `cursor_malformed`; `cursor_generation_changed` (another daemon start,
+   *   even at the same boot: its start tag, frond-ear#167);
    *   `cursor_mismatch` (another ear, subject, key or window, or a since outside the window);
    *   `window_gone` (dropped by a bound or retention); `cursor_overrun` (rows above `since`
    *   were dropped from the ring: never a short list).
@@ -2443,16 +2451,23 @@ export class CoverageRecorder implements CoverageHooks {
       since = w.admBase;
     } else {
       const m =
-        /^s([0-9]{1,9}):([0-9]{1,9}):([0-9]{1,15}):([0-9a-f]{12})$/u.exec(
+        /^s([0-9]{1,9})-([0-9a-f]{8}):([0-9]{1,9}):([0-9]{1,15}):([0-9a-f]{12})$/u.exec(
           request.after,
         );
-      if (m === null) return refuse("cursor_malformed", "cursor is malformed");
-      if (Number(m[1]) !== this.#boot)
+      // A cursor without a start tag is from a build before frond-ear#167: another start too.
+      const untagged =
+        m === null &&
+        /^s[0-9]{1,9}:[0-9]{1,9}:[0-9]{1,15}:[0-9a-f]{12}$/u.test(
+          request.after,
+        );
+      if (m === null && !untagged)
+        return refuse("cursor_malformed", "cursor is malformed");
+      if (m === null || Number(m[1]) !== this.#boot || m[2] !== this.#start)
         return refuse(
           "cursor_generation_changed",
           "the cursor is from another daemon start: read again without one",
         );
-      const id = Number(m[2]);
+      const id = Number(m[3]);
       interval = [
         ...subject.closed,
         ...(subject.open ? [subject.open] : []),
@@ -2468,12 +2483,12 @@ export class CoverageRecorder implements CoverageHooks {
               "that window is no longer retained (a bound or retention dropped it)",
             );
       }
-      if (this.#cursorDigest(request.ear, subject, interval) !== m[4])
+      if (this.#cursorDigest(request.ear, subject, interval) !== m[5])
         return refuse(
           "cursor_mismatch",
           "the cursor belongs to another ear, key or window",
         );
-      since = Number(m[3]);
+      since = Number(m[4]);
     }
     const w = sig.window(interval.id);
     if (w === undefined)
@@ -2535,7 +2550,7 @@ export class CoverageRecorder implements CoverageHooks {
         page: {
           rows: page.length,
           more: last < head,
-          next: `s${this.#boot}:${interval.id}:${last}:${digest}`,
+          next: `s${this.#boot}-${this.#start}:${interval.id}:${last}:${digest}`,
         },
       },
     };

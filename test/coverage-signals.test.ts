@@ -5,7 +5,7 @@
 // Fixtures only: fake time, temp files, never a live daemon, its state directory or a socket.
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, renameSync } from "node:fs";
 import type { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -460,6 +460,72 @@ test("restart mid-window: a clean stop and an abrupt end after a checkpoint; no 
     "cursor_generation_changed",
   );
   reopened.close();
+});
+
+test("#167: after a move-aside, the fresh history's boot 1 refuses a cursor from the moved file's boot 1 (cursor_generation_changed); it never reads on in the new window", () => {
+  // The history that will be moved aside: boot 1, one window read once, one export view.
+  const a = rig({ bounds: { pageRows: 1 } });
+  a.client.start();
+  a.join(10);
+  a.frame("a", 1);
+  a.frame("a", 2);
+  const old = ok(a.read("ops:a")).page as Row;
+  assert.match(String(old.next), /^s1-[0-9a-f]{8}:/u);
+  const oldView = String(
+    (ok(a.recorder.exportPage({ ear: "g" })).page as Row).next,
+  );
+  assert.match(oldView, /^v1:1:/u);
+  a.client.stop();
+  a.recorder.close();
+  // The next start can't read it: restore_failed, nothing written, no boot taken.
+  const db = new DatabaseSync(a.path);
+  db.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES ('boot', 'x')").run();
+  db.close();
+  const failed = reopen(a.path, a.clock);
+  assert.equal(failed.boot, 0);
+  failed.close();
+  // The runbook's move-aside: the main file and its sidecars together, the daemon stopped.
+  for (const suffix of ["", "-wal", "-shm"]) {
+    if (existsSync(`${a.path}${suffix}`))
+      renameSync(`${a.path}${suffix}`, `${a.path}.aside${suffix}`);
+  }
+  // The next start: a fresh history at boot 1, on the same host run (the host daemon did not
+  // restart) and the same tune, so the same subject, interval id, key, run, conn and policy.
+  const b = rig({ path: a.path, clock: a.clock, bounds: { pageRows: 1 } });
+  b.client.start();
+  b.join(10);
+  b.frame("a", 1);
+  b.frame("a", 2);
+  b.frame("a", 3);
+  assert.equal(b.recorder.boot, 1);
+  // An export cursor names a view held in the daemon's memory: none from the moved file's
+  // start is held, and this start's view of the same number holds other rows.
+  assert.equal(
+    refusal(b.recorder.exportPage({ ear: "g", cursor: oldView })),
+    "view_expired",
+  );
+  const newView = ok(b.recorder.exportPage({ ear: "g" })).cut as Row;
+  assert.equal(newView.view, "v1");
+  assert.equal(
+    refusal(b.recorder.exportPage({ ear: "g", cursor: oldView })),
+    "cursor_mismatch",
+  );
+  assert.equal(
+    refusal(b.read("ops:a", String(old.next))),
+    "cursor_generation_changed",
+  );
+  // The same cursor as a build before #167 printed it (no start tag): another start too.
+  assert.equal(
+    refusal(
+      b.read("ops:a", String(old.next).replace(/^s1-[0-9a-f]{8}:/u, "s1:")),
+    ),
+    "cursor_generation_changed",
+  );
+  // Control: a cursor this start minted reads on.
+  const mine = ok(b.read("ops:a")).page as Row;
+  assert.equal(ok(b.read("ops:a", String(mine.next))).rows.length, 0);
+  b.client.stop();
+  b.recorder.close();
 });
 
 test("eligibility change mid-window: tune A→B→A (policy_changed) and a rebound subject each close the window, and nothing carries", () => {
