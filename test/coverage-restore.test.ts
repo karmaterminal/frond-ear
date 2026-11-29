@@ -705,3 +705,201 @@ test(
     assert.equal(openFds(), before);
   },
 );
+
+// (4) Every stored row is checked before anything is applied: one row this can't read
+// refuses the whole restore (an ordinary restore failure), never a half-applied history.
+
+/** A file with five interval rows over three subjects, all closed, read once more at boot 2. */
+function storedMany(): { path: string; stored: ReturnType<typeof disk> } {
+  const path = dbPath();
+  const first = stepRig({}, path);
+  first.prime(["ops:a", "ops:b"]);
+  first.step({ cause: "tune", tune: { g: ["ops:a", "ops:b", "ops:c"] } });
+  first.step({ progress: { recSeq: 2 } });
+  first.recorder.close();
+  stepRig({}, path).recorder.close();
+  const stored = disk(path);
+  assert.equal(stored.intervals.length, 5, "fixture: five rows");
+  assert.equal(stored.subjects.length, 3, "fixture: three subjects");
+  return { path, stored };
+}
+
+/** Run one statement against a scratch file by hand. */
+const edit = (path: string, sql: string) => {
+  const db = new DatabaseSync(path);
+  db.exec(sql);
+  db.close();
+};
+const THIRD = "(SELECT id FROM intervals ORDER BY id LIMIT 1 OFFSET 2)";
+
+test("#164 (4) control: the five-row history restores whole", () => {
+  const { path } = storedMany();
+  const r = stepRig({}, path);
+  const doc = page(r.recorder, "g");
+  assert.equal(doc.source.restored, true);
+  assert.equal(intervalsOf(doc).length, 5);
+  r.recorder.close();
+});
+
+for (const [shape, sql, reason] of [
+  [
+    "an interval's through_at that is text",
+    `UPDATE intervals SET through_at = 'abc' WHERE id = ${THIRD}`,
+    "interval_row_invalid",
+  ],
+  [
+    "an interval's from_at that is not an integer",
+    `UPDATE intervals SET from_at = 1.5 WHERE id = ${THIRD}`,
+    "interval_row_invalid",
+  ],
+  [
+    "an interval time past what a date can hold",
+    `UPDATE intervals SET closed_at = 9000000000000000 WHERE id = ${THIRD}`,
+    "interval_row_invalid",
+  ],
+  [
+    "an interval's from_mono that is text",
+    `UPDATE intervals SET from_mono = 'x' WHERE id = ${THIRD}`,
+    "interval_row_invalid",
+  ],
+  [
+    "an interval under boot 0",
+    `UPDATE intervals SET boot = 0 WHERE id = ${THIRD}`,
+    "interval_row_invalid",
+  ],
+  [
+    "an interval under a boot the file has not reached",
+    `UPDATE intervals SET boot = 99 WHERE id = ${THIRD}`,
+    "interval_row_invalid",
+  ],
+  [
+    "an interval whose subject is not stored",
+    `UPDATE intervals SET subject = 999 WHERE id = ${THIRD}`,
+    "interval_row_invalid",
+  ],
+  [
+    "an interval's trimmed flag that is not 0 or 1",
+    `UPDATE intervals SET trimmed = 2 WHERE id = ${THIRD}`,
+    "interval_row_invalid",
+  ],
+  [
+    "a closed interval with no reason",
+    `UPDATE intervals SET reason = NULL WHERE id = ${THIRD}`,
+    "interval_row_invalid",
+  ],
+  [
+    "an open interval with a reason",
+    `UPDATE intervals SET closed_at = NULL WHERE id = ${THIRD}`,
+    "interval_row_invalid",
+  ],
+  [
+    "an interval's run that is a blob",
+    `UPDATE intervals SET run = x'00ff' WHERE id = ${THIRD}`,
+    "interval_row_invalid",
+  ],
+  [
+    "a negative connection generation",
+    `UPDATE intervals SET conn = -1 WHERE id = ${THIRD}`,
+    "interval_row_invalid",
+  ],
+  [
+    "a subject's tracked_since that is text",
+    "UPDATE subjects SET tracked_since = 'garbage' WHERE id = 2",
+    "subject_row_invalid",
+  ],
+  [
+    "a subject's negative drop count",
+    "UPDATE subjects SET dropped = -1 WHERE id = 2",
+    "subject_row_invalid",
+  ],
+  [
+    "a subject's dropped_through that is text",
+    "UPDATE subjects SET dropped_through = 'x' WHERE id = 2",
+    "subject_row_invalid",
+  ],
+  [
+    "a subject's key that is a blob",
+    "UPDATE subjects SET key = x'01' WHERE id = 2",
+    "subject_row_invalid",
+  ],
+] as const) {
+  test(`#164 (4): one bad row among good ones (${shape}) refuses the whole restore: nothing applied, restore_failed`, () => {
+    const { path } = storedMany();
+    edit(path, sql);
+    const logged = new Logged();
+    const corrupt = disk(path);
+    const r = stepRig({}, path, undefined, 1_790_000_100_000, logged);
+    r.prime(["ops:a"]);
+    r.step({ progress: { recSeq: 3 } });
+    r.recorder.checkpoint();
+    const doc = page(r.recorder, "g");
+    assert.equal(doc.source.restored, false);
+    assert.equal(intervalsOf(doc).length, 0, "no stored row is applied");
+    assert.deepEqual(
+      subjectsOf(doc).map((s) => [s.subject, s.unknown_reason]),
+      [["ops:a", "restore_failed"]],
+      "only this start's own tune is held, no stored subject",
+    );
+    r.recorder.close();
+    assert.equal(r.recorder.boot, 0, "no boot is taken");
+    assert.deepEqual(disk(path), corrupt, "nothing is written");
+    assert.deepEqual(
+      logged.of("canticle.coverage_restore_failed").map((l) => l.fields),
+      [{ reason }],
+    );
+  });
+}
+
+/** A recorder with signal accounting on, on `path`. */
+function sigRig(path: string, logger?: Logged) {
+  let at = 1_790_000_200_000;
+  return new CoverageRecorder({
+    store: new CoverageStore(path, OWNER),
+    contract: "host-daemon/1",
+    ears: ["g"],
+    signals: true,
+    ...(logger ? { logger } : {}),
+    now: () => (at += 1_000),
+    monotonic: () => 10_000,
+  });
+}
+
+test("#164 (4): stored signal counters that can't be read take no boot either, across retries", () => {
+  const { path } = storedHistory();
+  sigRig(path).close(); // the signal tables, at boot 3
+  setMeta(path, "signal_counters", "{bad");
+  const corrupt = disk(path);
+  const r = sigRig(path);
+  for (let i = 0; i < 3; i++) r.checkpoint();
+  assert.equal(r.boot, 0);
+  r.close();
+  assert.deepEqual(disk(path), corrupt, "no boot taken, nothing written");
+});
+
+for (const [shape, sql] of [
+  [
+    "a signal subject's next_adm that is text",
+    "INSERT INTO signal_subjects VALUES (1, 'x', NULL, NULL, 0)",
+  ],
+  [
+    "a signal identity's until that is text",
+    "INSERT INTO signal_dedup VALUES (1, 'id-1', 'later')",
+  ],
+] as const) {
+  test(`#164 (4): ${shape} refuses the whole restore`, () => {
+    const { path } = storedHistory();
+    sigRig(path).close();
+    edit(path, sql);
+    const corrupt = disk(path);
+    const logged = new Logged();
+    const r = sigRig(path, logged);
+    r.checkpoint();
+    assert.equal(r.boot, 0);
+    r.close();
+    assert.deepEqual(disk(path), corrupt);
+    assert.deepEqual(
+      logged.of("canticle.coverage_restore_failed").map((l) => l.fields),
+      [{ reason: "signal_row_invalid" }],
+    );
+  });
+}

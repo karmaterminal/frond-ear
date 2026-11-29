@@ -60,7 +60,8 @@
 //   recovering checkpoint replaces the file's rows with exactly what memory holds, bounds
 //   already held, and only then is the store durable again. A start whose restore fails
 //   (`restored: false`, `restore_failed`), a stored boot or counters that aren't counts
-//   included, writes nothing at all, so no history it never read is replaced and no row is
+//   included, and any stored row outside its column rules (one bad row refuses them all,
+//   frond-ear#164), writes nothing at all, so no history it never read is replaced and no row is
 //   made under a boot it never read; the boot is taken only after everything is read and
 //   checked, in one transaction. Each checkpoint tries the restore again, and the first that
 //   reads the file recovers from that history (frond-ear#162, 🌫 on #161). Until then the
@@ -379,6 +380,8 @@ export interface CoverageSnapshot {
   counters: Record<string, number>;
   subjects: Array<Omit<Subject, "open" | "closed" | "bytes">>;
   intervals: Array<Omit<Interval, "bytes" | "dirty">>;
+  /** Signal accounting's rows, when the restore was asked for them. */
+  signals?: SignalSnapshot;
 }
 
 /**
@@ -409,7 +412,10 @@ export type CoverageRestoreReason =
   | "counters_not_json"
   | "counters_not_counts"
   | "signal_counters_not_json"
-  | "signal_counters_not_counts";
+  | "signal_counters_not_counts"
+  | "subject_row_invalid"
+  | "interval_row_invalid"
+  | "signal_row_invalid";
 
 /** The stored account can't be read back: an ordinary restore failure. */
 export class CoverageRestoreError extends Error {
@@ -417,6 +423,115 @@ export class CoverageRestoreError extends Error {
   constructor(reason: CoverageRestoreReason, message: string) {
     super(message);
     this.reason = reason;
+  }
+}
+
+// What a stored row's column may hold (frond-ear#164, 🌫 on #163). A row with any column
+// outside its rule refuses the whole restore: nothing coerces it, nothing half-applies it.
+type ColumnRule = (v: unknown) => boolean;
+const safeInt = (v: unknown): v is number =>
+  typeof v === "number" && Number.isSafeInteger(v);
+const isInt: ColumnRule = safeInt;
+const isCount: ColumnRule = (v) => safeInt(v) && v >= 0;
+const isId: ColumnRule = (v) => safeInt(v) && v >= 1;
+/** Wall-clock ms the export can print: inside what a Date holds. */
+const isTime: ColumnRule = (v) => safeInt(v) && v >= 0 && v <= 8.64e15;
+const isMono: ColumnRule = (v) => typeof v === "number" && Number.isFinite(v);
+const isText: ColumnRule = (v) => typeof v === "string";
+const isFlag: ColumnRule = (v) => v === 0 || v === 1;
+const orNull =
+  (rule: ColumnRule): ColumnRule =>
+  (v) =>
+    v === null || rule(v);
+
+const SUBJECT_ROW: Record<string, ColumnRule> = {
+  id: isId,
+  ear: isText,
+  station: isText,
+  stream: isText,
+  key: orNull(isText),
+  tracked_since: isTime,
+  dropped: isCount,
+  dropped_through: orNull(isTime),
+};
+// `boot` and `subject` are checked against the file too (no later boot, a stored subject).
+// A reason word this build doesn't know is read as recorder_invariant, the stricter reading.
+const INTERVAL_ROW: Record<string, ColumnRule> = {
+  id: isId,
+  subject: isId,
+  boot: isId,
+  run: orNull(isText),
+  conn: isCount,
+  policy: isCount,
+  key: orNull(isText),
+  from_at: isTime,
+  from_mono: isMono,
+  trimmed: isFlag,
+  through_at: isTime,
+  through_mono: isMono,
+  through_rec_seq: isCount,
+  closed_at: orNull(isTime),
+  reason: orNull(isText),
+};
+// Signal rows: every number a safe integer, every printed time a date; words this build can't
+// read are already read as the stricter one (readSignals), and a row whose window or subject
+// is gone is the ledger's to drop and count.
+const SIGNAL_ROWS: Record<string, Record<string, ColumnRule>> = {
+  signal_subjects: {
+    subject: isInt,
+    next_adm: isInt,
+    overrun_until: orNull(isInt),
+    overrun_reason: orNull(isText),
+    log_dropped: isInt,
+  },
+  signal_windows: {
+    interval: isInt,
+    subject: isInt,
+    adm_base: isInt,
+    state: isText,
+    reason: orNull(isText),
+    novel: isInt,
+    repeats: isInt,
+    seeded: isInt,
+    late: isInt,
+    expired: isInt,
+    last_novel_at: orNull(isTime),
+    adm_from: orNull(isInt),
+    adm_through: orNull(isInt),
+    hi_epoch: orNull(isInt),
+    hi_seq: orNull(isText),
+  },
+  signal_rows: {
+    subject: isInt,
+    adm: isInt,
+    win: isInt,
+    observed_at: isTime,
+    rec_seq: orNull(isInt),
+    epoch: isInt,
+    seq: isText,
+    origin: isText,
+    late: isFlag,
+    expired: isFlag,
+    local_expiry_at: isTime,
+  },
+  signal_dedup: { subject: isInt, id: isText, until: isInt },
+};
+
+/** Every row read against its rule; any row outside it refuses the restore, as `reason`. */
+function checkRows(
+  rows: ReadonlyArray<Record<string, unknown>>,
+  rule: Record<string, ColumnRule>,
+  reason: CoverageRestoreReason,
+  table: string,
+): void {
+  for (const row of rows) {
+    for (const [column, ok] of Object.entries(rule)) {
+      if (!ok(row[column]))
+        throw new CoverageRestoreError(
+          reason,
+          `coverage.db: a stored ${table} row is not valid`,
+        );
+    }
   }
 }
 
@@ -532,15 +647,15 @@ export class CoverageStore {
    * Bump the boot counter and read everything back, in one transaction: if any of it fails,
    * the file is as it was (frond-ear#162).
    */
-  restore(): CoverageSnapshot {
+  restore(signals = false): CoverageSnapshot {
     let snap: CoverageSnapshot | undefined;
     this.atomic(() => {
-      snap = this.#read();
+      snap = this.#read(signals);
     });
     return snap!;
   }
 
-  #read(): CoverageSnapshot {
+  #read(signals: boolean): CoverageSnapshot {
     const row = this.#db
       .prepare("SELECT v FROM meta WHERE k = 'boot'")
       .get() as { v: string } | undefined;
@@ -580,11 +695,28 @@ export class CoverageStore {
       )?.v,
       "counters",
     );
-    const subjects = (
-      this.#db.prepare("SELECT * FROM subjects ORDER BY id").all() as Array<
-        Record<string, unknown>
-      >
-    ).map((r) => ({
+    // Every row is checked before any is used (frond-ear#164): one bad row refuses all.
+    const subjectRows = this.#db
+      .prepare("SELECT * FROM subjects ORDER BY id")
+      .all() as Array<Record<string, unknown>>;
+    checkRows(subjectRows, SUBJECT_ROW, "subject_row_invalid", "subjects");
+    const intervalRows = this.#db
+      .prepare("SELECT * FROM intervals ORDER BY id")
+      .all() as Array<Record<string, unknown>>;
+    checkRows(intervalRows, INTERVAL_ROW, "interval_row_invalid", "intervals");
+    const subjectIds = new Set(subjectRows.map((r) => r.id));
+    for (const r of intervalRows) {
+      if (
+        (r.boot as number) > held ||
+        !subjectIds.has(r.subject) ||
+        (r.closed_at === null) !== (r.reason === null)
+      )
+        throw new CoverageRestoreError(
+          "interval_row_invalid",
+          "coverage.db: a stored intervals row is not valid",
+        );
+    }
+    const subjects = subjectRows.map((r) => ({
       id: Number(r.id),
       ear: String(r.ear),
       station: String(r.station),
@@ -595,11 +727,7 @@ export class CoverageStore {
       droppedThrough:
         r.dropped_through === null ? null : Number(r.dropped_through),
     }));
-    const intervals = (
-      this.#db.prepare("SELECT * FROM intervals ORDER BY id").all() as Array<
-        Record<string, unknown>
-      >
-    ).map((r) => ({
+    const intervals = intervalRows.map((r) => ({
       id: Number(r.id),
       subject: Number(r.subject),
       boot: Number(r.boot),
@@ -621,11 +749,24 @@ export class CoverageStore {
             : "recorder_invariant"
           : (String(r.reason) as CloseReason),
     }));
+    // Signal accounting's rows are read in the same transaction, before the boot is taken:
+    // a file whose signals can't be read is as unread as one whose intervals can't.
+    let signalSnap: SignalSnapshot | undefined;
+    if (signals) {
+      this.signalTables();
+      signalSnap = this.readSignals();
+    }
     const boot = held + 1;
     this.#db
       .prepare("INSERT OR REPLACE INTO meta (k, v) VALUES ('boot', ?)")
       .run(String(boot));
-    return { boot, counters, subjects, intervals };
+    return {
+      boot,
+      counters,
+      subjects,
+      intervals,
+      ...(signalSnap ? { signals: signalSnap } : {}),
+    };
   }
 
   saveSubject(s: Omit<Subject, "open" | "closed" | "bytes">): void {
@@ -791,6 +932,13 @@ export class CoverageStore {
   readSignals(): SignalSnapshot {
     const all = (sql: string) =>
       this.#db.prepare(sql).all() as Array<Record<string, unknown>>;
+    for (const [table, rule] of Object.entries(SIGNAL_ROWS))
+      checkRows(
+        all(`SELECT * FROM ${table}`),
+        rule,
+        "signal_row_invalid",
+        table,
+      );
     const num = (v: unknown) => (v === null ? null : Number(v));
     const counters = this.#db
       .prepare("SELECT v FROM meta WHERE k = 'signal_counters'")
@@ -1155,13 +1303,9 @@ export class CoverageRecorder implements CoverageHooks {
     let snap: CoverageSnapshot;
     let signals: SignalSnapshot | undefined;
     try {
-      snap = this.#store.restore();
-      // Signal accounting's own rows are read in the same attempt: a file whose signals can't
-      // be read is as unread as one whose intervals can't.
-      if (this.#sig !== undefined) {
-        this.#store.signalTables();
-        signals = this.#store.readSignals();
-      }
+      // Signal accounting's own rows are read in the same transaction, before the boot.
+      snap = this.#store.restore(this.#sig !== undefined);
+      signals = snap.signals;
     } catch (error) {
       if (this.#durable) {
         this.#durable = false;

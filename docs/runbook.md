@@ -979,14 +979,18 @@ lost together). After a write failure (`durable: false`), nothing opens until a 
 what memory holds, bounds already held. If the start cannot read the history in `coverage.db`, a stored boot or
 counters that are not counts included (`source.restored: false`; under the host daemon's contract every subject is
 `unknown` with `restore_failed`), coverage writes nothing at all: no history it has not read is replaced, nothing is
-recorded under a boot it has not read, and the boot is taken only after everything is read and checked. Each
-checkpoint tries to read it again; the first that does carries on from the stored history and boot (frond-ear#162).
-The first failure of each such stretch is logged once as `canticle.coverage_restore_failed` with a fixed `reason`
-(`boot_not_count`, `rows_without_boot`, `counters_not_json`, `counters_not_counts`, `signal_counters_not_json`,
-`signal_counters_not_counts`, or `store_error` with SQLite's fixed `sqlite` word), never the file's content, and the
-restore that ends it as `canticle.coverage_restored` (frond-ear#164). Until then, the export's subject fields (`dropped_intervals`, `truncated`, `retained_from`) and `accounting` describe
-this start's memory, not the file. Coverage never stops the daemon from starting: a `coverage.db` that will not open
-at all (corrupt or truncated) refuses coverage for that start like another daemon's file does
+recorded under a boot it has not read, and the boot is taken only after everything is read and checked. Any stored
+row outside its column rules (a time that is not a date, a count that is not a whole number, an interval under a boot
+the file has not reached or of a subject it does not hold, a closed row with no reason) is such a failure too: one
+such row refuses the whole history, and nothing is half-applied. Each checkpoint tries to read it again; the first
+that does carries on from the stored history and boot (frond-ear#162). The first failure of each such stretch is
+logged once as `canticle.coverage_restore_failed` with a fixed `reason` (`boot_not_count`, `rows_without_boot`,
+`counters_not_json`, `counters_not_counts`, `signal_counters_not_json`, `signal_counters_not_counts`,
+`subject_row_invalid`, `interval_row_invalid`, `signal_row_invalid`, or `store_error` with SQLite's fixed `sqlite`
+word), never the file's content, and the restore that ends it as `canticle.coverage_restored` (frond-ear#164). Until
+then, the export's subject fields (`dropped_intervals`, `truncated`, `retained_from`) and `accounting` describe this
+start's memory, not the file. Coverage never stops the daemon from starting: a `coverage.db` that will not open at
+all (corrupt or truncated) refuses coverage for that start like another daemon's file does
 (`canticle.coverage_refused` with the reason; `coverage-export` says why), and the ear runs without it.
 
 #### Signal accounting: the admission cursor (`canticle.coverage.signals`)
