@@ -1034,3 +1034,84 @@ test("#164 (5) control: a callback that lets the failure through rolls back as b
   assert.deepEqual(subjectIds(path), [1]);
   store.close();
 });
+
+// 🌿's nits 1 and 4 on #166: pins that the later fixes masked or left open.
+
+/** A file with stored subjects and no interval rows: fix 4's boot check can't stand in. */
+function subjectsOnly(): string {
+  const { path } = storedHistory();
+  edit(path, "DELETE FROM intervals");
+  return path;
+}
+
+for (const v of ["", "-0", " "]) {
+  test(`#166 nit 1: a stored boot of ${JSON.stringify(v)} with subjects and no intervals is a restore failure`, () => {
+    const path = subjectsOnly();
+    setMeta(path, "boot", v);
+    refusedStart(path);
+  });
+}
+
+test("#166 nit 1: subjects stored with no boot and no intervals is a restore failure", () => {
+  const path = subjectsOnly();
+  dropMeta(path, "boot");
+  refusedStart(path);
+});
+
+for (const [what, table, call] of [
+  [
+    "deleteSubject",
+    "subjects",
+    (store: CoverageStore) => store.deleteSubject(1),
+  ],
+  [
+    "deleteIntervals",
+    "intervals",
+    (store: CoverageStore) => store.deleteIntervals([1]),
+  ],
+] as const) {
+  test(`#166 nit 4: a callback that swallows a failed ${what} can't commit the rest`, () => {
+    const path = dbPath();
+    const store = new CoverageStore(path, OWNER);
+    store.atomic(() => {
+      store.saveSubject(subjectRow(1));
+      store.saveIntervals([
+        {
+          id: 1,
+          subject: 1,
+          boot: 1,
+          run: "r",
+          conn: 1,
+          policy: 0,
+          key: null,
+          fromAt: 1_790_000_000_000,
+          fromMono: 1,
+          trimmed: false,
+          throughAt: 1_790_000_000_000,
+          throughMono: 1,
+          throughRecSeq: 1,
+          closedAt: null,
+          reason: null,
+          bytes: 0,
+          dirty: false,
+        },
+      ]);
+    });
+    edit(
+      path,
+      `CREATE TRIGGER block_delete BEFORE DELETE ON ${table} BEGIN SELECT RAISE(ABORT, 'injected delete refusal'); END`,
+    );
+    assert.throws(() =>
+      store.atomic(() => {
+        store.saveSubject(subjectRow(2));
+        try {
+          call(store);
+        } catch {
+          // swallowed
+        }
+      }),
+    );
+    assert.deepEqual(subjectIds(path), [1], "nothing of the transaction lands");
+    store.close();
+  });
+}
