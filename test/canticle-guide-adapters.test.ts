@@ -23,6 +23,7 @@ import { RECORD_V } from "../src/canticle/records.ts";
 import {
   CanticleReceptor,
   type GuideItem,
+  type GuideMetadata,
   type GuideSourceView,
   type HearView,
   type LiveItem,
@@ -646,7 +647,27 @@ test("types (#138): a hear view is no guide view, so an adapter pointed back at 
       ReturnType<typeof canticleViews>["canticleGuide"],
       NonNullable<DaemonOptions["canticleGuide"]>
     >,
+    // Both of the renderer's item loops, tuned and untuned, read items as GuideMetadata
+    // (guide.ts, 🌫's P3 on #139): its fields are the nine metadata ones and no other.
+    "a GuideMetadata is the nine metadata fields": true satisfies Is<
+      keyof GuideMetadata,
+      | "station"
+      | "key"
+      | "stream"
+      | "seq"
+      | "epoch"
+      | "class"
+      | "heardAt"
+      | "ageMs"
+      | "expiresInMs"
+    >,
   };
+  // So a payload read in either loop is TS2339, where on a GuideItem it reads `undefined`.
+  const read = (item: GuideMetadata): unknown => {
+    // @ts-expect-error TS2339: a GuideMetadata has no `text`
+    return item.text;
+  };
+  void read;
   assert.ok(Object.values(checks).every((v) => v === false));
   assert.ok(Object.values(guide).every((v) => v === true));
 });
