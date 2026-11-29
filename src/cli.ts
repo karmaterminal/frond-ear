@@ -225,7 +225,9 @@ async function runDaemon(argv: string[]): Promise<void> {
       coverageRefused =
         error instanceof CoverageOwnerError
           ? error.message
-          : `coverage.db could not be opened (${error instanceof Error ? error.message : String(error)})`;
+          : // SQLite's fixed word for the result code, never its message: a message can quote
+            // the file (a trigger's text, a table's name; 🌿 on #166, frond-ear#164).
+            `coverage.db could not be opened (${coverageErrorWord(error)})`;
       logger.log("error", "canticle.coverage_refused", {
         reason: coverageRefused,
       });
@@ -1001,6 +1003,13 @@ function runCopilotExtension(argv: string[]): void {
     `installed frond-ear Copilot extension for ear "${ear}" in ${dir}\n` +
       `set ears.${ear}.target to "copilot-extension" in the daemon config, then start: copilot --experimental\n`,
   );
+}
+
+/** What a coverage open failure may say: SQLite's fixed word, or the error's kind. Never its text. */
+function coverageErrorWord(error: unknown): string {
+  const errstr = (error as { errstr?: unknown } | null)?.errstr;
+  if (typeof errstr === "string") return `sqlite: ${errstr}`;
+  return error instanceof Error ? error.name : "error";
 }
 
 async function main(): Promise<void> {

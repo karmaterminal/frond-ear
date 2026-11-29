@@ -217,6 +217,36 @@ const SHAPES: Array<{
     refusedLog: true,
     restoreFailed: null,
   },
+  {
+    // 🌿 on #166: a SQLite message can quote the file (a trigger's text, a missing table's
+    // name); the refusal gives SQLite's fixed word instead.
+    name: "a trigger refusing the owner row, its message a marker",
+    corrupt: (p) => {
+      const db = new DatabaseSync(p);
+      db.exec(
+        "CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL); CREATE TRIGGER t BEFORE INSERT ON meta WHEN NEW.k = 'owner' BEGIN SELECT RAISE(ABORT, 'MARK_ctor_q2'); END",
+      );
+      db.close();
+    },
+    export:
+      /coverage was refused at the daemon's start: coverage\.db could not be opened \(sqlite: constraint failed\)/u,
+    refusedLog: true,
+    restoreFailed: null,
+  },
+  {
+    name: "a view over a missing table, the table's name a marker",
+    corrupt: (p) => {
+      const db = new DatabaseSync(p);
+      db.exec(
+        "CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL); CREATE TABLE MARK_gone_w8 (a); CREATE VIEW subjects AS SELECT * FROM MARK_gone_w8; DROP TABLE MARK_gone_w8",
+      );
+      db.close();
+    },
+    export:
+      /coverage was refused at the daemon's start: coverage\.db could not be opened \(sqlite: [a-zA-Z ]+\)/u,
+    refusedLog: true,
+    restoreFailed: null,
+  },
 ];
 
 for (const shape of SHAPES) {
