@@ -25,7 +25,9 @@ import {
   COVERAGE_EXPORT_KIND_SIGNALS,
   CoverageRecorder,
   CoverageStore,
+  startTag,
 } from "../src/canticle/coverage.ts";
+import { identityShape } from "../src/canticle/house-cli.ts";
 import { RecordClient } from "../src/canticle/record-client.ts";
 import { RECORD_V } from "../src/canticle/records.ts";
 import type { CliRequest } from "../src/client.ts";
@@ -470,11 +472,11 @@ test("#167: after a move-aside, the fresh history's boot 1 refuses a cursor from
   a.frame("a", 1);
   a.frame("a", 2);
   const old = ok(a.read("ops:a")).page as Row;
-  assert.match(String(old.next), /^s1-[0-9a-f]{8}:/u);
+  assert.match(String(old.next), /^s1:[0-9a-f]{8}(?:\+[0-9a-f]{8}){3}:/u);
   const oldView = String(
     (ok(a.recorder.exportPage({ ear: "g" })).page as Row).next,
   );
-  assert.match(oldView, /^v1:1:/u);
+  assert.match(oldView, /^v1:[0-9a-f]{8}(?:\+[0-9a-f]{8}){3}:1:/u);
   a.client.stop();
   a.recorder.close();
   // The next start can't read it: restore_failed, nothing written, no boot taken.
@@ -498,8 +500,8 @@ test("#167: after a move-aside, the fresh history's boot 1 refuses a cursor from
   b.frame("a", 2);
   b.frame("a", 3);
   assert.equal(b.recorder.boot, 1);
-  // An export cursor names a view held in the daemon's memory: none from the moved file's
-  // start is held, and this start's view of the same number holds other rows.
+  // An export cursor names a view held in one start's memory: another start's tag names none,
+  // before and after this start holds a view of the same number.
   assert.equal(
     refusal(b.recorder.exportPage({ ear: "g", cursor: oldView })),
     "view_expired",
@@ -508,7 +510,17 @@ test("#167: after a move-aside, the fresh history's boot 1 refuses a cursor from
   assert.equal(newView.view, "v1");
   assert.equal(
     refusal(b.recorder.exportPage({ ear: "g", cursor: oldView })),
-    "cursor_mismatch",
+    "view_expired",
+  );
+  // So does the same cursor as a build before #167 printed it (no start tag).
+  assert.equal(
+    refusal(
+      b.recorder.exportPage({
+        ear: "g",
+        cursor: oldView.replace(/^v1:[0-9a-f]{8}(?:\+[0-9a-f]{8}){3}:/u, "v1:"),
+      }),
+    ),
+    "view_expired",
   );
   assert.equal(
     refusal(b.read("ops:a", String(old.next))),
@@ -517,7 +529,13 @@ test("#167: after a move-aside, the fresh history's boot 1 refuses a cursor from
   // The same cursor as a build before #167 printed it (no start tag): another start too.
   assert.equal(
     refusal(
-      b.read("ops:a", String(old.next).replace(/^s1-[0-9a-f]{8}:/u, "s1:")),
+      b.read(
+        "ops:a",
+        String(old.next).replace(
+          /^s1:[0-9a-f]{8}(?:\+[0-9a-f]{8}){3}:/u,
+          "s1:",
+        ),
+      ),
     ),
     "cursor_generation_changed",
   );
@@ -526,6 +544,130 @@ test("#167: after a move-aside, the fresh history's boot 1 refuses a cursor from
   assert.equal(ok(b.read("ops:a", String(mine.next))).rows.length, 0);
   b.client.stop();
   b.recorder.close();
+});
+
+test("#167 (🪨 on #168): after a move-aside, an export cursor is refused even when this start's view of that number holds identical rows", () => {
+  // The same frames at the same fake times, before and after the move: the new start's v1
+  // holds byte-identical rows, so the view number and the rows' digest both repeat.
+  const a = rig({ bounds: { pageRows: 1 } });
+  a.client.start();
+  a.join(10);
+  a.frame("a", 1);
+  a.frame("a", 2);
+  const oldView = String(
+    (ok(a.recorder.exportPage({ ear: "g" })).page as Row).next,
+  );
+  a.store.close(); // an abrupt end: the move-aside comes next, so nothing more is written
+  for (const suffix of ["", "-wal", "-shm"]) {
+    if (existsSync(`${a.path}${suffix}`))
+      renameSync(`${a.path}${suffix}`, `${a.path}.aside${suffix}`);
+  }
+  const b = rig({ path: a.path, bounds: { pageRows: 1 } });
+  b.client.start();
+  b.join(10);
+  b.frame("a", 1);
+  b.frame("a", 2);
+  const fresh = ok(b.recorder.exportPage({ ear: "g" }));
+  assert.equal((fresh.cut as Row).view, "v1");
+  assert.equal(
+    String((fresh.page as Row).next).split(":")[3],
+    oldView.split(":")[3],
+    "fixture: the same view number and the same rows' digest",
+  );
+  assert.equal(
+    refusal(b.recorder.exportPage({ ear: "g", cursor: oldView })),
+    "view_expired",
+  );
+  // Control: this start's own cursor reads on.
+  ok(
+    b.recorder.exportPage({
+      ear: "g",
+      cursor: String((fresh.page as Row).next),
+    }),
+  );
+  b.client.stop();
+  b.recorder.close();
+});
+
+test("#167 (🩸 on #168): the start tag is 128 bits; a cursor whose tag differs from this start's only in its last byte is refused, and other shapes are malformed", () => {
+  const r = rig({ bounds: { pageRows: 1 } });
+  r.client.start();
+  r.join(10);
+  r.frame("a", 1);
+  r.frame("a", 2);
+  const sig = String((ok(r.read("ops:a")).page as Row).next);
+  const view = String(
+    (ok(r.recorder.exportPage({ ear: "g" })).page as Row).next,
+  );
+  const sm = /^s1:([0-9a-f]{8}(?:\+[0-9a-f]{8}){3}):(.+)$/u.exec(sig);
+  const vm = /^v1:([0-9a-f]{8}(?:\+[0-9a-f]{8}){3}):(.+)$/u.exec(view);
+  assert.ok(sm !== null && vm !== null, `${sig} ${view}`);
+  const tag = sm[1]!;
+  assert.equal(vm[1], tag, "one tag per start, on both cursors");
+  /** The tag with its last byte (two hex digits) changed. */
+  const lastByte = (t: string) =>
+    t.slice(0, -2) +
+    ((Number.parseInt(t.slice(-2), 16) + 1) % 256)
+      .toString(16)
+      .padStart(2, "0");
+  assert.equal(tag.replaceAll("+", "").length, 32, "16 bytes");
+  assert.notEqual(lastByte(tag), tag);
+  assert.equal(lastByte(tag).slice(0, -2), tag.slice(0, -2));
+  // Controls: this start's own cursors read on.
+  ok(r.read("ops:a", sig));
+  ok(r.recorder.exportPage({ ear: "g", cursor: view }));
+  assert.equal(
+    refusal(r.read("ops:a", `s1:${lastByte(tag)}:${sm[2]}`)),
+    "cursor_generation_changed",
+  );
+  assert.equal(
+    refusal(
+      r.recorder.exportPage({
+        ear: "g",
+        cursor: `v1:${lastByte(tag)}:${vm[2]}`,
+      }),
+    ),
+    "view_expired",
+  );
+  // A tag of any other length, or not lowercase hex, is no cursor at all.
+  for (const bad of [
+    tag.slice(0, 8), // the 32-bit tag of 1d90869f's draft
+    tag.slice(0, -1), // one hex digit short
+    `${tag}0`, // one too many
+    `${tag}+${tag.slice(0, 8)}`, // a fifth group
+    tag.replaceAll("+", ""), // 32 hex digits, ungrouped
+    tag.replaceAll("+", "-"),
+    `A${tag.slice(1)}`, // not lowercase
+    `${tag.slice(0, -1)}g`, // not hex
+  ]) {
+    assert.equal(
+      refusal(r.read("ops:a", `s1:${bad}:${sm[2]}`)),
+      "cursor_malformed",
+      bad,
+    );
+    assert.equal(
+      refusal(
+        r.recorder.exportPage({ ear: "g", cursor: `v1:${bad}:${vm[2]}` }),
+      ),
+      "cursor_malformed",
+      bad,
+    );
+  }
+  r.client.stop();
+  r.recorder.close();
+});
+
+test("#167: a start tag passes the CLI's identity pass in every cursor, even all digits or all f beside the widest numbers", () => {
+  for (const fill of [0x00, 0x99, 0xff, 0x12]) {
+    const tag = startTag(new Uint8Array(16).fill(fill));
+    assert.match(tag, /^[0-9a-f]{8}(?:\+[0-9a-f]{8}){3}$/u);
+    for (const cursor of [
+      `s999999999:${tag}:999999999:999999999999999:ffffffffffff`,
+      `v999999999:${tag}:999999999:ffffffffffff`,
+    ])
+      assert.equal(identityShape(cursor), null, cursor);
+  }
+  assert.throws(() => startTag(new Uint8Array(4)), RangeError);
 });
 
 test("eligibility change mid-window: tune A→B→A (policy_changed) and a rebound subject each close the window, and nothing carries", () => {

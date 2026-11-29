@@ -121,6 +121,18 @@ export const COVERAGE_EXPORT_KIND_SIGNALS = "coverage-export/1";
 /** One page of one window's admission cursor. */
 export const COVERAGE_SIGNALS_KIND = "coverage-signals/1";
 
+/**
+ * A daemon start's cursor tag: 16 bytes as four groups of 8 lowercase hex digits joined by
+ * `+` (frond-ear#167). Printed whole, a 32-digit hex run is key-id shaped and the CLI's
+ * identity pass (house-cli.ts `identityShape`) would refuse every page that carries it; `+` is
+ * not one of the separators that pass joins, so no group meets another, or a cursor's numbers,
+ * in a run of 16 hex or 17 decimal digits.
+ */
+export function startTag(bytes: Uint8Array): string {
+  if (bytes.length !== 16) throw new RangeError("a start tag is 16 bytes");
+  return (Buffer.from(bytes).toString("hex").match(/.{8}/gu) ?? []).join("+");
+}
+
 export {
   DEFAULT_SIGNAL_BOUNDS,
   type SignalBounds,
@@ -1334,12 +1346,13 @@ export class CoverageRecorder implements CoverageHooks {
   #timer: unknown;
   #boot = 0;
   /**
-   * This daemon start's own tag, never stored. A signal cursor carries it, so one from another
-   * start is refused even when the boot numbers match: a file moved aside starts a fresh
-   * history at boot 1, and its window ids, run, connection and policy can all repeat the moved
-   * file's (frond-ear#167).
+   * This daemon start's own tag: 128 bits from the crypto RNG, never stored. Every cursor, an
+   * export view's and a signal window's, carries it, and one with another start's tag is
+   * refused whatever else matches: a file moved aside starts a fresh history at boot 1, and
+   * its view numbers, rows, window ids, run, connection and policy can all repeat the moved
+   * file's (frond-ear#167). Two starts share a tag only by a 128-bit collision.
    */
-  readonly #start = randomBytes(4).toString("hex");
+  readonly #start = startTag(randomBytes(16));
   readonly #subjects = new Map<string, Subject>();
   #nextSubject = 1;
   #nextInterval = 1;
@@ -2250,18 +2263,29 @@ export class CoverageRecorder implements CoverageHooks {
     let view: View;
     let offset = 0;
     if (request.cursor !== undefined) {
-      const m = /^v([0-9]{1,9}):([0-9]{1,9}):([0-9a-f]{12})$/u.exec(
-        request.cursor,
-      );
-      if (m === null) return refuse("cursor_malformed", "cursor is malformed");
-      const held = this.#views.get(Number(m[1]));
-      if (held === undefined)
+      const m =
+        /^v([0-9]{1,9}):([0-9a-f]{8}(?:\+[0-9a-f]{8}){3}):([0-9]{1,9}):([0-9a-f]{12})$/u.exec(
+          request.cursor,
+        );
+      // A cursor without a start tag is from a build before frond-ear#167: another start too.
+      const untagged =
+        m === null &&
+        /^v[0-9]{1,9}:[0-9]{1,9}:[0-9a-f]{12}$/u.test(request.cursor);
+      if (m === null && !untagged)
+        return refuse("cursor_malformed", "cursor is malformed");
+      // A view lives only in this start's memory: another start's tag names none of them, even
+      // when this start holds a view of the same number with the same rows (🪨 on #168).
+      const held =
+        m === null || m[2] !== this.#start
+          ? undefined
+          : this.#views.get(Number(m[1]));
+      if (m === null || held === undefined)
         return refuse(
           "view_expired",
           "that export view is gone (expired, evicted or from another daemon start): start again without a cursor",
         );
       if (
-        held.digest !== m[3] ||
+        held.digest !== m[4] ||
         held.ear !== request.ear ||
         held.subject !== (request.subject ?? null)
       )
@@ -2275,7 +2299,7 @@ export class CoverageRecorder implements CoverageHooks {
           "the source generation or applied tune moved since this view was captured: start again without a cursor",
         );
       view = held;
-      offset = Number(m[2]);
+      offset = Number(m[3]);
       if (offset >= view.rows.length && offset !== 0)
         return refuse("cursor_mismatch", "the cursor is past the view's end");
     } else {
@@ -2292,7 +2316,7 @@ export class CoverageRecorder implements CoverageHooks {
           rows: rows.length,
           total: view.rows.length,
           ...(next < view.rows.length
-            ? { next: `v${view.id}:${next}:${view.digest}` }
+            ? { next: `v${view.id}:${this.#start}:${next}:${view.digest}` }
             : {}),
         },
         rows,
@@ -2395,7 +2419,7 @@ export class CoverageRecorder implements CoverageHooks {
    *   `next` carries the last row's adm_seq (an empty page repeats `since`: nothing newer is an
    *   answer, not a refusal).
    * - Refused, by name: `cursor_malformed`; `cursor_generation_changed` (another daemon start,
-   *   even at the same boot: its start tag, frond-ear#167);
+   *   even at the same boot: its 128-bit start tag, frond-ear#167);
    *   `cursor_mismatch` (another ear, subject, key or window, or a since outside the window);
    *   `window_gone` (dropped by a bound or retention); `cursor_overrun` (rows above `since`
    *   were dropped from the ring: never a short list).
@@ -2451,7 +2475,7 @@ export class CoverageRecorder implements CoverageHooks {
       since = w.admBase;
     } else {
       const m =
-        /^s([0-9]{1,9})-([0-9a-f]{8}):([0-9]{1,9}):([0-9]{1,15}):([0-9a-f]{12})$/u.exec(
+        /^s([0-9]{1,9}):([0-9a-f]{8}(?:\+[0-9a-f]{8}){3}):([0-9]{1,9}):([0-9]{1,15}):([0-9a-f]{12})$/u.exec(
           request.after,
         );
       // A cursor without a start tag is from a build before frond-ear#167: another start too.
@@ -2550,7 +2574,7 @@ export class CoverageRecorder implements CoverageHooks {
         page: {
           rows: page.length,
           more: last < head,
-          next: `s${this.#boot}-${this.#start}:${interval.id}:${last}:${digest}`,
+          next: `s${this.#boot}:${this.#start}:${interval.id}:${last}:${digest}`,
         },
       },
     };

@@ -1017,10 +1017,11 @@ checkpoint retries, so a repair is picked up without a restart. Nothing else in 
      `OK`, and start the daemon.
    - **Move it aside.** Stop the daemon, move `coverage.db`, `coverage.db-wal` and `coverage.db-shm` aside together,
      and start it. Coverage starts a fresh history: boot 1, no intervals, counters from zero, and subject and
-     window ids from 1, so boots and window ids repeat the moved file's. Every earlier cursor is refused. An export
-     cursor names a view held only in the daemon's memory: `view_expired`, or `cursor_mismatch` if this start
-     already holds a view of that number. A signal cursor carries its daemon start's own tag:
-     `cursor_generation_changed`, even when its boot is the new boot 1 (frond-ear#167). Nothing before the move is
+     window ids from 1, so boots, view numbers, window ids and even whole rows can repeat the moved file's. Every
+     cursor carries its daemon start's own tag (128 random bits, never stored), so an earlier one is refused
+     whatever else matches: an export cursor reads `view_expired`, even when this start holds a view of that
+     number with the same rows, and a signal cursor reads `cursor_generation_changed`, even at the new boot 1
+     (frond-ear#167). Two starts share a tag only by a 128-bit random collision. Nothing before the move is
      exported again; the moved file still holds it. A `coverage-export/1` reader that keeps windows by boot and
      window id starts over at the move: the new `w1` at boot 1 is not the moved file's.
    - **Leave it.** Coverage stays `unknown`; nothing is lost from the file, and nothing new is recorded.
@@ -1079,7 +1080,8 @@ reads on from the last row, `more` says whether rows above it exist now, and an 
 not a refusal. A cursor names its boot and daemon start, window and `since`, and is bound to the ear, subject, key and
 window (run, connection and policy through the interval). It reads its own window to the end, open or closed, and never
 runs into the next. Refused by name: `cursor_malformed`, `cursor_generation_changed` (another daemon start, even at the
-same boot, as after a move-aside; a cursor printed before frond-ear#167 has no start tag and reads so too), `cursor_mismatch`
+same boot, as after a move-aside: its 128-bit start tag; a cursor printed before frond-ear#167 has none and reads so too),
+`cursor_mismatch`
 (another ear, subject, key or window, or a `since` outside the window), `window_gone` (dropped by a bound or
 retention), and `cursor_overrun` (rows above `since` fell out of the 256-row ring: never a short list). `ring.tail` and
 `ring.head` say what the window still holds. A seq of 17 digits or more reads as identity-shaped and refuses the page,
