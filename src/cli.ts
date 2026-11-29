@@ -53,6 +53,7 @@ import type { DaemonMessage } from "./protocol.ts";
 import { EAR_PROTOCOL_VERSION, LineConnection } from "./protocol.ts";
 import { HttpDiscordRest, RecordingRest } from "./rest.ts";
 import { runSend } from "./send.ts";
+import { runStatus } from "./status-cli.ts";
 import { listenTcp, listenUnix } from "./server.ts";
 import { ancestorPids, ChannelShim, TOOLS } from "./shim.ts";
 import { EventStore } from "./store.ts";
@@ -70,7 +71,11 @@ usage:
                                       or --config, --token-file; init prints the env to use)
   frond-ear daemon [--dry-run]        run the gateway daemon (config: FROND_EAR_CONFIG, default ./frond-ear.json)
   frond-ear shim                      run the Claude Code channel shim (stdio MCP; launched by Claude Code)
-  frond-ear status                    print daemon status as JSON
+  frond-ear status [--ear <name>]     print daemon status as JSON; --ear: only that ear's row and the
+                                      daemon-wide fields that aren't about another ear (#151); an unknown
+                                      ear or argument refuses with nothing on stdout. A presentation
+                                      scope, not an access boundary: no caller identity, so anyone who
+                                      can reach the daemon socket can ask for any ear's view
   frond-ear send --chat <id> <text…>  post text as the daemon's bot, from a script (e.g. an alert); only to
                                       chats an ear serves; marks nothing seen; exit 0 once Discord confirmed it
   frond-ear copilot-extension --ear <name> [--dir <path>]
@@ -985,11 +990,13 @@ async function main(): Promise<void> {
     case "shim":
       runShim();
       return;
-    case "status": {
-      const result = await request({ type: "status" });
-      process.stdout.write(`${result.text}\n`);
+    case "status":
+      process.exitCode = await runStatus(rest, {
+        stdout: process.stdout,
+        stderr: process.stderr,
+        env: process.env,
+      });
       return;
-    }
     case "send":
       process.exitCode = await runSend(rest, {
         stdout: process.stdout,

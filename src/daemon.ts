@@ -44,6 +44,7 @@ import {
   type DerivedOutcome,
   type DerivedRoute,
 } from "./canticle/derived.ts";
+import { canticleStatusFor } from "./canticle/ear-scope.ts";
 import { messageText } from "./components.ts";
 import { CANTICLE_KEY_ID, CANTICLE_STATION, type Config } from "./config.ts";
 import {
@@ -144,6 +145,7 @@ import {
 } from "./github.ts";
 import type { Schedule, Wake } from "./wake-store.ts";
 import type {
+  AmbiguousSend,
   CompactionBoundary,
   EventStore,
   HeardRef,
@@ -1689,14 +1691,33 @@ export class Daemon {
           this.turnSession(client, client.ear, message.sessionId);
         }
         return;
-      case "status":
+      case "status": {
+        // `frond-ear status --ear <name>` (#151) asks for one ear's view. A name that is
+        // no ear here refuses whole, and names no ear, so the refusal lists none.
+        const scope = (message as { ear?: unknown }).ear;
+        if (scope === undefined) {
+          client.connection.send({
+            type: "result",
+            id: message.id,
+            ok: true,
+            text: JSON.stringify(this.status(), null, 2),
+          });
+          return;
+        }
+        const view =
+          typeof scope === "string" ? this.earStatus(scope) : undefined;
         client.connection.send({
           type: "result",
           id: message.id,
-          ok: true,
-          text: JSON.stringify(this.status(), null, 2),
+          ...(view
+            ? { ok: true, text: JSON.stringify(view, null, 2) }
+            : {
+                ok: false,
+                text: "refused: --ear names no ear this daemon serves; nothing else was sent",
+              }),
         });
         return;
+      }
       case "coverage_export": {
         const coverage = this.options.canticleCoverage;
         const ear = typeof message.ear === "string" ? message.ear : "";
@@ -5633,6 +5654,70 @@ export class Daemon {
       botLoopCooling: this.botLimiter.cooling(this.clock.now()),
       ambientWakeCooling: this.ambientLimiter.cooling(this.clock.now()),
       counters: this.store.counters(),
+    };
+  }
+
+  /**
+   * One ear's status (`frond-ear status --ear <name>`, #151), or undefined for a name
+   * that is no ear this daemon serves. A reader asking about one ear gets that ear's row,
+   * the very row `status` carries, and of the daemon-wide fields only what isn't about
+   * another ear:
+   * - kept whole: `paused` (one switch for every ear), `gateway` (the bot's one Discord
+   *   link) and `catchUp.running` (one read-back for every chat);
+   * - `canticle`: the one source's own state and health whole; what it keeps by station
+   *   or `station:stream` for every ear together (`appliedTune`, `stations`, `liveSet`)
+   *   cut to this ear's tune; every tally of every station's records left out
+   *   (canticleStatusFor says how, and why);
+   * - `ambiguousSends`: only sends this ear's sessions made, as its attach shows them
+   *   (#49); a script's send is no session's and stays in `status` alone;
+   * - `catchUp.owed`, `botLoopCooling`, `ambientWakeCooling`: only chats routed to this
+   *   ear; `catchUp.last` as ear_status already filters it;
+   * - `counters`: only this ear's own (`<counter>.<ear>`). The daemon totals are left
+   *   out: each sums every ear's traffic, so beside this ear's row they would tell the
+   *   others' activity.
+   * `ear` names the scope, so a CLI can tell this from an older daemon's whole status.
+   * A presentation scope, not an access boundary: `status` has no caller identity, so any
+   * client of the socket may ask for any ear's view.
+   */
+  public earStatus(name: string): object | undefined {
+    if (!Object.hasOwn(this.config.ears, name)) {
+      return undefined;
+    }
+    const view = this.status(name) as {
+      paused: boolean;
+      gateway: object;
+      canticle: object;
+      ears: object[];
+      ambiguousSends: AmbiguousSend[];
+      catchUp: { owed: number; running: boolean; last: object | null };
+      botLoopCooling: string[];
+      ambientWakeCooling: string[];
+      counters: Record<string, number>;
+    };
+    const owns = (chatId: string) => this.earForChat(chatId) === name;
+    return {
+      ear: name,
+      paused: view.paused,
+      gateway: view.gateway,
+      canticle: canticleStatusFor(view.canticle, name),
+      ears: view.ears,
+      ambiguousSends: view.ambiguousSends.filter(
+        (send) => send.sessionEar === name,
+      ),
+      catchUp: {
+        ...view.catchUp,
+        owed: this.store.owedCatchUps().filter((owed) => owns(owed.chatId))
+          .length,
+      },
+      botLoopCooling: view.botLoopCooling.filter(owns),
+      ambientWakeCooling: view.ambientWakeCooling.filter(owns),
+      counters: Object.fromEntries(
+        Object.entries(view.counters).filter(
+          ([counter]) =>
+            counter.includes(".") &&
+            counter.slice(counter.indexOf(".") + 1) === name,
+        ),
+      ),
     };
   }
 
