@@ -2,11 +2,29 @@
 // and the daemon-wide fields that aren't about any other ear, and nothing of another ear's.
 // An unknown ear, an unknown argument or a daemon that can't scope its answer refuses, with
 // nothing on stdout. Without --ear the output is the daemon's status reply, byte for byte.
+//
+// The canticle part comes from the real sources, never a stub (🪨 on #153): a RecordClient
+// (host-daemon) fed record v1 lines as its socket would, and an embedded CanticleReceptor
+// fed signed datagrams over loopback UDP, each tuned for two ears, with stations and
+// streams only bravo tunes.
 import assert from "node:assert/strict";
+import { createPrivateKey, sign } from "node:crypto";
+import { createSocket, type Socket } from "node:dgram";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 
+import * as cbor from "../src/canticle/cbor.ts";
+import { streamId } from "../src/canticle/ids.ts";
+import { Manifest } from "../src/canticle/manifest.ts";
+import { CanticleReceptor } from "../src/canticle/receptor.ts";
+import { RecordClient } from "../src/canticle/record-client.ts";
+import { MAX_LIVE, RECORD_V } from "../src/canticle/records.ts";
+import { KIND_ITEM, SIGN_DOMAIN } from "../src/canticle/wire.ts";
 import type { CliRequest } from "../src/client.ts";
+import { parseConfig } from "../src/config.ts";
+import { StructuredLogger } from "../src/logger.ts";
 import { runStatus, type StatusIo } from "../src/status-cli.ts";
+import { advisory, Host, OPS } from "./canticle-host.ts";
 import {
   AMBIENT,
   BOT,
@@ -14,25 +32,70 @@ import {
   harness,
   message,
   PEER_BOT,
+  PRINCIPAL,
   ROOM,
   testConfig,
   type Harness,
 } from "./helpers.ts";
 
 const ALPHA_TUNE = ["ops:ops.fleet"];
-const BRAVO_TUNE = ["bravo-station:bravo-stream"];
+/** A station only bravo tunes, and a stream only bravo tunes on a station alpha tunes too. */
+const BRAVO_TUNE = ["bravo-station:bravo-stream", "ops:ops.bravo"];
 const BRAVO_PREVIEW = "bravo's unconfirmed reply";
+/** Every name that is bravo's alone: none may appear anywhere in alpha's view. */
+const BRAVO_NAMES = [
+  "bravo",
+  "bravo-station",
+  "bravo-stream",
+  "ops:ops.bravo",
+  "bravo-station:bravo-stream",
+];
+const logger = new StructuredLogger(() => {});
 
-/** The canticle source's status, with an applied tune for each ear (as RecordClient's). */
-function canticleStatus(): object {
-  return {
-    source: "host-daemon",
-    state: "connected",
-    receiveHealth: "healthy",
-    reasons: [],
-    stations: { ops: "present" },
-    appliedTune: { alpha: [...ALPHA_TUNE], bravo: [...BRAVO_TUNE] },
-  };
+/**
+ * The host-daemon source the daemon reads: a real RecordClient (tuned for both ears, as
+ * cli.ts builds it), its own consumer fed record v1 lines as its socket would. On air:
+ * `ops` (alpha's ops.fleet, bravo's ops.bravo), `bravo-station` (bravo's alone) and
+ * `quiet-station` (nobody's). The live set overflows, so alpha's stream, bravo's two and
+ * the untuned share each lose records, and `omitted` names each tuned one.
+ */
+function hostSource(clock: { now(): number }): RecordClient {
+  const client = new RecordClient({
+    socketPath: "/nonexistent/canticle.sock",
+    tune: { alpha: ALPHA_TUNE, bravo: BRAVO_TUNE },
+    logger,
+    clock,
+  });
+  const host = new Host(clock);
+  let seq = 0;
+  const feed = (type: string, extra: Record<string, unknown> = {}) =>
+    client.consumer.feed(
+      { v: RECORD_V, type, rec_seq: ++seq, run: "a1b2", ...extra },
+      clock.now(),
+    );
+  feed("hello");
+  feed("landing_state", { mute: null, breaker: "closed" });
+  feed("health", { last_datagram_at: clock.now(), reasons: [] });
+  for (const [name, state] of [
+    ["ops", "EQUIPPED_SPEAKING"],
+    ["bravo-station", "EQUIPPED_SPEAKING"],
+    ["quiet-station", "EQUIPPED_QUIET"],
+  ]) {
+    feed("presence", {
+      station: { name, principal: null },
+      key_id: OPS,
+      state,
+    });
+  }
+  const sing = (n: number, station: string, stream: string) =>
+    feed("frame", host.fields(n, { station, stream, ttlMs: 3_600_000 }));
+  for (let n = 1; n <= 5; n++) sing(n, "quiet-station", "chatter");
+  for (let n = 1; n <= MAX_LIVE + 5; n++) sing(n, "ops", "ops.fleet");
+  for (let n = 1; n <= MAX_LIVE / 2 + 10; n++) {
+    sing(n, "bravo-station", "bravo-stream");
+  }
+  for (let n = 1; n <= MAX_LIVE / 2 + 10; n++) sing(n, "ops", "ops.bravo");
+  return client;
 }
 
 interface Fixture {
@@ -47,6 +110,7 @@ interface Fixture {
  * an applied tune, an unconfirmed send, a cooling chat, an owed read-back and a counter.
  */
 async function twoEars(): Promise<Fixture> {
+  let source: RecordClient | undefined;
   const h = harness(
     testConfig({
       ears: {
@@ -55,9 +119,27 @@ async function twoEars(): Promise<Fixture> {
       },
       botLoop: { maxEvents: 1, windowMs: 60_000, cooldownMs: 60_000 },
       ambientWake: { maxEvents: 1, windowMs: 60_000, cooldownMs: 300_000 },
+      canticle: {
+        enabled: true,
+        source: "host-daemon",
+        hostSocket: "/nonexistent/canticle.sock",
+        tune: { alpha: ALPHA_TUNE, bravo: BRAVO_TUNE },
+        wakeKeys: advisory([OPS]),
+        delivery: {
+          alpha: { mode: "digest" },
+          bravo: { mode: "digest", stations: { "bravo-station": "immediate" } },
+        },
+        exposure: { enabled: true },
+      },
     }),
-    { canticleStatus },
+    {
+      // As cli.ts wires the daemon to its canticle source.
+      canticleStatus: () => source!.status(),
+      canticleHear: (ear) => source!.hearView(ear),
+      canticleGuide: (ear) => source!.guideView(ear),
+    },
   );
+  source = hostSource(h.clock);
   const alpha = h.attach("alpha");
   const bravo = h.attach("bravo");
   const script = h.attach(undefined, { role: "cli" }); // what `frond-ear send` is
@@ -131,7 +213,14 @@ interface FullStatus {
   botLoopCooling: string[];
   ambientWakeCooling: string[];
   counters: Record<string, number>;
-  canticle: { appliedTune: Record<string, string[]> };
+  canticle: {
+    appliedTune: Record<string, string[]>;
+    stations: Record<string, string>;
+    liveSet: {
+      shares: Record<string, number>;
+      omitted: Record<string, unknown>;
+    };
+  };
 }
 
 test("status: without --ear the output is the daemon's status reply, byte for byte", async () => {
@@ -170,6 +259,19 @@ test("status: the two-ear fixture puts something of bravo's in every field (so -
     assert.deepEqual(full.ambientWakeCooling.sort(), [CHANNEL, ROOM].sort());
     assert.equal(full.counters["wakes_dropped_unacked.bravo"], 3);
     assert.deepEqual(full.canticle.appliedTune.bravo, BRAVO_TUNE);
+    // The real source's union-wide fields name bravo's station and streams.
+    assert.ok("bravo-station" in full.canticle.stations);
+    for (const share of ["bravo-station:bravo-stream", "ops:ops.bravo"]) {
+      assert.ok(share in full.canticle.liveSet.shares, `${share} live`);
+      assert.ok(share in full.canticle.liveSet.omitted, `${share} omitted`);
+    }
+    assert.ok("ops:ops.fleet" in full.canticle.liveSet.omitted);
+    assert.ok("untuned" in full.canticle.liveSet.omitted);
+    // bravo's row carries its own canticle delivery, naming its station.
+    const text = JSON.stringify(full);
+    for (const name of BRAVO_NAMES) {
+      assert.ok(text.includes(name), `plain status names ${name}`);
+    }
   } finally {
     f.dispose();
   }
@@ -184,9 +286,8 @@ test("status --ear alpha: alpha's row and the daemon-wide link and receive field
     assert.deepEqual(run.err, []);
     const text = run.out.join("");
     for (const bravo of [
-      "bravo",
+      ...BRAVO_NAMES,
       ROOM,
-      ...BRAVO_TUNE,
       BRAVO_PREVIEW,
       "a script's unconfirmed send",
     ]) {
@@ -209,13 +310,9 @@ test("status --ear alpha: alpha's row and the daemon-wide link and receive field
     assert.equal(doc.ear, "alpha");
     // alpha's row is the very row the full status carries.
     assert.deepEqual(doc.ears, [full.ears[0]]);
-    // Daemon-wide: one pause, one Gateway link, one canticle source for every ear.
+    // Daemon-wide: one pause and one Gateway link for every ear; canticle is the next test's.
     assert.equal(doc.paused, full.paused);
     assert.deepEqual(doc.gateway, full.gateway);
-    assert.deepEqual(doc.canticle, {
-      ...(full.canticle as object),
-      appliedTune: { alpha: ALPHA_TUNE },
-    });
     // Only what alpha's own session sent; a script's send is no session's (#49).
     assert.deepEqual(
       doc.ambiguousSends.map((send) => [send.preview, send.sessionEar]),
@@ -314,5 +411,212 @@ test("status: ear_status keeps its own view (status(ear)), unchanged by --ear", 
     );
   } finally {
     f.dispose();
+  }
+});
+
+/** Alpha's one-ear view, as `status --ear alpha` prints it. */
+async function alphaView(
+  request: Fixture["request"],
+): Promise<{ text: string; doc: Record<string, unknown> }> {
+  const run = io(request);
+  assert.equal(await runStatus(["--ear", "alpha"], run.io), 0);
+  assert.deepEqual(run.err, []);
+  const text = run.out.join("");
+  return { text, doc: JSON.parse(text) as Record<string, unknown> };
+}
+
+type Obj = Record<string, unknown>;
+
+test("status --ear alpha, host-daemon source: canticle keeps alpha's own stations, shares and drops and the source's health, and names nothing of bravo's", async () => {
+  const f = await twoEars();
+  try {
+    const full = (f.h.daemon.status() as { canticle: Obj }).canticle;
+    const { text, doc } = await alphaView(f.request);
+    for (const name of BRAVO_NAMES) {
+      assert.ok(!text.includes(name), `--ear alpha names ${name}`);
+    }
+    // nobody's station isn't alpha's either.
+    assert.ok(!text.includes("quiet-station"));
+    const canticle = doc.canticle as Obj;
+    const live = full.liveSet as {
+      max: number;
+      shares: Obj;
+      omitted: Obj;
+    };
+    assert.deepEqual(canticle, {
+      ...Object.fromEntries(
+        Object.entries(full).filter(
+          ([key]) =>
+            !["stations", "liveSet", "appliedTune", "counts"].includes(key),
+        ),
+      ),
+      // Stations alpha's tune admits, as the embedded source's hear scopes them.
+      stations: { ops: (full.stations as Obj).ops },
+      // alpha's own share and its drops, and the untuned share every ear's hear shows;
+      // no `size`: beside these it would give the other ears' live count.
+      liveSet: {
+        max: live.max,
+        shares: {
+          "ops:ops.fleet": live.shares["ops:ops.fleet"],
+          ...("untuned" in live.shares ? { untuned: live.shares.untuned } : {}),
+        },
+        omitted: {
+          "ops:ops.fleet": live.omitted["ops:ops.fleet"],
+          untuned: live.omitted.untuned,
+        },
+      },
+      appliedTune: { alpha: ALPHA_TUNE },
+      // The source's own counts, but the two that sum drops over every ear's tuned shares.
+      counts: Object.fromEntries(
+        Object.entries(full.counts as Obj).filter(
+          ([key]) => key !== "live_overflow" && key !== "live_overflow_tuned",
+        ),
+      ),
+    });
+    // alpha's health is intact: the source's word and reasons, as plain status has them.
+    assert.equal((doc.canticle as Obj).receiveHealth, "degraded");
+    assert.deepEqual((doc.canticle as Obj).reasons, full.reasons);
+    assert.ok((live.shares["ops:ops.fleet"] as number) > 0);
+  } finally {
+    f.dispose();
+  }
+});
+
+// ---- the embedded source: a real CanticleReceptor hearing signed datagrams ----------
+
+const vectors = JSON.parse(
+  readFileSync(
+    new URL("./fixtures/canticle/frame-v2-candidates.json", import.meta.url),
+    "utf8",
+  ),
+) as {
+  keys: Record<string, { secret: string; key_id: string }>;
+  manifest: unknown;
+};
+const T0 = 1_790_000_000_000;
+
+/** A signed item on `chatter` from fixture station `station` (test1 or test2). */
+function datagram(station: string, seq: number): Uint8Array {
+  const key = vectors.keys[station]!;
+  const sk = createPrivateKey({
+    key: Buffer.from("302e020100300506032b657004220420" + key.secret, "hex"),
+    format: "der",
+    type: "pkcs8",
+  });
+  const m: cbor.CborMap = new Map();
+  const fields: Record<number, cbor.CborValue | number> = {
+    1: 1,
+    2: streamId("chatter"),
+    3: seq,
+    4: T0,
+    5: T0 + 60_000,
+    6: 1,
+    7: 1,
+    8: new TextEncoder().encode(`item ${seq}`),
+    11: 0,
+    13: 1,
+  };
+  for (const [k, v] of Object.entries(fields))
+    m.set(BigInt(k), typeof v === "number" ? BigInt(v) : v);
+  const unsigned = Buffer.concat([
+    Buffer.from([0x42, 0x43, 2, KIND_ITEM]),
+    Buffer.from(key.key_id, "hex"),
+    cbor.encode(m),
+  ]);
+  const sig = sign(null, Buffer.concat([SIGN_DOMAIN, unsigned]), sk);
+  return new Uint8Array(Buffer.concat([unsigned, sig]));
+}
+
+class MemoryStore {
+  readonly values = new Map<string, string>();
+  readonly journals = new Map<string, string[]>();
+  runtimeState(name: string) {
+    return this.values.get(name);
+  }
+  runtimeJournal(name: string) {
+    return [...(this.journals.get(name) ?? [])];
+  }
+  appendRuntimeJournal(name: string, value: string) {
+    this.journals.set(name, [...(this.journals.get(name) ?? []), value]);
+  }
+  checkpointRuntimeState(name: string, value: string) {
+    this.values.set(name, value);
+    this.journals.delete(name);
+  }
+}
+
+test("status --ear alpha, embedded source: canticle keeps the stations alpha's tune admits, and names nothing of bravo's", async () => {
+  const raw = {
+    botUserId: BOT,
+    principals: [PRINCIPAL],
+    ears: {
+      alpha: { attachCanary: false, channels: { [CHANNEL]: "mentions" } },
+      bravo: { attachCanary: false, channels: { [ROOM]: "mentions" } },
+    },
+    canticle: {
+      enabled: true,
+      source: "embedded",
+      manifestPath: "unused",
+      bindHost: "127.0.0.1",
+      port: 1, // the receptor below binds an ephemeral port
+      tune: { alpha: ["test1:chatter"], bravo: ["test2:chatter"] },
+    },
+  };
+  const config = parseConfig(raw);
+  let bound: Socket | undefined;
+  const receptor = new CanticleReceptor({
+    config: { ...config.canticle!, port: 0 },
+    manifest: Manifest.fromJson(vectors.manifest),
+    store: new MemoryStore(),
+    logger,
+    clock: { now: () => T0 + 1_000 },
+    socket: () => (bound = createSocket("udp4")),
+  });
+  receptor.start();
+  const h = harness(config, {
+    canticleStatus: () => receptor.status(),
+    canticleHear: (ear) => receptor.hearView(ear),
+  });
+  try {
+    await new Promise((r) => bound!.once("listening", r));
+    const { port } = bound!.address();
+    const sender = createSocket("udp4");
+    for (const [station, seq] of [
+      ["test1", 1],
+      ["test2", 1],
+    ] as const) {
+      const arrived = new Promise((r) =>
+        bound!.once("message", () => setImmediate(r)),
+      );
+      sender.send(datagram(station, seq), port, "127.0.0.1");
+      await arrived;
+    }
+    sender.close();
+    // Positive control: the source's status names bravo's station.
+    const full = (h.daemon.status() as { canticle: Obj }).canticle;
+    assert.deepEqual(Object.keys(full.stations as Obj).sort(), [
+      "test1",
+      "test2",
+    ]);
+    assert.ok(JSON.stringify(h.daemon.status()).includes("test2"));
+    const cli = h.attach(undefined, { role: "cli" });
+    let id = 0;
+    const { text, doc } = await alphaView(async (msg) => {
+      const at = ++id;
+      await cli.send({ ...msg, id: at } as never);
+      const result = cli.connection.results().find((r) => r.id === at)!;
+      return { ok: result.ok, text: result.text };
+    });
+    assert.ok(!text.includes("test2"), "--ear alpha names bravo's station");
+    assert.ok(!text.includes("bravo"), "--ear alpha names bravo");
+    const canticle = doc.canticle as Obj;
+    assert.deepEqual(canticle, {
+      ...full,
+      stations: { test1: (full.stations as Obj).test1 },
+      appliedTune: { alpha: ["test1:chatter"] },
+    });
+  } finally {
+    receptor.stop();
+    h.dispose();
   }
 });
