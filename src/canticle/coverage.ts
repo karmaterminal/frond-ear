@@ -456,6 +456,9 @@ const SUBJECT_ROW: Record<string, ColumnRule> = {
 };
 // `boot` and `subject` are checked against the file too (no later boot, a stored subject).
 // A reason word this build doesn't know is read as recorder_invariant, the stricter reading.
+// Every rule takes at least what the recorder writes from input it accepts, or a file it wrote
+// could never be read again (🌿 on #166): `through_rec_seq` is the host's rec_seq, which the
+// record client takes as any safe integer, negatives included.
 const INTERVAL_ROW: Record<string, ColumnRule> = {
   id: isId,
   subject: isId,
@@ -469,13 +472,15 @@ const INTERVAL_ROW: Record<string, ColumnRule> = {
   trimmed: isFlag,
   through_at: isTime,
   through_mono: isMono,
-  through_rec_seq: isCount,
+  through_rec_seq: isInt,
   closed_at: orNull(isTime),
   reason: orNull(isText),
 };
-// Signal rows: every number a safe integer, every printed time a date; words this build can't
+// Signal rows: every number a safe integer, every local time a date; words this build can't
 // read are already read as the stricter one (readSignals), and a row whose window or subject
-// is gone is the ledger's to drop and count.
+// is gone is the ledger's to drop and count. `local_expiry_at` is the record's own, which can be
+// any safe integer for an item expired on arrival (records.ts): this build accounts only one a
+// Date can hold, but an older one may have stored any, and its window is closed, never printed.
 const SIGNAL_ROWS: Record<string, Record<string, ColumnRule>> = {
   signal_subjects: {
     subject: isInt,
@@ -512,7 +517,7 @@ const SIGNAL_ROWS: Record<string, Record<string, ColumnRule>> = {
     origin: isText,
     late: isFlag,
     expired: isFlag,
-    local_expiry_at: isTime,
+    local_expiry_at: isInt,
   },
   signal_dedup: { subject: isInt, id: isText, until: isInt },
 };

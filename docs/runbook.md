@@ -1021,8 +1021,8 @@ principal and idem never do.
   window can't account for (no valid local expiry, another key), whatever its origin, makes it `unknown`. Counts and
   times never carry from one window to the next; the dedup set does.
 - **`unknown`:** a window goes unknown, until its interval ends, on `dedup_overrun` (an identity it couldn't hold),
-  `arrival_unaccounted` (an item with no valid local expiry: not an observation, nor accounted for) or `key_unbound`
-  (an item under a key other than the subject's). A window opening while an overrun's forgotten identities could still
+  `arrival_unaccounted` (an item with no valid local expiry, or one no date can hold: not an observation, nor
+  accounted for) or `key_unbound` (an item under a key other than the subject's). A window opening while an overrun's forgotten identities could still
   be on air starts unknown.
 - **Durability:** a window's rows and counts are written only with its interval's `through`, in one transaction, so
   `through` is never in `coverage.db` ahead of an arrival it covers and nothing in it is past `through`. That holds for
