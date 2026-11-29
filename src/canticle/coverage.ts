@@ -491,11 +491,28 @@ export class CoverageStore {
     const row = this.#db
       .prepare("SELECT v FROM meta WHERE k = 'boot'")
       .get() as { v: string } | undefined;
-    const held = row === undefined ? 0 : Number(row.v);
     // Read and check everything before the boot is taken (🌿's P3 on #163): a stored account
     // this can't read is a restore failure, rolled back, never a start that throws after it.
-    if (!Number.isSafeInteger(held) || held < 0)
+    // The boot is always written as plain digits; anything else (`""`, which Number reads as
+    // 0, a sign, a space, an exponent) is not one read back (🌿 on #163, frond-ear#164).
+    if (row !== undefined && !/^\d+$/u.test(row.v))
       throw new Error("coverage.db: the stored boot is not a count");
+    const held = row === undefined ? 0 : Number(row.v);
+    if (!Number.isSafeInteger(held))
+      throw new Error("coverage.db: the stored boot is not a count");
+    // No boot with rows present: the boot those rows were made under is unknown, so taking
+    // boot 1 again could repeat one.
+    if (
+      row === undefined &&
+      (
+        this.#db
+          .prepare(
+            "SELECT EXISTS (SELECT 1 FROM subjects) OR EXISTS (SELECT 1 FROM intervals) AS n",
+          )
+          .get() as { n: number }
+      ).n !== 0
+    )
+      throw new Error("coverage.db: rows are stored with no boot");
     const counters = readCounters(
       (
         this.#db.prepare("SELECT v FROM meta WHERE k = 'counters'").get() as

@@ -455,3 +455,53 @@ test("#163 pin: restores that keep failing count durability_failed once, not onc
   assert.equal(disk(path).counters.durability_failed, before + 1);
   r.recorder.close();
 });
+
+// ---- frond-ear#164: hardening from #163's reviews (🌿's re-approval, 🌫's approval).
+
+/** Delete one `meta` row of a scratch file by hand. */
+const dropMeta = (path: string, k: string) => {
+  const db = new DatabaseSync(path);
+  db.prepare("DELETE FROM meta WHERE k = ?").run(k);
+  db.close();
+};
+
+/** A start on a corrupt file: it must take no boot, write nothing, and say restore_failed. */
+function refusedStart(path: string) {
+  const corrupt = disk(path);
+  const r = stepRig({}, path, undefined, 1_790_000_100_000);
+  r.prime(["ops:a"]);
+  r.step({ progress: { recSeq: 2 } });
+  r.recorder.checkpoint();
+  const doc = page(r.recorder, "g");
+  assert.equal(doc.source.restored, false);
+  assert.equal(subjectsOf(doc)[0]!.unknown_reason, "restore_failed");
+  assert.equal(intervalsOf(doc).length, 0);
+  r.recorder.close();
+  assert.equal(r.recorder.boot, 0, "no boot is taken");
+  assert.deepEqual(disk(path), corrupt, "nothing is written");
+}
+
+for (const v of ["", " ", "1 ", "+2", "0x2", "2.0", "1e1", "-0"]) {
+  test(`#164 (1): a stored boot of ${JSON.stringify(v)} is a restore failure, never a boot read from it`, () => {
+    const { path } = storedHistory();
+    setMeta(path, "boot", v);
+    refusedStart(path);
+  });
+}
+
+test("#164 (1): a file with rows and no stored boot is a restore failure, never boot 1 again", () => {
+  const { path } = storedHistory();
+  dropMeta(path, "boot");
+  refusedStart(path);
+});
+
+test("#164 (1) control: a stored boot of plain digits restores, and a fresh file starts at boot 1", () => {
+  const { path } = storedHistory();
+  setMeta(path, "boot", "7");
+  const r = stepRig({}, path);
+  assert.equal(r.recorder.boot, 8);
+  r.recorder.close();
+  const fresh = stepRig();
+  assert.equal(fresh.recorder.boot, 1);
+  fresh.recorder.close();
+});
