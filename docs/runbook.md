@@ -196,8 +196,20 @@ claude --resume <session id> --dangerously-load-development-channels server:fron
 **One ear's status.** `frond-ear status --ear <name>` (#151) prints only what a reader asking
 about that ear needs, for a watcher that reads one ear: `ear` (the scope), that ear's row in
 `ears` (the same row `status` shows), and the daemon-wide fields that are not about another ear.
-`paused`, `gateway` and `catchUp.running` are kept whole. `canticle` is also kept whole, except that
-`appliedTune` keeps only this ear's tune. `ambiguousSends` keeps only sends made by this ear's
+`paused`, `gateway` and `catchUp.running` are kept whole. In `canticle`, the source's own state
+and receive health (`state`, `receiveHealth`, `reasons`, `lastFailure`, `joinSnapshot`, `mute`,
+`breaker` and the like) are kept whole, and so is `counts`, except `live_overflow` and
+`live_overflow_tuned`, which add up drops over every ear's tuned streams. What the source keeps for
+every ear together is cut to this ear's tune:
+
+- `appliedTune` holds only this ear's tune.
+- `stations` holds only the stations that tune admits (a `*:` pattern admits every station).
+- `liveSet` keeps `max`, and in `shares` and `omitted` only this ear's tuned `station:stream` and
+  the `untuned` share. That share holds what no ear tunes; every ear's `hear` shows its drops too.
+- `liveSet.size` (the sum over every share) and the `other` share are left out. `hear` shows
+  `other` only to the ears whose streams went into it.
+
+Any other canticle field is left out. `ambiguousSends` keeps only sends made by this ear's
 sessions, so a script's send shows only in plain `status`. `catchUp.owed`, `botLoopCooling` and
 `ambientWakeCooling` count only chats routed to this ear. `counters` keeps only this ear's own
 (`<counter>.<ear>`): each daemon total sums every ear's traffic, so it is left out. An ear the
@@ -205,12 +217,19 @@ daemon doesn't serve, an unknown or extra argument, or a daemon older than #151 
 `--ear` and would send everything) refuses with exit 1 and nothing on stdout. The refusal names no
 ear. Plain `status` is unchanged.
 
+`--ear` is a presentation scope, not an access boundary. The daemon has no caller identity for
+`status`: anyone who can reach its socket (or its TCP port with the shared token) can ask for any
+ear's view with `--ear <that ear>`, or for every ear's with plain `status`. It narrows what a
+reader is handed, so a well-behaved reader such as the absence watcher receives only the ear it
+reads. It does not keep any ear's view from a caller who asks for it.
+
 **`ear_status` is the same one-ear view** (#155): the session is shown the ear it holds, as
 `status --ear` prints it, and nothing of another ear's that `status --ear` leaves out. A session
 that holds no ear is shown the ear it names with `ear`, or else the ear it last held (superseded,
 or its ear dropped), so it can see who holds that ear now. With no ear to show, or a name that is
 no ear the daemon serves, the tool refuses and names no ear. The whole daemon is `frond-ear status`
-on its host.
+on its host. Like `--ear`, this narrows what a session is handed and is no access boundary: a
+session that holds no ear can name any ear, and the daemon's socket answers plain `status`.
 
 **Posting from a script.** `frond-ear send --chat <id> <text…>` posts the text as the daemon's
 bot, for scripts such as a watchdog that posts an outage alert when a host goes down. It finds

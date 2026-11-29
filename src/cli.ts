@@ -66,7 +66,9 @@ usage:
   frond-ear shim                      run the Claude Code channel shim (stdio MCP; launched by Claude Code)
   frond-ear status [--ear <name>]     print daemon status as JSON; --ear: only that ear's row and the
                                       daemon-wide fields that aren't about another ear (#151); an unknown
-                                      ear or argument refuses with nothing on stdout
+                                      ear or argument refuses with nothing on stdout. A presentation
+                                      scope, not an access boundary: no caller identity, so anyone who
+                                      can reach the daemon socket can ask for any ear's view
   frond-ear send --chat <id> <text…>  post text as the daemon's bot, from a script (e.g. an alert); only to
                                       chats an ear serves; marks nothing seen; exit 0 once Discord confirmed it
   frond-ear copilot-extension --ear <name> [--dir <path>]

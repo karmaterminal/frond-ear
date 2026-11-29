@@ -44,6 +44,7 @@ import {
   type DerivedOutcome,
   type DerivedRoute,
 } from "./canticle/derived.ts";
+import { canticleStatusFor } from "./canticle/ear-scope.ts";
 import { messageText } from "./components.ts";
 import { CANTICLE_KEY_ID, CANTICLE_STATION, type Config } from "./config.ts";
 import {
@@ -5648,8 +5649,9 @@ export class Daemon {
    * another ear:
    * - kept whole: `paused` (one switch for every ear), `gateway` (the bot's one Discord
    *   link) and `catchUp.running` (one read-back for every chat);
-   * - `canticle` whole but `appliedTune`, which keeps only this ear's tune: the source
-   *   and its receive health are shared, the other ears' tunes are theirs;
+   * - `canticle`: the one source's own state and health whole; what it keeps by station
+   *   or `station:stream` for every ear together (`appliedTune`, `stations`, `liveSet`)
+   *   cut to this ear's tune (canticleStatusFor says how, and why);
    * - `ambiguousSends`: only sends this ear's sessions made, as its attach shows them
    *   (#49); a script's send is no session's and stays in `status` alone;
    * - `catchUp.owed`, `botLoopCooling`, `ambientWakeCooling`: only chats routed to this
@@ -5658,6 +5660,8 @@ export class Daemon {
    *   out: each sums every ear's traffic, so beside this ear's row they would tell the
    *   others' activity.
    * `ear` names the scope, so a CLI can tell this from an older daemon's whole status.
+   * A presentation scope, not an access boundary: `status` has no caller identity, so any
+   * client of the socket may ask for any ear's view.
    */
   public earStatus(name: string): object | undefined {
     if (!Object.hasOwn(this.config.ears, name)) {
@@ -5666,7 +5670,7 @@ export class Daemon {
     const view = this.status(name) as {
       paused: boolean;
       gateway: object;
-      canticle: Record<string, unknown>;
+      canticle: object;
       ears: object[];
       ambiguousSends: AmbiguousSend[];
       catchUp: { owed: number; running: boolean; last: object | null };
@@ -5675,20 +5679,11 @@ export class Daemon {
       counters: Record<string, number>;
     };
     const owns = (chatId: string) => this.earForChat(chatId) === name;
-    const tune = view.canticle.appliedTune;
     return {
       ear: name,
       paused: view.paused,
       gateway: view.gateway,
-      canticle:
-        typeof tune === "object" && tune !== null
-          ? {
-              ...view.canticle,
-              appliedTune: Object.hasOwn(tune, name)
-                ? { [name]: (tune as Record<string, unknown>)[name] }
-                : {},
-            }
-          : view.canticle,
+      canticle: canticleStatusFor(view.canticle, name),
       ears: view.ears,
       ambiguousSends: view.ambiguousSends.filter(
         (send) => send.sessionEar === name,
