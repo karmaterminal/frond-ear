@@ -268,7 +268,7 @@ export function renderAmbiguousSends(
  * cannot import this file, so it carries the same text; a test keeps the two equal.
  */
 export function detachedNotice(reason: string): string {
-  return `frond-ear: this session no longer receives Discord events for its ear (${reason}): another session holds it now, or the config dropped it. reply still posts as the bot, but ack and inbox mark nothing and set_attention refuses. Stop replying until you know who holds the ear (ear_status shows each ear's sessionId and shimPid).`;
+  return `frond-ear: this session no longer receives Discord events for its ear (${reason}): another session holds it now, or the config dropped it. reply still posts as the bot, but ack and inbox mark nothing and set_attention refuses. Stop replying until you know who holds the ear (ear_status shows who holds it now: sessionId, shimPid).`;
 }
 
 export function renderCanary(

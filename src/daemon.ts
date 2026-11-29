@@ -4107,14 +4107,34 @@ export class Daemon {
       case "wake_on":
         return this.wakeOnTool(client, args);
       case "ear_status":
-        return JSON.stringify(
-          this.status(client.ear ?? stringArg(args, "ear")),
-          null,
-          2,
-        );
+        return this.earStatusTool(client, args);
       default:
         throw new Error(`unknown tool ${tool}`);
     }
+  }
+
+  /**
+   * ear_status (#155): one ear's view, the one `frond-ear status --ear` prints
+   * (`earStatus`), so a session is shown its own ear's state and nothing of another ear's.
+   * The ear is the one this session holds; for a session that holds none, the ear it
+   * names, or else the ear it last held (superseded, or its ear dropped), so it can see
+   * who holds that ear now. With no ear, or a name that is no ear this daemon serves, it
+   * refuses, and the refusal names no ear. The whole daemon's status is `frond-ear status`.
+   */
+  private earStatusTool(client: Client, args: Record<string, unknown>): string {
+    const name = client.ear ?? stringArg(args, "ear") ?? client.attachedAs;
+    if (name === undefined) {
+      throw new Error(
+        "ear_status shows one ear: this session holds none, so name it with ear",
+      );
+    }
+    const view = this.earStatus(name);
+    if (!view) {
+      throw new Error(
+        "ear_status: that is no ear this daemon serves; nothing was shown",
+      );
+    }
+    return JSON.stringify(view, null, 2);
   }
 
   /**

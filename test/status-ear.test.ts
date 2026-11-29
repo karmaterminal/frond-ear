@@ -303,14 +303,14 @@ test("status --ear: a daemon that answers without scoping to the ear (an older o
   }
 });
 
-test("status: ear_status keeps its own view (status(ear)), unchanged by --ear", async () => {
+test("status: ear_status answers with the same one-ear view as --ear (#155)", async () => {
   const f = await twoEars();
   try {
     const shim = f.h.attach("alpha");
     const result = await f.h.call(shim, "ear_status", {});
     assert.equal(
       result.text,
-      JSON.stringify(f.h.daemon.status("alpha"), null, 2),
+      JSON.stringify(f.h.daemon.earStatus("alpha"), null, 2),
     );
   } finally {
     f.dispose();
