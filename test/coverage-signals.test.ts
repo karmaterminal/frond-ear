@@ -261,6 +261,38 @@ const refusal = (r: { ok: boolean }) => {
 };
 const iso = (ms: number) => new Date(ms).toISOString();
 
+/** Stored signal rows past their interval's durable `through` (time or rec_seq): must be none. */
+function rowsPastThrough(path: string): number {
+  const db = new DatabaseSync(path, { readOnly: true });
+  const n = (
+    db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM signal_rows r JOIN intervals i ON i.id = r.win
+         WHERE r.observed_at > i.through_at
+            OR (r.rec_seq IS NOT NULL AND r.rec_seq > i.through_rec_seq)`,
+      )
+      .get() as { n: number }
+  ).n;
+  db.close();
+  return n;
+}
+
+/** A recorder reopened on `path`, as the next daemon start would be. */
+function reopen(
+  path: string,
+  clock: FakeClock,
+  signalBounds?: Partial<SignalBounds>,
+) {
+  return new CoverageRecorder({
+    store: new CoverageStore(path, OWNER),
+    contract: "host-daemon/1",
+    ears: ["g"],
+    signals: true,
+    ...(signalBounds ? { signalBounds } : {}),
+    now: () => clock.now(),
+  });
+}
+
 // ---- the workorder's named tests
 
 test("overrun at the cap: identity 1,025 marks the window dedup_overrun; control: 1,024 reads evidence", () => {
@@ -776,7 +808,7 @@ test("no quiet anywhere, /1 too: every page and cursor page is in evidence/unkno
 
 // ---- 🌫's pins (7251324300)
 
-test("pin 1, the boundary: a newcomer refused by a full tuned share is counted before its break; nothing is silently omitted", () => {
+test("pin 1, the boundary (🌫 3 on #165): a newcomer refused by a full tuned share is counted, never omitted, but its step certifies nothing, so it is no window's; no row is past through, after a restart too", () => {
   const r = rig({ signalBounds: { dedupPerSubject: 8_192 } });
   r.client.start();
   r.join(10);
@@ -785,7 +817,23 @@ test("pin 1, the boundary: a newcomer refused by a full tuned share is counted b
   r.frame("a", 4_097); // the live set is full of ops:a: refused, and its stream breaks
   const [w] = r.windows("ops:a");
   assert.equal(w!.close_reason, "live_overflow");
-  assert.equal(w!.novel, 4_097, "the refused newcomer is an arrival");
+  assert.equal(w!.novel, 4_096, "the window ends at its last certified step");
+  const acc = (r.page().signals as Row & { accounting: Row }).accounting;
+  assert.equal(acc.unattributed, 1, "the refused newcomer is counted");
+  assert.equal(acc.identities, 4_097, "and held, so a later copy is a repeat");
+  r.client.stop();
+  r.recorder.close();
+  assert.equal(rowsPastThrough(r.path), 0);
+  const again = reopen(r.path, r.clock, { dedupPerSubject: 8_192 });
+  const doc = ok(again.exportPage({ ear: "g" }));
+  const i = doc.rows.find((x) => x.kind === "interval")!;
+  const sig = i.signals as Row;
+  assert.equal(sig.novel, 4_096);
+  assert.ok(
+    String(sig.last_novel_at) <= String(i.through),
+    "never past through",
+  );
+  again.close();
 });
 
 test("pin 1, the boundary: an item evicted after its admission stays counted; the giver's stream breaks, the newcomer's window goes on", () => {
@@ -1141,6 +1189,145 @@ test("🪨 on #165, the control: a valid arrival in the opening step is that win
   assert.equal(w.state, "evidence");
   assert.equal(w.novel, 1);
   assert.equal(acc.unattributed, 0);
+});
+
+test("🪨 1 on #165, before a same-step break: an arrival tallied just before its own stream's break, in the step after the window opened, is no window's; every stored row is within through, after a restart too", () => {
+  const r = rig({ signalBounds: { dedupPerSubject: 8_192 } });
+  r.client.start();
+  r.join(10);
+  for (let i = 1; i <= 4_096; i++) r.frame("a", i);
+  // Close and reopen right before it: the window opens on a step at T, the arrival and its
+  // break come in the next step, at T + 10.
+  r.retune({ g: ["ops:b"] });
+  r.retune({ g: ["ops:a"] });
+  r.health();
+  const ws = r.windows("ops:a");
+  assert.equal(ws.length, 2);
+  assert.equal(ws[1]!.istate, "open");
+  r.frame("a", 4_097);
+  const w2 = r.windows("ops:a")[1]!;
+  assert.equal(w2.close_reason, "live_overflow");
+  assert.equal(w2.novel, 0);
+  assert.equal(w2.last_novel_at, null);
+  r.recorder.checkpoint();
+  assert.equal(rowsPastThrough(r.path), 0, "nothing stored past its through");
+  r.store.close();
+  const again = reopen(r.path, r.clock, { dedupPerSubject: 8_192 });
+  for (const x of ok(again.exportPage({ ear: "g" })).rows) {
+    if (x.kind !== "interval") continue;
+    const sig = x.signals as Row;
+    if (sig.last_novel_at !== null)
+      assert.ok(String(sig.last_novel_at) <= String(x.through));
+  }
+  assert.equal(rowsPastThrough(r.path), 0);
+  again.close();
+});
+
+test("🌫 1 on #165, a retention trim writes through with its signals: a trim on export can't make through durable past an arrival whose row and count aren't in the same write", () => {
+  const r = rig({ bounds: { retentionMs: 1_000 } });
+  r.client.start();
+  r.join(10);
+  r.frame("a", 1);
+  r.recorder.checkpoint();
+  r.clock.advance(1_500);
+  r.health();
+  r.frame("a", 2);
+  const atTwo = r.clock.now();
+  // An export before the next checkpoint: its retention pass trims the open interval's start.
+  const before = r.page();
+  assert.equal(
+    before.rows.find((x) => x.kind === "interval")!.from_trimmed as boolean,
+    true,
+  );
+  r.store.close(); // an abrupt end
+  const db = new DatabaseSync(r.path, { readOnly: true });
+  const through = (
+    db.prepare("SELECT through_at FROM intervals").get() as {
+      through_at: number;
+    }
+  ).through_at;
+  db.close();
+  assert.equal(rowsPastThrough(r.path), 0);
+  const again = reopen(r.path, r.clock);
+  const win = ok(again.exportPage({ ear: "g" })).rows.find(
+    (x) => x.kind === "interval",
+  )!;
+  // Whatever through the file holds, the count is the count of what it covers.
+  assert.equal(
+    (win.signals as Row).novel,
+    through >= atTwo ? 2 : 1,
+    "the count agrees with the durable through",
+  );
+  assert.equal(
+    through >= atTwo,
+    true,
+    "the trim did write through past item 2",
+  );
+  again.close();
+});
+
+test("🌫 2 on #165, the opening-step hold through three real frames across a key rebound: an expired item under the old key, or one with no local expiry, in the step that opens the new window, makes it unknown; a valid expired one is evidence", () => {
+  const arm = (third: Parameters<ReturnType<typeof rig>["frame"]>[2]) => {
+    const r = rig();
+    r.client.start();
+    r.join(10);
+    r.frame("a", 1); // key A binds
+    r.frame("a", 2, { key: KEY2 }); // key B: subject_rebound closes A's window
+    r.frame("a", 3, third); // its step opens the new window
+    const ws = r.windows("ops:a");
+    assert.equal(ws.length, 2);
+    assert.equal(ws[0]!.close_reason, "subject_rebound");
+    return ws[1]!;
+  };
+  const oldKey = arm({ ttl: -1 });
+  assert.equal(oldKey.state, "unknown");
+  assert.equal(oldKey.unknown_reason, "key_unbound");
+  const noExpiry = arm({
+    key: KEY2,
+    patch: (x) => delete (x.times as Row).local_expiry_at,
+  });
+  assert.equal(noExpiry.state, "unknown");
+  assert.equal(noExpiry.unknown_reason, "arrival_unaccounted");
+  const control = arm({ ttl: -1, key: KEY2 });
+  assert.equal(control.state, "evidence");
+  assert.equal(control.expired_on_arrival, 1);
+});
+
+test("🪨 2 on #165, a restart under tighter signal limits trims to them before anything is read or written, and the subject reads unknown (limits_reduced) until the forgotten identities' horizon", () => {
+  const r = rig({ signalBounds: { dedupPerSubject: 4, logPerSubject: 4 } });
+  r.client.start();
+  r.join(10);
+  for (let i = 1; i <= 4; i++) r.frame("a", i);
+  r.client.stop();
+  r.recorder.close();
+  // The same file, at half the limits.
+  const half = rig({
+    path: r.path,
+    clock: r.clock,
+    signalBounds: { dedupPerSubject: 2, logPerSubject: 2 },
+  });
+  const acc = (half.page().signals as Row & { accounting: Row }).accounting;
+  assert.equal(acc.identities, 2);
+  assert.equal(acc.log_rows, 2);
+  assert.ok(Number(acc.limits_reduced) >= 4, "2 identities and 2 rows let go");
+  const db = new DatabaseSync(r.path, { readOnly: true });
+  const count = (t: string) =>
+    (db.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get() as { n: number }).n;
+  assert.equal(count("signal_dedup"), 2, "the file holds the limits too");
+  assert.equal(count("signal_rows"), 2);
+  db.close();
+  half.client.start();
+  half.join(10);
+  assert.equal(half.signals("ops:a")!.state, "unknown");
+  assert.equal(half.signals("ops:a")!.unknown_reason, "limits_reduced");
+  // A byte limit too: under it after the restart, whatever it held before.
+  const tiny = rig({
+    path: r.path,
+    clock: r.clock,
+    signalBounds: { bytes: 100 },
+  });
+  const t = (tiny.page().signals as Row & { accounting: Row }).accounting;
+  assert.ok(Number(t.bytes) <= 100, `bytes ${t.bytes}`);
 });
 
 test("pin 3, a discarded join snapshot seeds nothing: its entries count only when it is applied", () => {

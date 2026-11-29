@@ -694,7 +694,7 @@ export class CoverageStore {
   signalTables(): void {
     this.#db.exec(`CREATE TABLE IF NOT EXISTS signal_subjects (
         subject INTEGER PRIMARY KEY, next_adm INTEGER NOT NULL, overrun_until INTEGER,
-        log_dropped INTEGER NOT NULL);
+        overrun_reason TEXT, log_dropped INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS signal_windows (
         interval INTEGER PRIMARY KEY, subject INTEGER NOT NULL, adm_base INTEGER NOT NULL,
         state TEXT NOT NULL, reason TEXT, novel INTEGER NOT NULL, repeats INTEGER NOT NULL,
@@ -731,6 +731,7 @@ export class CoverageStore {
       "dedup_overrun",
       "arrival_unaccounted",
       "key_unbound",
+      "limits_reduced",
     ]);
     return {
       counters: parsed as Record<string, number>,
@@ -739,6 +740,13 @@ export class CoverageStore {
           subject: Number(r.subject),
           nextAdm: Number(r.next_adm),
           overrunUntil: num(r.overrun_until),
+          // A stored word this can't read is the stricter reading: an overrun.
+          overrunReason:
+            r.overrun_reason === null || r.overrun_reason === undefined
+              ? null
+              : r.overrun_reason === "limits_reduced"
+                ? "limits_reduced"
+                : "dedup_overrun",
           logDropped: Number(r.log_dropped),
         }),
       ),
@@ -844,10 +852,16 @@ export class CoverageStore {
 
   #putSignals(d: Omit<SignalSnapshot, never>): void {
     const sub = this.#db.prepare(
-      "INSERT OR REPLACE INTO signal_subjects (subject, next_adm, overrun_until, log_dropped) VALUES (?, ?, ?, ?)",
+      "INSERT OR REPLACE INTO signal_subjects (subject, next_adm, overrun_until, overrun_reason, log_dropped) VALUES (?, ?, ?, ?, ?)",
     );
     for (const m of d.subjects)
-      sub.run(m.subject, m.nextAdm, m.overrunUntil, m.logDropped);
+      sub.run(
+        m.subject,
+        m.nextAdm,
+        m.overrunUntil,
+        m.overrunReason,
+        m.logDropped,
+      );
     const win = this.#db.prepare(
       `INSERT OR REPLACE INTO signal_windows (interval, subject, adm_base, state, reason, novel,
          repeats, seeded, late, expired, last_novel_at, adm_from, adm_through, hi_epoch, hi_seq)
@@ -1272,10 +1286,12 @@ export class CoverageRecorder implements CoverageHooks {
       !this.#durable ||
       !this.#restored
     ) {
-      this.#settle(deferred, new Set(), s);
+      this.#settle(deferred, new Set(), new Set(), s);
       return;
     }
     const opened: Interval[] = [];
+    /** Open intervals whose `through` this step moved: the windows that certify it. */
+    const extended = new Set<Interval>();
     for (const subject of this.#subjects.values()) {
       if (broken.has(subject) || !this.#tuned(subject)) continue;
       const open = subject.open;
@@ -1284,6 +1300,7 @@ export class CoverageRecorder implements CoverageHooks {
         open.throughMono = s.mono;
         open.throughRecSeq = s.progress.recSeq;
         open.dirty = true;
+        extended.add(open);
         continue;
       }
       const interval: Interval = {
@@ -1329,7 +1346,7 @@ export class CoverageRecorder implements CoverageHooks {
       opened.push(interval);
       this.#sig?.openWindow(subject.id, interval.id, s.at);
     }
-    this.#settle(deferred, new Set(opened), s);
+    this.#settle(deferred, extended, new Set(opened), s);
     if (opened.length > 0)
       this.#persist(
         () => this.#store.saveIntervals(opened),
@@ -1366,25 +1383,27 @@ export class CoverageRecorder implements CoverageHooks {
         sig.count("not_tracked");
         continue;
       }
-      const d = sig.arrive(
-        subject.id,
-        subject.key,
-        subject.open?.id ?? null,
+      deferred.push({
+        subject,
         a,
-        s.at,
-        s.progress?.recSeq ?? null,
-      );
-      if (d !== null) deferred.push({ subject, a, d });
+        d: sig.arrive(subject.id, subject.key, a, s.at),
+      });
     }
   }
 
   /**
-   * What an arrival read before its subject's window opened this step left is that window's: a
-   * live arrival's count, or a refusal, which makes it unknown (🪨 on #165). Otherwise it is
-   * counted as no window's.
+   * The step's arrivals, at its end (🪨 and 🌫 on #165): a window holds only arrivals of steps it
+   * certifies, so every row it holds is at or before its `through`. An arrival goes to its
+   * subject's window only when this step moved that window's `through` to itself: extended (any
+   * kind, or a refusal, which makes it unknown), or opened by this step (a live arrival or a
+   * refusal of any origin; a snapshot or resurfaced copy there is the baseline). An arrival in
+   * a step that broke or closed its subject's interval, or with none open, is no window's: still
+   * counted (`unattributed`) and still held in the dedup set, never silently omitted. Moving
+   * `through` to cover it instead would certify a step that certified nothing.
    */
   #settle(
     deferred: readonly Deferred[],
+    extended: ReadonlySet<Interval>,
     opened: ReadonlySet<Interval>,
     s: CoverageStep,
   ): void {
@@ -1392,7 +1411,11 @@ export class CoverageRecorder implements CoverageHooks {
     if (sig === undefined) return;
     for (const d of deferred) {
       const open = d.subject.open;
-      if (open !== null && opened.has(open))
+      const take =
+        open !== null &&
+        (extended.has(open) ||
+          (opened.has(open) && ("refused" in d.d || d.d.origin === "live")));
+      if (take)
         sig.attribute(open.id, d.a, d.d, s.at, s.progress?.recSeq ?? null);
       else sig.count("unattributed");
     }
@@ -1658,7 +1681,12 @@ export class CoverageRecorder implements CoverageHooks {
       }
     }
     if (trimmed.length > 0) {
-      this.#write(() => this.#store.saveIntervals(trimmed));
+      // A trimmed open interval carries its in-memory `through`: its window's rows and counts
+      // go in the same write, or that write would make `through` durable ahead of them (🌫 1).
+      this.#persist(
+        () => this.#store.saveIntervals(trimmed),
+        trimmed.map((i) => i.subject),
+      );
       this.#holdBound(at);
     }
   }

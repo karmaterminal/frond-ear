@@ -23,12 +23,13 @@
 // - `last_novel_at` is this ear's local step time of the window's newest novel arrival (late ones
 //   included): never a station's issue time or a snapshot's inherited first-heard time. An
 //   expired, repeated or seeded arrival never moves it.
-// - Order inside a step is the event: an arrival after a break in the same step is no window's
-//   (the old one closed, and a new one opens only after a fresh baseline). A live arrival in the
-//   step that opens a window is that window's; a snapshot copy in it is the baseline, not the
-//   window's. An arrival it can't account for (no valid local expiry, another key) in that step,
-//   whatever its origin, makes the window it opens unknown: never counted as before it (🪨). Arrivals in no window are counted (`unattributed`), and still enter the dedup set,
-//   so a later copy is a repeat.
+// - A window holds only arrivals of steps it certifies (🪨 and 🌫 on #165), so every row it holds
+//   is at or before its `through`. An arrival in a step that breaks or closes its subject's
+//   interval, before the break or after it, is no window's, and nothing opens before a fresh
+//   baseline. In the step that opens a window, a live arrival is that window's, a snapshot copy
+//   is the baseline, and one it can't account for (no valid local expiry, another key), whatever
+//   its origin, makes it unknown. Arrivals in no window are counted (`unattributed`), and still
+//   enter the dedup set, so a later copy is a repeat.
 // - A window is `evidence` or `unknown`. It goes unknown, and stays so until its interval ends,
 //   when an identity can't be held (`dedup_overrun`: the subject's or the global set is full,
 //   or the byte budget), when an item has no valid local expiry (`arrival_unaccounted`: not an
@@ -74,13 +75,15 @@ export type ArrivalKind = "novel" | "expired" | "repeat" | "seed";
 export type SignalUnknown =
   | "dedup_overrun"
   | "arrival_unaccounted"
-  | "key_unbound";
+  | "key_unbound"
+  | "limits_reduced";
 /**
- * What an arrival that found no window leaves for the end of its step: its kind (a live one),
- * or why it can't be accounted for (any origin). A window the same step opens takes either.
+ * What one arrival leaves for the end of its step: its kind (and whether its identity could not
+ * be held), or why it can't be accounted for. The recorder gives it to the subject's window only
+ * if that window certifies the step (🪨 and 🌫 on #165); otherwise it is no window's.
  */
 export type Deferral =
-  | { kind: ArrivalKind }
+  | { kind: ArrivalKind; origin: ArrivalOrigin; overrun: boolean }
   | { refused: "arrival_unaccounted" | "key_unbound" };
 
 /** One window: the signal accounting of one interval (its id is the interval's). */
@@ -122,8 +125,10 @@ export interface SignalRow {
 export interface SignalSubjectMeta {
   subject: number;
   nextAdm: number;
-  /** An identity it couldn't hold could be on air until then. */
+  /** An identity it couldn't hold, or let go, could be on air until then. */
   overrunUntil: number | null;
+  /** Why: it couldn't hold one (`dedup_overrun`), or a restart under tighter limits let it go. */
+  overrunReason: "dedup_overrun" | "limits_reduced" | null;
   logDropped: number;
 }
 
@@ -184,6 +189,7 @@ export const SIGNAL_COUNTERS = [
   "key_unbound",
   "not_tracked",
   "dedup_overrun",
+  "limits_reduced",
   "cursor_overrun",
   "log_dropped",
   "log_retention_dropped",
@@ -301,6 +307,70 @@ export class SignalLedger {
       this.#identities += 1;
       this.#bytes += idBytes(d.subject, d.id, d.until);
     }
+    this.#holdLimits();
+  }
+
+  /**
+   * The file may be from a start under looser limits (🪨 2 on #165): trim to these before
+   * anything is read or written, each let-go counted (`limits_reduced`). Rows go oldest first
+   * (a reader before them is refused `cursor_overrun`). Identities go soonest-expiring first,
+   * and their subject is tainted until the last one's horizon: a window opening before it is
+   * unknown (`limits_reduced`), since a copy of a forgotten identity would read as novel. Its
+   * closed windows' counts stand: they were true when written.
+   */
+  #holdLimits(): void {
+    const dropRow = (sub: Sub) => {
+      this.#evict(sub, "limits_reduced");
+    };
+    const dropId = (sub: Sub) => {
+      let first: [string, number] | undefined;
+      for (const e of sub.dedup)
+        if (first === undefined || e[1] < first[1]) first = e;
+      if (first === undefined) return;
+      const [id, until] = first;
+      sub.dedup.delete(id);
+      this.#identities -= 1;
+      this.#bytes -= idBytes(sub.subject, id, until);
+      const p = this.#pend(sub.subject);
+      p.dedup.delete(id);
+      p.dedupGone.add(id);
+      this.#taint(sub, until, "limits_reduced");
+      this.count("limits_reduced");
+    };
+    for (const sub of this.#subs.values()) {
+      while (sub.log.length > this.bounds.logPerSubject) dropRow(sub);
+      while (sub.dedup.size > this.bounds.dedupPerSubject) dropId(sub);
+    }
+    const soonestAnywhere = (): Sub | undefined => {
+      let best: { sub: Sub; until: number } | undefined;
+      for (const sub of this.#subs.values())
+        for (const until of sub.dedup.values())
+          if (best === undefined || until < best.until) best = { sub, until };
+      return best?.sub;
+    };
+    while (this.#identities > this.bounds.dedupGlobal) {
+      const sub = soonestAnywhere();
+      if (sub === undefined) break;
+      dropId(sub);
+    }
+    while (this.#bytes > this.bounds.bytes) {
+      let oldest: Sub | undefined;
+      for (const sub of this.#subs.values()) {
+        const first = sub.log[0];
+        if (
+          first !== undefined &&
+          (oldest === undefined || first.at < oldest.log[0]!.at)
+        )
+          oldest = sub;
+      }
+      if (oldest !== undefined) {
+        dropRow(oldest);
+        continue;
+      }
+      const sub = soonestAnywhere();
+      if (sub === undefined) break;
+      dropId(sub);
+    }
   }
 
   // ---- windows
@@ -317,7 +387,7 @@ export class SignalLedger {
       subject,
       admBase: sub.nextAdm - 1,
       state: overrun ? "unknown" : "evidence",
-      reason: overrun ? "dedup_overrun" : null,
+      reason: overrun ? (sub.overrunReason ?? "dedup_overrun") : null,
       novel: 0,
       repeats: 0,
       seeded: 0,
@@ -387,6 +457,7 @@ export class SignalLedger {
     sub.dedup.clear();
     sub.soonest = Infinity;
     sub.overrunUntil = null;
+    sub.overrunReason = null;
     p.meta = true;
   }
 
@@ -410,63 +481,46 @@ export class SignalLedger {
   // ---- arrivals
 
   /**
-   * One arrival for one subject. `window` is the subject's open window at this point of the
-   * step, or null. With no window, it returns what a window this same step opens must take
-   * (🪨 on #165): a live arrival's kind, or the refusal of one it can't account for, whatever
-   * its origin, so an opening step's unaccounted arrival can never leave its window evidence.
-   * Null when there is nothing to carry (it was counted here).
+   * One arrival for one subject, classified against the dedup set in its order in the step,
+   * and its identity held. Nothing is given to a window here: the recorder settles each step's
+   * arrivals at its end (`attribute`, or `count("unattributed")`), once it knows which windows
+   * the step certified. Refusals count their reason now, whatever becomes of them.
    */
   arrive(
     subject: number,
     boundKey: string | null,
-    window: number | null,
     a: CoverageArrival,
     at: number,
-    recSeq: number | null,
-  ): Deferral | null {
+  ): Deferral {
     const sub = this.#sub(subject);
     this.#purge(sub, at);
-    const w = window === null ? undefined : this.#windows.get(window);
     if (a.localExpiryAt === null) {
       // No valid local expiry: not an observation, and not accounted for either.
       this.count("unaccounted");
-      if (w === undefined) return { refused: "arrival_unaccounted" };
-      this.#unknown(w, "arrival_unaccounted");
-      return null;
+      return { refused: "arrival_unaccounted" };
     }
     // No key bound yet: the first arrival's key stands in for it until one is.
     const key = boundKey ?? sub.provisional ?? a.key;
     if (boundKey === null) sub.provisional = key;
     if (a.key !== key) {
       this.count("key_unbound");
-      if (w === undefined) return { refused: "key_unbound" };
-      this.#unknown(w, "key_unbound");
-      return null;
+      return { refused: "key_unbound" };
     }
     const id = `${a.epoch}:${a.seq}`;
     const until = Math.max(a.localExpiryAt, at) + this.bounds.tombstoneMs;
     const held = sub.dedup.get(id);
-    let kind: ArrivalKind;
     if (held !== undefined) {
-      kind = "repeat";
       if (until > held) this.#putId(sub, id, until, held);
-    } else {
-      kind = a.origin !== "live" ? "seed" : a.expired ? "expired" : "novel";
-      this.#hold(sub, id, until, w);
+      return { kind: "repeat", origin: a.origin, overrun: false };
     }
-    if (w !== undefined) {
-      this.#tally(w, sub, kind, a, at, recSeq);
-      return null;
-    }
-    if (a.origin !== "live") {
-      // A snapshot or resurfaced copy with no window open is the baseline, never a window's.
-      this.count("unattributed");
-      return null;
-    }
-    return { kind };
+    return {
+      kind: a.origin !== "live" ? "seed" : a.expired ? "expired" : "novel",
+      origin: a.origin,
+      overrun: !this.#hold(sub, id, until),
+    };
   }
 
-  /** What an arrival this step read before it opened `window` left: its kind, or a refusal. */
+  /** A step's arrival, given to a window that certified the step: its count, or a refusal. */
   attribute(
     window: number,
     a: CoverageArrival,
@@ -480,8 +534,12 @@ export class SignalLedger {
       this.count("unattributed");
       return;
     }
-    if ("refused" in d) this.#unknown(w, d.refused);
-    else this.#tally(w, sub, d.kind, a, at, recSeq);
+    if ("refused" in d) {
+      this.#unknown(w, d.refused);
+      return;
+    }
+    if (d.overrun) this.#unknown(w, "dedup_overrun");
+    this.#tally(w, sub, d.kind, a, at, recSeq);
   }
 
   #tally(
@@ -576,26 +634,34 @@ export class SignalLedger {
     p.meta = true;
   }
 
-  /** Hold a new identity, or mark the overrun: the window can't vouch for it again. */
-  #hold(
-    sub: Sub,
-    id: string,
-    until: number,
-    w: SignalWindow | undefined,
-  ): void {
+  /**
+   * Hold a new identity; false when it can't be (the overrun, marked on the subject: no window
+   * can vouch for it again until its horizon has passed).
+   */
+  #hold(sub: Sub, id: string, until: number): boolean {
     const b = idBytes(sub.subject, id, until);
     if (
       sub.dedup.size >= this.bounds.dedupPerSubject ||
       this.#identities >= this.bounds.dedupGlobal ||
       this.#bytes + b > this.bounds.bytes
     ) {
-      sub.overrunUntil = Math.max(sub.overrunUntil ?? -Infinity, until);
-      this.#pend(sub.subject).meta = true;
+      this.#taint(sub, until, "dedup_overrun");
       this.count("dedup_overrun");
-      if (w !== undefined) this.#unknown(w, "dedup_overrun");
-      return;
+      return false;
     }
     this.#putId(sub, id, until, undefined);
+    return true;
+  }
+
+  /** Forgotten identities could be on air until `until`: windows opening before it are unknown. */
+  #taint(
+    sub: Sub,
+    until: number,
+    reason: "dedup_overrun" | "limits_reduced",
+  ): void {
+    sub.overrunUntil = Math.max(sub.overrunUntil ?? -Infinity, until);
+    sub.overrunReason = reason;
+    this.#pend(sub.subject).meta = true;
   }
 
   #putId(sub: Sub, id: string, until: number, held: number | undefined): void {
@@ -695,6 +761,7 @@ export class SignalLedger {
           subject: id,
           nextAdm: sub.nextAdm,
           overrunUntil: sub.overrunUntil,
+          overrunReason: sub.overrunReason,
           logDropped: sub.logDropped,
         });
       if (!deletesOnly) {
@@ -731,6 +798,7 @@ export class SignalLedger {
         subject: s.subject,
         nextAdm: s.nextAdm,
         overrunUntil: s.overrunUntil,
+        overrunReason: s.overrunReason,
         logDropped: s.logDropped,
       })),
       windows: [...this.#windows.values()].map((w) => ({ ...w })),
@@ -756,6 +824,7 @@ export class SignalLedger {
         provisional: null,
         nextAdm: 1,
         overrunUntil: null,
+        overrunReason: null,
         logDropped: 0,
         dedup: new Map(),
         soonest: Infinity,
