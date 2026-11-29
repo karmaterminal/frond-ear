@@ -1,7 +1,9 @@
 // `frond-ear status`: the daemon's status as JSON, as a CLI client of its `status` request.
 // With `--ear <name>` (#151), only that ear's view: its row and the daemon-wide fields that
 // aren't about another ear (Daemon.earStatus says which). A reader asking about one ear, such
-// as the absence watcher, then receives nothing of the other ears'.
+// as the absence watcher, then receives nothing of the other ears'. It is a presentation
+// scope, not an access boundary: the daemon has no caller identity for `status`, so anyone who
+// can reach its socket can ask for any ear's view, or for all of them.
 import { parseArgs } from "node:util";
 
 import { request as daemonRequest, type CliRequest } from "./client.ts";
@@ -14,7 +16,8 @@ export interface StatusIo {
   request?: (message: CliRequest) => Promise<{ ok: boolean; text: string }>;
 }
 
-const USAGE = "usage: frond-ear status [--ear <name>]\n";
+const USAGE =
+  "usage: frond-ear status [--ear <name>]\n  --ear: only that ear's view; a presentation scope, not an access boundary (no caller identity)\n";
 
 /**
  * Exit 0 with the status on stdout. Exit 1, with nothing on stdout, for an unknown or extra
