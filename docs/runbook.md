@@ -228,6 +228,14 @@ ear's view with `--ear <that ear>`, or for every ear's with plain `status`. It n
 reader is handed, so a well-behaved reader such as the absence watcher receives only the ear it
 reads. It does not keep any ear's view from a caller who asks for it.
 
+**`ear_status` is the same one-ear view** (#155): the session is shown the ear it holds, as
+`status --ear` prints it, and nothing of another ear's that `status --ear` leaves out. A session
+that holds no ear is shown the ear it names with `ear`, or else the ear it last held (superseded,
+or its ear dropped), so it can see who holds that ear now. With no ear to show, or a name that is
+no ear the daemon serves, the tool refuses and names no ear. The whole daemon is `frond-ear status`
+on its host. Like `--ear`, this narrows what a session is handed and is no access boundary: a
+session that holds no ear can name any ear, and the daemon's socket answers plain `status`.
+
 **Posting from a script.** `frond-ear send --chat <id> <text…>` posts the text as the daemon's
 bot, for scripts such as a watchdog that posts an outage alert when a host goes down. It finds
 the daemon the way `status` does: `FROND_EAR_SOCKET` (default
@@ -1514,7 +1522,7 @@ A reaction or an edit with a lost answer is `unconfirmed` too, with no nonce: a 
 row a previous process left `pending` was cut off mid-call; when frond-ear starts it becomes `unconfirmed` (tied to
 its unanswered part's nonce, if it had one) or, for a reply with nothing unanswered, `error`.
 
-`ear_status` shows each ear's `roomEgress`: the policy, the last hour's `allowed` and `refused`, and the latest
+`ear_status` shows its ear's `roomEgress` (`frond-ear status` shows each ear's): the policy, the last hour's `allowed` and `refused`, and the latest
 refusal's reason.
 
 **Outside enforcement.** The gate covers only what frond-ear sends. These reach a room without frond-ear, and nothing

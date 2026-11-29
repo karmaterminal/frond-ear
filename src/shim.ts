@@ -588,14 +588,14 @@ export const TOOLS = [
   {
     name: "ear_status",
     description:
-      'Check that your ear works: after a restart, resume or compaction, and whenever Discord has been quiet longer than you expect. Healthy: gateway.state "connected" ("dry-run" under --dry-run) and your ear\'s delivery "confirmed" ("pending": attached under 2 minutes ago, confirmed by acking the kind="attach" event\'s nonce; "unconfirmed": read its hint; "detached": no session holds the ear). Also shows who holds the ear (sessionId, shimPid), attention, event counts, ambiguousSends, and the session\'s last context reading (pressure: tokens, ageMs from the transcript row\'s time, and idleCompactDueAt, a forecast; reported by the pressure hook run with --ear), the session\'s compaction hold if it set one (hold: reason, expiresAt, blocksAnswered), and, where canticle runs, canticleCustody (how many canticle records you were shown and echoed in the last hour, and history; canticle_custody lists them). Read-only. Never start a second session or shim for this ear to check it (in Claude Code, claude mcp list and claude mcp get each start one): the newest attach takes the ear.',
+      'Check that your ear works: after a restart, resume or compaction, and whenever Discord has been quiet longer than you expect. Healthy: gateway.state "connected" ("dry-run" under --dry-run) and your ear\'s delivery "confirmed" ("pending": attached under 2 minutes ago, confirmed by acking the kind="attach" event\'s nonce; "unconfirmed": read its hint; "detached": no session holds the ear). Also shows who holds the ear (sessionId, shimPid), attention, event counts, ambiguousSends, and the session\'s last context reading (pressure: tokens, ageMs from the transcript row\'s time, and idleCompactDueAt, a forecast; reported by the pressure hook run with --ear), the session\'s compaction hold if it set one (hold: reason, expiresAt, blocksAnswered), and, where canticle runs, canticleCustody (how many canticle records you were shown and echoed in the last hour, and history; canticle_custody lists them). It shows your ear only, the view frond-ear status --ear prints: your ear\'s row, and of the daemon-wide fields only those not about another ear (no other ear\'s tune, sends or counters, and canticle stations and live-set streams only as far as your tune takes them in, and no canticle count that tallies stations\' records). Read-only. Never start a second session or shim for this ear to check it (in Claude Code, claude mcp list and claude mcp get each start one): the newest attach takes the ear.',
     inputSchema: {
       type: "object",
       properties: {
         ear: {
           type: "string",
           description:
-            "Ear to show when this session holds none; omit for every ear",
+            "Ear to show when this session holds none (default: the ear it last held); a name that is no ear here refuses",
         },
       },
     },

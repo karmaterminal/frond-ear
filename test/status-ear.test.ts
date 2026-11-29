@@ -432,14 +432,14 @@ test("status --ear: a daemon that answers without scoping to the ear (an older o
   }
 });
 
-test("status: ear_status keeps its own view (status(ear)), unchanged by --ear", async () => {
+test("status: ear_status answers with the same one-ear view as --ear (#155)", async () => {
   const f = await twoEars();
   try {
     const shim = f.h.attach("alpha");
     const result = await f.h.call(shim, "ear_status", {});
     assert.equal(
       result.text,
-      JSON.stringify(f.h.daemon.status("alpha"), null, 2),
+      JSON.stringify(f.h.daemon.earStatus("alpha"), null, 2),
     );
   } finally {
     f.dispose();
@@ -583,6 +583,8 @@ async function embeddedRun(bravo: number): Promise<{
   fullText: string;
   text: string;
   doc: Obj;
+  /** What alpha's session is shown by ear_status (#155). */
+  earStatus: string;
 }> {
   const raw = {
     botUserId: BOT,
@@ -647,7 +649,11 @@ async function embeddedRun(bravo: number): Promise<{
       const result = cli.connection.results().find((r) => r.id === at)!;
       return { ok: result.ok, text: result.text };
     });
-    return { full, fullText, text, doc };
+    // ear_status (#155): the same view, as alpha's own session is shown it.
+    const shim = h.attach("alpha");
+    const status = await h.call(shim, "ear_status", {});
+    assert.equal(status.ok, true);
+    return { full, fullText, text, doc, earStatus: status.text };
   } finally {
     receptor.stop();
     h.dispose();
@@ -728,5 +734,117 @@ test("status --ear alpha, host-daemon source: no number in alpha's view moves wi
     host[0]!.alpha,
     host[1]!.alpha,
     "host-daemon: alpha's view moves with bravo's traffic",
+  );
+});
+
+test("ear_status (#155), host-daemon source: alpha's session is shown none of bravo's names, stream keys or send previews, and all of its own fields", async () => {
+  const f = await twoEars();
+  try {
+    const shim = f.h.attach("alpha");
+    const result = await f.h.call(shim, "ear_status", {});
+    assert.equal(result.ok, true);
+    // A whole-JSON scan: bravo's station, streams and station:stream keys, its chat, its
+    // session's send preview, a script's send preview and the station nobody tunes.
+    const markers = [
+      ...BRAVO_NAMES,
+      BRAVO_PREVIEW,
+      "a script's unconfirmed send",
+      "quiet-station",
+      ROOM,
+    ];
+    assert.deepEqual(
+      markers.filter((marker) => result.text.includes(marker)),
+      [],
+      "ear_status names these",
+    );
+    const doc = JSON.parse(result.text) as Obj;
+    const full = f.h.daemon.status("alpha") as Obj;
+    assert.equal(doc.ear, "alpha");
+    // alpha's row whole: delivery, who holds the ear, attention, letters, schedules,
+    // pressure, hold, canticle delivery, custody and exposure, room egress.
+    assert.deepEqual(doc.ears, full.ears);
+    const row = (doc.ears as Obj[])[0]!;
+    for (const field of [
+      "delivery",
+      "sessionId",
+      "shimPid",
+      "attention",
+      "letters",
+      "schedules",
+      "pressure",
+      "hold",
+      "canticleDelivery",
+      "canticleExposure",
+      "roomEgress",
+    ]) {
+      assert.ok(Object.hasOwn(row, field), `alpha's row keeps ${field}`);
+    }
+    assert.equal(doc.paused, full.paused);
+    assert.deepEqual(doc.gateway, full.gateway);
+    // The source's health is alpha's too.
+    const canticle = doc.canticle as Obj;
+    const source = full.canticle as Obj;
+    for (const field of ["source", "state", "receiveHealth", "reasons"]) {
+      assert.deepEqual(canticle[field], source[field], `canticle.${field}`);
+    }
+    assert.deepEqual(canticle.appliedTune, { alpha: ALPHA_TUNE });
+    assert.deepEqual(
+      (doc.ambiguousSends as Array<{ preview: string }>).map((s) => s.preview),
+      ["alpha's unconfirmed reply"],
+    );
+    assert.deepEqual(doc.counters, { "wakes_dropped_unacked.alpha": 2 });
+  } finally {
+    f.dispose();
+  }
+});
+
+test("ear_status (#155), embedded source: alpha's session is shown the --ear view's canticle, and nothing of bravo's", async () => {
+  const { fullText, doc, earStatus } = await embeddedRun(1);
+  assert.ok(fullText.includes("test2"), "positive control");
+  for (const marker of ["test2", "bravo", ROOM]) {
+    assert.ok(!earStatus.includes(marker), `ear_status names ${marker}`);
+  }
+  assert.deepEqual((JSON.parse(earStatus) as Obj).canticle, doc.canticle);
+});
+
+test("ear_status (#155), embedded source: no number alpha's session is shown moves with bravo's traffic (1 or 5 of bravo's items and broken datagrams)", async () => {
+  const embedded = [await embeddedRun(1), await embeddedRun(5)];
+  assert.notEqual(
+    embedded[0]!.fullText,
+    embedded[1]!.fullText,
+    "positive control: plain status moves with bravo's traffic",
+  );
+  assert.equal(
+    embedded[0]!.earStatus,
+    embedded[1]!.earStatus,
+    "embedded: alpha's ear_status moves with bravo's traffic",
+  );
+});
+
+test("ear_status (#155), host-daemon source: no number alpha's session is shown moves with bravo's traffic (1 or 5 of bravo's deliverable, refused and expired records)", async () => {
+  const host: Array<{ full: string; alpha: string }> = [];
+  for (const bravo of [1, 5]) {
+    const f = await twoEars({ flood: false, bravo });
+    try {
+      const shim = f.h.attach("alpha");
+      const result = await f.h.call(shim, "ear_status", {});
+      assert.equal(result.ok, true);
+      host.push({
+        full: masked(JSON.stringify(f.h.daemon.status())),
+        alpha: masked(result.text),
+      });
+    } finally {
+      f.dispose();
+    }
+  }
+  assert.notEqual(
+    host[0]!.full,
+    host[1]!.full,
+    "positive control: plain status moves with bravo's traffic",
+  );
+  assert.equal(
+    host[0]!.alpha,
+    host[1]!.alpha,
+    "host-daemon: alpha's ear_status moves with bravo's traffic",
   );
 });
