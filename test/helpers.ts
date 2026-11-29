@@ -216,6 +216,12 @@ export function harness(
       subject?: string;
       cursor?: string;
     }) => { ok: boolean; text: string };
+    /** One page of a window's admission cursor (#150 slice 2). */
+    canticleSignals?: (request: {
+      ear: string;
+      subject: string;
+      after?: string;
+    }) => { ok: boolean; text: string };
     gatewayStatus?: () => { state: string; closeCode?: number };
     env?: NodeJS.ProcessEnv;
     /** The TCP shared token, for a test that serves this daemon over listenTcp. */
@@ -259,6 +265,9 @@ export function harness(
     ...(options.gatewayStatus ? { gatewayStatus: options.gatewayStatus } : {}),
     ...(options.canticleCoverage
       ? { canticleCoverage: options.canticleCoverage }
+      : {}),
+    ...(options.canticleSignals
+      ? { canticleSignals: options.canticleSignals }
       : {}),
     attachmentsDir: join(directory, "attachments"),
     ...(options.env ? { env: options.env } : {}),

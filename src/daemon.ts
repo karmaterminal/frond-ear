@@ -197,6 +197,15 @@ export interface DaemonOptions {
     subject?: string;
     cursor?: string;
   }) => { ok: boolean; text: string };
+  /**
+   * One page of a window's admission cursor (coverage-signals/1, #150 slice 2), when the daemon
+   * records coverage with signals. Like a first export page, it applies retention at its cut.
+   */
+  canticleSignals?: (request: {
+    ear: string;
+    subject: string;
+    after?: string;
+  }) => { ok: boolean; text: string };
   /** Directory for `fetch_attachment` (one subdirectory per ear). Absent: the tool is off. */
   attachmentsDir?: string;
   /**
@@ -1736,6 +1745,27 @@ export class Daemon {
                   : {}),
                 ...(typeof message.cursor === "string"
                   ? { cursor: message.cursor }
+                  : {}),
+              })),
+        });
+        return;
+      }
+      case "coverage_signals": {
+        const signals = this.options.canticleSignals;
+        client.connection.send({
+          type: "result",
+          id: message.id,
+          ...(signals === undefined
+            ? {
+                ok: false,
+                text: "signal accounting is not enabled (canticle.coverage.signals, read at the daemon's start)",
+              }
+            : signals({
+                ear: typeof message.ear === "string" ? message.ear : "",
+                subject:
+                  typeof message.subject === "string" ? message.subject : "",
+                ...(typeof message.after === "string"
+                  ? { after: message.after }
                   : {}),
               })),
         });

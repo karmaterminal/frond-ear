@@ -24,6 +24,7 @@ import type { StructuredLogger } from "../logger.ts";
 import type { Clock, Timers } from "../types.ts";
 import { systemClock, systemTimers } from "../types.ts";
 import {
+  type ConsumerCoverage,
   JOIN_SNAPSHOT_REQUEST,
   MAX_LINE_BYTES,
   RecordConsumer,
@@ -119,9 +120,10 @@ export class RecordClient {
   ): void {
     const hooks = this.#hooks;
     if (hooks === undefined) return;
-    const taken = this.consumer.takeCoverage() ?? {
+    const taken: ConsumerCoverage = this.consumer.takeCoverage() ?? {
       breaks: [],
       admissions: [],
+      arrivals: [],
     };
     const step: CoverageStep = {
       seq: ++this.#stepSeq,
@@ -131,6 +133,7 @@ export class RecordClient {
       condition: this.coverageCondition(),
       breaks: [...taken.breaks, ...extra],
       admissions: taken.admissions,
+      ...(taken.arrivals.length > 0 ? { arrivals: taken.arrivals } : {}),
       ...(taken.progress !== undefined ? { progress: taken.progress } : {}),
       ...(taken.baseline === true ? { baseline: true as const } : {}),
       ...more,

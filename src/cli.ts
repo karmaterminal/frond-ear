@@ -31,7 +31,10 @@ import {
   CoverageRecorder,
   CoverageStore,
 } from "./canticle/coverage.ts";
-import { runCoverageExport } from "./canticle/coverage-cli.ts";
+import {
+  runCoverageExport,
+  runCoverageSignals,
+} from "./canticle/coverage-cli.ts";
 import { runExposure } from "./canticle/exposure-cli.ts";
 import { runHeldExport } from "./canticle/held-cli.ts";
 import { identityShape, runHouseExport } from "./canticle/house-cli.ts";
@@ -127,7 +130,12 @@ usage:
                                       print one page (128 rows) of an ear's canticle receiver coverage (#150;
                                       config canticle.coverage, off by default) as coverage-export/0: intervals
                                       this ear could observe each tuned station:stream, at one captured cut T.
-                                      evidence or unknown only, never quiet; times, reasons and counters only
+                                      evidence or unknown only, never quiet; times, reasons and counters only.
+                                      With canticle.coverage.signals, coverage-export/1: /0 plus signal accounting
+  frond-ear coverage-signals --ear <name> --subject station:stream [--after <c>]
+                                      print one page (128 rows) of one window's admission cursor (#150 slice 2;
+                                      canticle.coverage.signals) as coverage-signals/1: each novel or expired
+                                      arrival's identity metadata, never payload; a dropped row refuses the page
   frond-ear inject --chat <id> --author <id> [--guild <id>] [--name <n>] [--bot] [--mention] <text…>
                                       push a synthetic MESSAGE_CREATE (dry-run or FROND_EAR_ALLOW_INJECT=1)
   frond-ear connector-echo [--public-url https://<host>] [--auth none|bearer|oauth] …
@@ -198,6 +206,7 @@ async function runDaemon(argv: string[]): Promise<void> {
         contract: canticle.coverageContract,
         ears: Object.keys(config.ears),
         withhold: (name) => identityShape(name) !== null,
+        signals: config.canticle?.coverage?.signals === true,
       });
     } catch (error) {
       coverage = undefined;
@@ -292,6 +301,20 @@ async function runDaemon(argv: string[]): Promise<void> {
             cursor?: string;
           }) => {
             const result = coverage!.exportPage(request);
+            return result.ok
+              ? { ok: true, text: JSON.stringify(result.doc) }
+              : { ok: false, text: result.text };
+          },
+        }
+      : {}),
+    ...(coverage?.signals
+      ? {
+          canticleSignals: (request: {
+            ear: string;
+            subject: string;
+            after?: string;
+          }) => {
+            const result = coverage!.signalsPage(request);
             return result.ok
               ? { ok: true, text: JSON.stringify(result.doc) }
               : { ok: false, text: result.text };
@@ -1071,6 +1094,13 @@ async function main(): Promise<void> {
       return;
     case "coverage-export":
       process.exitCode = await runCoverageExport(rest, {
+        stdout: process.stdout,
+        stderr: process.stderr,
+        env: process.env,
+      });
+      return;
+    case "coverage-signals":
+      process.exitCode = await runCoverageSignals(rest, {
         stdout: process.stdout,
         stderr: process.stderr,
         env: process.env,

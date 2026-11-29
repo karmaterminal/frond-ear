@@ -1,10 +1,12 @@
-// Receiver coverage intervals (frond-ear#150 slices 0 and 1; 🌫's design cut and scope yes).
+// Receiver coverage intervals (frond-ear#150 slices 0, 1 and 2; 🌫's design cut and scope yes).
 //
 // What an interval says, and all it says: this ear's stated local observation path for one
 // concrete station:stream was available, unbroken, from `from` through `through`. It never
 // says nothing arrived, that every UDP emission reached the host daemon, or that a station was
-// healthy. The output vocabulary is `evidence` and `unknown`; nothing here says `quiet`, and
-// signal accounting (did an eligible item arrive?) is a later slice, not this one.
+// healthy. The output vocabulary is `evidence` and `unknown`; nothing here says `quiet`.
+// Signal accounting (what arrived while an interval was open: slice 2, off by default) is
+// coverage-signals.ts, driven from here: each interval has one window, and the export with it
+// on is coverage-export/1.
 //
 // Slice 0, the source contract: a source that can vouch for its path (`host-daemon/1`, the
 // record v1 client) calls `CoverageHooks.step` synchronously from inside its own processing,
@@ -87,14 +89,40 @@
 //   captured view, so changes after T can't splice into it; a source generation or applied
 //   tune that moved since T refuses the page instead, and so does an expired view. Times,
 //   reasons and counters only: no payload, key ids, paths or run ids (a run is a short tag).
+// - Signals (`coverage-export/1`, `canticle.coverage.signals`): each step's arrivals are taken
+//   in their place among its breaks. Every write that carries an interval's `through` carries
+//   its window's pending rows and counts in the same transaction (`#persist`), and no other
+//   write carries them, so `through` is never durable ahead of an arrival it covers and
+//   nothing durable is past it. Off, nothing of it runs, no table is made, and the export is
+//   /0 byte for byte.
 
 import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
+import { CoverageArrival } from "./coverage-arrival.ts";
+import {
+  type Deferral,
+  DEFAULT_SIGNAL_BOUNDS,
+  SIGNAL_COUNTERS,
+  type SignalBounds,
+  type SignalDelta,
+  SignalLedger,
+  type SignalSnapshot,
+  type SignalWindow,
+} from "./coverage-signals.ts";
 import { tunes } from "./tune.ts";
 
 export const COVERAGE_EXPORT_KIND = "coverage-export/0";
+/** The export with signal accounting (slice 2): a separate kind, so a /0 reader refuses it. */
+export const COVERAGE_EXPORT_KIND_SIGNALS = "coverage-export/1";
+/** One page of one window's admission cursor. */
+export const COVERAGE_SIGNALS_KIND = "coverage-signals/1";
+
+export {
+  DEFAULT_SIGNAL_BOUNDS,
+  type SignalBounds,
+} from "./coverage-signals.ts";
 /** The contract a source states: it can vouch for its path, or it can't. */
 export type CoverageContract = "host-daemon/1" | "unproven";
 
@@ -222,6 +250,8 @@ export interface CoverageStep {
   breaks: CoverageBreak[];
   /** Records admitted to the live set in this step: identity metadata only. */
   admissions: Array<{ station: string; stream: string; key: string }>;
+  /** Verified surface items this step read, in order with its breaks (slice 2). */
+  arrivals?: readonly CoverageArrival[];
   /** A record processed in rec_seq order, or the join snapshot's end, in this step. */
   progress?: { recSeq: number };
   /**
@@ -659,6 +689,231 @@ export class CoverageStore {
     }
   }
 
+  // ---- signal accounting (slice 2): its own tables, made only when it is on
+
+  signalTables(): void {
+    this.#db.exec(`CREATE TABLE IF NOT EXISTS signal_subjects (
+        subject INTEGER PRIMARY KEY, next_adm INTEGER NOT NULL, overrun_until INTEGER,
+        overrun_reason TEXT, log_dropped INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS signal_windows (
+        interval INTEGER PRIMARY KEY, subject INTEGER NOT NULL, adm_base INTEGER NOT NULL,
+        state TEXT NOT NULL, reason TEXT, novel INTEGER NOT NULL, repeats INTEGER NOT NULL,
+        seeded INTEGER NOT NULL, late INTEGER NOT NULL, expired INTEGER NOT NULL,
+        last_novel_at INTEGER, adm_from INTEGER, adm_through INTEGER, hi_epoch INTEGER,
+        hi_seq TEXT);
+      CREATE TABLE IF NOT EXISTS signal_rows (
+        subject INTEGER NOT NULL, adm INTEGER NOT NULL, win INTEGER NOT NULL,
+        observed_at INTEGER NOT NULL, rec_seq INTEGER, epoch INTEGER NOT NULL, seq TEXT NOT NULL,
+        origin TEXT NOT NULL, late INTEGER NOT NULL, expired INTEGER NOT NULL,
+        local_expiry_at INTEGER NOT NULL, PRIMARY KEY (subject, adm));
+      CREATE TABLE IF NOT EXISTS signal_dedup (
+        subject INTEGER NOT NULL, id TEXT NOT NULL, until INTEGER NOT NULL,
+        PRIMARY KEY (subject, id));`);
+  }
+
+  readSignals(): SignalSnapshot {
+    const all = (sql: string) =>
+      this.#db.prepare(sql).all() as Array<Record<string, unknown>>;
+    const num = (v: unknown) => (v === null ? null : Number(v));
+    const counters = this.#db
+      .prepare("SELECT v FROM meta WHERE k = 'signal_counters'")
+      .get() as { v: string } | undefined;
+    const parsed: unknown =
+      counters === undefined ? {} : JSON.parse(counters.v);
+    if (
+      typeof parsed !== "object" ||
+      parsed === null ||
+      Array.isArray(parsed) ||
+      !Object.values(parsed).every((n) => Number.isSafeInteger(n) && n >= 0)
+    )
+      throw new Error("coverage.db: the stored signal counters are not counts");
+    const reasons = new Set([
+      "dedup_overrun",
+      "arrival_unaccounted",
+      "key_unbound",
+      "limits_reduced",
+    ]);
+    return {
+      counters: parsed as Record<string, number>,
+      subjects: all("SELECT * FROM signal_subjects ORDER BY subject").map(
+        (r) => ({
+          subject: Number(r.subject),
+          nextAdm: Number(r.next_adm),
+          overrunUntil: num(r.overrun_until),
+          // A stored word this can't read is the stricter reading: an overrun.
+          overrunReason:
+            r.overrun_reason === null || r.overrun_reason === undefined
+              ? null
+              : r.overrun_reason === "limits_reduced"
+                ? "limits_reduced"
+                : "dedup_overrun",
+          logDropped: Number(r.log_dropped),
+        }),
+      ),
+      windows: all("SELECT * FROM signal_windows ORDER BY interval").map(
+        (r): SignalWindow => {
+          const reason =
+            r.reason === null
+              ? null
+              : reasons.has(String(r.reason))
+                ? (String(r.reason) as SignalWindow["reason"])
+                : "dedup_overrun";
+          return {
+            interval: Number(r.interval),
+            subject: Number(r.subject),
+            admBase: Number(r.adm_base),
+            // A stored word this can't read is unknown, never evidence.
+            state:
+              r.state === "evidence" && reason === null
+                ? "evidence"
+                : "unknown",
+            reason:
+              r.state === "evidence" && reason === null
+                ? null
+                : (reason ?? "dedup_overrun"),
+            novel: Number(r.novel),
+            repeats: Number(r.repeats),
+            seeded: Number(r.seeded),
+            late: Number(r.late),
+            expired: Number(r.expired),
+            lastNovelAt: num(r.last_novel_at),
+            admFrom: num(r.adm_from),
+            admThrough: num(r.adm_through),
+            hiEpoch: num(r.hi_epoch),
+            hiSeq: r.hi_seq === null ? null : String(r.hi_seq),
+          };
+        },
+      ),
+      rows: all("SELECT * FROM signal_rows ORDER BY subject, adm").map((r) => ({
+        subject: Number(r.subject),
+        adm: Number(r.adm),
+        window: Number(r.win),
+        at: Number(r.observed_at),
+        recSeq: num(r.rec_seq),
+        epoch: Number(r.epoch),
+        seq: String(r.seq),
+        origin:
+          r.origin === "snapshot" || r.origin === "resurfaced"
+            ? r.origin
+            : "live",
+        late: Number(r.late) === 1,
+        expired: Number(r.expired) === 1,
+        localExpiryAt: Number(r.local_expiry_at),
+      })),
+      dedup: all("SELECT * FROM signal_dedup ORDER BY subject, id").map(
+        (r) => ({
+          subject: Number(r.subject),
+          id: String(r.id),
+          until: Number(r.until),
+        }),
+      ),
+    };
+  }
+
+  /** One delta, deletions first, in one transaction (a savepoint inside a caller's). */
+  writeSignals(d: SignalDelta): void {
+    this.atomic(() => {
+      const run = (sql: string, ...args: Array<string | number | null>) =>
+        this.#db.prepare(sql).run(...args);
+      for (const id of d.subjectsGone) {
+        run("DELETE FROM signal_subjects WHERE subject = ?", id);
+        run("DELETE FROM signal_windows WHERE subject = ?", id);
+        run("DELETE FROM signal_rows WHERE subject = ?", id);
+        run("DELETE FROM signal_dedup WHERE subject = ?", id);
+      }
+      for (const w of d.windowsGone) {
+        run("DELETE FROM signal_windows WHERE interval = ?", w);
+        run("DELETE FROM signal_rows WHERE win = ?", w);
+      }
+      for (const [subject, adm] of d.rowsGone)
+        run(
+          "DELETE FROM signal_rows WHERE subject = ? AND adm = ?",
+          subject,
+          adm,
+        );
+      for (const [subject, id] of d.dedupGone)
+        run(
+          "DELETE FROM signal_dedup WHERE subject = ? AND id = ?",
+          subject,
+          id,
+        );
+      this.#putSignals(d);
+    });
+  }
+
+  /** Replace every signal row with exactly these (the recovering write). */
+  replaceSignals(snap: SignalSnapshot): void {
+    this.atomic(() => {
+      this.#db.exec(`DELETE FROM signal_subjects; DELETE FROM signal_windows;
+        DELETE FROM signal_rows; DELETE FROM signal_dedup;`);
+      this.#putSignals(snap);
+    });
+  }
+
+  #putSignals(d: Omit<SignalSnapshot, never>): void {
+    const sub = this.#db.prepare(
+      "INSERT OR REPLACE INTO signal_subjects (subject, next_adm, overrun_until, overrun_reason, log_dropped) VALUES (?, ?, ?, ?, ?)",
+    );
+    for (const m of d.subjects)
+      sub.run(
+        m.subject,
+        m.nextAdm,
+        m.overrunUntil,
+        m.overrunReason,
+        m.logDropped,
+      );
+    const win = this.#db.prepare(
+      `INSERT OR REPLACE INTO signal_windows (interval, subject, adm_base, state, reason, novel,
+         repeats, seeded, late, expired, last_novel_at, adm_from, adm_through, hi_epoch, hi_seq)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    for (const w of d.windows)
+      win.run(
+        w.interval,
+        w.subject,
+        w.admBase,
+        w.state,
+        w.reason,
+        w.novel,
+        w.repeats,
+        w.seeded,
+        w.late,
+        w.expired,
+        w.lastNovelAt,
+        w.admFrom,
+        w.admThrough,
+        w.hiEpoch,
+        w.hiSeq,
+      );
+    const row = this.#db.prepare(
+      `INSERT OR REPLACE INTO signal_rows (subject, adm, win, observed_at, rec_seq, epoch, seq,
+         origin, late, expired, local_expiry_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    for (const r of d.rows)
+      row.run(
+        r.subject,
+        r.adm,
+        r.window,
+        r.at,
+        r.recSeq,
+        r.epoch,
+        r.seq,
+        r.origin,
+        r.late ? 1 : 0,
+        r.expired ? 1 : 0,
+        r.localExpiryAt,
+      );
+    const id = this.#db.prepare(
+      "INSERT OR REPLACE INTO signal_dedup (subject, id, until) VALUES (?, ?, ?)",
+    );
+    for (const x of d.dedup) id.run(x.subject, x.id, x.until);
+    this.#db
+      .prepare(
+        "INSERT OR REPLACE INTO meta (k, v) VALUES ('signal_counters', ?)",
+      )
+      .run(JSON.stringify(d.counters));
+  }
+
   close(): void {
     this.#db.close();
   }
@@ -670,6 +925,9 @@ export interface CoverageRecorderOptions {
   /** Every configured ear (an ear with no tune has no subjects). */
   ears: readonly string[];
   bounds?: Partial<CoverageBounds>;
+  /** Signal accounting, the admission cursor (slice 2, `canticle.coverage.signals`): off by default. */
+  signals?: boolean;
+  signalBounds?: Partial<SignalBounds>;
   /**
    * A station or stream name the export must not print (the daemon passes house-export's
    * identity check): its subject is left out of the view and counted as withheld.
@@ -682,6 +940,16 @@ export interface CoverageRecorderOptions {
     setTimeout(callback: () => void, ms: number): unknown;
     clearTimeout(handle: unknown): void;
   };
+}
+
+/**
+ * An arrival that found no window open, held to the end of its step: a live one's kind, or a
+ * refusal (any origin) that a window this step opens must take.
+ */
+interface Deferred {
+  subject: Subject;
+  a: CoverageArrival;
+  d: Deferral;
 }
 
 interface View {
@@ -740,6 +1008,8 @@ export class CoverageRecorder implements CoverageHooks {
   readonly #refused = new Set<string>();
   readonly #views = new Map<number, View>();
   #nextView = 1;
+  /** Signal accounting (slice 2), when on. */
+  readonly #sig: SignalLedger | undefined;
 
   constructor(options: CoverageRecorderOptions) {
     this.bounds = { ...DEFAULT_COVERAGE_BOUNDS, ...options.bounds };
@@ -757,7 +1027,18 @@ export class CoverageRecorder implements CoverageHooks {
       clearTimeout: (h: unknown) => clearTimeout(h as NodeJS.Timeout),
     };
     this.#withhold = options.withhold ?? (() => false);
+    this.#sig =
+      options.signals === true
+        ? new SignalLedger({
+            ...DEFAULT_SIGNAL_BOUNDS,
+            ...options.signalBounds,
+          })
+        : undefined;
     this.#restore();
+  }
+
+  get signals(): boolean {
+    return this.#sig !== undefined;
   }
 
   get boot(): number {
@@ -794,8 +1075,15 @@ export class CoverageRecorder implements CoverageHooks {
    */
   #restore(): boolean {
     let snap: CoverageSnapshot;
+    let signals: SignalSnapshot | undefined;
     try {
       snap = this.#store.restore();
+      // Signal accounting's own rows are read in the same attempt: a file whose signals can't
+      // be read is as unread as one whose intervals can't.
+      if (this.#sig !== undefined) {
+        this.#store.signalTables();
+        signals = this.#store.readSignals();
+      }
     } catch {
       if (this.#durable) {
         this.#durable = false;
@@ -840,6 +1128,24 @@ export class CoverageRecorder implements CoverageHooks {
       interval.bytes = this.#intervalBytes(interval);
       subject.closed.push(interval);
     }
+    if (this.#sig !== undefined && signals !== undefined) {
+      // Each window ends where its interval's durable record does: nothing past it is claimed.
+      // What the ledger held while the file was unread (no window opened then) gives way to
+      // the file's, its counts added.
+      const cuts = new Map<number, number>();
+      for (const subject of byId.values()) {
+        for (const i of subject.closed) cuts.set(i.id, i.closedAt!);
+      }
+      this.#sig.clear();
+      this.#sig.restore(
+        signals,
+        new Set(byId.keys()),
+        cuts,
+        new Set(
+          [...byId.values()].filter((s) => s.key === null).map((s) => s.id),
+        ),
+      );
+    }
     for (const subject of byId.values()) {
       subject.closed.sort((a, b) => a.closedAt! - b.closedAt! || a.id - b.id);
       this.#rows += 1 + subject.closed.length;
@@ -848,7 +1154,7 @@ export class CoverageRecorder implements CoverageHooks {
     }
     // Read and applied: from here on writes are of history this start has read.
     this.#restored = true;
-    this.#write(() => this.#store.saveIntervals(closedNow));
+    this.#persist(() => this.#store.saveIntervals(closedNow), "all", true);
     // Those closures grew their rows (a closed row is longer than the open one), and the
     // bounds may be smaller than the ones the file was written under: hold them before
     // anything is exported (🌫 on #156). Nothing is open now, so only closed rows give way,
@@ -868,7 +1174,7 @@ export class CoverageRecorder implements CoverageHooks {
       this.#write(() => this.#store.saveSubject(subject));
     }
     // The counters ride with every write; this one lands them when nothing else was written.
-    this.#write(() => {});
+    this.#persist(() => {}, "all", true);
     return true;
   }
 
@@ -919,7 +1225,17 @@ export class CoverageRecorder implements CoverageHooks {
     if (s.tune !== undefined) this.#applyTune(s.tune, s.at, close);
     for (const a of s.admissions) this.#admit(a, s.at, close);
     if (s.admissions.length > 0) this.#holdBound(s.at);
-    for (const b of s.breaks) {
+    // Arrivals in their place among the breaks: one after a break is not the old window's.
+    const arrivals =
+      this.#sig === undefined ? [] : this.#checkedArrivals(s.arrivals);
+    const deferred: Deferred[] = [];
+    let next = 0;
+    const arriveBefore = (k: number) => {
+      while (next < arrivals.length && arrivals[next]!.after <= k)
+        this.#arrive(arrivals[next++]!, s, deferred);
+    };
+    for (const [k, b] of s.breaks.entries()) {
+      arriveBefore(k);
       const reason: CloseReason = REASON_SET.has(b.reason)
         ? b.reason
         : "unclassified_event";
@@ -942,6 +1258,7 @@ export class CoverageRecorder implements CoverageHooks {
         }
       }
     }
+    arriveBefore(Infinity);
     const verdict = conditionVerdict(s.condition);
     const generation = { run: s.condition.run, conn: s.condition.conn };
     for (const subject of this.#subjects.values()) {
@@ -960,11 +1277,21 @@ export class CoverageRecorder implements CoverageHooks {
     // The transport as observed, healthy or not: a cursor from before a move is refused at
     // once, not when the new connection is healthy (🌫 F3 on #152).
     this.#generation = generation;
-    if (s.progress === undefined || !verdict.ok || all !== undefined) return;
-    if (this.#needsBaseline) return;
-    // Unread implies not durable; checked as well, so the rule doesn't rest on that alone.
-    if (!this.#durable || !this.#restored) return;
+    if (
+      s.progress === undefined ||
+      !verdict.ok ||
+      all !== undefined ||
+      this.#needsBaseline ||
+      // Unread implies not durable; checked as well, so the rule doesn't rest on that alone.
+      !this.#durable ||
+      !this.#restored
+    ) {
+      this.#settle(deferred, new Set(), new Set(), s);
+      return;
+    }
     const opened: Interval[] = [];
+    /** Open intervals whose `through` this step moved: the windows that certify it. */
+    const extended = new Set<Interval>();
     for (const subject of this.#subjects.values()) {
       if (broken.has(subject) || !this.#tuned(subject)) continue;
       const open = subject.open;
@@ -973,6 +1300,7 @@ export class CoverageRecorder implements CoverageHooks {
         open.throughMono = s.mono;
         open.throughRecSeq = s.progress.recSeq;
         open.dirty = true;
+        extended.add(open);
         continue;
       }
       const interval: Interval = {
@@ -1016,8 +1344,81 @@ export class CoverageRecorder implements CoverageHooks {
       this.#rows += 1;
       this.#bytes += interval.bytes;
       opened.push(interval);
+      this.#sig?.openWindow(subject.id, interval.id, s.at);
     }
-    if (opened.length > 0) this.#write(() => this.#store.saveIntervals(opened));
+    this.#settle(deferred, extended, new Set(opened), s);
+    if (opened.length > 0)
+      this.#persist(
+        () => this.#store.saveIntervals(opened),
+        opened.map((i) => i.subject),
+      );
+  }
+
+  /** Only arrivals the consumer made, in their order; anything else is a recorder fault. */
+  #checkedArrivals(
+    arrivals: readonly CoverageArrival[] | undefined,
+  ): CoverageArrival[] {
+    const out: CoverageArrival[] = [];
+    let after = 0;
+    for (const a of arrivals ?? []) {
+      if (!CoverageArrival.is(a) || a.after < after)
+        throw new Error("coverage: an arrival out of order or not an arrival");
+      after = a.after;
+      out.push(a);
+    }
+    return out;
+  }
+
+  /** One arrival, for every ear whose applied tune takes it and that tracks its subject. */
+  #arrive(a: CoverageArrival, s: CoverageStep, deferred: Deferred[]): void {
+    const sig = this.#sig!;
+    for (const ear of this.#ears) {
+      const tune = this.#tune.get(ear);
+      if (tune === undefined || !tunes(tune.patterns, a.station, a.stream))
+        continue;
+      const subject = this.#subjects.get(
+        this.#subjectKey(ear, a.station, a.stream),
+      );
+      if (subject === undefined) {
+        sig.count("not_tracked");
+        continue;
+      }
+      deferred.push({
+        subject,
+        a,
+        d: sig.arrive(subject.id, subject.key, a, s.at),
+      });
+    }
+  }
+
+  /**
+   * The step's arrivals, at its end (🪨 and 🌫 on #165): a window holds only arrivals of steps it
+   * certifies, so every row it holds is at or before its `through`. An arrival goes to its
+   * subject's window only when this step moved that window's `through` to itself: extended (any
+   * kind, or a refusal, which makes it unknown), or opened by this step (a live arrival or a
+   * refusal of any origin; a snapshot or resurfaced copy there is the baseline). An arrival in
+   * a step that broke or closed its subject's interval, or with none open, is no window's: still
+   * counted (`unattributed`) and still held in the dedup set, never silently omitted. Moving
+   * `through` to cover it instead would certify a step that certified nothing.
+   */
+  #settle(
+    deferred: readonly Deferred[],
+    extended: ReadonlySet<Interval>,
+    opened: ReadonlySet<Interval>,
+    s: CoverageStep,
+  ): void {
+    const sig = this.#sig;
+    if (sig === undefined) return;
+    for (const d of deferred) {
+      const open = d.subject.open;
+      const take =
+        open !== null &&
+        (extended.has(open) ||
+          (opened.has(open) && ("refused" in d.d || d.d.origin === "live")));
+      if (take)
+        sig.attribute(open.id, d.a, d.d, s.at, s.progress?.recSeq ?? null);
+      else sig.count("unattributed");
+    }
   }
 
   #tuned(subject: Subject): boolean {
@@ -1072,13 +1473,17 @@ export class CoverageRecorder implements CoverageHooks {
       if (subject.key !== null) {
         this.#count("break_subject_rebound");
         close(subject, "subject_rebound");
-      } else if (subject.open !== null) {
-        subject.open.key = a.key;
-        this.#resize(subject.open);
+        this.#sig?.rebound(subject.id);
+      } else {
+        this.#sig?.bind(subject.id, a.key, subject.open?.id ?? null);
+        if (subject.open !== null) {
+          subject.open.key = a.key;
+          this.#resize(subject.open);
+        }
       }
       subject.key = a.key;
       this.#resizeSubject(subject);
-      this.#write(() => this.#store.saveSubject(subject));
+      this.#persist(() => this.#store.saveSubject(subject), [subject.id], true);
     }
   }
 
@@ -1147,7 +1552,7 @@ export class CoverageRecorder implements CoverageHooks {
     this.#bytes += open.bytes;
     subject.closed.push(open);
     this.#count(`closed_${reason}`);
-    this.#write(() => this.#store.saveIntervals([open]));
+    this.#persist(() => this.#store.saveIntervals([open]), [subject.id]);
     // A closed row is a little longer than the open one it was.
     this.#makeRoom(0, 0);
   }
@@ -1170,10 +1575,15 @@ export class CoverageRecorder implements CoverageHooks {
     this.#bytes -= gone.bytes;
     this.#resizeSubject(subject);
     this.#count("dropped_intervals");
-    this.#write(() => {
-      this.#store.deleteIntervals([gone.id]);
-      this.#store.saveSubject(subject);
-    });
+    this.#sig?.dropWindow(gone.id);
+    this.#persist(
+      () => {
+        this.#store.deleteIntervals([gone.id]);
+        this.#store.saveSubject(subject);
+      },
+      [subject.id],
+      true,
+    );
   }
 
   /** Free room for `rows` more rows and `bytes` more bytes, oldest closed first. */
@@ -1262,11 +1672,21 @@ export class CoverageRecorder implements CoverageHooks {
         );
         this.#rows -= 1;
         this.#bytes -= subject.bytes;
-        this.#write(() => this.#store.deleteSubject(subject.id));
+        this.#sig?.forgetSubject(subject.id);
+        this.#persist(
+          () => this.#store.deleteSubject(subject.id),
+          [subject.id],
+          true,
+        );
       }
     }
     if (trimmed.length > 0) {
-      this.#write(() => this.#store.saveIntervals(trimmed));
+      // A trimmed open interval carries its in-memory `through`: its window's rows and counts
+      // go in the same write, or that write would make `through` durable ahead of them (🌫 1).
+      this.#persist(
+        () => this.#store.saveIntervals(trimmed),
+        trimmed.map((i) => i.subject),
+      );
       this.#holdBound(at);
     }
   }
@@ -1280,7 +1700,10 @@ export class CoverageRecorder implements CoverageHooks {
     // Never a write over history this start hasn't read: read it first, or write nothing.
     if (!this.#restored && !this.#restore()) return;
     const at = this.#last?.at ?? this.#now();
-    if (this.#last !== undefined) this.#retain(at);
+    if (this.#last !== undefined) {
+      this.#retain(at);
+      this.#sig?.retain(at);
+    }
     // A row grows a little as `through` moves: account it, then hold the bounds.
     for (const s of this.#subjects.values()) {
       if (s.open?.dirty) this.#resize(s.open);
@@ -1292,6 +1715,8 @@ export class CoverageRecorder implements CoverageHooks {
       if (s.open?.dirty) dirty.push(s.open);
     }
     const wasDurable = this.#durable;
+    const sig = this.#sig;
+    let commit: (() => void) | undefined;
     const ok = this.#write(() => {
       if (!wasDurable) {
         // Writes (deletions too) were skipped while the store failed: replace the file's
@@ -1301,9 +1726,22 @@ export class CoverageRecorder implements CoverageHooks {
           subjects,
           subjects.flatMap((s) => [...s.closed, ...(s.open ? [s.open] : [])]),
         );
-      } else this.#store.saveIntervals(dirty);
+        if (sig !== undefined) {
+          this.#store.replaceSignals(sig.all());
+          commit = () => sig.written();
+        }
+      } else {
+        this.#store.saveIntervals(dirty);
+        if (sig !== undefined) {
+          // Every open window's rows go with its interval's through, in this one write.
+          const t = sig.take("all", false);
+          this.#store.writeSignals(t.delta);
+          commit = t.commit;
+        }
+      }
     }, true);
     if (ok) {
+      commit?.();
       for (const i of dirty) i.dirty = false;
       // A write worked again: intervals may open on the next certified step, never before.
       if (!wasDurable) this.#durable = true;
@@ -1346,6 +1784,30 @@ export class CoverageRecorder implements CoverageHooks {
       }
       return false;
     }
+  }
+
+  /**
+   * A store write that carries signal accounting with it (slice 2), in one transaction: the
+   * pending puts of `subjects` ("all": every subject), or only their deletions and meta
+   * (`deletesOnly`, for a write that carries no `through`). Off, it is `#write` alone.
+   */
+  #persist(
+    fn: () => void,
+    subjects: readonly number[] | "all",
+    deletesOnly = false,
+  ): boolean {
+    const sig = this.#sig;
+    if (sig === undefined) return this.#write(fn);
+    let commit: (() => void) | undefined;
+    // #write runs it all as one transaction, the counters with it.
+    const ok = this.#write(() => {
+      fn();
+      const t = sig.take(subjects, deletesOnly);
+      this.#store.writeSignals(t.delta);
+      commit = t.commit;
+    });
+    if (ok) commit?.();
+    return ok;
   }
 
   #count(name: string): void {
@@ -1465,9 +1927,260 @@ export class CoverageRecorder implements CoverageHooks {
     };
   }
 
+  // ---- signal accounting (slice 2)
+
+  /** A window's summary, or null when none was recorded (an interval from before signals). */
+  #windowSignals(interval: number): Record<string, unknown> | null {
+    const w = this.#sig!.window(interval);
+    if (w === undefined) return null;
+    return {
+      state: w.state,
+      ...(w.reason !== null ? { unknown_reason: w.reason } : {}),
+      window: `w${w.interval}`,
+      novel: w.novel,
+      repeats: w.repeats,
+      seeded: w.seeded,
+      late: w.late,
+      expired_on_arrival: w.expired,
+      last_novel_at: w.lastNovelAt === null ? null : iso(w.lastNovelAt),
+      adm_seq_from: w.admFrom,
+      adm_seq_through: w.admThrough,
+    };
+  }
+
+  /** The subject's signals now: its open window's, or unknown and why. */
+  #subjectSignals(
+    s: Subject,
+    coverage: { coverage: string; unknown_reason?: string },
+  ): Record<string, unknown> {
+    if (coverage.coverage !== "evidence" || s.open === null)
+      return {
+        state: "unknown",
+        // What keeps coverage itself unknown keeps the signals unknown too.
+        unknown_reason: coverage.unknown_reason ?? "no_open_interval",
+        window: null,
+      };
+    return (
+      this.#windowSignals(s.open.id) ?? {
+        state: "unknown",
+        unknown_reason: "not_recorded",
+        window: null,
+      }
+    );
+  }
+
+  #signalHead(): Record<string, unknown> {
+    const sig = this.#sig!;
+    const b = sig.bounds;
+    return {
+      bounds: {
+        dedup_per_subject: b.dedupPerSubject,
+        dedup_global: b.dedupGlobal,
+        log_per_subject: b.logPerSubject,
+        bytes: b.bytes,
+        retention_s: Math.round(b.retentionMs / 1_000),
+        tombstone_s: Math.round(b.tombstoneMs / 1_000),
+        page_rows: b.pageRows,
+      },
+      accounting: {
+        identities: sig.identities,
+        log_rows: sig.logRows,
+        bytes: sig.bytes,
+        ...Object.fromEntries(
+          SIGNAL_COUNTERS.map((k) => [k, sig.counters[k] ?? 0]),
+        ),
+        durability_failed: this.#counters.durability_failed ?? 0,
+      },
+    };
+  }
+
+  #cursorDigest(ear: string, s: Subject, i: Interval): string {
+    return short(
+      JSON.stringify([
+        this.#boot,
+        ear,
+        s.station,
+        s.stream,
+        i.key,
+        i.id,
+        i.run,
+        i.conn,
+        i.policy,
+      ]),
+      12,
+    );
+  }
+
+  /**
+   * One page of one window's admission cursor (`coverage-signals/1`), read-only but for the
+   * retention it applies at its cut T first, as an export does.
+   *
+   * - No `after`: from the start of the subject's open window (refused `no_open_window` when
+   *   there is none). With `after` (a page's `next`): rows with adm_seq above its `since`, of
+   *   that window only, open or closed; a cursor never runs into another window.
+   * - At most `pageRows` rows, oldest first. `more` says rows above the last one exist now;
+   *   `next` carries the last row's adm_seq (an empty page repeats `since`: nothing newer is an
+   *   answer, not a refusal).
+   * - Refused, by name: `cursor_malformed`; `cursor_generation_changed` (another boot);
+   *   `cursor_mismatch` (another ear, subject, key or window, or a since outside the window);
+   *   `window_gone` (dropped by a bound or retention); `cursor_overrun` (rows above `since`
+   *   were dropped from the ring: never a short list).
+   */
+  signalsPage(request: {
+    ear: string;
+    subject: string;
+    after?: string;
+  }): CoverageExportResult {
+    const sig = this.#sig;
+    if (sig === undefined)
+      return refuse(
+        "signals_off",
+        "signal accounting is off (canticle.coverage.signals, read at the daemon's start)",
+      );
+    if (!this.#ears.includes(request.ear))
+      return refuse("unknown_ear", `no such ear: ${request.ear}`);
+    const colon = request.subject.indexOf(":");
+    const subject =
+      colon <= 0
+        ? undefined
+        : this.#subjects.get(
+            this.#subjectKey(
+              request.ear,
+              request.subject.slice(0, colon),
+              request.subject.slice(colon + 1),
+            ),
+          );
+    if (subject === undefined)
+      return refuse(
+        "unknown_subject",
+        "this ear tracks no such station:stream",
+      );
+    if (this.#withhold(subject.station) || this.#withhold(subject.stream))
+      return refuse("withheld", "that subject's name can't be printed");
+    const T = this.#last?.at ?? null;
+    if (T !== null) {
+      this.#retain(T);
+      sig.retain(T);
+    }
+    let interval: Interval | undefined;
+    let since: number;
+    if (request.after === undefined) {
+      interval = subject.open ?? undefined;
+      if (interval === undefined)
+        return refuse(
+          "no_open_window",
+          "the subject has no open window now: nothing to read from its start",
+        );
+      const w = sig.window(interval.id);
+      if (w === undefined)
+        return refuse("window_gone", "that window was not recorded");
+      since = w.admBase;
+    } else {
+      const m =
+        /^s([0-9]{1,9}):([0-9]{1,9}):([0-9]{1,15}):([0-9a-f]{12})$/u.exec(
+          request.after,
+        );
+      if (m === null) return refuse("cursor_malformed", "cursor is malformed");
+      if (Number(m[1]) !== this.#boot)
+        return refuse(
+          "cursor_generation_changed",
+          "the cursor is from another daemon start: read again without one",
+        );
+      const id = Number(m[2]);
+      interval = [
+        ...subject.closed,
+        ...(subject.open ? [subject.open] : []),
+      ].find((i) => i.id === id);
+      if (interval === undefined) {
+        const elsewhere = [...this.#subjects.values()].some(
+          (o) => o.open?.id === id || o.closed.some((i) => i.id === id),
+        );
+        return elsewhere
+          ? refuse("cursor_mismatch", "the cursor belongs to another subject")
+          : refuse(
+              "window_gone",
+              "that window is no longer retained (a bound or retention dropped it)",
+            );
+      }
+      if (this.#cursorDigest(request.ear, subject, interval) !== m[4])
+        return refuse(
+          "cursor_mismatch",
+          "the cursor belongs to another ear, key or window",
+        );
+      since = Number(m[3]);
+    }
+    const w = sig.window(interval.id);
+    if (w === undefined)
+      return refuse("window_gone", "that window was not recorded");
+    const head = w.admThrough ?? w.admBase;
+    if (since < w.admBase || since > head)
+      return refuse("cursor_mismatch", "since is outside this window");
+    const kept = sig.rows(interval.id);
+    const tail = kept[0]?.adm ?? null;
+    if (since < head && (tail === null || tail > since + 1)) {
+      sig.count("cursor_overrun");
+      return refuse(
+        "cursor_overrun",
+        `rows above ${since} were dropped from the ring (its tail is ${tail ?? "empty"}): read again without a cursor`,
+      );
+    }
+    const page = kept
+      .filter((r) => r.adm > since)
+      .slice(0, sig.bounds.pageRows);
+    const last = page.at(-1)?.adm ?? since;
+    const digest = this.#cursorDigest(request.ear, subject, interval);
+    const tag = (run: string | null) =>
+      run === null ? null : `run:${short(run, 8)}`;
+    return {
+      ok: true,
+      doc: {
+        kind: COVERAGE_SIGNALS_KIND,
+        ear: request.ear,
+        subject: `${subject.station}:${subject.stream}`,
+        vocabulary: ["evidence", "unknown"],
+        cut: { T: T === null ? null : iso(T), captured_at: iso(this.#now()) },
+        window: {
+          id: `w${interval.id}`,
+          state: interval.closedAt === null ? "open" : "closed",
+          close_reason: interval.reason,
+          generation: {
+            boot: interval.boot,
+            run: tag(interval.run),
+            conn: interval.conn,
+          },
+          policy_version: interval.policy,
+          from: iso(interval.fromAt),
+          through: iso(interval.throughAt),
+        },
+        signals: this.#windowSignals(interval.id),
+        ring: { tail, head: w.admThrough },
+        after: since,
+        rows: page.map((r) => ({
+          adm_seq: r.adm,
+          observed_at: iso(r.at),
+          rec_seq: r.recSeq,
+          epoch: r.epoch,
+          seq: r.seq,
+          origin: r.origin,
+          late: r.late,
+          expired: r.expired,
+          local_expiry_at: iso(r.localExpiryAt),
+        })),
+        page: {
+          rows: page.length,
+          more: last < head,
+          next: `s${this.#boot}:${interval.id}:${last}:${digest}`,
+        },
+      },
+    };
+  }
+
   #capture(ear: string, only: string | null, mono: number): View {
     const T = this.#last?.at ?? null;
-    if (T !== null) this.#retain(T);
+    if (T !== null) {
+      this.#retain(T);
+      this.#sig?.retain(T);
+    }
     const horizon = T === null ? null : T - this.bounds.retentionMs;
     const subjects = [...this.#subjects.values()]
       .filter(
@@ -1540,6 +2253,9 @@ export class CoverageRecorder implements CoverageHooks {
         dropped_intervals: s.dropped,
         truncated: s.dropped > 0,
         ...coverage,
+        ...(this.#sig !== undefined
+          ? { signals: this.#subjectSignals(s, coverage) }
+          : {}),
       });
       for (const i of [...s.closed, ...(open ? [open] : [])]) {
         rows.push({
@@ -1558,6 +2274,9 @@ export class CoverageRecorder implements CoverageHooks {
             : Math.round(i.throughMono - i.fromMono),
           closed_at: i.closedAt === null ? null : iso(i.closedAt),
           close_reason: i.reason,
+          ...(this.#sig !== undefined
+            ? { signals: this.#windowSignals(i.id) }
+            : {}),
         });
       }
     }
@@ -1574,11 +2293,14 @@ export class CoverageRecorder implements CoverageHooks {
       digest,
       rows,
       head: {
-        kind: COVERAGE_EXPORT_KIND,
+        kind:
+          this.#sig !== undefined
+            ? COVERAGE_EXPORT_KIND_SIGNALS
+            : COVERAGE_EXPORT_KIND,
         ear,
         ...(only !== null ? { subject: only } : {}),
         vocabulary: ["evidence", "unknown"],
-        signal_accounting: "none",
+        signal_accounting: this.#sig !== undefined ? "cursor/1" : "none",
         cut: {
           T: T === null ? null : iso(T),
           captured_at: iso(this.#now()),
@@ -1625,6 +2347,7 @@ export class CoverageRecorder implements CoverageHooks {
           durability_failed: this.#counters.durability_failed ?? 0,
           recorder_invariant: this.#counters.recorder_invariant ?? 0,
         },
+        ...(this.#sig !== undefined ? { signals: this.#signalHead() } : {}),
       },
     };
     this.#views.set(id, view);

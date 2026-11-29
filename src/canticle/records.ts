@@ -47,6 +47,11 @@
 
 import { createHash } from "node:crypto";
 
+import {
+  type ArrivalFields,
+  canonicalSeq,
+  CoverageArrival,
+} from "./coverage-arrival.ts";
 import type { CloseReason, CoverageBreak } from "./coverage.ts";
 import type { HeardProvenance, SourceTuple } from "./exposure.ts";
 import { EXPIRED_SHOWN_MS, expiryIsNews } from "./ids.ts";
@@ -124,6 +129,11 @@ const MAX_STEP_ADMISSIONS = MAX_SNAPSHOT_ENTRIES + 1;
 export interface ConsumerCoverage {
   breaks: CoverageBreak[];
   admissions: Array<{ station: string; stream: string; key: string }>;
+  /**
+   * Every verified surface item this step read, projected at the validated boundary before
+   * its expiry and live-set decisions (frond-ear#150 slice 2): identity metadata only.
+   */
+  arrivals: CoverageArrival[];
   progress?: { recSeq: number };
   /** A fresh baseline: a complete join snapshot, or a new run's landing read from its hello. */
   baseline?: true;
@@ -342,10 +352,13 @@ export interface LiveOmission {
 }
 
 /** A join-snapshot entry, parsed and held until `snapshot_end`. */
+/** An arrival as the consumer projects it, before its place in a step is known. */
+type Projection = Omit<ArrivalFields, "after">;
+
 type SnapshotEntry =
-  | { kind: "frame"; live: LiveRecord }
+  | { kind: "frame"; live: LiveRecord; arrival?: Projection }
   | { kind: "presence"; name: string; state: string }
-  | { kind: "skip" };
+  | { kind: "skip"; arrival?: Projection };
 
 /**
  * Where this connection is with its join snapshot. `not_asked`: no request sent (or a
@@ -666,14 +679,14 @@ export class RecordConsumer {
 
   /** Collect coverage steps from now on (frond-ear#150); `takeCoverage` reads them. */
   trackCoverage(): void {
-    this.#cov ??= { breaks: [], admissions: [] };
+    this.#cov ??= { breaks: [], admissions: [], arrivals: [] };
   }
 
   /** What the step since the last take produced; undefined unless tracking. */
   takeCoverage(): ConsumerCoverage | undefined {
     const taken = this.#cov;
     if (taken === undefined) return undefined;
-    this.#cov = { breaks: [], admissions: [] };
+    this.#cov = { breaks: [], admissions: [], arrivals: [] };
     return taken;
   }
 
@@ -703,6 +716,20 @@ export class RecordConsumer {
     if (cov === undefined) return;
     cov.baseline = true;
     for (const b of cov.breaks) b.prior = true;
+  }
+
+  /**
+   * A verified surface item read (frond-ear#150 slice 2): its arrival, in its place among this
+   * step's breaks. Past the per-step cap, the step breaks every subject instead.
+   */
+  #covArrive(p: Projection): void {
+    const cov = this.#cov;
+    if (cov === undefined) return;
+    if (cov.arrivals.length >= MAX_STEP_ADMISSIONS) {
+      this.#covBreak("limit_event");
+      return;
+    }
+    cov.arrivals.push(CoverageArrival.of({ ...p, after: cov.breaks.length }));
   }
 
   #covAdmit(item: LiveItem): void {
@@ -1060,12 +1087,23 @@ export class RecordConsumer {
       if (!str(name) || !str(fields.state)) return undefined;
       return { kind: "presence", name, state: fields.state };
     }
-    // The same deliverability check as a live `frame` record (§14.18.4).
-    const parsed = this.#parseFrame(fields, nowMs);
+    // The same deliverability check as a live `frame` record (§14.18.4). Its arrival is held
+    // with it, and counts only if the snapshot is applied.
+    const held: { arrival?: Projection } = {};
+    const parsed = this.#parseFrame(
+      fields,
+      nowMs,
+      "snapshot",
+      this.#cov === undefined
+        ? undefined
+        : (p) => {
+            held.arrival = p;
+          },
+    );
     if (parsed === "malformed") return undefined;
-    if (parsed === undefined) return { kind: "skip" };
+    if (parsed === undefined) return { kind: "skip", ...held };
     parsed.item.origin = "snapshot";
-    return { kind: "frame", live: parsed };
+    return { kind: "frame", live: parsed, ...held };
   }
 
   /**
@@ -1091,6 +1129,8 @@ export class RecordConsumer {
     }
     let frames = 0;
     for (const entry of held) {
+      if (entry.kind !== "presence" && entry.arrival !== undefined)
+        this.#covArrive(entry.arrival);
       if (entry.kind === "frame") {
         frames++;
         this.#hold(entry.live, nowMs);
@@ -1182,7 +1222,12 @@ export class RecordConsumer {
   }
 
   #frame(rec: Obj, nowMs: number): void {
-    const parsed = this.#parseFrame(rec, nowMs);
+    const parsed = this.#parseFrame(
+      rec,
+      nowMs,
+      "live",
+      this.#cov === undefined ? undefined : (p) => this.#covArrive(p),
+    );
     if (parsed === "malformed") this.#count("malformed_record");
     else if (parsed !== undefined) this.#hold(parsed, nowMs);
   }
@@ -1500,8 +1545,20 @@ export class RecordConsumer {
    * A `frame` record's fields, checked as §14.18.3–§14.18.4 require: `malformed`, or
    * undefined (counted) when well-formed but not deliverable, or the live record.
    * Live records and join-snapshot entries both come through here.
+   *
+   * `arrive` (coverage tracking, frond-ear#150 slice 2) is told of every item past the
+   * validated verified/surface/item boundary, before its expiry and live-set decisions: one
+   * that arrived expired, and one with no valid local expiry (as such, not an observation),
+   * as well as one held. Its projection reads only the station name, stream, key id, epoch,
+   * seq, `dedup` and local expiry: never the body, text, purpose, state key, lineage, body
+   * ref, principal or idem. A record found malformed after the boundary is no arrival.
    */
-  #parseFrame(rec: Obj, nowMs: number): LiveRecord | "malformed" | undefined {
+  #parseFrame(
+    rec: Obj,
+    nowMs: number,
+    origin: "live" | "snapshot" = "live",
+    arrive?: (p: Projection) => void,
+  ): LiveRecord | "malformed" | undefined {
     const f = rec.frame;
     const times = rec.times;
     const station = rec.station;
@@ -1556,8 +1613,34 @@ export class RecordConsumer {
     if (!str(rec.stream) || !str(rec.class) || !int(rec.hop)) {
       return "malformed";
     }
+    const identity =
+      arrive === undefined
+        ? undefined
+        : {
+            station: station.name,
+            stream: rec.stream,
+            key: f.key_id,
+            epoch: f.epoch,
+            seq: canonicalSeq(f.seq),
+            origin:
+              origin === "snapshot"
+                ? ("snapshot" as const)
+                : rec.dedup === "resurfaced"
+                  ? ("resurfaced" as const)
+                  : ("live" as const),
+          };
     if (!int(times.local_expiry_at) || times.local_expiry_at <= nowMs) {
       this.#count("expired_on_arrival");
+      if (identity !== undefined)
+        arrive!(
+          int(times.local_expiry_at)
+            ? {
+                ...identity,
+                localExpiryAt: times.local_expiry_at,
+                expired: true,
+              }
+            : { ...identity, localExpiryAt: null, expired: false },
+        );
       return undefined; // never delivered without, or past, local_expiry_at
     }
     if (!int(times.issued_at) || !int(times.expires_at)) {
@@ -1628,12 +1711,13 @@ export class RecordConsumer {
           : undefined,
       provenance: () => frameProvenance(rec, run, item, heardAt, offset),
     };
-    return {
-      idem: rec.idem,
-      run,
-      item,
-      localExpiryAt: Math.min(times.local_expiry_at, nowMs + MAX_LOCAL_LIFE_MS),
-    };
+    const localExpiryAt = Math.min(
+      times.local_expiry_at,
+      nowMs + MAX_LOCAL_LIFE_MS,
+    );
+    if (identity !== undefined)
+      arrive!({ ...identity, localExpiryAt, expired: false });
+    return { idem: rec.idem, run, item, localExpiryAt };
   }
 
   /**

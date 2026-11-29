@@ -986,6 +986,71 @@ this start's memory, not the file. Coverage never stops the daemon from starting
 at all (corrupt or truncated) refuses coverage for that start like another daemon's file does
 (`canticle.coverage_refused` with the reason; `coverage-export` says why), and the ear runs without it.
 
+#### Signal accounting: the admission cursor (`canticle.coverage.signals`)
+
+With `canticle.coverage.signals` on as well (frond-ear#150 slice 2, off by default; it needs `enabled`), the daemon
+also counts what arrived while each interval was open: one _window_ per interval. It still never says `quiet`. An
+arrival is every verified surface item this ear read, taken at the point the record is validated and before its expiry
+and live-set decisions, so one that arrived expired, or that the live set refused or later dropped, still counts. Only
+its station, stream, key id (checked against the subject's bound key, never stored), epoch, seq, origin (live,
+snapshot or resurfaced) and local expiry reach the recorder; the body, text, purpose, state key, lineage, body ref,
+principal and idem never do.
+
+- **Identity** is (station, stream, epoch, seq) under the subject's key, seq compared exactly (never as a JS number).
+  Each subject keeps a dedup set of 1,024 identities (16,384 in all), each held until its local expiry plus 5 s. Within
+  that horizon a copy is a `repeat`; past it the identity is forgotten and would count again, so the counts mean "at
+  most once within the horizon", never "exactly once". A key rebound clears the set.
+- **Counts per window:** `novel` (unseen, read live, unexpired), `expired_on_arrival` (unseen, read live, already past
+  its local expiry: an arrival, never a fresh signal), `seeded` (first met in a join snapshot or as a resurfaced copy:
+  current state, not history), `repeats`, and `late` (novel but below the window's high-water seq in its epoch, or from
+  an older epoch; a newer epoch starting low is not late). `last_novel_at` is this ear's own step time of the newest
+  novel arrival: never a station's issue time or a snapshot's first-heard time.
+- **Order, and what a window holds:** a window holds only arrivals of steps it certifies, so every row it holds is at
+  or before its `through`. An arrival goes to its subject's window only when that step moved the window's `through`
+  to itself. An arrival in a step that breaks or closes its subject's interval, after the break or before it (a newcomer
+  the live set refuses, say), is no window's: it is counted (`unattributed`) and held in the dedup set, never omitted,
+  and `through` is not moved to cover it, since that step certified nothing. Nothing opens before a fresh baseline. In
+  the step that opens a window, a live arrival is that window's, a snapshot copy is the baseline, and an arrival the
+  window can't account for (no valid local expiry, another key), whatever its origin, makes it `unknown`. Counts and
+  times never carry from one window to the next; the dedup set does.
+- **`unknown`:** a window goes unknown, until its interval ends, on `dedup_overrun` (an identity it couldn't hold),
+  `arrival_unaccounted` (an item with no valid local expiry: not an observation, nor accounted for) or `key_unbound`
+  (an item under a key other than the subject's). A window opening while an overrun's forgotten identities could still
+  be on air starts unknown.
+- **Durability:** a window's rows and counts are written only with its interval's `through`, in one transaction, so
+  `through` is never in `coverage.db` ahead of an arrival it covers and nothing in it is past `through`. That holds for
+  every write that carries `through`: a checkpoint, a close, an open, and a retention trim (an export or cursor read
+  that trims an open interval writes its window's rows with it). After an abrupt
+  end, a window closes with its interval at the last durable `through`. A failed write closes everything
+  (`durability_failed`) as before; the recovering checkpoint writes back exactly what memory holds, signals included.
+
+`coverage-export` then prints **`coverage-export/1`**: /0 plus `signal_accounting: "cursor/1"`, a `signals` block on
+each subject (its open window's, or `unknown` and why) and each interval (its window's, `null` if none was recorded),
+and the cursor's bounds and counters in the head (`signals.bounds`, `signals.accounting`). It is its own kind, so a
+reader that knows only /0 refuses it rather than misread it; with `signals` off the export is /0, byte for byte as before.
+
+`frond-ear coverage-signals --ear <name> --subject station:stream [--after <c>]` prints one page of one window's cursor,
+`coverage-signals/1`. Without `--after` it reads the subject's open window from its start (refused `no_open_window`
+when none is open). Each row is a novel or expired arrival: `adm_seq` (per subject, rising), `observed_at`, `rec_seq`,
+`epoch`, `seq`, `origin`, `late`, `expired`, `local_expiry_at`. At most 128 rows a page, oldest first; `page.next`
+reads on from the last row, `more` says whether rows above it exist now, and an empty page is an answer (nothing newer),
+not a refusal. A cursor names its boot, window and `since`, and is bound to the ear, subject, key and window (run,
+connection and policy through the interval). It reads its own window to the end, open or closed, and never runs into
+the next. Refused by name: `cursor_malformed`, `cursor_generation_changed` (another daemon start), `cursor_mismatch`
+(another ear, subject, key or window, or a `since` outside the window), `window_gone` (dropped by a bound or
+retention), and `cursor_overrun` (rows above `since` fell out of the 256-row ring: never a short list). `ring.tail` and
+`ring.head` say what the window still holds. A seq of 17 digits or more reads as identity-shaped and refuses the page,
+as any such string does.
+
+Bounds: 1,024 identities per subject, 16,384 in all, 256 rows per subject, 1 MiB of accounted rows and identities
+(apart from the intervals' 4 MiB), 7 days. Counted in `signals.accounting`: `unattributed`, `unaccounted`,
+`key_unbound`, `not_tracked`, `dedup_overrun`, `cursor_overrun`, `log_dropped`, `log_retention_dropped`,
+`windows_dropped`, `restore_discarded`, `limits_reduced`, `durability_failed`. A start under tighter limits than the
+file was written with trims to them before anything is read or written: rows go oldest first, identities soonest
+expiring first, each counted (`limits_reduced`). A subject that lost identities reads `unknown` (`limits_reduced`) for
+any window opening before the last one's horizon, since a copy of a forgotten identity would read as novel. Its closed
+windows' counts stand. Building this activates nothing: no live cut, no `quiet`, and no reader of /1 is wired by it.
+
 ### Delivery modes
 
 By default nothing heard reaches a session unasked (frond-ear#65). An ear opts in with a `canticle.delivery`
@@ -1022,7 +1087,7 @@ and `source` still need a restart.
 | `derivedPublication`    | `false`              | Whether derived publication may open at all ([Derived publication](#derived-publication-binary-canticle161-item-4)). Off: no station call, `derivedQuery` and the capability probe included.                                                                                                                                                                                                                                        |
 | `roomPolicy`            | `observe`            | What the egress gate does at every room output ([Room output](#room-output-and-source-use-frond-ear-scope)): `observe` records and refuses nothing; `strict-fresh` refuses unless the speaker's canticle history is complete. It is a freshness-of-attention gate, not an output-content check; no seat should select it until the frond's source-use rule is settled. Anything else fails config load. It reloads with the config. |
 | `exposure`              | `{"enabled": false}` | The exposure ledger ([Exposure ledger](#exposure-ledger-frond-ear117)): `enabled` (default `false`; off, no rows are written, though its empty table and index are in the schema), `maxAgeMs` (default 7 days) and `maxRecords` (per ear, default 10000) bound the offered and echoed records it keeps.                                                                                                                             |
-| `coverage`              | absent (off)         | Receiver coverage intervals ([Coverage export](#the-coverage-export-frond-ear-coverage-export)): `{"enabled": true}` records them in `coverage.db` beside the database. Read at the daemon's start only. Off, nothing is recorded or written.                                                                                                                                                                                       |
+| `coverage`              | absent (off)         | Receiver coverage intervals ([Coverage export](#the-coverage-export-frond-ear-coverage-export)): `{"enabled": true}` records them in `coverage.db` beside the database; `"signals": true` adds signal accounting, the admission cursor (needs `enabled`). Read at the daemon's start only. Off, nothing is recorded or written.                                                                                                     |
 
 ### Which classes wake (binary-canticle#176 decision 1)
 
