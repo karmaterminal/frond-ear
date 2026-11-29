@@ -184,6 +184,8 @@ const SHAPES: Array<{
   /** What the export says: refusing on a file it could not read, or off. */
   export: RegExp;
   refusedLog: boolean;
+  /** The reason logged once as canticle.coverage_restore_failed (#164), if the file opened. */
+  restoreFailed: string | null;
 }> = [
   {
     name: "stored counters of JSON null",
@@ -193,15 +195,17 @@ const SHAPES: Array<{
     },
     export: /"restored": ?false/u,
     refusedLog: false,
+    restoreFailed: "counters_not_counts",
   },
   {
     name: "stored counters that are not JSON",
     corrupt: (p, o) => {
       history(p, o);
-      setCounters(p, "{garbage");
+      setCounters(p, "{garbage MARK_counters_3j7");
     },
     export: /"restored": ?false/u,
     refusedLog: false,
+    restoreFailed: "counters_not_json",
   },
   {
     name: "a truncated file",
@@ -211,6 +215,7 @@ const SHAPES: Array<{
     },
     export: /coverage was refused at the daemon's start/u,
     refusedLog: true,
+    restoreFailed: null,
   },
 ];
 
@@ -249,6 +254,18 @@ for (const shape of SHAPES) {
     assert.equal(
       /canticle\.coverage_refused/u.test(stderr),
       shape.refusedLog,
+      stderr,
+    );
+    // #164 (2): a restore failure is in the daemon's log too, once, with a fixed reason and
+    // nothing of the file.
+    assert.doesNotMatch(stderr + out.stdout + out.stderr, /MARK_/u);
+    const failed = stderr
+      .split("\n")
+      .filter((l) => l.includes('"canticle.coverage_restore_failed"'))
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    assert.deepEqual(
+      failed.map((l) => l.reason),
+      shape.restoreFailed === null ? [] : [shape.restoreFailed],
       stderr,
     );
     child.kill("SIGTERM");

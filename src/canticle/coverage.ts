@@ -100,6 +100,7 @@ import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
+import type { StructuredLogger } from "../logger.ts";
 import { CoverageArrival } from "./coverage-arrival.ts";
 import {
   type Deferral,
@@ -398,17 +399,55 @@ export function coverageOwner(daemon: {
     .slice(0, 32);
 }
 
-/** The stored counters: absent is none; anything but an object of counts is refused. */
-function readCounters(text: string | undefined): Record<string, number> {
+/**
+ * Why a restore refused the file, as a fixed word (frond-ear#164): what the log and the
+ * export may say. The message is fixed text too; neither ever carries the file's content.
+ */
+export type CoverageRestoreReason =
+  | "boot_not_count"
+  | "rows_without_boot"
+  | "counters_not_json"
+  | "counters_not_counts"
+  | "signal_counters_not_json"
+  | "signal_counters_not_counts";
+
+/** The stored account can't be read back: an ordinary restore failure. */
+export class CoverageRestoreError extends Error {
+  readonly reason: CoverageRestoreReason;
+  constructor(reason: CoverageRestoreReason, message: string) {
+    super(message);
+    this.reason = reason;
+  }
+}
+
+/**
+ * Stored counts: absent is none; anything but an object of counts is refused. A parse error
+ * is replaced, never passed on: its message can quote the stored text.
+ */
+function readCounts(
+  text: string | undefined,
+  what: "counters" | "signal_counters",
+): Record<string, number> {
   if (text === undefined) return {};
-  const value: unknown = JSON.parse(text);
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    throw new CoverageRestoreError(
+      `${what}_not_json`,
+      `coverage.db: the stored ${what} are not JSON`,
+    );
+  }
   if (
     typeof value !== "object" ||
     value === null ||
     Array.isArray(value) ||
     !Object.values(value).every((n) => Number.isSafeInteger(n) && n >= 0)
   )
-    throw new Error("coverage.db: the stored counters are not counts");
+    throw new CoverageRestoreError(
+      `${what}_not_counts`,
+      `coverage.db: the stored ${what} are not counts`,
+    );
   return value as Record<string, number>;
 }
 
@@ -495,11 +534,14 @@ export class CoverageStore {
     // this can't read is a restore failure, rolled back, never a start that throws after it.
     // The boot is always written as plain digits; anything else (`""`, which Number reads as
     // 0, a sign, a space, an exponent) is not one read back (🌿 on #163, frond-ear#164).
-    if (row !== undefined && !/^\d+$/u.test(row.v))
-      throw new Error("coverage.db: the stored boot is not a count");
+    const notCount = () =>
+      new CoverageRestoreError(
+        "boot_not_count",
+        "coverage.db: the stored boot is not a count",
+      );
+    if (row !== undefined && !/^\d+$/u.test(row.v)) throw notCount();
     const held = row === undefined ? 0 : Number(row.v);
-    if (!Number.isSafeInteger(held))
-      throw new Error("coverage.db: the stored boot is not a count");
+    if (!Number.isSafeInteger(held)) throw notCount();
     // No boot with rows present: the boot those rows were made under is unknown, so taking
     // boot 1 again could repeat one.
     if (
@@ -512,13 +554,17 @@ export class CoverageStore {
           .get() as { n: number }
       ).n !== 0
     )
-      throw new Error("coverage.db: rows are stored with no boot");
-    const counters = readCounters(
+      throw new CoverageRestoreError(
+        "rows_without_boot",
+        "coverage.db: rows are stored with no boot",
+      );
+    const counters = readCounts(
       (
         this.#db.prepare("SELECT v FROM meta WHERE k = 'counters'").get() as
           | { v: string }
           | undefined
       )?.v,
+      "counters",
     );
     const subjects = (
       this.#db.prepare("SELECT * FROM subjects ORDER BY id").all() as Array<
@@ -735,15 +781,7 @@ export class CoverageStore {
     const counters = this.#db
       .prepare("SELECT v FROM meta WHERE k = 'signal_counters'")
       .get() as { v: string } | undefined;
-    const parsed: unknown =
-      counters === undefined ? {} : JSON.parse(counters.v);
-    if (
-      typeof parsed !== "object" ||
-      parsed === null ||
-      Array.isArray(parsed) ||
-      !Object.values(parsed).every((n) => Number.isSafeInteger(n) && n >= 0)
-    )
-      throw new Error("coverage.db: the stored signal counters are not counts");
+    const parsed = readCounts(counters?.v, "signal_counters");
     const reasons = new Set([
       "dedup_overrun",
       "arrival_unaccounted",
@@ -751,7 +789,7 @@ export class CoverageStore {
       "limits_reduced",
     ]);
     return {
-      counters: parsed as Record<string, number>,
+      counters: parsed,
       subjects: all("SELECT * FROM signal_subjects ORDER BY subject").map(
         (r) => ({
           subject: Number(r.subject),
@@ -950,6 +988,11 @@ export interface CoverageRecorderOptions {
    * identity check): its subject is left out of the view and counted as withheld.
    */
   withhold?: (name: string) => boolean;
+  /**
+   * Where a restore failure is told, once per failure episode (frond-ear#164): a fixed
+   * reason, never the file's content.
+   */
+  logger?: Pick<StructuredLogger, "log">;
   /** The recorder's own monotonic clock, to judge a step's lag. */
   monotonic?: () => number;
   now?: () => number;
@@ -1000,6 +1043,9 @@ export class CoverageRecorder implements CoverageHooks {
   readonly #now: () => number;
   readonly #timers: NonNullable<CoverageRecorderOptions["timers"]>;
   readonly #withhold: (name: string) => boolean;
+  readonly #logger: Pick<StructuredLogger, "log"> | undefined;
+  /** A restore failure has been logged and no restore has worked since. */
+  #restoreFailLogged = false;
   #timer: unknown;
   #boot = 0;
   readonly #subjects = new Map<string, Subject>();
@@ -1044,6 +1090,7 @@ export class CoverageRecorder implements CoverageHooks {
       clearTimeout: (h: unknown) => clearTimeout(h as NodeJS.Timeout),
     };
     this.#withhold = options.withhold ?? (() => false);
+    this.#logger = options.logger;
     this.#sig =
       options.signals === true
         ? new SignalLedger({
@@ -1101,12 +1148,33 @@ export class CoverageRecorder implements CoverageHooks {
         this.#store.signalTables();
         signals = this.#store.readSignals();
       }
-    } catch {
+    } catch (error) {
       if (this.#durable) {
         this.#durable = false;
         this.#count("durability_failed");
       }
+      if (!this.#restoreFailLogged) {
+        // Once per failure episode, with a fixed reason: an error's own message can quote the
+        // file (a parse error, a trigger's text), so it is never logged.
+        this.#restoreFailLogged = true;
+        const errstr = (error as { errstr?: unknown } | null)?.errstr;
+        this.#logger?.log("error", "canticle.coverage_restore_failed", {
+          reason:
+            error instanceof CoverageRestoreError
+              ? error.reason
+              : "store_error",
+          // SQLite's fixed text for the result code (sqlite3_errstr), never its message.
+          ...(typeof errstr === "string" &&
+          !(error instanceof CoverageRestoreError)
+            ? { sqlite: errstr }
+            : {}),
+        });
+      }
       return false;
+    }
+    if (this.#restoreFailLogged) {
+      this.#restoreFailLogged = false;
+      this.#logger?.log("info", "canticle.coverage_restored", {});
     }
     // While the file was unread nothing opened, so memory holds only subject markers (from
     // a tune or an admission) and counts: the markers are tracked again below, after the

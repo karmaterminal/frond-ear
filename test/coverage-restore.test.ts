@@ -89,12 +89,24 @@ const OK: CoverageCondition = {
   conn: 1,
 };
 
+/** A log capture: every line the recorder logs, as the structured logger would get it. */
+class Logged {
+  readonly lines: Array<{ level: string; event: string; fields: object }> = [];
+  log(level: string, event: string, fields: object = {}): void {
+    this.lines.push({ level, event, fields });
+  }
+  of(event: string) {
+    return this.lines.filter((l) => l.event === event);
+  }
+}
+
 /** One recorder on `store`, fed ordered synthetic steps. Integer times: sizes repeat. */
 function stepRig(
   bounds: Partial<CoverageBounds> = {},
   path = dbPath(),
   store: CoverageStore = new CoverageStore(path, OWNER),
   start = 1_790_000_000_000,
+  logger?: Logged,
 ) {
   let at = start;
   let mono = 10_000;
@@ -104,6 +116,7 @@ function stepRig(
     contract: "host-daemon/1",
     ears: ["g"],
     bounds,
+    ...(logger ? { logger } : {}),
     now: () => at,
     monotonic: () => mono,
   });
@@ -504,4 +517,115 @@ test("#164 (1) control: a stored boot of plain digits restores, and a fresh file
   const fresh = stepRig();
   assert.equal(fresh.recorder.boot, 1);
   fresh.recorder.close();
+});
+
+// (2) A restore failure is logged once per failure episode, with a fixed reason and no file
+// content: the markers below sit in the stored counters (keys, values, unparsable text), in a
+// trigger's own message and in a stored row, and must never reach the log.
+
+/** A file with history whose interval row carries a marker in its run (a valid row). */
+function markedHistory(): string {
+  const { path } = storedHistory();
+  const db = new DatabaseSync(path);
+  db.prepare("UPDATE intervals SET run = ?").run("MARK_row_run_5c1");
+  db.close();
+  return path;
+}
+
+for (const [shape, corrupt, reason, sqlite] of [
+  [
+    "counters that are not counts",
+    (p: string) =>
+      setMeta(p, "counters", '{"MARK_ctr_key_7f3":"MARK_ctr_val_9q2"}'),
+    "counters_not_counts",
+    undefined,
+  ],
+  [
+    "counters that are not JSON",
+    (p: string) => setMeta(p, "counters", "{MARK_json_4k1"),
+    "counters_not_json",
+    undefined,
+  ],
+  [
+    "a boot that is not a count",
+    (p: string) => setMeta(p, "boot", "MARK_boot_2v8"),
+    "boot_not_count",
+    undefined,
+  ],
+  [
+    "a SQLite refusal of the boot write",
+    (p: string) => {
+      const db = new DatabaseSync(p);
+      db.exec(
+        "CREATE TRIGGER block_boot BEFORE INSERT ON meta WHEN NEW.k = 'boot' BEGIN SELECT RAISE(ABORT, 'MARK_trigger_8d0'); END",
+      );
+      db.close();
+    },
+    "store_error",
+    "constraint failed",
+  ],
+] as const) {
+  test(`#164 (2): a restore failure (${shape}) is logged once as canticle.coverage_restore_failed, a fixed reason and no file content`, () => {
+    const path = markedHistory();
+    corrupt(path);
+    const logged = new Logged();
+    const r = stepRig({}, path, undefined, 1_790_000_100_000, logged);
+    r.prime(["ops:a"]);
+    for (let i = 0; i < 3; i++) r.recorder.checkpoint();
+    // The markers are in the file (a control for the check below), never in the log.
+    const file = new DatabaseSync(path, { readOnly: true });
+    assert.match(
+      JSON.stringify([
+        file.prepare("SELECT * FROM meta").all(),
+        file.prepare("SELECT sql FROM sqlite_master").all(),
+      ]),
+      /MARK_/u,
+    );
+    assert.match(
+      JSON.stringify(file.prepare("SELECT * FROM intervals").all()),
+      /MARK_row_run_5c1/u,
+    );
+    file.close();
+    assert.doesNotMatch(
+      JSON.stringify(logged.lines),
+      /MARK_/u,
+      "no file content in the log",
+    );
+    const failed = logged.of("canticle.coverage_restore_failed");
+    assert.equal(failed.length, 1, "once per failure episode, not per retry");
+    assert.equal(failed[0]!.level, "error");
+    assert.deepEqual(
+      failed[0]!.fields,
+      sqlite === undefined ? { reason } : { reason, sqlite },
+    );
+    assert.equal(page(r.recorder, "g").source.restored, false);
+    r.recorder.close();
+    assert.equal(logged.of("canticle.coverage_restore_failed").length, 1);
+  });
+}
+
+test("#164 (2): the episode ends when a restore works: canticle.coverage_restored once, and a start that restores logs nothing", () => {
+  const { path, stored } = storedHistory();
+  setMeta(path, "counters", "{MARK_json_4k1");
+  const logged = new Logged();
+  const r = stepRig({}, path, undefined, 1_790_000_100_000, logged);
+  r.recorder.checkpoint();
+  setMeta(path, "counters", stored.meta.counters!);
+  r.recorder.checkpoint();
+  r.recorder.checkpoint();
+  assert.deepEqual(
+    logged.lines.map((l) => [l.level, l.event, l.fields]),
+    [
+      [
+        "error",
+        "canticle.coverage_restore_failed",
+        { reason: "counters_not_json" },
+      ],
+      ["info", "canticle.coverage_restored", {}],
+    ],
+  );
+  r.recorder.close();
+  const quiet = new Logged();
+  stepRig({}, path, undefined, 1_790_000_200_000, quiet).recorder.close();
+  assert.deepEqual(quiet.lines, [], "a start that restores logs nothing");
 });

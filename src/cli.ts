@@ -207,6 +207,7 @@ async function runDaemon(argv: string[]): Promise<void> {
         ears: Object.keys(config.ears),
         withhold: (name) => identityShape(name) !== null,
         signals: config.canticle?.coverage?.signals === true,
+        logger,
       });
     } catch (error) {
       coverage = undefined;
