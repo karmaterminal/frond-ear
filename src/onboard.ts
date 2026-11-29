@@ -1092,6 +1092,13 @@ export async function doctorChecks(
   if (status) {
     const state = status.gateway.state;
     const connected = state === "connected";
+    if (state === "dry-run" && !token.ok) {
+      // cli.ts reads no token in dry-run (`runtime.dryRun ? "" : readBotToken(env)`). Live, or
+      // with no answer, doctor can't know that, so the check stays required there.
+      token.required = false;
+      token.detail +=
+        "; the running daemon is in dry-run and reads no token, but a live daemon needs one";
+    }
     checks.push({
       name: "gateway",
       ok: connected || state === "dry-run",
