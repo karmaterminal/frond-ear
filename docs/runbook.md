@@ -1007,7 +1007,8 @@ principal and idem never do.
   novel arrival: never a station's issue time or a snapshot's first-heard time.
 - **Order:** an arrival after a break in the same step is no window's (`unattributed`), and nothing opens before a fresh
   baseline. A live arrival in the step that opens a window is that window's; a snapshot copy there is the baseline.
-  Counts and times never carry from one window to the next; the dedup set does.
+  An arrival the window can't account for in that step (no valid local expiry, another key), whatever its origin,
+  makes the window it opens `unknown`. Counts and times never carry from one window to the next; the dedup set does.
 - **`unknown`:** a window goes unknown, until its interval ends, on `dedup_overrun` (an identity it couldn't hold),
   `arrival_unaccounted` (an item with no valid local expiry: not an observation, nor accounted for) or `key_unbound`
   (an item under a key other than the subject's). A window opening while an overrun's forgotten identities could still

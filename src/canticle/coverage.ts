@@ -102,7 +102,7 @@ import { DatabaseSync } from "node:sqlite";
 
 import { CoverageArrival } from "./coverage-arrival.ts";
 import {
-  type ArrivalKind,
+  type Deferral,
   DEFAULT_SIGNAL_BOUNDS,
   SIGNAL_COUNTERS,
   type SignalBounds,
@@ -928,11 +928,14 @@ export interface CoverageRecorderOptions {
   };
 }
 
-/** A live arrival that found no window open, held to the end of its step. */
+/**
+ * An arrival that found no window open, held to the end of its step: a live one's kind, or a
+ * refusal (any origin) that a window this step opens must take.
+ */
 interface Deferred {
   subject: Subject;
   a: CoverageArrival;
-  kind: ArrivalKind;
+  d: Deferral;
 }
 
 interface View {
@@ -1363,7 +1366,7 @@ export class CoverageRecorder implements CoverageHooks {
         sig.count("not_tracked");
         continue;
       }
-      const kind = sig.arrive(
+      const d = sig.arrive(
         subject.id,
         subject.key,
         subject.open?.id ?? null,
@@ -1371,11 +1374,15 @@ export class CoverageRecorder implements CoverageHooks {
         s.at,
         s.progress?.recSeq ?? null,
       );
-      if (kind !== null) deferred.push({ subject, a, kind });
+      if (d !== null) deferred.push({ subject, a, d });
     }
   }
 
-  /** A live arrival read before its subject's window opened this step is that window's. */
+  /**
+   * What an arrival read before its subject's window opened this step left is that window's: a
+   * live arrival's count, or a refusal, which makes it unknown (🪨 on #165). Otherwise it is
+   * counted as no window's.
+   */
   #settle(
     deferred: readonly Deferred[],
     opened: ReadonlySet<Interval>,
@@ -1386,7 +1393,7 @@ export class CoverageRecorder implements CoverageHooks {
     for (const d of deferred) {
       const open = d.subject.open;
       if (open !== null && opened.has(open))
-        sig.attribute(open.id, d.a, d.kind, s.at, s.progress?.recSeq ?? null);
+        sig.attribute(open.id, d.a, d.d, s.at, s.progress?.recSeq ?? null);
       else sig.count("unattributed");
     }
   }

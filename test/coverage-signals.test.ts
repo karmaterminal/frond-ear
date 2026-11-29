@@ -1101,6 +1101,48 @@ test("pin 4, order in the opening step: a live arrival in the step that opens a 
   );
 });
 
+/** 🪨 on #165: join, a valid frame, A→B→A; the next frame's step is the one that opens the window. */
+function openingStep(patch: Parameters<ReturnType<typeof rig>["frame"]>[2]) {
+  const r = rig();
+  r.client.start();
+  r.join(10);
+  r.frame("a", 1);
+  r.retune({ g: ["ops:b"] });
+  r.retune({ g: ["ops:a"] });
+  r.frame("a", 2, patch);
+  const ws = r.windows("ops:a");
+  assert.equal(ws.length, 2, "the frame's step opened the second window");
+  const acc = (r.page().signals as Row & { accounting: Row }).accounting;
+  return { r, w: ws[1]!, acc };
+}
+
+test("🪨 on #165, invalid expiry in the opening step: the window it opens is unknown (arrival_unaccounted), never evidence, and the arrival is not lost before it", () => {
+  const { r, w, acc } = openingStep({
+    patch: (x) => ((x.times as Row).local_expiry_at = "soon"),
+  });
+  assert.equal(w.state, "unknown");
+  assert.equal(w.unknown_reason, "arrival_unaccounted");
+  assert.equal(r.signals("ops:a")!.state, "unknown");
+  assert.equal(acc.unaccounted, 1);
+  assert.equal(acc.unattributed, 0, "the new window's, not before it");
+});
+
+test("🪨 on #165, a wrong key in the opening step: an expired item under another key binds nothing, and the window it opens is unknown (key_unbound)", () => {
+  const { r, w, acc } = openingStep({ ttl: -1, key: KEY2 });
+  assert.equal(w.state, "unknown");
+  assert.equal(w.unknown_reason, "key_unbound");
+  assert.equal(r.signals("ops:a")!.state, "unknown");
+  assert.equal(acc.key_unbound, 1);
+  assert.equal(acc.unattributed, 0);
+});
+
+test("🪨 on #165, the control: a valid arrival in the opening step is that window's, and it reads evidence", () => {
+  const { w, acc } = openingStep({});
+  assert.equal(w.state, "evidence");
+  assert.equal(w.novel, 1);
+  assert.equal(acc.unattributed, 0);
+});
+
 test("pin 3, a discarded join snapshot seeds nothing: its entries count only when it is applied", () => {
   const r = rig();
   r.client.start();

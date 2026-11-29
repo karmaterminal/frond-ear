@@ -26,7 +26,8 @@
 // - Order inside a step is the event: an arrival after a break in the same step is no window's
 //   (the old one closed, and a new one opens only after a fresh baseline). A live arrival in the
 //   step that opens a window is that window's; a snapshot copy in it is the baseline, not the
-//   window's. Arrivals in no window are counted (`unattributed`), and still enter the dedup set,
+//   window's. An arrival it can't account for (no valid local expiry, another key) in that step,
+//   whatever its origin, makes the window it opens unknown: never counted as before it (🪨). Arrivals in no window are counted (`unattributed`), and still enter the dedup set,
 //   so a later copy is a repeat.
 // - A window is `evidence` or `unknown`. It goes unknown, and stays so until its interval ends,
 //   when an identity can't be held (`dedup_overrun`: the subject's or the global set is full,
@@ -74,6 +75,13 @@ export type SignalUnknown =
   | "dedup_overrun"
   | "arrival_unaccounted"
   | "key_unbound";
+/**
+ * What an arrival that found no window leaves for the end of its step: its kind (a live one),
+ * or why it can't be accounted for (any origin). A window the same step opens takes either.
+ */
+export type Deferral =
+  | { kind: ArrivalKind }
+  | { refused: "arrival_unaccounted" | "key_unbound" };
 
 /** One window: the signal accounting of one interval (its id is the interval's). */
 export interface SignalWindow {
@@ -403,8 +411,10 @@ export class SignalLedger {
 
   /**
    * One arrival for one subject. `window` is the subject's open window at this point of the
-   * step, or null. Returns the arrival's kind when it found no window and was read live, so
-   * the recorder may give it to a window this same step opens; null otherwise.
+   * step, or null. With no window, it returns what a window this same step opens must take
+   * (🪨 on #165): a live arrival's kind, or the refusal of one it can't account for, whatever
+   * its origin, so an opening step's unaccounted arrival can never leave its window evidence.
+   * Null when there is nothing to carry (it was counted here).
    */
   arrive(
     subject: number,
@@ -413,15 +423,15 @@ export class SignalLedger {
     a: CoverageArrival,
     at: number,
     recSeq: number | null,
-  ): ArrivalKind | null {
+  ): Deferral | null {
     const sub = this.#sub(subject);
     this.#purge(sub, at);
     const w = window === null ? undefined : this.#windows.get(window);
     if (a.localExpiryAt === null) {
       // No valid local expiry: not an observation, and not accounted for either.
       this.count("unaccounted");
-      if (w !== undefined) this.#unknown(w, "arrival_unaccounted");
-      else this.count("unattributed");
+      if (w === undefined) return { refused: "arrival_unaccounted" };
+      this.#unknown(w, "arrival_unaccounted");
       return null;
     }
     // No key bound yet: the first arrival's key stands in for it until one is.
@@ -429,8 +439,8 @@ export class SignalLedger {
     if (boundKey === null) sub.provisional = key;
     if (a.key !== key) {
       this.count("key_unbound");
-      if (w !== undefined) this.#unknown(w, "key_unbound");
-      else this.count("unattributed");
+      if (w === undefined) return { refused: "key_unbound" };
+      this.#unknown(w, "key_unbound");
       return null;
     }
     const id = `${a.epoch}:${a.seq}`;
@@ -453,14 +463,14 @@ export class SignalLedger {
       this.count("unattributed");
       return null;
     }
-    return kind;
+    return { kind };
   }
 
-  /** A live arrival this step read before it opened `window`. */
+  /** What an arrival this step read before it opened `window` left: its kind, or a refusal. */
   attribute(
     window: number,
     a: CoverageArrival,
-    kind: ArrivalKind,
+    d: Deferral,
     at: number,
     recSeq: number | null,
   ): void {
@@ -470,7 +480,8 @@ export class SignalLedger {
       this.count("unattributed");
       return;
     }
-    this.#tally(w, sub, kind, a, at, recSeq);
+    if ("refused" in d) this.#unknown(w, d.refused);
+    else this.#tally(w, sub, d.kind, a, at, recSeq);
   }
 
   #tally(
