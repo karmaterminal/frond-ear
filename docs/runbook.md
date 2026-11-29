@@ -963,7 +963,16 @@ later found lost, so `through_rec_seq` is the exact bound.
 page of that same view. A cursor is refused once its view expires (60 s), the daemon restarts, or the source
 generation or applied tune moves. The words are `evidence` and `unknown` only. An interval says the ear could observe
 the stream, never that nothing arrived (`signal_accounting: "none"`). Bounds: 64 subjects, 128 rows per subject, 7
-days, 8192 rows and 4 MiB in all; truncation is reported per subject (`dropped_intervals`, `retained_from`).
+days, 8192 rows and 4 MiB in all; truncation is reported per subject (`dropped_intervals`, `retained_from`). The oldest
+closed interval goes first; with none left, the oldest open one closes (`limit_event`) and goes. The row and byte bounds
+hold after every recorded step, every checkpoint (every 5 s, and at a clean stop) and every start, including the start
+after an abrupt end, whose closing of the intervals left open (`daemon_restart`) grows their rows, and while writes are
+failing. One growth waits for the next checkpoint: an open row gets a little longer as `through` moves, and the
+checkpoint accounts that and holds the bounds before it writes. If subject markers alone are past a bound, nothing
+opens or is admitted and `over_budget` counts it. Retention is judged against the last recorded step, so after a start it applies from the first step. A drop is in
+`coverage.db` against its subject at once, and in the aggregate counters (`accounting`) from the next checkpoint, which
+writes them after its own bound pass. After a write failure (`durable: false`), nothing opens until a checkpoint has
+written back exactly what memory holds, bounds already held.
 
 ### Delivery modes
 
