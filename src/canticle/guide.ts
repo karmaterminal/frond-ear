@@ -27,6 +27,7 @@
 // - Paginated by an opaque keyset cursor over (station, stream), so a row that leaves
 //   between pages moves nothing past the cursor.
 
+import { listenerWord } from "./coverage.ts";
 import type { DeliveryMode } from "./delivery.ts";
 import { identity } from "./delivery.ts";
 import { iso, STALE_AFTER_MS, token } from "./hear.ts";
@@ -312,13 +313,7 @@ export function guideView(
     ear: options.ear,
     at: iso(now),
     look: LOOK,
-    listener: view.ended
-      ? "ended"
-      : !view.listening
-        ? "not listening"
-        : view.blind
-          ? "blind"
-          : "listening",
+    listener: listenerWord(view),
     delivery: earMode,
     ...(options.query !== undefined ? { query: options.query } : {}),
     streams: sorted.length,
