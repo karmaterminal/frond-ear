@@ -43,15 +43,31 @@
 // - The recorder checks its own input: a skipped or repeated step, monotonic time going back,
 //   wall time disagreeing with monotonic time by more than `clockSkewMs`, or a step delivered
 //   more than `maxLagMs` after the source stamped it closes every interval.
-// - Durability: every open and close is written when it happens; `through` is checkpointed
-//   every `checkpointMs`. After an abrupt end, the next start closes each interval left open
-//   at its last checkpointed `through` (daemon_restart) and claims nothing after it. A failed
-//   write closes everything (durability_failed), and nothing opens again until a write works.
+// - Durability: every open and close, and every drop, is written when it happens; `through`
+//   and the counters are written at each checkpoint (every `checkpointMs`, and at close), after
+//   that checkpoint's bound pass, so they include its drops and limit events. A drop made
+//   between checkpoints is in the file at once against its subject (`dropped`), and in the
+//   aggregate counters from the next checkpoint. After an abrupt end, the next start closes
+//   each interval left open at its last checkpointed `through` (daemon_restart), claims nothing
+//   after it, holds the bounds, and writes the result and the counters. A failed write closes
+//   everything (durability_failed), and nothing opens again until a write works: the recovering
+//   checkpoint replaces the file's rows with exactly what memory holds, bounds already held,
+//   and only then is the store durable again.
 // - Bounds (🌫's defaults, whichever comes first): 64 subjects, 128 rows per subject (its open
 //   interval included), 7 days, 8192 rows in all (subject markers and open rows included), and
 //   4 MiB of accounted metadata (each row's JSON as stored). The oldest closed interval goes
-//   first, always counted against its own subject (`dropped`, `retained_from`). An open
-//   interval older than the horizon has its start trimmed to it, never kept as a loophole.
+//   first, always counted against its own subject (`dropped`, `retained_from`); with no closed
+//   row left, the oldest-started open interval closes (`limit_event`) and goes. The row and
+//   byte bounds hold after every step, checkpoint and start, and while writes fail. `through`
+//   moving grows an open row between checkpoints without being accounted, so memory can be
+//   past the byte bound by that growth until the next checkpoint re-accounts it (the file's
+//   rows are at their last checkpoint, which held it). Subject markers alone can't give way:
+//   past the bound with nothing else left, that is counted (`over_budget`), nothing opens or
+//   is admitted, and it stays past the bound. The subject bound applies to admission: a start
+//   with fewer `subjects` configured keeps the subjects it already tracks. Retention is judged
+//   against the last step's time, at each checkpoint and export, so a start applies it from
+//   its first step. An open interval older than the horizon has its start trimmed to it,
+//   never kept as a loophole.
 // - Ownership (🌿 on #152): coverage.db carries its daemon's identity (`coverageOwner`: the
 //   resolved database path and the endpoint). A file another daemon owns, or one with rows
 //   and no owner, is refused at open, so two daemons sharing a state directory never take
@@ -754,6 +770,16 @@ export class CoverageRecorder implements CoverageHooks {
       for (const i of subject.closed) this.#bytes += i.bytes;
     }
     this.#write(() => this.#store.saveIntervals(closedNow));
+    // Those closures grew their rows (a closed row is longer than the open one), and the
+    // bounds may be smaller than the ones the file was written under: hold them before
+    // anything is exported (🌫 on #156). Nothing is open now, so only closed rows give way,
+    // each written as it goes; then the counters, so the file agrees at once.
+    for (const subject of byId.values()) {
+      while (subject.closed.length > this.bounds.perSubject)
+        this.#dropOldest(subject);
+    }
+    this.#holdBound(this.#now());
+    this.#write(() => this.#store.saveCounters(this.#counters));
   }
 
   // ---- the hook
@@ -892,6 +918,9 @@ export class CoverageRecorder implements CoverageHooks {
         this.#count("not_opened_bound");
         continue;
       }
+      // A write that failed while making room closed everything: nothing opens until a
+      // write works (and what this step opened before it was closed with the rest).
+      if (!this.#durable) break;
       subject.open = interval;
       this.#rows += 1;
       this.#bytes += interval.bytes;
@@ -1151,9 +1180,20 @@ export class CoverageRecorder implements CoverageHooks {
     }
   }
 
-  /** Write `through` for open intervals and the counters. Never moves `through`. */
+  /**
+   * Write `through` for open intervals and the counters. Never moves `through`. The bounds
+   * are held first, so what is written (rows, deletions, counters) is the bound state, and
+   * the counters written include every drop and limit event that pass made (🌫 on #156).
+   */
   checkpoint(): void {
-    if (this.#last !== undefined) this.#retain(this.#last.at);
+    const at = this.#last?.at ?? this.#now();
+    if (this.#last !== undefined) this.#retain(at);
+    // A row grows a little as `through` moves: account it, then hold the bounds.
+    for (const s of this.#subjects.values()) {
+      if (s.open?.dirty) this.#resize(s.open);
+    }
+    this.#holdBound(at);
+    // After the bound pass: a row it closed was written then, and is no longer dirty.
     const dirty: Interval[] = [];
     for (const s of this.#subjects.values()) {
       if (s.open?.dirty) dirty.push(s.open);
@@ -1162,7 +1202,7 @@ export class CoverageRecorder implements CoverageHooks {
     const ok = this.#write(() => {
       if (!wasDurable) {
         // Writes (deletions too) were skipped while the store failed: replace the file's
-        // rows with exactly what memory holds before anything may open.
+        // rows with exactly what memory holds, bound already held, before anything may open.
         const subjects = [...this.#subjects.values()];
         this.#store.replaceAll(
           subjects,
@@ -1172,12 +1212,7 @@ export class CoverageRecorder implements CoverageHooks {
       this.#store.saveCounters(this.#counters);
     }, true);
     if (ok) {
-      for (const i of dirty) {
-        i.dirty = false;
-        this.#resize(i);
-      }
-      // A row grows a little as `through` moves: keep the byte bound after it.
-      this.#holdBound(this.#last?.at ?? this.#now());
+      for (const i of dirty) i.dirty = false;
       // A write worked again: intervals may open on the next certified step, never before.
       if (!wasDurable) this.#durable = true;
     }
@@ -1203,6 +1238,10 @@ export class CoverageRecorder implements CoverageHooks {
           this.#resize(open);
           subject.closed.push(open);
         }
+        // Those closures grew their rows: memory keeps the bounds while writes fail. The
+        // drops can't be written now (#write skips them); the recovering checkpoint's
+        // replaceAll writes exactly what memory holds.
+        this.#holdBound(at);
       }
       return false;
     }
