@@ -55,3 +55,47 @@ test("canticle scope: an ear with no applied tune, or a status with none, keeps 
     assert.deepEqual(scoped.appliedTune, {});
   }
 });
+
+test("canticle scope: counts keep only the source's own health, and every station-traffic tally is left out", () => {
+  const scoped = canticleStatusFor(
+    {
+      state: "listening",
+      onAir: 6,
+      journal: 2,
+      evidence: { "bad-signature": 5 },
+      joinSnapshot: "complete",
+      joinSnapshotFrames: 40,
+      joinSnapshotOmitted: 3,
+      counts: {
+        saveFailures: 0,
+        malformed_record: 1,
+        records_lost: 2,
+        live_overflow_untuned: 3,
+        snapshot_seq: 1,
+        datagrams: 11,
+        items: 6,
+        evidence: 5,
+        expired_on_arrival: 10,
+        not_deliverable_over_quota: 10,
+        snapshot_frames: 40,
+        live_overflow: 9,
+        live_overflow_tuned: 8,
+        a_count_added_later: 1,
+      },
+      appliedTune: { alpha: ["ops:ops.fleet"] },
+    },
+    "alpha",
+  );
+  assert.deepEqual(scoped, {
+    state: "listening",
+    joinSnapshot: "complete",
+    counts: {
+      saveFailures: 0,
+      malformed_record: 1,
+      records_lost: 2,
+      live_overflow_untuned: 3,
+      snapshot_seq: 1,
+    },
+    appliedTune: { alpha: ["ops:ops.fleet"] },
+  });
+});

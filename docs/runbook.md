@@ -198,9 +198,14 @@ about that ear needs, for a watcher that reads one ear: `ear` (the scope), that 
 `ears` (the same row `status` shows), and the daemon-wide fields that are not about another ear.
 `paused`, `gateway` and `catchUp.running` are kept whole. In `canticle`, the source's own state
 and receive health (`state`, `receiveHealth`, `reasons`, `lastFailure`, `joinSnapshot`, `mute`,
-`breaker` and the like) are kept whole, and so is `counts`, except `live_overflow` and
-`live_overflow_tuned`, which add up drops over every ear's tuned streams. What the source keeps for
-every ear together is cut to this ear's tune:
+`breaker` and the like) are kept whole. Of `counts`, only the source's own link, protocol and
+durability health is kept (`saveFailures`, `malformed_record`, `records_lost`, the bootstrap and
+snapshot errors, …). No ear's view shows a number that moves with another ear's traffic. So
+every count that adds up records from every station (`datagrams`, `items`, `evidence`,
+`expired_on_arrival`, `not_deliverable_*`, `snapshot_frames`, `live_overflow`,
+`live_overflow_tuned`, …) is left out. For the same reason, so are the embedded `onAir`,
+`journal` and `evidence`, and the host-daemon `joinSnapshotFrames` and `joinSnapshotOmitted`.
+What the source keeps for every ear together is cut to this ear's tune:
 
 - `appliedTune` holds only this ear's tune.
 - `stations` holds only the stations that tune admits (a `*:` pattern admits every station).
