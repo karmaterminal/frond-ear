@@ -758,6 +758,75 @@ test("doctor: a 0644 token, a dead gateway, and a missing daemon each fail a req
   }
 });
 
+test("doctor: a dry-run daemon reads no token, so a token failure is advisory; live or unreachable, it stays required (#159)", async () => {
+  const directory = temp();
+  const configPath = join(directory, "frond-ear.json");
+  writeFileSync(configPath, JSON.stringify(CONFIG_JSON));
+  const socketPath = join(directory, "run", "daemon.sock");
+  // No DISCORD_BOT_TOKEN*, and no token file at the default path either.
+  const env = {
+    FROND_EAR_SOCKET: socketPath,
+    FROND_EAR_CONF_DIR: join(directory, "conf"),
+  };
+  let state = "dry-run";
+  const h = harness(parseConfig(CONFIG_JSON), {
+    gatewayStatus: () => ({ state }),
+  });
+  const server = await listenUnix(h.daemon, socketPath);
+  try {
+    const dry = await doctor(["--config", configPath], env);
+    assert.equal(dry.byName("gateway").ok, true);
+    const token = dry.byName("token");
+    assert.equal(token.ok, false);
+    assert.equal(token.required, false);
+    assert.match(
+      token.detail,
+      /neither DISCORD_BOT_TOKEN_FILE nor DISCORD_BOT_TOKEN/u,
+    );
+    assert.match(
+      token.detail,
+      /in dry-run and reads no token, but a live daemon needs one/u,
+    );
+    assert.match(token.hint ?? "", /DISCORD_BOT_TOKEN_FILE=/u);
+    assert.equal(dry.code, 0, JSON.stringify(dry.checks));
+    assert.equal(dry.ok, true);
+
+    // Any token failure: a dry-run daemon reads no file either.
+    const tokenPath = join(directory, "token");
+    writeFileSync(tokenPath, `${TOKEN}\n`, { mode: 0o644 });
+    const loose = await doctor(
+      ["--config", configPath, "--token-file", tokenPath],
+      env,
+    );
+    assert.match(loose.byName("token").detail, /mode 0644, want 0600/u);
+    assert.equal(loose.byName("token").required, false);
+    assert.equal(loose.code, 0);
+
+    // A live daemon needs the token.
+    state = "connected";
+    const live = await doctor(["--config", configPath], env);
+    assert.equal(live.byName("gateway").ok, true);
+    assert.equal(live.byName("token").ok, false);
+    assert.equal(live.byName("token").required, true);
+    assert.doesNotMatch(live.byName("token").detail, /dry-run/u);
+    assert.equal(live.code, 1);
+  } finally {
+    server.close();
+    h.dispose();
+  }
+  try {
+    // Without an answer, doctor can't know the daemon needs no token.
+    const gone = await doctor(["--config", configPath], env);
+    assert.equal(gone.byName("daemon").ok, false);
+    assert.equal(gone.byName("token").ok, false);
+    assert.equal(gone.byName("token").required, true);
+    assert.doesNotMatch(gone.byName("token").detail, /dry-run/u);
+    assert.equal(gone.code, 1);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("doctor: a config that does not parse, a missing token file, and no claude on PATH", async () => {
   const directory = temp();
   try {
