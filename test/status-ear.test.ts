@@ -615,8 +615,76 @@ test("status --ear alpha, embedded source: canticle keeps the stations alpha's t
       stations: { test1: (full.stations as Obj).test1 },
       appliedTune: { alpha: ["test1:chatter"] },
     });
+    // ear_status (#155) is the same view: alpha's session is shown nothing of bravo's.
+    const shim = h.attach("alpha");
+    const status = await h.call(shim, "ear_status", {});
+    assert.equal(status.ok, true);
+    assert.ok(!status.text.includes("test2"), "ear_status names test2");
+    assert.ok(!status.text.includes("bravo"), "ear_status names bravo");
+    assert.deepEqual((JSON.parse(status.text) as Obj).canticle, canticle);
   } finally {
     receptor.stop();
     h.dispose();
+  }
+});
+
+test("ear_status (#155), host-daemon source: alpha's session is shown none of bravo's names, stream keys or send previews, and all of its own fields", async () => {
+  const f = await twoEars();
+  try {
+    const shim = f.h.attach("alpha");
+    const result = await f.h.call(shim, "ear_status", {});
+    assert.equal(result.ok, true);
+    // A whole-JSON scan: bravo's station, streams and station:stream keys, its chat, its
+    // session's send preview, a script's send preview and the station nobody tunes.
+    const markers = [
+      ...BRAVO_NAMES,
+      BRAVO_PREVIEW,
+      "a script's unconfirmed send",
+      "quiet-station",
+      ROOM,
+    ];
+    assert.deepEqual(
+      markers.filter((marker) => result.text.includes(marker)),
+      [],
+      "ear_status names these",
+    );
+    const doc = JSON.parse(result.text) as Obj;
+    const full = f.h.daemon.status("alpha") as Obj;
+    assert.equal(doc.ear, "alpha");
+    // alpha's row whole: delivery, who holds the ear, attention, letters, schedules,
+    // pressure, hold, canticle delivery, custody and exposure, room egress.
+    assert.deepEqual(doc.ears, full.ears);
+    const row = (doc.ears as Obj[])[0]!;
+    for (const field of [
+      "delivery",
+      "sessionId",
+      "shimPid",
+      "attention",
+      "letters",
+      "schedules",
+      "pressure",
+      "hold",
+      "canticleDelivery",
+      "canticleExposure",
+      "roomEgress",
+    ]) {
+      assert.ok(Object.hasOwn(row, field), `alpha's row keeps ${field}`);
+    }
+    assert.equal(doc.paused, full.paused);
+    assert.deepEqual(doc.gateway, full.gateway);
+    // The source's health is alpha's too.
+    const canticle = doc.canticle as Obj;
+    const source = full.canticle as Obj;
+    for (const field of ["source", "state", "receiveHealth", "reasons"]) {
+      assert.deepEqual(canticle[field], source[field], `canticle.${field}`);
+    }
+    assert.deepEqual(canticle.appliedTune, { alpha: ALPHA_TUNE });
+    assert.deepEqual(
+      (doc.ambiguousSends as Array<{ preview: string }>).map((s) => s.preview),
+      ["alpha's unconfirmed reply"],
+    );
+    assert.deepEqual(doc.counters, { "wakes_dropped_unacked.alpha": 2 });
+  } finally {
+    f.dispose();
   }
 });
