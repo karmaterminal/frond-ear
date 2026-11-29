@@ -1849,8 +1849,10 @@ export class RecordConsumer {
     const others: LiveRecord[] = [];
     const view = this.#view(patterns, nowMs, listening, meta, others);
     const live = this.health !== "failed" && this.health !== "stopped";
+    // `withdrawals` is the note evidence `hear` keeps (#134), not guide metadata (#138).
+    const { withdrawals: _hearOnly, ...guideView } = view;
     return {
-      ...view,
+      ...guideView,
       untuned: others.map(meta),
       ...(this.mute !== null ? { hostMute: { ...this.mute } } : {}),
       ...(this.healthReasons.includes("records_lost")

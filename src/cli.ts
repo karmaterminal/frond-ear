@@ -21,6 +21,7 @@ import {
 } from "./config.ts";
 import { watchConfigFile } from "./config-watch.ts";
 import {
+  canticleViews,
   createCanticleSource,
   type CanticleSource,
 } from "./canticle/source.ts";
@@ -262,12 +263,7 @@ async function runDaemon(argv: string[]): Promise<void> {
     gatewayStatus: () =>
       gateway?.status() ?? { state: runtime.dryRun ? "dry-run" : "disabled" },
     canticleStatus: () => canticle?.status() ?? { state: "disabled" },
-    ...(canticle
-      ? {
-          canticleHear: (ear: string) => canticle!.hearView(ear),
-          canticleGuide: (ear: string) => canticle!.guideView(ear),
-        }
-      : {}),
+    ...(canticle ? canticleViews(canticle) : {}),
     ...(coverageRefused !== undefined
       ? {
           canticleCoverage: () => ({

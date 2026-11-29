@@ -8,7 +8,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { guideView } from "../src/canticle/guide.ts";
-import type { GuideSourceView, LiveItem } from "../src/canticle/receptor.ts";
+import type {
+  GuideItem,
+  GuideSourceView,
+  LiveItem,
+} from "../src/canticle/receptor.ts";
 import { setup, TUNE } from "./canticle-host.ts";
 import type { Harness } from "./helpers.ts";
 
@@ -267,7 +271,9 @@ test("untuned: an ear that tunes nothing still sees what is on air; with nothing
 
 test("untuned: names are sanitized tokens as on rows; only metadata fields are read; dead records are left out", () => {
   const touched: string[] = [];
-  const item = (over: Partial<LiveItem>): LiveItem => {
+  // Payload getters on each item: the guide's type has refused these fields since #138,
+  // so the trap is cast past it, to show the guide reads none of them even if handed them.
+  const item = (over: Partial<LiveItem>): GuideItem => {
     const base: Record<string, unknown> = {
       station: "silas",
       key: "aaaaaaaaaaaaaaaa",
@@ -296,7 +302,7 @@ test("untuned: names are sanitized tokens as on rows; only metadata fields are r
         },
       });
     }
-    return base as unknown as LiveItem;
+    return base as unknown as GuideItem;
   };
   const view: GuideSourceView = {
     now: 1_001_000,

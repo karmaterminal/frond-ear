@@ -31,7 +31,7 @@ import { listenerWord } from "./coverage.ts";
 import type { DeliveryMode } from "./delivery.ts";
 import { identity } from "./delivery.ts";
 import { iso, STALE_AFTER_MS, token } from "./hear.ts";
-import type { GuideSourceView } from "./receptor.ts";
+import type { GuideMetadata, GuideSourceView } from "./receptor.ts";
 
 /** The longest `query` the guide takes. */
 export const MAX_QUERY_CHARS = 200;
@@ -226,7 +226,8 @@ export function guideView(
     }
     return row;
   };
-  for (const item of view.items) {
+  const items: readonly GuideMetadata[] = view.items; // so no other field compiles
+  for (const item of items) {
     const station: string = item.station;
     const stream: string = item.stream;
     const key: string = item.key;
@@ -351,7 +352,9 @@ function untunedList(
   options: GuideOptions,
 ): NonNullable<GuideView["untuned"]> {
   const streams = new Map<string, Untuned>();
-  for (const item of view.untuned ?? []) {
+  // As the tuned loop: read as metadata, so a payload field here is TS2339 (🌫 on #139).
+  const items: readonly GuideMetadata[] = view.untuned ?? [];
+  for (const item of items) {
     const station: string = item.station;
     const stream: string = item.stream;
     const cls: string = item.class;
