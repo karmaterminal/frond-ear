@@ -124,7 +124,7 @@ function rig(tune: Record<string, string[]> = { gloss: ["ops:ops.fleet"] }) {
   });
   const path = join(mkdtempSync(join(tmpdir(), "fe-covsrc-")), "coverage.db");
   const recorder = new CoverageRecorder({
-    store: new CoverageStore(path),
+    store: new CoverageStore(path, "test-daemon"),
     contract: client.coverageContract,
     ears: Object.keys(tune),
     monotonic: mono,
@@ -392,7 +392,7 @@ test("the stop step closes at the observed stop (clean_stop) and the recorder fi
   r.client.stop();
   r.recorder.close();
   const again = new CoverageRecorder({
-    store: new CoverageStore(r.path),
+    store: new CoverageStore(r.path, "test-daemon"),
     contract: "host-daemon/1",
     ears: ["gloss"],
   });

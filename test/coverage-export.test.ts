@@ -41,7 +41,7 @@ function recorder(n: number) {
   let at = 1_790_000_000_000;
   let mono = performance.now();
   const rec = new CoverageRecorder({
-    store: new CoverageStore(path),
+    store: new CoverageStore(path, "test-daemon"),
     contract: "host-daemon/1",
     ears: ["gloss"],
     bounds: { perSubject: 1_000, global: 2_000 },

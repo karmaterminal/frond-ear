@@ -184,8 +184,11 @@ export interface DaemonOptions {
    */
   canticleGuide?: (ear: string) => GuideSourceView;
   /**
-   * One page of coverage-export/0 (#150), when the daemon records coverage. Read-only: it
-   * captures or serves an in-memory view and writes nothing.
+   * One page of coverage-export/0 (#150), when the daemon records coverage. It changes no
+   * evidence and serves pages from an in-memory view, but capturing a view (a first page)
+   * applies retention at its cut T first: rows that ended past the horizon are dropped,
+   * starts are trimmed, and those changes are written to coverage.db. A later page writes
+   * nothing.
    */
   canticleCoverage?: (request: {
     ear: string;

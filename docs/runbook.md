@@ -909,7 +909,11 @@ already recorded), no host mute, breaker closed, and the stream in the ear's own
 extends only on a record read in rec_seq order; no timer, poll or status read extends it. Any break closes it: a gap, a
 malformed or unknown record, a drop, a receiver failure, a tune or key change, a reconnect. After a break of the whole
 transport, nothing opens until a fresh baseline (a complete join snapshot, or a new run read from its `hello`). The
-embedded listener is unproven, and never gets an interval.
+embedded listener is unproven, and never gets an interval. `coverage.db` belongs to the daemon that made it (its database
+path and endpoint): a daemon finding another's file, or one with rows and no owner, refuses coverage for that start
+(`canticle.coverage_refused` in the log; `coverage-export` says why) rather than take its intervals as its own.
+`through` is this ear's local read time: the wall-time window it ends can include the send time of a record that was
+later found lost, so `through_rec_seq` is the exact bound.
 
 `frond-ear coverage-export --ear <name> [--subject station:stream] [--cursor <c>]` prints one page of 128 rows of
 `coverage-export/0` from one view captured at cut `T` (the last step the recorder processed); `page.next` is the next

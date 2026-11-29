@@ -1,6 +1,8 @@
 // `frond-ear coverage-export --ear <name> [--subject station:stream] [--cursor <c>]`
-// (frond-ear#150 slice 1): one page of `coverage-export/0`, read-only, from the running
-// daemon's coverage recorder (canticle.coverage.enabled, read at its start).
+// (frond-ear#150 slice 1): one page of `coverage-export/0` from the running daemon's coverage
+// recorder (canticle.coverage.enabled, read at its start). This command writes nothing. The
+// daemon, capturing a first page's view, applies retention at its cut T, and writes the
+// rows that dropped or were trimmed to coverage.db. No evidence is added or extended.
 //
 // - A first call (no cursor) captures one view at cut T, the time of the last coverage step
 //   the daemon processed, and prints its first page of at most 128 rows. `page.next` is the

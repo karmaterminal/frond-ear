@@ -47,7 +47,7 @@ function rig(
     options.path ?? join(mkdtempSync(join(tmpdir(), "fe-cov-")), "coverage.db");
   const clock = { at: T0, mono: 10_000, recorderAhead: 0 };
   const rec = new CoverageRecorder({
-    store: options.store ?? new CoverageStore(path),
+    store: options.store ?? new CoverageStore(path, "test-daemon"),
     contract: options.contract ?? "host-daemon/1",
     ears: options.ears ?? ["gloss"],
     ...(options.bounds ? { bounds: options.bounds } : {}),
@@ -524,7 +524,7 @@ test("durability: a failed write closes everything (durability_failed) and nothi
     }
   }
   const path = join(mkdtempSync(join(tmpdir(), "fe-cov-")), "coverage.db");
-  const store = new Flaky(path);
+  const store = new Flaky(path, "test-daemon");
   const r = rig({ path, store });
   r.step({ cause: "tune", tune: { gloss: ["ops:a"] } });
   r.record();
@@ -840,7 +840,7 @@ test("the embedded source is unproven: it states its tune, and nothing opens how
 test("withheld names: an identity-shaped station or stream is left out of the view and counted", () => {
   const path = join(mkdtempSync(join(tmpdir(), "fe-cov-")), "coverage.db");
   const rec = new CoverageRecorder({
-    store: new CoverageStore(path),
+    store: new CoverageStore(path, "test-daemon"),
     contract: "host-daemon/1",
     ears: ["gloss"],
     withhold: (name) => /[0-9a-f]{16}/u.test(name),
@@ -998,7 +998,7 @@ test("accounting: after the store recovers, the file matches memory again, delet
   }
   const day = 24 * 60 * 60 * 1_000;
   const path = join(mkdtempSync(join(tmpdir(), "fe-cov-")), "coverage.db");
-  const store = new Flaky(path);
+  const store = new Flaky(path, "test-daemon");
   const r = rig({ path, store });
   r.step({ cause: "tune", tune: { gloss: ["ops:a", "ops:b"] } });
   r.record();
