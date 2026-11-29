@@ -175,7 +175,7 @@ async function runDaemon(argv: string[]): Promise<void> {
   // file beside the database; the source's ordered steps are its only input.
   const coveragePath = join(dirname(runtime.databasePath), "coverage.db");
   let coverage: CoverageRecorder | undefined;
-  /** Why coverage was refused at this start, when its file belongs to another daemon. */
+  /** Why coverage was refused at this start: its file is another daemon's, or won't open. */
   let coverageRefused: string | undefined;
   if (canticle && config.canticle?.coverage?.enabled) {
     // The file is this daemon's alone (🌿 on #152): its database and endpoint name it.
@@ -186,23 +186,35 @@ async function runDaemon(argv: string[]): Promise<void> {
         ? `${endpointTcp.host}:${endpointTcp.port}`
         : runtime.socketPath,
     });
+    // Coverage never stops the daemon from starting (🌿's P3 on #163): a file another daemon
+    // owns, or one that can't be opened (corrupt, truncated, unreadable), refuses coverage for
+    // this start, says why, and the ear runs without it. A file that opens but whose history
+    // can't be read is the recorder's own case: it refuses writes and says `restore_failed`.
     let coverageStore: CoverageStore | undefined;
     try {
       coverageStore = new CoverageStore(coveragePath, owner);
-    } catch (error) {
-      if (!(error instanceof CoverageOwnerError)) throw error;
-      coverageRefused = error.message;
-      logger.log("error", "canticle.coverage_refused", {
-        reason: error.message,
-      });
-    }
-    if (coverageStore !== undefined) {
       coverage = new CoverageRecorder({
         store: coverageStore,
         contract: canticle.coverageContract,
         ears: Object.keys(config.ears),
         withhold: (name) => identityShape(name) !== null,
       });
+    } catch (error) {
+      coverage = undefined;
+      try {
+        coverageStore?.close();
+      } catch {
+        // Already closed, or never opened: nothing more to release.
+      }
+      coverageRefused =
+        error instanceof CoverageOwnerError
+          ? error.message
+          : `coverage.db could not be opened (${error instanceof Error ? error.message : String(error)})`;
+      logger.log("error", "canticle.coverage_refused", {
+        reason: coverageRefused,
+      });
+    }
+    if (coverage !== undefined) {
       canticle.setCoverageHooks(coverage);
       coverage.start();
     }
