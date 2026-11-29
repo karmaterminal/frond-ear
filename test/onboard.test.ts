@@ -723,6 +723,7 @@ test("doctor: a 0644 token, a dead gateway, and a missing daemon each fail a req
     assert.equal(token.ok, false);
     assert.match(token.detail, /mode 0644, want 0600/u);
     assert.match(token.hint ?? "", /chmod 600/u);
+    assert.equal(token.required, true);
     const gateway = run.byName("gateway");
     assert.equal(gateway.ok, false);
     assert.match(gateway.detail, /disconnected \(close code 4014\)/u);
