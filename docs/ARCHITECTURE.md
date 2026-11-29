@@ -153,10 +153,28 @@ hook's `release --hook` hands it back afterwards as `kind="letter"` events under
 frond-ear can hear binary-canticle stations. `hear` reads what is on air. The push is opt-in twice:
 an ear's `canticle.delivery` (default `off`), and only records from a station key on
 `canticle.wakeKeys`, sung at hop 0 and not wake-derived (`src/canticle/delivery.ts:1-7`). The class
-is a third gate (#176). A key wakes only for the classes `canticle.wakeClasses` names for it, and a bare
-key wakes for `alarm` alone (`src/config.ts:445`, `src/canticle/delivery.ts:965-976`). Records of any
-other class from that key are still delivered, but without a wake, and are marked as such
-(`src/canticle/delivery.ts:381-382`).
+is a third gate (binary-canticle#176), checked after those (`src/canticle/delivery.ts:1332-1339`).
+An entry on `wakeKeys` is either a bare key id, which wakes for `alarm` alone, or
+`{ "key": "<id>", "classes": [...] }`, which wakes for exactly the classes it names, `alarm` only if
+named. A class frond-ear doesn't know fails config load (`src/config.ts:444-451`, `463-498`).
+`canticle.wakeClasses` is not a setting: `parseCanticle` derives it from `wakeKeys`
+(`src/config.ts:121-127`, `391-392`). The config has no unknown-key check, so a `wakeClasses`
+written into it is ignored without an error, and its keys stay alarm-only.
+
+The config's classes are where the gate starts; two things move it
+(`src/canticle/delivery.ts:950-962`). A session's own `wake_grant` widens it: the classes it names,
+on one `station:stream` of a listed key, until it lapses, at most 24 h
+(`src/canticle/delivery.ts:124-125`, `919-928`). The manifest narrows it, ahead of the config and
+any grant: where frond-ear runs its own listener, a record whose key the manifest doesn't grant its
+class is passed over as `not_capable` (`src/canticle/delivery.ts:956-958`,
+`src/canticle/receptor.ts:150-156`). Over the host socket (record v1) frond-ear has no manifest to
+read, and the host admits as `verified` only a class the key is granted. Either decision is for
+good: the record is settled and never pushed later (`src/canticle/delivery.ts:136-143`). A record
+the manifest allows but neither the config nor a grant lets wake is delivered without a wake: `hear`
+reads it while it is live, `ear_status` counts it `wake_withheld:<class>`, and the next push names
+it as a local omission (`src/canticle/delivery.ts:381-382`, `2091-2103`). A `not_capable` one is
+only counted (`src/canticle/delivery.ts:2095`). The runbook has the whole of it (runbook, "Which
+classes wake (binary-canticle#176 decision 1)").
 
 - `immediate` coalesces a burst over at least 5 s into one push. `digest` sends one report per
   window. The session can narrow either, down to mute, with `set_canticle_delivery`, and a mute
