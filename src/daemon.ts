@@ -185,6 +185,18 @@ export interface DaemonOptions {
    * `canticle_guide` reads this, so a guide call touches no payload in any source.
    */
   canticleGuide?: (ear: string) => GuideSourceView;
+  /**
+   * One page of coverage-export/0 (#150), when the daemon records coverage. It changes no
+   * evidence and serves pages from an in-memory view, but capturing a view (a first page)
+   * applies retention at its cut T first: rows that ended past the horizon are dropped,
+   * starts are trimmed, and those changes are written to coverage.db. A later page writes
+   * nothing.
+   */
+  canticleCoverage?: (request: {
+    ear: string;
+    subject?: string;
+    cursor?: string;
+  }) => { ok: boolean; text: string };
   /** Directory for `fetch_attachment` (one subdirectory per ear). Absent: the tool is off. */
   attachmentsDir?: string;
   /**
@@ -1703,6 +1715,29 @@ export class Daemon {
                 ok: false,
                 text: "refused: --ear names no ear this daemon serves; nothing else was sent",
               }),
+        });
+        return;
+      }
+      case "coverage_export": {
+        const coverage = this.options.canticleCoverage;
+        const ear = typeof message.ear === "string" ? message.ear : "";
+        client.connection.send({
+          type: "result",
+          id: message.id,
+          ...(coverage === undefined
+            ? {
+                ok: false,
+                text: "coverage recording is not enabled (canticle.coverage.enabled, read at the daemon's start)",
+              }
+            : coverage({
+                ear,
+                ...(typeof message.subject === "string"
+                  ? { subject: message.subject }
+                  : {}),
+                ...(typeof message.cursor === "string"
+                  ? { cursor: message.cursor }
+                  : {}),
+              })),
         });
         return;
       }

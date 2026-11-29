@@ -8,7 +8,7 @@ import {
 } from "node:fs";
 import { spawn } from "node:child_process";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 
 import { connectToDaemon, request, tcpTarget, tcpToken } from "./client.ts";
@@ -24,9 +24,16 @@ import {
   createCanticleSource,
   type CanticleSource,
 } from "./canticle/source.ts";
+import {
+  coverageOwner,
+  CoverageOwnerError,
+  CoverageRecorder,
+  CoverageStore,
+} from "./canticle/coverage.ts";
+import { runCoverageExport } from "./canticle/coverage-cli.ts";
 import { runExposure } from "./canticle/exposure-cli.ts";
 import { runHeldExport } from "./canticle/held-cli.ts";
-import { runHouseExport } from "./canticle/house-cli.ts";
+import { identityShape, runHouseExport } from "./canticle/house-cli.ts";
 import { Manifest } from "./canticle/manifest.ts";
 import { runConnectorEcho } from "./connector/echo.ts";
 import { Daemon } from "./daemon.ts";
@@ -115,6 +122,11 @@ usage:
                                       daemon nothing. Names and state words only: no payload text, key, id or path
   frond-ear house-export --gap-names   print every name deck.gaps can carry, and which way each pushes (board held,
                                       walk broken, not coverage), as JSON a reader holds its own table to
+  frond-ear coverage-export --ear <name> [--subject station:stream] [--cursor <c>]
+                                      print one page (128 rows) of an ear's canticle receiver coverage (#150;
+                                      config canticle.coverage, off by default) as coverage-export/0: intervals
+                                      this ear could observe each tuned station:stream, at one captured cut T.
+                                      evidence or unknown only, never quiet; times, reasons and counters only
   frond-ear inject --chat <id> --author <id> [--guild <id>] [--name <n>] [--bot] [--mention] <text…>
                                       push a synthetic MESSAGE_CREATE (dry-run or FROND_EAR_ALLOW_INJECT=1)
   frond-ear connector-echo [--public-url https://<host>] [--auth none|bearer|oauth] …
@@ -158,6 +170,42 @@ async function runDaemon(argv: string[]): Promise<void> {
       logger,
     });
   }
+  // Receiver coverage (#150): only when the config turns it on, read at this start. Its own
+  // file beside the database; the source's ordered steps are its only input.
+  const coveragePath = join(dirname(runtime.databasePath), "coverage.db");
+  let coverage: CoverageRecorder | undefined;
+  /** Why coverage was refused at this start, when its file belongs to another daemon. */
+  let coverageRefused: string | undefined;
+  if (canticle && config.canticle?.coverage?.enabled) {
+    // The file is this daemon's alone (🌿 on #152): its database and endpoint name it.
+    const endpointTcp = tcpTarget(env);
+    const owner = coverageOwner({
+      databasePath: runtime.databasePath,
+      endpoint: endpointTcp
+        ? `${endpointTcp.host}:${endpointTcp.port}`
+        : runtime.socketPath,
+    });
+    let coverageStore: CoverageStore | undefined;
+    try {
+      coverageStore = new CoverageStore(coveragePath, owner);
+    } catch (error) {
+      if (!(error instanceof CoverageOwnerError)) throw error;
+      coverageRefused = error.message;
+      logger.log("error", "canticle.coverage_refused", {
+        reason: error.message,
+      });
+    }
+    if (coverageStore !== undefined) {
+      coverage = new CoverageRecorder({
+        store: coverageStore,
+        contract: canticle.coverageContract,
+        ears: Object.keys(config.ears),
+        withhold: (name) => identityShape(name) !== null,
+      });
+      canticle.setCoverageHooks(coverage);
+      coverage.start();
+    }
+  }
   const rest = runtime.dryRun
     ? new RecordingRest(
         (channelId, limit) =>
@@ -199,6 +247,9 @@ async function runDaemon(argv: string[]): Promise<void> {
       runtime.databasePath,
       `${runtime.databasePath}-wal`,
       `${runtime.databasePath}-shm`,
+      coveragePath,
+      `${coveragePath}-wal`,
+      `${coveragePath}-shm`,
       ...(env.DISCORD_BOT_TOKEN_FILE ? [env.DISCORD_BOT_TOKEN_FILE] : []),
       ...(env.FROND_EAR_TOKEN_FILE ? [env.FROND_EAR_TOKEN_FILE] : []),
       ...(env.FROND_EAR_GITHUB_TOKEN_FILE
@@ -215,6 +266,28 @@ async function runDaemon(argv: string[]): Promise<void> {
       ? {
           canticleHear: (ear: string) => canticle!.hearView(ear),
           canticleGuide: (ear: string) => canticle!.guideView(ear),
+        }
+      : {}),
+    ...(coverageRefused !== undefined
+      ? {
+          canticleCoverage: () => ({
+            ok: false,
+            text: `coverage was refused at the daemon's start: ${coverageRefused}`,
+          }),
+        }
+      : {}),
+    ...(coverage
+      ? {
+          canticleCoverage: (request: {
+            ear: string;
+            subject?: string;
+            cursor?: string;
+          }) => {
+            const result = coverage!.exportPage(request);
+            return result.ok
+              ? { ok: true, text: JSON.stringify(result.doc) }
+              : { ok: false, text: result.text };
+          },
         }
       : {}),
   });
@@ -297,6 +370,7 @@ async function runDaemon(argv: string[]): Promise<void> {
     watcher.close();
     gateway?.stop();
     canticle?.stop();
+    coverage?.close();
     server.close();
     void daemon.shutdown().then(({ drained }) => {
       store.close();
@@ -982,6 +1056,13 @@ async function main(): Promise<void> {
       return;
     case "held-export":
       process.exitCode = await runHeldExport(rest, {
+        stdout: process.stdout,
+        stderr: process.stderr,
+        env: process.env,
+      });
+      return;
+    case "coverage-export":
+      process.exitCode = await runCoverageExport(rest, {
         stdout: process.stdout,
         stderr: process.stderr,
         env: process.env,

@@ -25,6 +25,14 @@ export type ClientMessage =
   | { type: "call"; id: number; tool: string; args: Record<string, unknown> }
   /** `ear` (#151): only that ear's view; an ear the daemon doesn't serve refuses. */
   | { type: "status"; id: number; ear?: string }
+  /** `frond-ear coverage-export` (#150): one read-only page of coverage-export/0. */
+  | {
+      type: "coverage_export";
+      id: number;
+      ear: string;
+      subject?: string;
+      cursor?: string;
+    }
   | { type: "inject"; id: number; message: unknown }
   | { type: "session"; sessionId: string; source?: string }
   /** A seat's SessionStart hook: release the ear's letters (#88). */
