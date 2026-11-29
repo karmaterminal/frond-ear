@@ -35,6 +35,7 @@ import {
   runCoverageExport,
   runCoverageSignals,
 } from "./canticle/coverage-cli.ts";
+import { runCoverageValidate } from "./canticle/coverage-validate.ts";
 import { runExposure } from "./canticle/exposure-cli.ts";
 import { runHeldExport } from "./canticle/held-cli.ts";
 import { identityShape, runHouseExport } from "./canticle/house-cli.ts";
@@ -136,6 +137,11 @@ usage:
                                       print one page (128 rows) of one window's admission cursor (#150 slice 2;
                                       canticle.coverage.signals) as coverage-signals/1: each novel or expired
                                       arrival's identity metadata, never payload; a dropped row refuses the page
+  frond-ear coverage-validate [--file <coverage.db>] [--keep]
+                                      would coverage.db restore at the next start? Copies it read-only (SQLite
+                                      backup, -wal included) and restores the copy: OK and the boot, or REFUSED
+                                      with the reason and each refused row's table, rowid, id and columns, never a
+                                      value (#164). Exit 0 restores, 1 refused, 2 unreadable
   frond-ear inject --chat <id> --author <id> [--guild <id>] [--name <n>] [--bot] [--mention] <text…>
                                       push a synthetic MESSAGE_CREATE (dry-run or FROND_EAR_ALLOW_INJECT=1)
   frond-ear connector-echo [--public-url https://<host>] [--auth none|bearer|oauth] …
@@ -1102,6 +1108,13 @@ async function main(): Promise<void> {
       return;
     case "coverage-signals":
       process.exitCode = await runCoverageSignals(rest, {
+        stdout: process.stdout,
+        stderr: process.stderr,
+        env: process.env,
+      });
+      return;
+    case "coverage-validate":
+      process.exitCode = await runCoverageValidate(rest, {
         stdout: process.stdout,
         stderr: process.stderr,
         env: process.env,

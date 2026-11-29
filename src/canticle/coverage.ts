@@ -530,14 +530,113 @@ function checkRows(
   table: string,
 ): void {
   for (const row of rows) {
-    for (const [column, ok] of Object.entries(rule)) {
-      if (!ok(row[column]))
-        throw new CoverageRestoreError(
-          reason,
-          `coverage.db: a stored ${table} row is not valid`,
-        );
-    }
+    if (badColumns(row, rule).length > 0)
+      throw new CoverageRestoreError(
+        reason,
+        `coverage.db: a stored ${table} row is not valid`,
+      );
   }
+}
+
+/** The columns of `row` outside `rule`: their names, never their values. */
+function badColumns(
+  row: Record<string, unknown>,
+  rule: Record<string, ColumnRule>,
+): string[] {
+  return Object.entries(rule)
+    .filter(([column, ok]) => !ok(row[column]))
+    .map(([column]) => column);
+}
+
+/**
+ * What an interval row gets wrong against the rest of the file: a boot later than the stored
+ * one (`held`, when that is a count), a subject the file doesn't hold, a close without a
+ * reason or a reason without a close. Names only.
+ */
+function intervalFaults(
+  r: Record<string, unknown>,
+  held: number | null,
+  subjectIds: ReadonlySet<unknown>,
+): string[] {
+  const out: string[] = [];
+  if (held !== null && typeof r.boot === "number" && r.boot > held)
+    out.push("boot (later than the stored boot)");
+  if (!subjectIds.has(r.subject)) out.push("subject (not a stored subject)");
+  if ((r.closed_at === null) !== (r.reason === null))
+    out.push("closed_at/reason (one without the other)");
+  return out;
+}
+
+/** One stored row outside its rules, as `coverage-validate` prints it. */
+export interface CoverageRowFault {
+  table: string;
+  rowid: number;
+  /** The row's `id`, for the subjects and intervals tables. */
+  id: number | null;
+  columns: string[];
+}
+
+/**
+ * Every stored row outside the restore's own rules (frond-ear#164; 🌿's finder on #166): the
+ * table, the rowid, the id and the failing columns, never a value. Read-only; the verdict is
+ * still the restore's, this only says where to look.
+ */
+export function coverageRowFaults(db: DatabaseSync): CoverageRowFault[] {
+  const tables = new Set(
+    (
+      db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .all() as Array<{
+        name: string;
+      }>
+    ).map((t) => t.name),
+  );
+  const boot = (
+    db.prepare("SELECT v FROM meta WHERE k = 'boot'").get() as
+      | { v: unknown }
+      | undefined
+  )?.v;
+  const held =
+    typeof boot === "string" &&
+    /^\d+$/u.test(boot) &&
+    Number.isSafeInteger(Number(boot))
+      ? Number(boot)
+      : null;
+  const rows = (table: string) =>
+    tables.has(table)
+      ? (db
+          .prepare(`SELECT rowid AS rowid_, * FROM ${table} ORDER BY rowid`)
+          .all() as Array<Record<string, unknown>>)
+      : [];
+  const subjectRows = rows("subjects");
+  const subjectIds = new Set(subjectRows.map((r) => r.id));
+  const faults: CoverageRowFault[] = [];
+  const add = (
+    table: string,
+    r: Record<string, unknown>,
+    columns: string[],
+  ) => {
+    if (columns.length > 0)
+      faults.push({
+        table,
+        rowid: Number(r.rowid_),
+        id:
+          (table === "subjects" || table === "intervals") &&
+          typeof r.id === "number"
+            ? r.id
+            : null,
+        columns,
+      });
+  };
+  for (const r of subjectRows) add("subjects", r, badColumns(r, SUBJECT_ROW));
+  for (const r of rows("intervals"))
+    add("intervals", r, [
+      ...badColumns(r, INTERVAL_ROW),
+      ...intervalFaults(r, held, subjectIds),
+    ]);
+  for (const [table, rule] of Object.entries(SIGNAL_ROWS))
+    for (const r of rows(table)) add(table, r, badColumns(r, rule));
+  return faults;
 }
 
 /**
@@ -713,11 +812,7 @@ export class CoverageStore {
     checkRows(intervalRows, INTERVAL_ROW, "interval_row_invalid", "intervals");
     const subjectIds = new Set(subjectRows.map((r) => r.id));
     for (const r of intervalRows) {
-      if (
-        (r.boot as number) > held ||
-        !subjectIds.has(r.subject) ||
-        (r.closed_at === null) !== (r.reason === null)
-      )
+      if (intervalFaults(r, held, subjectIds).length > 0)
         throw new CoverageRestoreError(
           "interval_row_invalid",
           "coverage.db: a stored intervals row is not valid",

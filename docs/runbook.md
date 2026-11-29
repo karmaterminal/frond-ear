@@ -993,6 +993,32 @@ start's memory, not the file. Coverage never stops the daemon from starting: a `
 all (corrupt or truncated) refuses coverage for that start like another daemon's file does
 (`canticle.coverage_refused` with the reason; `coverage-export` says why), and the ear runs without it.
 
+#### When coverage reads `restore_failed`
+
+A refused restore does not clear by itself. Nothing writes while the file is unread, so retention can't age the bad
+row out: every subject stays `unknown` with `restore_failed` until `coverage.db` is repaired or moved aside. Each
+checkpoint retries, so a repair is picked up without a restart. Nothing else in the ear is affected.
+
+1. **See why.** `frond-ear coverage-validate`, run with the daemon's environment (or `--file <path>`), reads the file
+   read-only, takes a consistent copy (SQLite's backup: the main file and its `-wal` together), and restores the
+   copy as a start would. It prints `OK` with the boot the next start would take, or `REFUSED` with the logged reason
+   and, for a refused row, each row's table, rowid, id and failing columns, never a value. Exit 0 restores, 1 is
+   refused, 2 can't read the file at all. It removes its copy unless `--keep`. (From 🌿 frond-scribe's probe on #166.)
+2. **Back it up** before changing anything, with the daemon still running:
+   `sqlite3 "file:<state>/coverage.db?mode=ro" ".backup '<backup>/coverage.db'"`. Never copy the main file alone: the
+   newest history may be only in `-wal`.
+3. **Then one of:**
+   - **Repair.** Stop the daemon, mend or delete the named rows in `coverage.db` (deleting an interval row loses that
+     interval's history; deleting a subject needs its intervals gone first), run `coverage-validate` until it says
+     `OK`, and start the daemon.
+   - **Move it aside.** Stop the daemon, move `coverage.db`, `coverage.db-wal` and `coverage.db-shm` aside together,
+     and start it. Coverage starts a fresh history: boot 1, no intervals, counters from zero. An earlier cursor is
+     refused, as after any restart, and nothing before the move is exported again; the moved file still holds it.
+   - **Leave it.** Coverage stays `unknown`; nothing is lost from the file, and nothing new is recorded.
+
+A file that this ear's own recorder wrote and `coverage-validate` refuses is a frond-ear bug (frond-ear#164): keep
+the backup and file an issue with the printed lines, which carry no file content.
+
 #### Signal accounting: the admission cursor (`canticle.coverage.signals`)
 
 With `canticle.coverage.signals` on as well (frond-ear#150 slice 2, off by default; it needs `enabled`), the daemon
