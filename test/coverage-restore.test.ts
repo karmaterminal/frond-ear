@@ -7,7 +7,13 @@
 //    the daemon dies before recovering. The per-subject drop mark and the aggregate counters
 //    on disk must agree.
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -629,3 +635,73 @@ test("#164 (2): the episode ends when a restore works: canticle.coverage_restore
   stepRig({}, path, undefined, 1_790_000_200_000, quiet).recorder.close();
   assert.deepEqual(quiet.lines, [], "a start that restores logs nothing");
 });
+
+// (3) A CoverageStore constructor that throws closes its handle on every path: counted by the
+// process's own open fds, with no GC between (an unclosed handle keeps its fd until then).
+const openFds = () => readdirSync("/proc/self/fd").length;
+const noProc = !existsSync("/proc/self/fd");
+
+for (const [shape, make, error] of [
+  [
+    "a text file",
+    (p: string) => writeFileSync(p, "not a database ".repeat(400)),
+    /file is not a database/u,
+  ],
+  [
+    "a meta table with the wrong columns",
+    (p: string) => {
+      const db = new DatabaseSync(p);
+      db.exec("CREATE TABLE meta (a TEXT, b TEXT)");
+      db.close();
+    },
+    /no such column/u,
+  ],
+  [
+    "a SQLite header and then garbage",
+    (p: string) => {
+      const db = new DatabaseSync(p);
+      db.exec("CREATE TABLE x (a); INSERT INTO x VALUES (1)");
+      db.close();
+      const bytes = Buffer.alloc(8192, 0x5a);
+      Buffer.from("SQLite format 3\0").copy(bytes);
+      writeFileSync(p, bytes);
+    },
+    /malformed|not a database/u,
+  ],
+  [
+    "another daemon's file (the owner refusal, closed on main too)",
+    (p: string) => new CoverageStore(p, "another-daemon").close(),
+    /belongs to another daemon/u,
+  ],
+] as const) {
+  test(
+    `#164 (3): a CoverageStore constructor that throws on ${shape} leaves no fd open`,
+    { skip: noProc && "no /proc/self/fd here" },
+    () => {
+      const path = dbPath();
+      make(path);
+      new CoverageStore(dbPath(), OWNER).close(); // warm: the module's own fds are open
+      const before = openFds();
+      for (let i = 0; i < 5; i++)
+        assert.throws(() => new CoverageStore(path, OWNER), error);
+      assert.equal(openFds(), before, "every failed open closed its handle");
+    },
+  );
+}
+
+test(
+  "#164 (3) control: an fd count sees an open store",
+  { skip: noProc && "no /proc/self/fd here" },
+  () => {
+    const before = openFds();
+    const store = new CoverageStore(dbPath(), OWNER);
+    assert.ok(openFds() > before, "the probe counts a live handle");
+    store.close();
+    assert.equal(openFds(), before);
+    // A directory never gets a handle: nothing to close.
+    const dir = dbPath();
+    mkdirSync(dir);
+    assert.throws(() => new CoverageStore(dir, OWNER));
+    assert.equal(openFds(), before);
+  },
+);

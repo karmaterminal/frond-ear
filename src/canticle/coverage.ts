@@ -465,6 +465,22 @@ export class CoverageStore {
 
   constructor(path: string, owner: string) {
     this.#db = new DatabaseSync(path);
+    // Every throw after the open closes the handle (🌿's nit C on #163, frond-ear#164): an
+    // unreachable one keeps its fd until GC.
+    try {
+      this.#init(owner);
+    } catch (error) {
+      try {
+        this.#db.close();
+      } catch {
+        // Not open after all: nothing to release.
+      }
+      throw error;
+    }
+  }
+
+  /** Make the tables, then claim the file for `owner` or refuse it. */
+  #init(owner: string): void {
     this.#db.exec(`PRAGMA journal_mode = WAL;
       CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS subjects (
@@ -498,7 +514,6 @@ export class CoverageStore {
           }
         ).n > 0;
       if (used) {
-        this.#db.close();
         throw new CoverageOwnerError(
           "coverage.db has rows but no owner (written before owners): refusing to claim it",
         );
@@ -507,7 +522,6 @@ export class CoverageStore {
         .prepare("INSERT INTO meta (k, v) VALUES ('owner', ?)")
         .run(owner);
     } else if (held.v !== owner) {
-      this.#db.close();
       throw new CoverageOwnerError(
         "coverage.db belongs to another daemon (another database or endpoint): refusing to open it",
       );
