@@ -47,6 +47,7 @@
 
 import { createHash } from "node:crypto";
 
+import type { CloseReason, CoverageBreak } from "./coverage.ts";
 import type { HeardProvenance, SourceTuple } from "./exposure.ts";
 import { EXPIRED_SHOWN_MS, expiryIsNews } from "./ids.ts";
 import {
@@ -86,6 +87,47 @@ export const JOIN_SNAPSHOT_REQUEST = `${JSON.stringify({
 const MAX_REASONS = 16;
 /** No item outlives the longest class TTL plus clock skew, whatever the record claims. */
 const MAX_LOCAL_LIFE_MS = MAX_CLAMP_TTL_S * 1_000 + 60_000;
+
+/**
+ * Coverage breaks by counter (frond-ear#150): every counted event is one, named here, or
+ * none. A counter not in either list (a future one) breaks every subject as
+ * `unclassified_event`, never nothing. The live set's tuned drops break their own
+ * station:stream at `#drop`, so their counters are in NO_COVERAGE_BREAK.
+ */
+const COVERAGE_BREAK_BY_COUNT: Record<string, CloseReason> = {
+  malformed_record: "malformed_record",
+  line_too_long: "malformed_record",
+  depth_exceeded: "malformed_record",
+  unknown_type: "malformed_record",
+  rec_seq_regression: "malformed_record",
+  presence_overflow: "limit_event",
+  records_lost: "sequence_gap",
+  joined_late: "joined_late",
+  run_restarted_without_bye: "run_changed",
+  record_version: "receiver_unhealthy",
+  malformed_snapshot: "receiver_unhealthy",
+  malformed_bootstrap: "receiver_unhealthy",
+  exit_without_bye: "receiver_unhealthy",
+  fatal: "receiver_unhealthy",
+};
+const NO_COVERAGE_BREAK = new Set([
+  "snapshot_frames",
+  "expired_on_arrival",
+  "live_overflow",
+  "live_overflow_tuned",
+  "live_overflow_untuned",
+]);
+/** Admissions one step carries at most; past it, the step breaks every subject instead. */
+const MAX_STEP_ADMISSIONS = MAX_SNAPSHOT_ENTRIES + 1;
+
+/** What one consumer step produced for the coverage recorder (`takeCoverage`). */
+export interface ConsumerCoverage {
+  breaks: CoverageBreak[];
+  admissions: Array<{ station: string; stream: string; key: string }>;
+  progress?: { recSeq: number };
+  /** A fresh baseline: a complete join snapshot, or a new run's landing read from its hello. */
+  baseline?: true;
+}
 
 /** §10.9 admission results; any other value is counted under `other`. */
 const ADMISSIONS = new Set([
@@ -564,6 +606,10 @@ export class RecordConsumer {
   lastDatagramAt: number | undefined;
   noDatagrams = false;
   readonly presence = new Map<string, string>();
+  /** The coverage step being collected (frond-ear#150), when tracking. */
+  #cov: ConsumerCoverage | undefined;
+  /** This run's records have been read in order from its `hello` on this transport. */
+  #runFromHello = false;
   readonly #live = new LiveSet();
   /**
    * Idem → a withdrawal for delivery's notes (#67): a `retract`, or a record that ran out
@@ -605,6 +651,103 @@ export class RecordConsumer {
 
   #count(name: string, n = 1): void {
     this.counts[name] = (this.counts[name] ?? 0) + n;
+    if (
+      NO_COVERAGE_BREAK.has(name) ||
+      name.startsWith("not_deliverable_") ||
+      /^(snapshot|bootstrap)_/u.test(name)
+    )
+      return; // well-formed but not deliverable; or counted with malformed_record too
+    // A break between a run's hello and its landing voids that baseline (🌫 F1 on #152):
+    // the landing can't certify what the broken record may have meant.
+    this.#runFromHello = false;
+    if (this.#cov === undefined) return;
+    this.#covBreak(COVERAGE_BREAK_BY_COUNT[name] ?? "unclassified_event");
+  }
+
+  /** Collect coverage steps from now on (frond-ear#150); `takeCoverage` reads them. */
+  trackCoverage(): void {
+    this.#cov ??= { breaks: [], admissions: [] };
+  }
+
+  /** What the step since the last take produced; undefined unless tracking. */
+  takeCoverage(): ConsumerCoverage | undefined {
+    const taken = this.#cov;
+    if (taken === undefined) return undefined;
+    this.#cov = { breaks: [], admissions: [] };
+    return taken;
+  }
+
+  #covBreak(reason: CloseReason, station?: string, stream?: string): void {
+    const cov = this.#cov;
+    if (cov === undefined) return;
+    if (cov.breaks.length >= 64) {
+      // Past this, one break for everything says the same and stays bounded.
+      if (
+        !cov.breaks.some(
+          (b) => b.station === undefined && b.reason === "limit_event",
+        )
+      )
+        cov.breaks.push({ reason: "limit_event" });
+      return;
+    }
+    cov.breaks.push(
+      station !== undefined && stream !== undefined
+        ? { reason, station, stream }
+        : { reason },
+    );
+  }
+
+  /** A fresh baseline now: what this step broke before it, it covers. */
+  #covBaseline(): void {
+    const cov = this.#cov;
+    if (cov === undefined) return;
+    cov.baseline = true;
+    for (const b of cov.breaks) b.prior = true;
+  }
+
+  #covAdmit(item: LiveItem): void {
+    const cov = this.#cov;
+    if (cov === undefined) return;
+    if (cov.admissions.length >= MAX_STEP_ADMISSIONS) {
+      this.#covBreak("limit_event");
+      return;
+    }
+    cov.admissions.push({
+      station: item.station,
+      stream: item.stream,
+      key: item.key,
+    });
+  }
+
+  /**
+   * Bootstrap read, and this run's landing_state seen, on this connection: what coverage
+   * calls landed. A transport without a bootstrap never is.
+   */
+  get landed(): boolean {
+    return this.#conn === "live" && this.#landingSeen;
+  }
+
+  /**
+   * The link words `hearView` and `guideView` carry, for a transport that says whether it
+   * is `listening`: the one derivation both those views and coverage read.
+   */
+  link(listening: boolean): {
+    listening: boolean;
+    ended: boolean;
+    blind: boolean;
+  } {
+    const live = this.health !== "failed" && this.health !== "stopped";
+    return {
+      listening: listening && live,
+      ended: this.health === "stopped",
+      blind:
+        !listening || this.noDatagrams || this.lastDatagramAt === undefined,
+    };
+  }
+
+  /** Let a lapsed live_overflow reason go now, as a status read would. */
+  syncHealth(nowMs: number): void {
+    this.#syncOverflow(nowMs);
   }
 
   /** One line from the transport. Never throws. */
@@ -714,15 +857,21 @@ export class RecordConsumer {
       this.#lose();
     }
     this.#lastSeq = rec.rec_seq;
+    // Read in rec_seq order: the step this record rides on certifies it was processed.
+    if (this.#cov !== undefined) this.#cov.progress = { recSeq: rec.rec_seq };
     switch (rec.type) {
       case "hello":
         // A new run's readiness receipt: a failed or degraded receive recovers
         // (the restart §14.18.2 expects), except an unknown major version.
         this.health = "ok";
         this.healthReasons = [];
+        // Read from its very first record: its landing_state will be a fresh baseline.
+        this.#runFromHello = true;
         return;
       case "landing_state":
         if (!this.#landing(rec)) this.#count("malformed_record");
+        else if (this.#runFromHello) this.#covBaseline();
+        this.#runFromHello = false;
         return;
       case "frame":
         this.#frame(rec, nowMs);
@@ -882,6 +1031,10 @@ export class RecordConsumer {
     this.snapshotOmitted = rec.truncated ? (rec.omitted as number) : undefined;
     this.#lastSeq = this.#snapW; // ordinary rules from W + 1
     if (!rec.truncated) this.#clearReason("joined_late");
+    if (this.#cov !== undefined) {
+      this.#cov.progress = { recSeq: this.#snapW! };
+      if (!rec.truncated) this.#covBaseline();
+    }
   }
 
   /**
@@ -1004,6 +1157,9 @@ export class RecordConsumer {
     this.#endRun();
     this.run = run;
     this.#lastSeq = undefined;
+    // A hello read for another run vouches for nothing in this one (🌫's ruling on #152):
+    // only this run's own hello, read in order, makes its landing_state a fresh baseline.
+    this.#runFromHello = false;
     this.#byeSeen = false;
     this.#failedHere = false;
   }
@@ -1014,6 +1170,7 @@ export class RecordConsumer {
    * snapshot, which already hides it until it is confirmed.
    */
   #lose(clear = true): void {
+    this.#runFromHello = false;
     this.#degrade("records_lost");
     if (clear) this.#dropLive();
   }
@@ -1042,6 +1199,7 @@ export class RecordConsumer {
         return;
     }
     this.#live.set(r, share);
+    this.#covAdmit(r.item);
     // The host vouches for it again (a revoke undone, a restart that resurfaced it): a
     // withdrawal mark from before must not hide a record that is live (🌿 N2 on #133).
     this.#withdrawn.delete(r.idem);
@@ -1100,6 +1258,8 @@ export class RecordConsumer {
   /** The live set dropped `r` from `share`: counted against it, and receive health says so. */
   #drop(share: string, r: LiveRecord, nowMs: number): void {
     const tuned = share !== UNTUNED;
+    // A tuned record this binding read and could not keep: its station:stream breaks.
+    if (tuned) this.#covBreak("live_overflow", r.item.station, r.item.stream);
     const at =
       tuned && !this.#omitted.has(share) ? this.#room(share, nowMs) : share;
     let o = this.#omitted.get(at);
@@ -1624,6 +1784,7 @@ export class RecordConsumer {
    * `join_snapshot` request as this connection's first line.
    */
   reconnected(options: { joinSnapshot?: boolean } = {}): void {
+    this.#runFromHello = false;
     for (const r of this.#live.values()) r.carried = true;
     this.#landingSeen = false;
     this.#conn = "hello";
@@ -1752,13 +1913,13 @@ export class RecordConsumer {
       if (mark.until <= nowMs) this.#withdrawn.delete(idem);
       else if (tuned(mark.station, mark.stream)) withdrawn.push({ ...mark });
     }
-    const blind =
-      !listening || this.noDatagrams || this.lastDatagramAt === undefined;
+    const link = this.link(listening);
+    const blind = link.blind;
     return {
       now: nowMs,
       tuned: patterns.length > 0,
-      listening: listening && live,
-      ...(this.health === "stopped" ? { ended: true } : {}),
+      listening: link.listening,
+      ...(link.ended ? { ended: true } : {}),
       blind,
       ...(this.breaker !== undefined ? { breaker: this.breaker } : {}),
       lastDatagramAt: this.lastDatagramAt,

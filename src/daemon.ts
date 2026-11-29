@@ -183,6 +183,15 @@ export interface DaemonOptions {
    * `canticle_guide` reads this, so a guide call touches no payload in any source.
    */
   canticleGuide?: (ear: string) => GuideSourceView;
+  /**
+   * One page of coverage-export/0 (#150), when the daemon records coverage. Read-only: it
+   * captures or serves an in-memory view and writes nothing.
+   */
+  canticleCoverage?: (request: {
+    ear: string;
+    subject?: string;
+    cursor?: string;
+  }) => { ok: boolean; text: string };
   /** Directory for `fetch_attachment` (one subdirectory per ear). Absent: the tool is off. */
   attachmentsDir?: string;
   /**
@@ -1685,6 +1694,29 @@ export class Daemon {
           text: JSON.stringify(this.status(), null, 2),
         });
         return;
+      case "coverage_export": {
+        const coverage = this.options.canticleCoverage;
+        const ear = typeof message.ear === "string" ? message.ear : "";
+        client.connection.send({
+          type: "result",
+          id: message.id,
+          ...(coverage === undefined
+            ? {
+                ok: false,
+                text: "coverage recording is not enabled (canticle.coverage.enabled, read at the daemon's start)",
+              }
+            : coverage({
+                ear,
+                ...(typeof message.subject === "string"
+                  ? { subject: message.subject }
+                  : {}),
+                ...(typeof message.cursor === "string"
+                  ? { cursor: message.cursor }
+                  : {}),
+              })),
+        });
+        return;
+      }
       case "inject":
         if (!this.options.allowInject || this.closing) {
           client.connection.send({

@@ -202,6 +202,12 @@ export function harness(
     canticleGuide?: (ear: string) => GuideSourceView;
     /** The canticle source's status, as ear_status (and `frond-ear status`) show it. */
     canticleStatus?: () => object;
+    /** One page of coverage-export/0 (#150). */
+    canticleCoverage?: (request: {
+      ear: string;
+      subject?: string;
+      cursor?: string;
+    }) => { ok: boolean; text: string };
     gatewayStatus?: () => { state: string; closeCode?: number };
     env?: NodeJS.ProcessEnv;
     /** The TCP shared token, for a test that serves this daemon over listenTcp. */
@@ -241,6 +247,9 @@ export function harness(
       ? { canticleStatus: options.canticleStatus }
       : {}),
     ...(options.gatewayStatus ? { gatewayStatus: options.gatewayStatus } : {}),
+    ...(options.canticleCoverage
+      ? { canticleCoverage: options.canticleCoverage }
+      : {}),
     attachmentsDir: join(directory, "attachments"),
     ...(options.env ? { env: options.env } : {}),
     ...(options.token ? { token: options.token } : {}),

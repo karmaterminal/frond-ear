@@ -900,6 +900,24 @@ refuses the whole export (exit 1, nothing on stdout, `refused: N gap name(s) out
 the gap. A reader with its own table of gap names (ews-concept-new's house card, `scripts/check-gap-names.mjs`) checks
 it against this output whenever frond-ear moves.
 
+### The coverage export (`frond-ear coverage-export`)
+
+With `canticle.coverage.enabled` on (frond-ear#150, off by default), the daemon records, per ear and concrete
+`station:stream`, the intervals in which this ear's observation path was available: a host-daemon source connected
+and listening, bootstrap and landing done, the join snapshot complete, receive health ok (or degraded only by loss
+already recorded), no host mute, breaker closed, and the stream in the ear's own applied tune. An interval opens and
+extends only on a record read in rec_seq order; no timer, poll or status read extends it. Any break closes it: a gap, a
+malformed or unknown record, a drop, a receiver failure, a tune or key change, a reconnect. After a break of the whole
+transport, nothing opens until a fresh baseline (a complete join snapshot, or a new run read from its `hello`). The
+embedded listener is unproven, and never gets an interval.
+
+`frond-ear coverage-export --ear <name> [--subject station:stream] [--cursor <c>]` prints one page of 128 rows of
+`coverage-export/0` from one view captured at cut `T` (the last step the recorder processed); `page.next` is the next
+page of that same view. A cursor is refused once its view expires (60 s), the daemon restarts, or the source
+generation or applied tune moves. The words are `evidence` and `unknown` only. An interval says the ear could observe
+the stream, never that nothing arrived (`signal_accounting: "none"`). Bounds: 64 subjects, 128 rows per subject, 7
+days, 8192 rows and 4 MiB in all; truncation is reported per subject (`dropped_intervals`, `retained_from`).
+
 ### Delivery modes
 
 By default nothing heard reaches a session unasked (frond-ear#65). An ear opts in with a `canticle.delivery`
@@ -936,6 +954,7 @@ and `source` still need a restart.
 | `derivedPublication`    | `false`              | Whether derived publication may open at all ([Derived publication](#derived-publication-binary-canticle161-item-4)). Off: no station call, `derivedQuery` and the capability probe included.                                                                                                                                                                                                                                        |
 | `roomPolicy`            | `observe`            | What the egress gate does at every room output ([Room output](#room-output-and-source-use-frond-ear-scope)): `observe` records and refuses nothing; `strict-fresh` refuses unless the speaker's canticle history is complete. It is a freshness-of-attention gate, not an output-content check; no seat should select it until the frond's source-use rule is settled. Anything else fails config load. It reloads with the config. |
 | `exposure`              | `{"enabled": false}` | The exposure ledger ([Exposure ledger](#exposure-ledger-frond-ear117)): `enabled` (default `false`; off, no rows are written, though its empty table and index are in the schema), `maxAgeMs` (default 7 days) and `maxRecords` (per ear, default 10000) bound the offered and echoed records it keeps.                                                                                                                             |
+| `coverage`              | absent (off)         | Receiver coverage intervals ([Coverage export](#the-coverage-export-frond-ear-coverage-export)): `{"enabled": true}` records them in `coverage.db` beside the database. Read at the daemon's start only. Off, nothing is recorded or written.                                                                                                                                                                                       |
 
 ### Which classes wake (binary-canticle#176 decision 1)
 
