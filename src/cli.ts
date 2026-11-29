@@ -8,7 +8,7 @@ import {
 } from "node:fs";
 import { spawn } from "node:child_process";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 
 import { connectToDaemon, request, tcpTarget, tcpToken } from "./client.ts";
@@ -25,7 +25,11 @@ import {
   createCanticleSource,
   type CanticleSource,
 } from "./canticle/source.ts";
+import { CoverageRecorder, CoverageStore } from "./canticle/coverage.ts";
+import { runCoverageExport } from "./canticle/coverage-cli.ts";
 import { runExposure } from "./canticle/exposure-cli.ts";
+import { runHeldExport } from "./canticle/held-cli.ts";
+import { identityShape, runHouseExport } from "./canticle/house-cli.ts";
 import { Manifest } from "./canticle/manifest.ts";
 import { runConnectorEcho } from "./connector/echo.ts";
 import { Daemon } from "./daemon.ts";
@@ -97,6 +101,23 @@ usage:
                                       off by default): one record per canticle push, fenced before it went out,
                                       then offered, echoed or unknown. Reads the database read-only; hashes
                                       and provenance only, never payload text; no network side
+  frond-ear held-export --ear <name> --station <s> --stream <s> --epoch <n> --seq <n> [--before-hold]
+                                      print one held canticle record (hold/held tools) as p57#187's
+                                      heard-item.v0 JSON; --before-hold (before p57's hold, not the ear's) leaves receipt_observations empty.
+                                      Reads the database read-only; prints the record's text; no network side
+  frond-ear house-export --ear <name> [--offline]
+                                      print one JSON document an ear's house card renders from (ews-concept-new
+                                      frond-house §3.C.1): a reader profile from the ear's config (its tune as
+                                      may_read) and a deck of stations and streams, tuned and untuned, from the
+                                      manifest and the daemon's status and canticle_guide; --offline asks the
+                                      daemon nothing. Names and state words only: no payload text, key, id or path
+  frond-ear house-export --gap-names   print every name deck.gaps can carry, and which way each pushes (board held,
+                                      walk broken, not coverage), as JSON a reader holds its own table to
+  frond-ear coverage-export --ear <name> [--subject station:stream] [--cursor <c>]
+                                      print one page (128 rows) of an ear's canticle receiver coverage (#150;
+                                      config canticle.coverage, off by default) as coverage-export/0: intervals
+                                      this ear could observe each tuned station:stream, at one captured cut T.
+                                      evidence or unknown only, never quiet; times, reasons and counters only
   frond-ear inject --chat <id> --author <id> [--guild <id>] [--name <n>] [--bot] [--mention] <text…>
                                       push a synthetic MESSAGE_CREATE (dry-run or FROND_EAR_ALLOW_INJECT=1)
   frond-ear connector-echo [--public-url https://<host>] [--auth none|bearer|oauth] …
@@ -140,6 +161,20 @@ async function runDaemon(argv: string[]): Promise<void> {
       logger,
     });
   }
+  // Receiver coverage (#150): only when the config turns it on, read at this start. Its own
+  // file beside the database; the source's ordered steps are its only input.
+  const coveragePath = join(dirname(runtime.databasePath), "coverage.db");
+  let coverage: CoverageRecorder | undefined;
+  if (canticle && config.canticle?.coverage?.enabled) {
+    coverage = new CoverageRecorder({
+      store: new CoverageStore(coveragePath),
+      contract: canticle.coverageContract,
+      ears: Object.keys(config.ears),
+      withhold: (name) => identityShape(name) !== null,
+    });
+    canticle.setCoverageHooks(coverage);
+    coverage.start();
+  }
   const rest = runtime.dryRun
     ? new RecordingRest(
         (channelId, limit) =>
@@ -181,6 +216,9 @@ async function runDaemon(argv: string[]): Promise<void> {
       runtime.databasePath,
       `${runtime.databasePath}-wal`,
       `${runtime.databasePath}-shm`,
+      coveragePath,
+      `${coveragePath}-wal`,
+      `${coveragePath}-shm`,
       ...(env.DISCORD_BOT_TOKEN_FILE ? [env.DISCORD_BOT_TOKEN_FILE] : []),
       ...(env.FROND_EAR_TOKEN_FILE ? [env.FROND_EAR_TOKEN_FILE] : []),
       ...(env.FROND_EAR_GITHUB_TOKEN_FILE
@@ -194,6 +232,20 @@ async function runDaemon(argv: string[]): Promise<void> {
       gateway?.status() ?? { state: runtime.dryRun ? "dry-run" : "disabled" },
     canticleStatus: () => canticle?.status() ?? { state: "disabled" },
     ...(canticle ? canticleViews(canticle) : {}),
+    ...(coverage
+      ? {
+          canticleCoverage: (request: {
+            ear: string;
+            subject?: string;
+            cursor?: string;
+          }) => {
+            const result = coverage!.exportPage(request);
+            return result.ok
+              ? { ok: true, text: JSON.stringify(result.doc) }
+              : { ok: false, text: result.text };
+          },
+        }
+      : {}),
   });
   // Signal handlers go in before the socket can be seen: a SIGTERM from a
   // supervisor that saw it would otherwise meet the default disposition and
@@ -274,6 +326,7 @@ async function runDaemon(argv: string[]): Promise<void> {
     watcher.close();
     gateway?.stop();
     canticle?.stop();
+    coverage?.close();
     server.close();
     void daemon.shutdown().then(({ drained }) => {
       store.close();
@@ -950,6 +1003,27 @@ async function main(): Promise<void> {
       return;
     case "exposure":
       process.exitCode = await runExposure(rest, {
+        stdout: process.stdout,
+        stderr: process.stderr,
+        env: process.env,
+      });
+      return;
+    case "held-export":
+      process.exitCode = await runHeldExport(rest, {
+        stdout: process.stdout,
+        stderr: process.stderr,
+        env: process.env,
+      });
+      return;
+    case "coverage-export":
+      process.exitCode = await runCoverageExport(rest, {
+        stdout: process.stdout,
+        stderr: process.stderr,
+        env: process.env,
+      });
+      return;
+    case "house-export":
+      process.exitCode = await runHouseExport(rest, {
         stdout: process.stdout,
         stderr: process.stderr,
         env: process.env,

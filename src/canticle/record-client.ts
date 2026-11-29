@@ -10,6 +10,13 @@
 // Every connection's first line asks for a join snapshot (§14.18.3 "Join snapshot",
 // D36): the bootstrap alone leaves a late joiner blind to what surfaced before it, and
 // receive health says `joined_late` until a complete snapshot arrives.
+//
+// Coverage (frond-ear#150 slice 0): with hooks set, every event this client handles (a
+// connect attempt, a connection, each line, a close, a stop, its applied tune) becomes one
+// `CoverageStep`, emitted synchronously after the consumer has processed it and before
+// control returns to the event loop. Each carries one captured condition: `state` is the
+// word status() prints, and `listener` is the guide's word from the same `link()` reading
+// guideView() makes, so the two can't come from different moments.
 
 import { connect, type Socket } from "node:net";
 
@@ -21,6 +28,13 @@ import {
   MAX_LINE_BYTES,
   RecordConsumer,
 } from "./records.ts";
+import {
+  type CoverageBreak,
+  type CoverageCondition,
+  type CoverageHooks,
+  type CoverageStep,
+  listenerWord,
+} from "./coverage.ts";
 import type { GuideSourceView, HearView } from "./receptor.ts";
 
 export interface RecordClientOptions {
@@ -30,6 +44,8 @@ export interface RecordClientOptions {
   clock?: Clock;
   timers?: Timers;
   connect?: (path: string) => Socket;
+  /** Monotonic ms for coverage steps; performance.now() by default. */
+  monotonic?: () => number;
 }
 
 export class RecordClient {
@@ -44,6 +60,14 @@ export class RecordClient {
   #buffer = "";
   #discarding = false;
   #lastError: string | undefined;
+  /** This client's connection generation: bumped on every connection that opens. */
+  #conn = 0;
+  #hooks: CoverageHooks | undefined;
+  #stepSeq = 0;
+  /** A hook that threw: counted; the recorder sees the skipped seq as a gap. */
+  coverageHookErrors = 0;
+
+  readonly coverageContract = "host-daemon/1" as const;
 
   constructor(options: RecordClientOptions) {
     this.#options = options;
@@ -55,6 +79,69 @@ export class RecordClient {
     this.#timers = options.timers ?? systemTimers;
   }
 
+  /** Send coverage steps to `hooks` from now on, starting with the applied tune. */
+  setCoverageHooks(hooks: CoverageHooks): void {
+    this.#hooks = hooks;
+    this.consumer.trackCoverage();
+    this.consumer.takeCoverage();
+    this.#emit("tune", [], {
+      tune: Object.fromEntries(
+        Object.entries(this.#options.tune).map(([ear, p]) => [ear, [...p]]),
+      ),
+    });
+  }
+
+  /** The condition a coverage step carries, read in one synchronous call. */
+  coverageCondition(): CoverageCondition {
+    const now = this.#clock.now();
+    // As status() does first: a lapsed live_overflow reason goes before health is read.
+    this.consumer.syncHealth(now);
+    const connected = this.#state === "connected";
+    return {
+      source: "host-daemon",
+      state: this.#state,
+      listener: listenerWord(this.consumer.link(connected)),
+      landed: this.consumer.landed,
+      snapshot: this.consumer.snapshotState,
+      health: this.consumer.health,
+      reasons: [...this.consumer.healthReasons],
+      muted: this.consumer.mute !== null,
+      breaker: this.consumer.breaker ?? null,
+      run: this.consumer.run ?? null,
+      conn: this.#conn,
+    };
+  }
+
+  #emit(
+    cause: CoverageStep["cause"],
+    extra: CoverageBreak[] = [],
+    more: Pick<CoverageStep, "tune"> = {},
+  ): void {
+    const hooks = this.#hooks;
+    if (hooks === undefined) return;
+    const taken = this.consumer.takeCoverage() ?? {
+      breaks: [],
+      admissions: [],
+    };
+    const step: CoverageStep = {
+      seq: ++this.#stepSeq,
+      at: this.#clock.now(),
+      mono: (this.#options.monotonic ?? (() => performance.now()))(),
+      cause,
+      condition: this.coverageCondition(),
+      breaks: [...taken.breaks, ...extra],
+      admissions: taken.admissions,
+      ...(taken.progress !== undefined ? { progress: taken.progress } : {}),
+      ...(taken.baseline === true ? { baseline: true as const } : {}),
+      ...more,
+    };
+    try {
+      hooks.step(step);
+    } catch {
+      this.coverageHookErrors += 1;
+    }
+  }
+
   start(): void {
     this.#connect();
   }
@@ -64,6 +151,7 @@ export class RecordClient {
     this.#timers.clearTimeout(this.#retry);
     this.#socket?.destroy();
     this.#socket = undefined;
+    this.#emit("stop", [{ reason: "clean_stop" }]);
   }
 
   #connect(): void {
@@ -77,8 +165,10 @@ export class RecordClient {
     );
     this.#socket = socket;
     socket.setEncoding("utf8");
+    this.#emit("attempt");
     socket.on("connect", () => {
       this.#state = "connected";
+      this.#conn += 1;
       this.#attempt = 0;
       // The request goes first, before anything is read (§14.18.3: it need not wait
       // for `hello`). A daemon that doesn't serve snapshots ignores it.
@@ -88,6 +178,7 @@ export class RecordClient {
       this.#options.logger.log("info", "canticle.host_daemon_connected", {
         socket: this.#options.socketPath,
       });
+      this.#emit("connect");
     });
     socket.on("data", (chunk: string) => this.#onData(chunk));
     socket.on("error", (error) => {
@@ -99,6 +190,7 @@ export class RecordClient {
       this.consumer.closed(this.#clock.now());
       if (this.#state === "stopped") return;
       this.#state = "backoff";
+      this.#emit("close");
       const delay =
         Math.min(30_000, 1_000 * 2 ** Math.min(this.#attempt, 5)) +
         Math.floor(Math.random() * 1_000);
@@ -125,6 +217,7 @@ export class RecordClient {
         this.consumer.dropLine("line_too_long", this.#clock.now());
         this.#buffer = "";
         this.#discarding = nl === -1;
+        this.#emit("line");
         if (this.consumer.connectionLost) {
           // an over-long line in the bootstrap is a malformed bootstrap too
           this.#socket?.destroy();
@@ -136,6 +229,7 @@ export class RecordClient {
         const line = this.#buffer;
         this.#buffer = "";
         this.consumer.feedLine(line, this.#clock.now());
+        this.#emit("line");
         if (this.consumer.connectionLost) {
           // A malformed bootstrap (§14.18.3): drop this connection and reconnect.
           this.#socket?.destroy();
@@ -185,6 +279,14 @@ export class RecordClient {
       counts: { ...this.consumer.counts },
       liveSet,
       stations: Object.fromEntries(this.consumer.presence),
+      // The tune this source applies, per ear: fixed at its start, whatever the config file
+      // says now (a restart applies an edit). Read-only; house-export reads it (🌿 R6).
+      appliedTune: Object.fromEntries(
+        Object.entries(this.#options.tune).map(([ear, patterns]) => [
+          ear,
+          [...patterns],
+        ]),
+      ),
     };
   }
 }

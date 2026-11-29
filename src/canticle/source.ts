@@ -8,6 +8,11 @@ import { connect } from "node:net";
 
 import type { CanticleConfig } from "../config.ts";
 import type { StructuredLogger } from "../logger.ts";
+import type {
+  CoverageContract,
+  CoverageHooks,
+  CoverageStep,
+} from "./coverage.ts";
 import type { Manifest } from "./manifest.ts";
 import { RecordClient } from "./record-client.ts";
 import {
@@ -24,6 +29,13 @@ export interface CanticleSource {
   hearView(ear: string): HearView;
   /** The metadata-only view `canticle_guide` reads: no payload is read for it. */
   guideView(ear: string): GuideSourceView;
+  /**
+   * Whether this source can vouch for its observation path (frond-ear#150): `host-daemon/1`
+   * emits ordered coverage steps from inside its processing; `unproven` never opens one.
+   */
+  readonly coverageContract: CoverageContract;
+  /** Send coverage steps to `hooks`, starting with the applied tune. Before start(). */
+  setCoverageHooks(hooks: CoverageHooks): void;
 }
 
 /** Does something accept connections on the host socket? Resolves within `timeoutMs`. */
@@ -58,6 +70,11 @@ export class GuardedEmbedded implements CanticleSource {
   #refused = false;
   #started = false;
   #stopped = false;
+  /**
+   * The embedded UDP listener has no replay-completeness proof (🌫, #150): it states its
+   * applied tune and nothing else, and the recorder never opens an interval for it.
+   */
+  readonly coverageContract = "unproven" as const;
 
   constructor(
     receptor: CanticleReceptor,
@@ -69,6 +86,34 @@ export class GuardedEmbedded implements CanticleSource {
     this.#config = config;
     this.#logger = logger;
     this.#probe = probe;
+  }
+
+  setCoverageHooks(hooks: CoverageHooks): void {
+    const step: CoverageStep = {
+      seq: 1,
+      at: Date.now(),
+      mono: performance.now(),
+      cause: "tune",
+      condition: {
+        source: "embedded",
+        state: this.#refused ? "refused" : "embedded",
+        listener: "not listening",
+        landed: false,
+        snapshot: "not_asked",
+        health: "unproven",
+        reasons: [],
+        muted: false,
+        breaker: null,
+        run: null,
+        conn: 0,
+      },
+      breaks: [],
+      admissions: [],
+      tune: Object.fromEntries(
+        Object.entries(this.#config.tune).map(([ear, p]) => [ear, [...p]]),
+      ),
+    };
+    hooks.step(step);
   }
 
   /** Resolves once decided; start() calls it without awaiting. */

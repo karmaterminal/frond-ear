@@ -24,6 +24,14 @@ export type ClientMessage =
   | { type: "offered"; batchId: number }
   | { type: "call"; id: number; tool: string; args: Record<string, unknown> }
   | { type: "status"; id: number }
+  /** `frond-ear coverage-export` (#150): one read-only page of coverage-export/0. */
+  | {
+      type: "coverage_export";
+      id: number;
+      ear: string;
+      subject?: string;
+      cursor?: string;
+    }
   | { type: "inject"; id: number; message: unknown }
   | { type: "session"; sessionId: string; source?: string }
   /** A seat's SessionStart hook: release the ear's letters (#88). */
