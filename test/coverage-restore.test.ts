@@ -903,3 +903,134 @@ for (const [shape, sql] of [
     );
   });
 }
+
+// (5) A callback passed to CoverageStore.atomic that catches and swallows a failed write can't
+// commit around it: the transaction refuses to commit, nothing of it lands, and no write after
+// the failure runs in autocommit. A real SQLite failure from a scratch trigger, each RAISE kind.
+
+const subjectRow = (id: number) => ({
+  id,
+  ear: "g",
+  station: "ops",
+  stream: `s${id}`,
+  key: null,
+  trackedSince: 1_790_000_000_000,
+  dropped: 0,
+  droppedThrough: null,
+});
+const blockCounters = (path: string, kind: string) =>
+  edit(
+    path,
+    `CREATE TRIGGER block_counters BEFORE INSERT ON meta WHEN NEW.k = 'counters' BEGIN SELECT RAISE(${kind}, 'injected counters refusal'); END`,
+  );
+const subjectIds = (path: string) => disk(path).subjects.map((s) => s.id);
+
+for (const kind of ["ABORT", "FAIL", "ROLLBACK"]) {
+  test(`#164 (5): a callback that swallows a RAISE(${kind}) can't commit around it, and nothing after it lands`, () => {
+    const path = dbPath();
+    const store = new CoverageStore(path, OWNER);
+    blockCounters(path, kind);
+    let swallowed = 0;
+    assert.throws(() =>
+      store.atomic(() => {
+        store.saveSubject(subjectRow(1));
+        try {
+          store.saveCounters({ a: 1 });
+        } catch {
+          swallowed += 1; // a future callback that catches and goes on
+        }
+        store.saveSubject(subjectRow(2));
+      }),
+    );
+    assert.equal(swallowed, 1, "the callback did swallow the failure");
+    assert.deepEqual(subjectIds(path), [], "nothing of the transaction lands");
+    assert.equal(disk(path).meta.counters, undefined);
+    // The store is usable after: a clean write commits.
+    edit(path, "DROP TRIGGER block_counters");
+    store.atomic(() => {
+      store.saveSubject(subjectRow(3));
+      store.saveCounters({ a: 1 });
+    });
+    assert.deepEqual(subjectIds(path), [3]);
+    store.close();
+  });
+}
+
+test("#164 (5): a callback that swallows a failure as its last act can't commit what came before it", () => {
+  const path = dbPath();
+  const store = new CoverageStore(path, OWNER);
+  blockCounters(path, "ABORT");
+  assert.throws(
+    () =>
+      store.atomic(() => {
+        store.saveSubject(subjectRow(1));
+        try {
+          store.saveCounters({ a: 1 });
+        } catch {
+          // swallowed, and nothing written after it
+        }
+      }),
+    /refusing to commit/u,
+  );
+  assert.deepEqual(subjectIds(path), []);
+  store.close();
+});
+
+test("#164 (5): a callback that swallows a failed nested write (a savepoint) can't commit the rest", () => {
+  const path = dbPath();
+  const store = new CoverageStore(path, OWNER);
+  edit(
+    path,
+    "CREATE TRIGGER block_rows BEFORE INSERT ON intervals BEGIN SELECT RAISE(ABORT, 'injected row refusal'); END",
+  );
+  const row = {
+    id: 1,
+    subject: 1,
+    boot: 1,
+    run: "r",
+    conn: 1,
+    policy: 0,
+    key: null,
+    fromAt: 1_790_000_000_000,
+    fromMono: 1,
+    trimmed: false,
+    throughAt: 1_790_000_000_000,
+    throughMono: 1,
+    throughRecSeq: 1,
+    closedAt: null,
+    reason: null,
+    bytes: 0,
+    dirty: false,
+  };
+  assert.throws(() =>
+    store.atomic(() => {
+      store.saveSubject(subjectRow(1));
+      try {
+        store.saveIntervals([row]);
+      } catch {
+        // swallowed
+      }
+      store.saveCounters({ a: 1 });
+    }),
+  );
+  assert.deepEqual(subjectIds(path), []);
+  assert.equal(disk(path).meta.counters, undefined);
+  store.close();
+});
+
+test("#164 (5) control: a callback that lets the failure through rolls back as before, and a clean one commits", () => {
+  const path = dbPath();
+  const store = new CoverageStore(path, OWNER);
+  store.atomic(() => store.saveSubject(subjectRow(1)));
+  blockCounters(path, "ABORT");
+  assert.throws(
+    () =>
+      store.atomic(() => {
+        store.saveSubject(subjectRow(2));
+        store.saveCounters({ a: 1 });
+      }),
+    /injected counters refusal/u,
+  );
+  assert.deepEqual(subjectIds(path), [1]);
+  store.close();
+});

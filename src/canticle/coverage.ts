@@ -577,6 +577,8 @@ export class CoverageStore {
   readonly #db: DatabaseSync;
   /** How many `atomic` calls are running (the outermost owns the transaction). */
   #depth = 0;
+  /** A write in the running transaction failed: it can't commit, and nothing more runs. */
+  #failed = false;
 
   constructor(path: string, owner: string) {
     this.#db = new DatabaseSync(path);
@@ -770,27 +772,31 @@ export class CoverageStore {
   }
 
   saveSubject(s: Omit<Subject, "open" | "closed" | "bytes">): void {
-    this.#db
-      .prepare(
-        `INSERT INTO subjects (id, ear, station, stream, key, tracked_since, dropped, dropped_through)
+    this.atomic(() =>
+      this.#db
+        .prepare(
+          `INSERT INTO subjects (id, ear, station, stream, key, tracked_since, dropped, dropped_through)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (id) DO UPDATE SET key = excluded.key, dropped = excluded.dropped,
            dropped_through = excluded.dropped_through`,
-      )
-      .run(
-        s.id,
-        s.ear,
-        s.station,
-        s.stream,
-        s.key,
-        s.trackedSince,
-        s.dropped,
-        s.droppedThrough,
-      );
+        )
+        .run(
+          s.id,
+          s.ear,
+          s.station,
+          s.stream,
+          s.key,
+          s.trackedSince,
+          s.dropped,
+          s.droppedThrough,
+        ),
+    );
   }
 
   deleteSubject(id: number): void {
-    this.#db.prepare("DELETE FROM subjects WHERE id = ?").run(id);
+    this.atomic(() =>
+      this.#db.prepare("DELETE FROM subjects WHERE id = ?").run(id),
+    );
   }
 
   saveIntervals(rows: readonly Interval[]): void {
@@ -871,28 +877,45 @@ export class CoverageStore {
   }
 
   deleteIntervals(ids: readonly number[]): void {
-    const del = this.#db.prepare("DELETE FROM intervals WHERE id = ?");
-    for (const id of ids) del.run(id);
+    this.atomic(() => {
+      const del = this.#db.prepare("DELETE FROM intervals WHERE id = ?");
+      for (const id of ids) del.run(id);
+    });
   }
 
   saveCounters(counters: Record<string, number>): void {
-    this.#db
-      .prepare("INSERT OR REPLACE INTO meta (k, v) VALUES ('counters', ?)")
-      .run(JSON.stringify(counters));
+    this.atomic(() =>
+      this.#db
+        .prepare("INSERT OR REPLACE INTO meta (k, v) VALUES ('counters', ?)")
+        .run(JSON.stringify(counters)),
+    );
   }
 
   /**
    * Run `fn`'s writes as one transaction: all of them land, or none (a nested call is a
    * savepoint). The recorder writes every change with the counters as they stand (#162).
+   *
+   * Every write method runs through here, so a failed write marks the transaction failed
+   * even when a callback catches the error and goes on (🌫 on #163, frond-ear#164). Each call
+   * checks after its callback, and refuses to commit or release: an outer call rolls all of
+   * it back, and a write after a RAISE(ROLLBACK) or an I/O error ended the transaction (its
+   * SAVEPOINT a new transaction of its own) is rolled back with its savepoint, never left to
+   * autocommit.
    */
   atomic(fn: () => void): void {
     const outer = this.#depth === 0;
     this.#db.exec(outer ? "BEGIN" : "SAVEPOINT coverage_write");
+    if (outer) this.#failed = false;
     this.#depth += 1;
     try {
       fn();
+      if (this.#failed || !this.#db.isTransaction)
+        throw new Error(
+          "coverage.db: a write in this transaction failed and was caught; refusing to commit",
+        );
       this.#db.exec(outer ? "COMMIT" : "RELEASE coverage_write");
     } catch (error) {
+      this.#failed = true;
       // A RAISE(ROLLBACK) or a failed I/O may have ended the transaction already.
       if (this.#db.isTransaction) {
         if (outer) this.#db.exec("ROLLBACK");
