@@ -969,10 +969,22 @@ hold after every recorded step, every checkpoint (every 5 s, and at a clean stop
 after an abrupt end, whose closing of the intervals left open (`daemon_restart`) grows their rows, and while writes are
 failing. One growth waits for the next checkpoint: an open row gets a little longer as `through` moves, and the
 checkpoint accounts that and holds the bounds before it writes. If subject markers alone are past a bound, nothing
-opens or is admitted and `over_budget` counts it. Retention is judged against the last recorded step, so after a start it applies from the first step. A drop is in
-`coverage.db` against its subject at once, and in the aggregate counters (`accounting`) from the next checkpoint, which
-writes them after its own bound pass. After a write failure (`durable: false`), nothing opens until a checkpoint has
-written back exactly what memory holds, bounds already held.
+opens or is admitted and `over_budget` counts it. Retention is judged against the last recorded step, so after a start
+it applies from the first step. Every write to `coverage.db` is one transaction that carries the aggregate counters
+(`accounting`) as they stand: a close or a drop is in the file with its counts, or neither is, even if the daemon dies
+right after a failed write. A count made with no row change (a break with nothing open, a refusal, `over_budget`)
+reaches the file with the next write that works, at the latest the next working checkpoint (an abrupt end before
+that loses only such counts, never one that goes with a mark in the file; while writes fail, a mark and its counts are
+lost together). After a write failure (`durable: false`), nothing opens until a checkpoint has written back exactly
+what memory holds, bounds already held. If the start cannot read the history in `coverage.db`, a stored boot or
+counters that are not counts included (`source.restored: false`; under the host daemon's contract every subject is
+`unknown` with `restore_failed`), coverage writes nothing at all: no history it has not read is replaced, nothing is
+recorded under a boot it has not read, and the boot is taken only after everything is read and checked. Each
+checkpoint tries to read it again; the first that does carries on from the stored history and boot (frond-ear#162).
+Until then, the export's subject fields (`dropped_intervals`, `truncated`, `retained_from`) and `accounting` describe
+this start's memory, not the file. Coverage never stops the daemon from starting: a `coverage.db` that will not open
+at all (corrupt or truncated) refuses coverage for that start like another daemon's file does
+(`canticle.coverage_refused` with the reason; `coverage-export` says why), and the ear runs without it.
 
 #### Signal accounting: the admission cursor (`canticle.coverage.signals`)
 

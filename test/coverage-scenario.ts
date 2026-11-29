@@ -1,7 +1,7 @@
 // A fixed record v1 scenario through the real RecordClient on a fake socket, its steps into a
 // CoverageRecorder, and the export pages it prints (frond-ear#150 slice 2). One scenario, so a
 // /0 export from this tree can be compared byte for byte with the one main printed
-// (test/fixtures/canticle/coverage-export-0.b2beb08.json, made from main b2beb08 by
+// (test/fixtures/canticle/coverage-export-0.fdda462.json, made from main fdda462 (b2beb08 + #163) by
 // `node test/coverage-scenario.ts`). Fake time throughout, and the backoff's jitter pinned,
 // so nothing in it is nondeterministic. Fixtures only: never a live daemon or socket.
 import { EventEmitter } from "node:events";

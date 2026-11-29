@@ -217,6 +217,16 @@ export class SignalLedger {
 
   // ---- restore
 
+  /** Forget everything but the counters (a restore replaces it with the file's). */
+  clear(): void {
+    this.#subs.clear();
+    this.#windows.clear();
+    this.#pending.clear();
+    this.#identities = 0;
+    this.#logRows = 0;
+    this.#bytes = 0;
+  }
+
   /**
    * Load what the store holds. `cuts` gives each retained interval's durable end (its
    * `closed_at`, which for one left open by an abrupt end is its last durable `through`); a
@@ -228,7 +238,8 @@ export class SignalLedger {
     cuts: ReadonlyMap<number, number>,
     unbound: ReadonlySet<number> = new Set(),
   ): void {
-    Object.assign(this.counters, snap.counters);
+    for (const [k, v] of Object.entries(snap.counters))
+      this.counters[k] = (this.counters[k] ?? 0) + v;
     for (const m of snap.subjects) {
       if (!subjects.has(m.subject)) {
         this.#pend(m.subject).gone = true;

@@ -38,8 +38,10 @@ export function compileOnly(item: LiveItem, lookalike: ArrivalLookalike): void {
   const real = CoverageArrival.of(fields);
   // @ts-expect-error a structural twin (no brand) is not an arrival
   const twin: CoverageArrival = { ...fields };
+  // Not a fresh literal, so no excess-property check: only the brand can refuse it.
+  const spread = { ...real, text: "payload" };
   // @ts-expect-error a spread copy of a real arrival loses the brand, so a payload field can't ride on it
-  const widened: CoverageArrival = { ...real, text: "payload" };
+  const widened: CoverageArrival = spread;
   // @ts-expect-error an alias carrying payload fields is not an arrival
   const aliased: CoverageArrival = lookalike;
   // @ts-expect-error a whole live item is not an arrival either

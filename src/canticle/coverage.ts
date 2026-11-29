@@ -46,15 +46,25 @@
 //   wall time disagreeing with monotonic time by more than `clockSkewMs`, or a step delivered
 //   more than `maxLagMs` after the source stamped it closes every interval.
 // - Durability: every open and close, and every drop, is written when it happens; `through`
-//   and the counters are written at each checkpoint (every `checkpointMs`, and at close), after
-//   that checkpoint's bound pass, so they include its drops and limit events. A drop made
-//   between checkpoints is in the file at once against its subject (`dropped`), and in the
-//   aggregate counters from the next checkpoint. After an abrupt end, the next start closes
-//   each interval left open at its last checkpointed `through` (daemon_restart), claims nothing
-//   after it, holds the bounds, and writes the result and the counters. A failed write closes
-//   everything (durability_failed), and nothing opens again until a write works: the recovering
-//   checkpoint replaces the file's rows with exactly what memory holds, bounds already held,
-//   and only then is the store durable again.
+//   is written at each checkpoint (every `checkpointMs`, and at close), after that
+//   checkpoint's bound pass. Every write is one transaction that carries the counters as they
+//   stand, so a mark in the file (a close, a drop against its subject) never lands without
+//   the counts made with it, and a failed write lands neither (frond-ear#162). A count made
+//   with no row change (a break with nothing open, a refusal, `over_budget`) reaches the file
+//   with the next write that works, at the latest the next working checkpoint; an abrupt end
+//   before that loses such counts, and never one that goes with a mark in the file. (While
+//   writes fail, marks and their counts are lost together.) After an abrupt end, the next
+//   start closes each interval left open at its last checkpointed `through` (daemon_restart),
+//   claims nothing after it, holds the bounds, and writes the result. A failed write closes
+//   everything (durability_failed), and nothing opens again until a write works: the
+//   recovering checkpoint replaces the file's rows with exactly what memory holds, bounds
+//   already held, and only then is the store durable again. A start whose restore fails
+//   (`restored: false`, `restore_failed`), a stored boot or counters that aren't counts
+//   included, writes nothing at all, so no history it never read is replaced and no row is
+//   made under a boot it never read; the boot is taken only after everything is read and
+//   checked, in one transaction. Each checkpoint tries the restore again, and the first that
+//   reads the file recovers from that history (frond-ear#162, 🌫 on #161). Until then the
+//   export's counts and subject fields describe this start's memory, not the file.
 // - Bounds (🌫's defaults, whichever comes first): 64 subjects, 128 rows per subject (its open
 //   interval included), 7 days, 8192 rows in all (subject markers and open rows included), and
 //   4 MiB of accounted metadata (each row's JSON as stored). The oldest closed interval goes
@@ -388,6 +398,20 @@ export function coverageOwner(daemon: {
     .slice(0, 32);
 }
 
+/** The stored counters: absent is none; anything but an object of counts is refused. */
+function readCounters(text: string | undefined): Record<string, number> {
+  if (text === undefined) return {};
+  const value: unknown = JSON.parse(text);
+  if (
+    typeof value !== "object" ||
+    value === null ||
+    Array.isArray(value) ||
+    !Object.values(value).every((n) => Number.isSafeInteger(n) && n >= 0)
+  )
+    throw new Error("coverage.db: the stored counters are not counts");
+  return value as Record<string, number>;
+}
+
 /** coverage.db belongs to another daemon, or to none that can be known. */
 export class CoverageOwnerError extends Error {}
 
@@ -451,18 +475,34 @@ export class CoverageStore {
     }
   }
 
-  /** Bump the boot counter and read everything back. */
+  /**
+   * Bump the boot counter and read everything back, in one transaction: if any of it fails,
+   * the file is as it was (frond-ear#162).
+   */
   restore(): CoverageSnapshot {
+    let snap: CoverageSnapshot | undefined;
+    this.atomic(() => {
+      snap = this.#read();
+    });
+    return snap!;
+  }
+
+  #read(): CoverageSnapshot {
     const row = this.#db
       .prepare("SELECT v FROM meta WHERE k = 'boot'")
       .get() as { v: string } | undefined;
-    const boot = (row === undefined ? 0 : Number(row.v)) + 1;
-    this.#db
-      .prepare("INSERT OR REPLACE INTO meta (k, v) VALUES ('boot', ?)")
-      .run(String(boot));
-    const counters = this.#db
-      .prepare("SELECT v FROM meta WHERE k = 'counters'")
-      .get() as { v: string } | undefined;
+    const held = row === undefined ? 0 : Number(row.v);
+    // Read and check everything before the boot is taken (🌿's P3 on #163): a stored account
+    // this can't read is a restore failure, rolled back, never a start that throws after it.
+    if (!Number.isSafeInteger(held) || held < 0)
+      throw new Error("coverage.db: the stored boot is not a count");
+    const counters = readCounters(
+      (
+        this.#db.prepare("SELECT v FROM meta WHERE k = 'counters'").get() as
+          | { v: string }
+          | undefined
+      )?.v,
+    );
     const subjects = (
       this.#db.prepare("SELECT * FROM subjects ORDER BY id").all() as Array<
         Record<string, unknown>
@@ -504,12 +544,11 @@ export class CoverageStore {
             : "recorder_invariant"
           : (String(r.reason) as CloseReason),
     }));
-    return {
-      boot,
-      counters: counters === undefined ? {} : JSON.parse(counters.v),
-      subjects,
-      intervals,
-    };
+    const boot = held + 1;
+    this.#db
+      .prepare("INSERT OR REPLACE INTO meta (k, v) VALUES ('boot', ?)")
+      .run(String(boot));
+    return { boot, counters, subjects, intervals };
   }
 
   saveSubject(s: Omit<Subject, "open" | "closed" | "bytes">): void {
@@ -937,6 +976,8 @@ export class CoverageRecorder implements CoverageHooks {
   #last: { seq: number; at: number; mono: number } | undefined;
   #generation: { run: string | null; conn: number } | null = null;
   #durable = true;
+  /** The file's history has been read (and this start's boot taken from it). */
+  #restored = false;
   /**
    * Set by every break of the whole transport the recorder can't rule out (and at start):
    * nothing opens until a step brings a fresh baseline with no such break in it.
@@ -1008,18 +1049,43 @@ export class CoverageRecorder implements CoverageHooks {
     this.#store.close();
   }
 
-  #restore(): void {
+  /**
+   * Read the file's history and take the next boot. If that fails, the file is unread:
+   * nothing is written at all, so nothing can replace history this start never read, and
+   * nothing opens, so nothing is made under a boot not read from the file (frond-ear#162,
+   * 🌫 on #161). Each checkpoint tries again, and the first that reads the file goes on as
+   * the recovery of any failed write does: memory, now the file's history, is written back.
+   */
+  #restore(): boolean {
     let snap: CoverageSnapshot;
+    let signals: SignalSnapshot | undefined;
     try {
       snap = this.#store.restore();
+      // Signal accounting's own rows are read in the same attempt: a file whose signals can't
+      // be read is as unread as one whose intervals can't.
+      if (this.#sig !== undefined) {
+        this.#store.signalTables();
+        signals = this.#store.readSignals();
+      }
     } catch {
-      // Nothing durable can be read or written: no history, and nothing opens.
-      this.#durable = false;
-      this.#count("durability_failed");
-      return;
+      if (this.#durable) {
+        this.#durable = false;
+        this.#count("durability_failed");
+      }
+      return false;
     }
+    // While the file was unread nothing opened, so memory holds only subject markers (from
+    // a tune or an admission) and counts: the markers are tracked again below, after the
+    // file's own subjects, as a tune at a normal start would be; the counts are added.
+    const held = [...this.#subjects.values()];
+    this.#subjects.clear();
+    this.#rows = 0;
+    this.#bytes = 0;
+    this.#nextSubject = 1;
+    this.#nextInterval = 1;
     this.#boot = snap.boot;
-    Object.assign(this.#counters, snap.counters);
+    for (const [k, v] of Object.entries(snap.counters))
+      this.#counters[k] = (this.#counters[k] ?? 0) + v;
     const byId = new Map<number, Subject>();
     for (const s of snap.subjects) {
       const subject: Subject = { ...s, open: null, closed: [], bytes: 0 };
@@ -1045,26 +1111,23 @@ export class CoverageRecorder implements CoverageHooks {
       interval.bytes = this.#intervalBytes(interval);
       subject.closed.push(interval);
     }
-    if (this.#sig !== undefined) {
+    if (this.#sig !== undefined && signals !== undefined) {
       // Each window ends where its interval's durable record does: nothing past it is claimed.
+      // What the ledger held while the file was unread (no window opened then) gives way to
+      // the file's, its counts added.
       const cuts = new Map<number, number>();
       for (const subject of byId.values()) {
         for (const i of subject.closed) cuts.set(i.id, i.closedAt!);
       }
-      try {
-        this.#store.signalTables();
-        this.#sig.restore(
-          this.#store.readSignals(),
-          new Set(byId.keys()),
-          cuts,
-          new Set(
-            [...byId.values()].filter((s) => s.key === null).map((s) => s.id),
-          ),
-        );
-      } catch {
-        this.#durable = false;
-        this.#count("durability_failed");
-      }
+      this.#sig.clear();
+      this.#sig.restore(
+        signals,
+        new Set(byId.keys()),
+        cuts,
+        new Set(
+          [...byId.values()].filter((s) => s.key === null).map((s) => s.id),
+        ),
+      );
     }
     for (const subject of byId.values()) {
       subject.closed.sort((a, b) => a.closedAt! - b.closedAt! || a.id - b.id);
@@ -1072,6 +1135,8 @@ export class CoverageRecorder implements CoverageHooks {
       this.#bytes += subject.bytes;
       for (const i of subject.closed) this.#bytes += i.bytes;
     }
+    // Read and applied: from here on writes are of history this start has read.
+    this.#restored = true;
     this.#persist(() => this.#store.saveIntervals(closedNow), "all", true);
     // Those closures grew their rows (a closed row is longer than the open one), and the
     // bounds may be smaller than the ones the file was written under: hold them before
@@ -1082,7 +1147,18 @@ export class CoverageRecorder implements CoverageHooks {
         this.#dropOldest(subject);
     }
     this.#holdBound(this.#now());
-    this.#write(() => this.#store.saveCounters(this.#counters));
+    for (const h of held) {
+      const subject = this.#ensure(h.ear, h.station, h.stream, h.trackedSince);
+      if (subject === undefined || h.key === null || subject.key === h.key)
+        continue;
+      if (subject.key !== null) this.#count("break_subject_rebound");
+      subject.key = h.key;
+      this.#resizeSubject(subject);
+      this.#write(() => this.#store.saveSubject(subject));
+    }
+    // The counters ride with every write; this one lands them when nothing else was written.
+    this.#persist(() => {}, "all", true);
+    return true;
   }
 
   // ---- the hook
@@ -1189,7 +1265,9 @@ export class CoverageRecorder implements CoverageHooks {
       !verdict.ok ||
       all !== undefined ||
       this.#needsBaseline ||
-      !this.#durable
+      // Unread implies not durable; checked as well, so the rule doesn't rest on that alone.
+      !this.#durable ||
+      !this.#restored
     ) {
       this.#settle(deferred, new Set(), s);
       return;
@@ -1584,6 +1662,8 @@ export class CoverageRecorder implements CoverageHooks {
    * the counters written include every drop and limit event that pass made (🌫 on #156).
    */
   checkpoint(): void {
+    // Never a write over history this start hasn't read: read it first, or write nothing.
+    if (!this.#restored && !this.#restore()) return;
     const at = this.#last?.at ?? this.#now();
     if (this.#last !== undefined) {
       this.#retain(at);
@@ -1603,32 +1683,27 @@ export class CoverageRecorder implements CoverageHooks {
     const sig = this.#sig;
     let commit: (() => void) | undefined;
     const ok = this.#write(() => {
-      const write = () => {
-        if (!wasDurable) {
-          // Writes (deletions too) were skipped while the store failed: replace the file's
-          // rows with exactly what memory holds, bound already held, before anything may open.
-          const subjects = [...this.#subjects.values()];
-          this.#store.replaceAll(
-            subjects,
-            subjects.flatMap((s) => [...s.closed, ...(s.open ? [s.open] : [])]),
-          );
-          if (sig !== undefined) {
-            this.#store.replaceSignals(sig.all());
-            commit = () => sig.written();
-          }
-        } else {
-          this.#store.saveIntervals(dirty);
-          if (sig !== undefined) {
-            // Every open window's rows go with its interval's through, in this one write.
-            const t = sig.take("all", false);
-            this.#store.writeSignals(t.delta);
-            commit = t.commit;
-          }
+      if (!wasDurable) {
+        // Writes (deletions too) were skipped while the store failed: replace the file's
+        // rows with exactly what memory holds, bound already held, before anything may open.
+        const subjects = [...this.#subjects.values()];
+        this.#store.replaceAll(
+          subjects,
+          subjects.flatMap((s) => [...s.closed, ...(s.open ? [s.open] : [])]),
+        );
+        if (sig !== undefined) {
+          this.#store.replaceSignals(sig.all());
+          commit = () => sig.written();
         }
-        this.#store.saveCounters(this.#counters);
-      };
-      if (sig === undefined) write();
-      else this.#store.atomic(write);
+      } else {
+        this.#store.saveIntervals(dirty);
+        if (sig !== undefined) {
+          // Every open window's rows go with its interval's through, in this one write.
+          const t = sig.take("all", false);
+          this.#store.writeSignals(t.delta);
+          commit = t.commit;
+        }
+      }
     }, true);
     if (ok) {
       commit?.();
@@ -1638,11 +1713,20 @@ export class CoverageRecorder implements CoverageHooks {
     }
   }
 
-  /** Run a store write; a failure closes everything and stops opening. */
+  /**
+   * Run a store write; a failure closes everything and stops opening. Every write carries
+   * the counters as they stand, in the same transaction (frond-ear#162, 🌿's P3 on #161): a
+   * mark in the file (a close, a drop against its subject) never lands without the counts
+   * made with it, and a failed write lands neither.
+   */
   #write(fn: () => void, retry = false): boolean {
-    if (!this.#durable && !retry) return false;
+    // Never a write while the file is unread, retry or not (#162).
+    if (!this.#restored || (!this.#durable && !retry)) return false;
     try {
-      fn();
+      this.#store.atomic(() => {
+        fn();
+        this.#store.saveCounters(this.#counters);
+      });
       return true;
     } catch {
       if (this.#durable) {
@@ -1680,14 +1764,13 @@ export class CoverageRecorder implements CoverageHooks {
     const sig = this.#sig;
     if (sig === undefined) return this.#write(fn);
     let commit: (() => void) | undefined;
-    const ok = this.#write(() =>
-      this.#store.atomic(() => {
-        fn();
-        const t = sig.take(subjects, deletesOnly);
-        this.#store.writeSignals(t.delta);
-        commit = t.commit;
-      }),
-    );
+    // #write runs it all as one transaction, the counters with it.
+    const ok = this.#write(() => {
+      fn();
+      const t = sig.take(subjects, deletesOnly);
+      this.#store.writeSignals(t.delta);
+      commit = t.commit;
+    });
     if (ok) commit?.();
     return ok;
   }
@@ -1838,11 +1921,8 @@ export class CoverageRecorder implements CoverageHooks {
     if (coverage.coverage !== "evidence" || s.open === null)
       return {
         state: "unknown",
-        unknown_reason: !this.#durable
-          ? "durability_failed"
-          : this.#contract !== "host-daemon/1"
-            ? "source_unproven"
-            : "no_open_interval",
+        // What keeps coverage itself unknown keeps the signals unknown too.
+        unknown_reason: coverage.unknown_reason ?? "no_open_interval",
         window: null,
       };
     return (
@@ -2110,13 +2190,15 @@ export class CoverageRecorder implements CoverageHooks {
               ? {
                   coverage: "unknown",
                   // What keeps it shut now, before why the last interval closed.
-                  unknown_reason: !this.#durable
-                    ? "durability_failed"
-                    : !this.#tuned(s)
-                      ? "untuned"
-                      : this.#needsBaseline
-                        ? "awaiting_baseline"
-                        : (s.closed.at(-1)?.reason ?? "no_interval_yet"),
+                  unknown_reason: !this.#restored
+                    ? "restore_failed"
+                    : !this.#durable
+                      ? "durability_failed"
+                      : !this.#tuned(s)
+                        ? "untuned"
+                        : this.#needsBaseline
+                          ? "awaiting_baseline"
+                          : (s.closed.at(-1)?.reason ?? "no_interval_yet"),
                 }
               : {
                   coverage: "evidence",
@@ -2201,6 +2283,7 @@ export class CoverageRecorder implements CoverageHooks {
                   conn: this.#generation.conn,
                 },
           durable: this.#durable,
+          restored: this.#restored,
         },
         bounds: {
           subjects: this.bounds.subjects,

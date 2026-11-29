@@ -681,12 +681,12 @@ test("no payload byte reaches the store: markers in every payload field are in n
   db.close();
 });
 
-test("off by default: with signals unset the export is coverage-export/0, byte-identical to main's (b2beb08), and coverage.db has no signal table", () => {
+test("off by default: with signals unset the export is coverage-export/0, byte-identical to main's (fdda462), and coverage.db has no signal table", () => {
   const fixture = JSON.parse(
     readFileSync(
       join(
         import.meta.dirname,
-        "fixtures/canticle/coverage-export-0.b2beb08.json",
+        "fixtures/canticle/coverage-export-0.fdda462.json",
       ),
       "utf8",
     ),
@@ -997,7 +997,7 @@ test("pin 8, /1 is its own kind: a /0 reader refuses it and prints nothing; the 
     readFileSync(
       join(
         import.meta.dirname,
-        "fixtures/canticle/coverage-export-0.b2beb08.json",
+        "fixtures/canticle/coverage-export-0.fdda462.json",
       ),
       "utf8",
     ),
