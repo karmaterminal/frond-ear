@@ -1000,10 +1000,14 @@ row out: every subject stays `unknown` with `restore_failed` until `coverage.db`
 checkpoint retries, so a repair is picked up without a restart. Nothing else in the ear is affected.
 
 1. **See why.** `frond-ear coverage-validate`, run with the daemon's environment (or `--file <path>`), reads the file
-   read-only, takes a consistent copy (SQLite's backup: the main file and its `-wal` together), and restores the
-   copy as a start would. It prints `OK` with the boot the next start would take, or `REFUSED` with the logged reason
-   and, for a refused row, each row's table, rowid, id and failing columns, never a value. Exit 0 restores, 1 is
-   refused, 2 can't read the file at all. It removes its copy unless `--keep`. (From 🌿 frond-scribe's probe on #166.)
+   read-only, takes a consistent copy (SQLite's backup: the main file and its `-wal` together), and checks the copy
+   twice. `rows:` says whether the history reads back, whoever owns the file: `OK`, or `REFUSED` with the logged
+   reason and, for a refused row, each row's table, rowid, id and failing columns, never a value. `start:` says what
+   this environment's daemon would do at its start, opening the file as itself: `would restore` with the boot it
+   would take, `would refuse coverage` (another daemon's file, or one that will not open), or `would not restore`
+   (`restore_failed`). Exit 0 only if the start would restore; 1 if it would not, even with good rows; 2 if the file
+   can't be read at all. Run it with the daemon's own environment, or the owner it computes is another daemon's. It
+   removes its copies unless `--keep`. (From 🌿 frond-scribe's probe on #166.)
 2. **Back it up** before changing anything, with the daemon still running:
    `sqlite3 "file:<state>/coverage.db?mode=ro" ".backup '<backup>/coverage.db'"`. Never copy the main file alone: the
    newest history may be only in `-wal`.

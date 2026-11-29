@@ -138,10 +138,11 @@ usage:
                                       canticle.coverage.signals) as coverage-signals/1: each novel or expired
                                       arrival's identity metadata, never payload; a dropped row refuses the page
   frond-ear coverage-validate [--file <coverage.db>] [--keep]
-                                      would coverage.db restore at the next start? Copies it read-only (SQLite
-                                      backup, -wal included) and restores the copy: OK and the boot, or REFUSED
-                                      with the reason and each refused row's table, rowid, id and columns, never a
-                                      value (#164). Exit 0 restores, 1 refused, 2 unreadable
+                                      would coverage.db restore at this daemon's next start? Copies it read-only
+                                      (SQLite backup, -wal included) and checks the copy: rows (OK, or REFUSED with
+                                      each refused row's table, rowid, id and columns, never a value) and start (as
+                                      this environment's daemon: would restore, or would refuse and why) (#164).
+                                      Exit 0 the start would restore, 1 it would not, 2 unreadable
   frond-ear inject --chat <id> --author <id> [--guild <id>] [--name <n>] [--bot] [--mention] <text…>
                                       push a synthetic MESSAGE_CREATE (dry-run or FROND_EAR_ALLOW_INJECT=1)
   frond-ear connector-echo [--public-url https://<host>] [--auth none|bearer|oauth] …

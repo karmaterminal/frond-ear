@@ -110,7 +110,7 @@ const copies = (env: NodeJS.ProcessEnv) =>
     n.startsWith("frond-ear-coverage-validate-"),
   ).length;
 
-test("coverage-validate: a good file restores (OK, the boot it would take), the file itself untouched", () => {
+test("coverage-validate: a good file of this daemon's: rows OK, the start would restore (the boot it would take), exit 0, the file untouched", () => {
   const s = seat();
   history(s.path, s.owner);
   stepless(s.path);
@@ -121,7 +121,8 @@ test("coverage-validate: a good file restores (OK, the boot it would take), the 
   assert.equal(r.code, 0, r.out + r.err);
   assert.match(r.out, /^integrity_check: ok$/mu);
   assert.match(r.out, /^owner: this environment's daemon$/mu);
-  assert.match(r.out, /^OK: restores; boot 1 -> 2; subjects 3, intervals 2$/mu);
+  assert.match(r.out, /^rows: OK \(subjects 3, intervals 2\)$/mu);
+  assert.match(r.out, /^start: would restore \(boot 1 -> 2\)$/mu);
   assert.equal(sha(s.path), before, "the file is as it was");
   assert.ok(
     [null, EMPTY].includes(sha(`${s.path}-wal`)),
@@ -145,9 +146,10 @@ test("coverage-validate: a file a running daemon holds open, history still in it
   assert.equal(r.code, 0, r.out + r.err);
   assert.match(
     r.out,
-    /subjects 3, intervals 2$/mu,
+    /^rows: OK \(subjects 3, intervals 2\)$/mu,
     "the -wal's rows are in the copy",
   );
+  assert.match(r.out, /^start: would restore \(boot 1 -> 2\)$/mu);
   assert.deepEqual([sha(s.path), sha(`${s.path}-wal`)], before);
   rec.close();
 });
@@ -162,7 +164,11 @@ test("coverage-validate: one bad row is REFUSED with the table, rowid, id and co
   const before = sha(s.path);
   const r = run(s.env, "--file", s.path);
   assert.equal(r.code, 1, r.out + r.err);
-  assert.match(r.out, /^REFUSED: subject_row_invalid$/mu);
+  assert.match(r.out, /^rows: REFUSED: subject_row_invalid$/mu);
+  assert.match(
+    r.out,
+    /^start: would not restore: subject_row_invalid \(coverage reads restore_failed\)$/mu,
+  );
   assert.match(r.out, /^ {2}subjects rowid 3 id 3: tracked_since$/mu);
   assert.match(r.out, /^ {2}intervals rowid 2 id 2: through_at$/mu);
   assert.match(r.out, /^rows outside the rules: 2$/mu);
@@ -179,7 +185,7 @@ test("coverage-validate: cross-file faults are named (a boot the file has not re
   );
   const r = run(s.env, "--file", s.path);
   assert.equal(r.code, 1);
-  assert.match(r.out, /^REFUSED: interval_row_invalid$/mu);
+  assert.match(r.out, /^rows: REFUSED: interval_row_invalid$/mu);
   assert.match(
     r.out,
     /^ {2}intervals rowid 1 id 1: boot \(later than the stored boot\)$/mu,
@@ -196,7 +202,8 @@ test("coverage-validate: stored counters that can't be read are REFUSED with the
   edit(s.path, "UPDATE meta SET v = '{MARK_counters_z1' WHERE k = 'counters'");
   const r = run(s.env, "--file", s.path);
   assert.equal(r.code, 1);
-  assert.match(r.out, /^REFUSED: counters_not_json$/mu);
+  assert.match(r.out, /^rows: REFUSED: counters_not_json$/mu);
+  assert.match(r.out, /^start: would not restore: counters_not_json/mu);
   assert.match(r.out, /^rows outside the rules: 0$/mu);
   assert.doesNotMatch(r.out, /MARK_/u);
 });
@@ -210,16 +217,16 @@ test("coverage-validate: a SQLite refusal prints SQLite's fixed word, never the 
   );
   const r = run(s.env, "--file", s.path);
   assert.equal(r.code, 1);
-  assert.match(r.out, /^REFUSED: store_error \(sqlite: constraint failed\)$/mu);
+  assert.match(
+    r.out,
+    /^rows: REFUSED: store_error \(sqlite: constraint failed\)$/mu,
+  );
   assert.doesNotMatch(r.out + r.err, /MARK_/u);
 });
 
-test("coverage-validate: another environment's daemon's file says so; a missing or non-database file can't be read (exit 2); --keep keeps the copy", () => {
+test("coverage-validate: a missing or non-database file can't be read (exit 2); --keep keeps the copy", () => {
   const s = seat();
-  history(s.path, "another-daemon");
-  const other = run(s.env, "--file", s.path);
-  assert.equal(other.code, 0);
-  assert.match(other.out, /^owner: not this environment's daemon/mu);
+  history(s.path, s.owner);
   const missing = run(s.env, "--file", join(s.dir, "nope.db"));
   assert.equal(missing.code, 2);
   assert.match(missing.out, /^CANNOT READ: no such file$/mu);
@@ -232,4 +239,42 @@ test("coverage-validate: another environment's daemon's file says so; a missing 
   const kept = run(s.env, "--file", s.path, "--keep");
   const copy = /^copy: (.+)$/mu.exec(kept.out)?.[1];
   assert.ok(copy !== undefined && existsSync(copy), kept.out);
+});
+
+// 🕯 on #166: the verdict is a real start's, under this environment's owner, never the file's
+// own; the rows are inspected apart from it.
+test("coverage-validate: another daemon's file with good rows: rows OK, the start would refuse coverage, exit 1", () => {
+  const s = seat();
+  history(s.path, "another-daemon");
+  const r = run(s.env, "--file", s.path);
+  assert.equal(r.code, 1, r.out + r.err);
+  assert.match(r.out, /^owner: another daemon's$/mu);
+  assert.match(r.out, /^rows: OK \(subjects 3, intervals 2\)$/mu);
+  assert.match(
+    r.out,
+    /^start: would refuse coverage: coverage\.db belongs to another daemon \(another database or endpoint\): refusing to open it$/mu,
+  );
+});
+
+test("coverage-validate: rows with no owner: rows OK, the start would refuse coverage, exit 1", () => {
+  const s = seat();
+  history(s.path, s.owner);
+  edit(s.path, "DELETE FROM meta WHERE k = 'owner'");
+  const r = run(s.env, "--file", s.path);
+  assert.equal(r.code, 1, r.out + r.err);
+  assert.match(r.out, /^owner: none$/mu);
+  assert.match(r.out, /^rows: OK \(subjects 3, intervals 2\)$/mu);
+  assert.match(
+    r.out,
+    /^start: would refuse coverage: coverage\.db has rows but no owner/mu,
+  );
+});
+
+test("coverage-validate: an empty file with no owner: a start claims it (would restore, boot 0 -> 1)", () => {
+  const s = seat();
+  new CoverageStore(s.path, "x").close();
+  edit(s.path, "DELETE FROM meta");
+  const r = run(s.env, "--file", s.path);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.out, /^start: would restore \(boot 0 -> 1\)$/mu);
 });
