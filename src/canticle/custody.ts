@@ -16,7 +16,8 @@
 // Receipt layers (binary-canticle RFC-0002 §0.5; frond-ear#170, #123). Each custody row
 // proves `durable_queued` (claimed) or `host_returned` (offered, or a `hear`/`held` return)
 // and never more. A push's echo is a separate `prince_encountered` receipt scoped to the
-// push's token only: a later tool call named its whole batch_id. `hear`'s return stamp is
+// push's token only: a tool call named the exact pushed token after the return was
+// committed (later in order; frond-ear keeps no turn id). `hear`'s return stamp is
 // host_returned, never an encounter. `model_seen` is unknown for every record: Claude Code
 // gives frond-ear no settlement of model input. `history` judges context (offered and
 // echoed within the current boundary) and says, in `historyBasis`, what that rests on.
@@ -86,8 +87,8 @@ export interface CustodyRecord {
 
 /**
  * What custody's receipts reach, by RFC-0002 §0.5's layers (#170): records by their best
- * exposure's own layer, which never passes host_returned; push tokens a later tool call
- * named, each prince_encountered for that token only, never counted as records; and
+ * exposure's own layer, which never passes host_returned; push tokens a tool call named
+ * after their return, each prince_encountered for that token only, never counted as records; and
  * model_seen, unknown.
  */
 export interface CustodyLayers {
@@ -334,8 +335,8 @@ function historyBasis(
   return [
     `each record's own receipt is host_returned at most: ${layers.hostReturned} host_returned, ${layers.durableQueued} durable_queued (claimed, never returned)`,
     tokens > 0
-      ? `${plural(tokens, "push token")} echoed by a later tool call that named the push's whole batch_id after the host returned it: prince_encountered for ${tokens === 1 ? "that token" : "each token"} only, never for a record it carried`
-      : "no push token echoed by a later tool call: no prince_encountered receipt",
+      ? `${plural(tokens, "push token")} named by a tool call after the push's return was committed (later in order, not a distinct later turn): prince_encountered for ${tokens === 1 ? "that token" : "each token"} only, never for the push or a record it carried`
+      : "no push token named by a tool call after its return: no prince_encountered receipt",
     ...(returnOnly > 0
       ? [
           `${plural(returnOnly, "record")} echoed only at hear's return: host_returned, not an encounter`,
@@ -414,7 +415,8 @@ export function custodyEntry(record: CustodyRecord): object {
       exposure.offeredAt === null ? null : boundary(exposure.offerBoundary),
     echoedAt: echo?.at ?? null,
     echo: echo?.tool ?? null,
-    // How it was echoed: `hear-return` (host_returned) or `token` (a later call, #123).
+    // How it was echoed: `hear-return` (host_returned) or `token` (a call that named the
+    // pushed token after its return, #123).
     echoBy: echo?.by ?? null,
     echoBoundary: echo === null ? null : boundary(echo.boundary),
     encounter:
@@ -434,6 +436,6 @@ function encounterEntry(encounter: CanticleEncounter): object {
     echoedAt: encounter.echoedAt,
     by: encounter.tool,
     evidence:
-      "a later tool call named this push's whole batch_id after the host returned it; it proves encounter with the token only",
+      "a tool call named this push's exact token after its return was committed (later in order); encounter with the token only, not model input",
   };
 }

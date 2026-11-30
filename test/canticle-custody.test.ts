@@ -877,7 +877,7 @@ test("status: ear_status carries the custody summary for the last hour, and cant
       },
       historyBasis: [
         "each record's own receipt is host_returned at most: 1 host_returned, 0 durable_queued (claimed, never returned)",
-        "no push token echoed by a later tool call: no prince_encountered receipt",
+        "no push token named by a tool call after its return: no prince_encountered receipt",
         "model_seen is unknown for every record: frond-ear has no settlement of what was in model input",
       ],
     });

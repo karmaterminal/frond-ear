@@ -197,15 +197,15 @@ export interface ExposureLineage {
 export type CustodyLayer = "durable_queued" | "host_returned";
 
 /**
- * A separate prince-encountered receipt (frond-ear#170, 🪨's rule on 2026-11-30): a later
- * tool call named canticle push `batchId`'s whole batch_id, delivery token and all. It is
- * scoped to that token only: it says nothing of whether any record the push carried was
- * read, understood or used, and nothing of model input (`model_seen` stays unknown). "Later"
- * is what frond-ear records: the push's return (`returnedAt`, the shim's `offered`) was
- * committed before the echo's transaction read it, and the token is keyed by this process's
- * secret, which only the pushed event carried, so the call that named it came from a model
- * step whose input held the push. frond-ear keeps no Claude Code turn id; it does not tell a
- * later step within one prompt from a later prompt.
+ * A separate prince-encountered receipt (frond-ear#170, 🪨's rule on 2026-11-30): a tool
+ * call named the exact pushed token of canticle push `batchId` (its whole batch_id), after
+ * the push's return was committed. It is scoped to that token only: it says nothing of
+ * whether the push or any record it carried was in that call's model input, or was read,
+ * understood or used (`model_seen` stays unknown). "Later" means later in order, which is
+ * all frond-ear records: the push's return (`returnedAt`, the shim's `offered`) was committed
+ * before the echo's transaction read it, and the call named the token this process keyed
+ * with its own secret. frond-ear keeps no Claude Code turn id, so this is not a distinct
+ * later turn.
  */
 export interface CanticleEncounter {
   id: number;
@@ -811,8 +811,8 @@ const CUSTODY_LAYER_COLUMN = `layer TEXT NOT NULL DEFAULT 'durable_queued'
           CHECK (layer IN ('durable_queued', 'host_returned'))`;
 
 /**
- * The prince-encountered receipts (#170): one per canticle push whose whole batch_id a later
- * tool call named, scoped to that token. Separate from custody, so an echo never changes a
+ * The prince-encountered receipts (#170): one per canticle push whose exact token (its whole
+ * batch_id) a tool call named after the push's return was committed, scoped to that token. Separate from custody, so an echo never changes a
  * payload row. Its CHECKs hold the layer and the scope to the only values a token echo can
  * prove, and the echo to no earlier than the return; there is no model_seen column.
  */
@@ -2198,7 +2198,8 @@ export class EventStore {
    * known falls back to the attach. A session that changed within one attach (a /clear)
    * never echoes what the one before it was shown, and a push the host never returned
    * records nothing, then or later: the return must be committed before the echo's own
-   * transaction reads it, which is how frond-ear knows the echo came after it. The exposure
+   * transaction reads it, which is how frond-ear orders the echo after it (later in order,
+   * not a distinct later turn: frond-ear keeps no turn id). The exposure
    * ledger's echo (#117) is in the same transaction, so the two never disagree. Returns how
    * many records the echoed push carried (0 when no receipt was recorded).
    */
@@ -2259,8 +2260,8 @@ export class EventStore {
    * `hear` (or `held`) returned these records' payloads to the session: each is an exposure
    * host_returned at the tool's return, under the session's boundary then, with the return
    * stamped as its echo (`echo_kind` `hear`). That stamp is not an encounter (#123, #170):
-   * it is written by the return itself, before any model step has seen the result, and no
-   * later call can name a `hear` exposure, since it carries no token.
+   * it is written by the return itself, with no tool call after it, and no call can name a
+   * `hear` exposure, since it carries no token.
    */
   public recordCanticleHear(
     ear: string,

@@ -1,5 +1,5 @@
 // frond-ear#170 and #123: each custody row names its RFC-0002 §0.5 receipt layer, and an echo
-// is not an encounter unless it is a later tool call naming a push's whole batch_id.
+// is not an encounter unless a tool call names a push's whole batch_id after its return.
 //
 // The rule (🪨, RFC owner, 2026-11-30): a `hear`/push return is `host_returned`. A validated
 // later tool echo of the exact batch id and token may record `prince_encountered`, scoped to
@@ -7,10 +7,11 @@
 // promoted, and nothing implies it was read, understood or used. History and ear_status say
 // so, with separate controls for the return and for the echo.
 //
-// "Later" is what frond-ear records, not a turn id it doesn't have: the push's return (the
-// shim's `offered`) is committed before the echo's transaction reads it, and the echo names
-// the push's delivery token, which only the pushed event carried. A return itself (the
-// shim's `offered`, `hear`'s or `held`'s result) never writes an encounter.
+// "Later" means later in order, which is what frond-ear records, not a turn id it doesn't
+// have: the push's return (the shim's `offered`) is committed before the echo's transaction
+// reads it, and the call names the exact pushed token. That is token-only evidence, never
+// model input. A return itself (the shim's `offered`, `hear`'s or `held`'s result) never
+// writes an encounter.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -141,7 +142,7 @@ test("(a) return: hear's return is host_returned with no encounter; so is a push
   }
 });
 
-test("(b) echo: a later call naming the push's whole batch_id records a separate token-scoped prince_encountered receipt; the payload row is byte for byte unchanged", async () => {
+test("(b) echo: a call naming the push's whole batch_id after its return records a separate token-scoped prince_encountered receipt; the payload row is byte for byte unchanged", async () => {
   const { h, host } = setup({ mode: "immediate" });
   try {
     const shim = h.attach("scribe", { sessionId: SESSION });
@@ -251,7 +252,7 @@ test("(c) no encounter: not from a return, not from an echo before the return, n
       "a return writes no encounter",
     );
 
-    // Named before the host returned it: the call came first, so it is no later echo,
+    // Named before the host returned it: the call came first, so it is not after the return in order,
     // and the return that follows doesn't make it one.
     host.sing(2);
     h.timers.advance(6_000);
@@ -473,7 +474,7 @@ test("(e) model_seen: nothing reports it known, and the store can't hold a layer
   }
 });
 
-test("(f) history and ear_status name the layers, the token-only scope and the later-call evidence", async () => {
+test("(f) history and ear_status name the layers, the token-only scope and the later-in-order evidence", async () => {
   const { h, host } = setup({ mode: "immediate" });
   try {
     const shim = h.attach("scribe", { sessionId: SESSION });
@@ -498,7 +499,10 @@ test("(f) history and ear_status name the layers, the token-only scope and the l
     assert.deepEqual(view.layers, expected);
     const basis = (view.historyBasis ?? []).join("\n");
     assert.match(basis, /host_returned/u);
-    assert.match(basis, /1 push token echoed by a later tool call/u);
+    assert.match(
+      basis,
+      /1 push token named by a tool call after the push's return was committed \(later in order, not a distinct later turn\)/u,
+    );
     assert.match(basis, /that token only/u);
     assert.match(basis, /1 record echoed only at hear's return/u);
     assert.match(basis, /model_seen is unknown/u);
