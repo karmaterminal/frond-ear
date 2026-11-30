@@ -31,6 +31,7 @@ import type {
   CanticleEncounter,
   CompactionBoundary,
   CustodyLayer,
+  EncounterExposure,
 } from "../store.ts";
 import { iso } from "./hear.ts";
 
@@ -94,7 +95,12 @@ export interface CustodyRecord {
 export interface CustodyLayers {
   durableQueued: number;
   hostReturned: number;
-  princeEncountered: { tokens: number; scope: "token" };
+  princeEncountered: {
+    tokens: number;
+    scope: "token";
+    /** Where the exposure ledger stood for those receipts (#117): echoed, absent, disabled. */
+    exposure: Record<EncounterExposure, number>;
+  };
   modelSeen: "unknown";
 }
 
@@ -302,18 +308,32 @@ function custodyLayers(
   rows: readonly CanticleCustody[],
   records: readonly CustodyRecord[],
 ): CustodyLayers {
-  const tokens = new Set<number>();
+  const tokens = new Map<number, EncounterExposure>();
   for (const row of rows) {
-    if (echoOf(row)?.by === "token" && row.batchId !== null) {
-      tokens.add(row.batchId);
+    if (
+      echoOf(row)?.by === "token" &&
+      row.batchId !== null &&
+      row.encounter !== null
+    ) {
+      tokens.set(row.batchId, row.encounter.exposure);
     }
   }
+  const ledger = (state: EncounterExposure) =>
+    [...tokens.values()].filter((value) => value === state).length;
   const layer = (name: CustodyLayer) =>
     records.filter((record) => record.exposure.layer === name).length;
   return {
     durableQueued: layer("durable_queued"),
     hostReturned: layer("host_returned"),
-    princeEncountered: { tokens: tokens.size, scope: "token" },
+    princeEncountered: {
+      tokens: tokens.size,
+      scope: "token",
+      exposure: {
+        echoed: ledger("echoed"),
+        absent: ledger("absent"),
+        disabled: ledger("disabled"),
+      },
+    },
     modelSeen: "unknown",
   };
 }
@@ -331,12 +351,17 @@ function historyBasis(
     else if (by === "hear-return") byReturn.add(row.identity);
   }
   const returnOnly = [...byReturn].filter((id) => !byToken.has(id)).length;
-  const { tokens } = layers.princeEncountered;
+  const { tokens, exposure } = layers.princeEncountered;
   return [
     `each record's own receipt is host_returned at most: ${layers.hostReturned} host_returned, ${layers.durableQueued} durable_queued (claimed, never returned)`,
     tokens > 0
       ? `${plural(tokens, "push token")} named by a tool call after the push's return was committed (later in order, not a distinct later turn): prince_encountered for ${tokens === 1 ? "that token" : "each token"} only, never for the push or a record it carried`
       : "no push token named by a tool call after its return: no prince_encountered receipt",
+    ...(exposure.absent > 0
+      ? [
+          `${plural(exposure.absent, "token receipt")} kept alone: the exposure ledger's record of the push was already evicted by its retention, so the receipt is marked absent and no ledger row was brought back`,
+        ]
+      : []),
     ...(returnOnly > 0
       ? [
           `${plural(returnOnly, "record")} echoed only at hear's return: host_returned, not an encounter`,
@@ -433,6 +458,7 @@ function encounterEntry(encounter: CanticleEncounter): object {
     scope: encounter.scope,
     batchId: encounter.batchId,
     orderedBy: encounter.orderedBy,
+    exposure: encounter.exposure,
     returnedAt: encounter.returnedAt,
     echoedAt: encounter.echoedAt,
     by: encounter.tool,

@@ -221,6 +221,14 @@ export interface CanticleEncounter {
    */
   orderedBy: "committed_return";
   returnRow: number;
+  /**
+   * The exposure ledger's record of the push when the receipt was written (#117): `echoed`
+   * (it was there and took the echo, in the same transaction), `absent` (the ledger is on but
+   * its bounded retention had already evicted the record; the receipt stands alone, since
+   * custody is the authority for the push and its token, and no ledger row is brought back)
+   * or `disabled` (the ledger is off and holds no record of it).
+   */
+  exposure: EncounterExposure;
   /** When the host returned the push (custody's offered_at, the wall clock's), and to which session. */
   returnedAt: number;
   returnSession: string | null;
@@ -230,6 +238,9 @@ export interface CanticleEncounter {
   echoSession: string | null;
   echoBoundary: CompactionBoundary;
 }
+
+/** Where the exposure ledger stood when a token receipt was written (#170, #117). */
+export type EncounterExposure = "echoed" | "absent" | "disabled";
 
 /**
  * One exposure of a canticle record to an ear's session, as custody keeps it
@@ -315,6 +326,7 @@ interface EncounterRow {
   generation: number;
   ordered_by: "committed_return";
   return_row: number;
+  exposure: EncounterExposure;
   returned_at: number;
   return_session: string | null;
   echoed_at: number;
@@ -334,6 +346,7 @@ function mapEncounter(row: EncounterRow): CanticleEncounter {
     generation: row.generation,
     orderedBy: row.ordered_by,
     returnRow: row.return_row,
+    exposure: row.exposure,
     returnedAt: row.returned_at,
     returnSession: row.return_session,
     echoedAt: row.echoed_at,
@@ -828,7 +841,8 @@ const CUSTODY_LAYER_COLUMN = `layer TEXT NOT NULL DEFAULT 'durable_queued'
  * return: `ordered_by` names that evidence (the committed return, read inside the echo's own
  * transaction) and `return_row` the custody row whose return it read. `returned_at` and
  * `echoed_at` are the wall clock's readings as they were, and may run backwards; no CHECK
- * compares them, and nothing clamps them.
+ * compares them, and nothing clamps them. `exposure` says where the exposure ledger's record
+ * of the push stood: echoed with it, absent (evicted by the ledger's retention) or disabled.
  */
 const ENCOUNTER_TABLE = `
       CREATE TABLE IF NOT EXISTS canticle_encounters (
@@ -840,6 +854,7 @@ const ENCOUNTER_TABLE = `
         generation INTEGER NOT NULL,
         ordered_by TEXT NOT NULL CHECK (ordered_by = 'committed_return'),
         return_row INTEGER NOT NULL,
+        exposure TEXT NOT NULL CHECK (exposure IN ('echoed', 'absent', 'disabled')),
         returned_at INTEGER NOT NULL,
         return_session TEXT,
         echoed_at INTEGER NOT NULL,
@@ -2227,6 +2242,8 @@ export class EventStore {
       sessionId: string | null;
       generation: number;
       boundary: CompactionBoundary;
+      /** Whether the exposure ledger (config `canticle.exposure.enabled`) is on now. */
+      exposureEnabled: boolean;
     },
   ): number {
     return this.transaction(() => {
@@ -2260,21 +2277,38 @@ export class EventStore {
       ) {
         return 0;
       }
-      // Eligible: the ledger's echo (#117) and the receipt, both or neither.
-      this.echoCanticleExposure(ear, batchId, echo);
+      // Eligible: the ledger's echo (#117) and the receipt, both or neither while the
+      // ledger holds the push's record. A record it holds that won't take the echo (another
+      // phase or session than custody's) refuses both. One its bounded retention already
+      // evicted leaves the receipt alone, marked `absent`, and isn't brought back; with the
+      // ledger off and no record, `disabled`. Never `echoed` unless its echo applied here.
+      const held =
+        this.database
+          .prepare(
+            "SELECT 1 AS hit FROM canticle_exposure WHERE ear = ? AND batch_id = ?",
+          )
+          .get(ear, batchId) !== undefined;
+      let exposure: EncounterExposure;
+      if (held) {
+        if (this.echoCanticleExposure(ear, batchId, echo) !== 1) return 0;
+        exposure = "echoed";
+      } else {
+        exposure = echo.exposureEnabled ? "absent" : "disabled";
+      }
       this.database
         .prepare(
           `INSERT INTO canticle_encounters (ear, batch_id, layer, scope, generation,
-             ordered_by, return_row, returned_at, return_session, echoed_at, tool,
+             ordered_by, return_row, exposure, returned_at, return_session, echoed_at, tool,
              echo_session, echo_boundary, echo_boundary_known)
            VALUES (?, ?, 'prince_encountered', 'token', ?, 'committed_return', ?, ?, ?, ?, ?,
-             ?, ?, ?)`,
+             ?, ?, ?, ?)`,
         )
         .run(
           ear,
           batchId,
           returned.generation,
           returned.id,
+          exposure,
           returned.offered_at,
           returned.offer_session,
           echo.at,

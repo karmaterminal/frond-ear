@@ -1536,7 +1536,12 @@ not prove a distinct later turn. It records two things, and the receipt needs bo
   receipt keeps `ordered_by: committed_return` and `return_row` (the custody row whose committed return it read).
   `returned_at` and `echoed_at` are the wall clock's readings as they were: a clock that steps back between the
   return and the call leaves `echoed_at` earlier than `returned_at`, and the echo still counts, because order, not
-  time, decides. One decision governs the exposure ledger's `echoed` phase and the receipt: both or neither.
+  time, decides. One decision governs the exposure ledger's `echoed` phase and the receipt: **both, or the receipt
+  alone marked `exposure: "absent"` when the ledger's own retention had already evicted its record of the push**.
+  Custody is the authority for the push and its token; the ledger is a separate, bounded view, so an evicted record
+  doesn't void a valid echo, and it is never brought back. A record the ledger still holds that won't take the echo
+  (another phase or session than custody's) refuses both. With the ledger off the receipt says `exposure:
+"disabled"`; `echoed` means the ledger took the echo in the same transaction, never anything else.
 - A tool call names the exact pushed token, which this daemon process keyed with its own secret (never stored, logged
   or sent to a tap). That is evidence the token was named, after the return was committed, and nothing more: it does
   not say the push, or any record it carried, was in that call's model input (`model_seen` stays unknown). The call
@@ -1546,9 +1551,9 @@ A return never records an encounter: not the shim's `offered`, and not `hear`'s 
 token for any call to name.
 
 **In the output.** Each `canticle_custody` record carries `layer`, `modelSeen: "unknown"`, `echoBy` (`token`,
-`hear-return` or `null`) and `encounter` (the token receipt, or `null`). `canticle_custody` and
-`ears[].canticleCustody` in `ear_status` carry `layers` (records by their own layer, push tokens apart, `modelSeen:
-"unknown"`) and `historyBasis`, the same in words. `ack` naming a push says the push's token was echoed, for that token
+`hear-return` or `null`) and `encounter` (the token receipt with its `exposure`, or `null`). `canticle_custody` and
+`ears[].canticleCustody` in `ear_status` carry `layers` (records by their own layer, push tokens apart with their
+receipts counted by `exposure`, `modelSeen: "unknown"`) and `historyBasis`, the same in words. `ack` naming a push says the push's token was echoed, for that token
 only. **Upgrading** adds the `layer` column (rows the host returned read `host_returned`, the rest `durable_queued`) and
 the empty receipts table. A push row an older daemon stamped echoed in place kept no receipt, so it reads as offered:
 custody's `history` for the last hour can read `incomplete` once, right after the upgrade.

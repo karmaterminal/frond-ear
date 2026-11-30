@@ -872,7 +872,11 @@ test("status: ear_status carries the custody summary for the last hour, and cant
       layers: {
         durableQueued: 0,
         hostReturned: 1,
-        princeEncountered: { tokens: 0, scope: "token" },
+        princeEncountered: {
+          tokens: 0,
+          scope: "token",
+          exposure: { echoed: 0, absent: 0, disabled: 0 },
+        },
         modelSeen: "unknown",
       },
       historyBasis: [

@@ -427,6 +427,7 @@ test("echo is atomic: a failure between the ledger's echo and custody's leaves t
       sessionId: SESSION,
       generation: 1,
       boundary: undefined,
+      exposureEnabled: true,
     };
     assert.throws(
       () => h.store.echoCanticleCustody("scribe", push.batchId!, echo),
@@ -544,6 +545,7 @@ test("echo is atomic the other way: a failure in the ledger's echo leaves no rec
       sessionId: SESSION,
       generation: 1,
       boundary: undefined,
+      exposureEnabled: true,
     };
     assert.throws(
       () => h.store.echoCanticleCustody("scribe", push.batchId!, echo),
@@ -577,6 +579,7 @@ test("echo refused is refused for both: with no committed return in custody (its
       sessionId: SESSION,
       generation: 1,
       boundary: undefined,
+      exposureEnabled: true,
     };
     assert.equal(h.store.echoCanticleCustody("scribe", push.batchId!, echo), 0);
     assert.equal(
@@ -588,6 +591,138 @@ test("echo refused is refused for both: with no committed return in custody (its
     assert.deepEqual(receipts(h), []);
   } finally {
     h.dispose();
+  }
+});
+
+/** Each receipt's record of the exposure ledger (#170 on #117), raw. */
+const receiptLedger = (h: Harness) =>
+  (h.store as unknown as { database: DatabaseSync }).database
+    .prepare("SELECT batch_id, exposure FROM canticle_encounters ORDER BY id")
+    .all()
+    .map((row) => ({ ...row })) as Array<Record<string, unknown>>;
+
+/** canticle_custody's records and ear_status's custody layers, for scribe. */
+async function custodyLedger(
+  h: Harness,
+  shim: ReturnType<Harness["attach"]>,
+): Promise<{
+  entries: Array<Record<string, unknown>>;
+  layers: unknown;
+  basis: string[];
+}> {
+  const result = await h.call(shim, "canticle_custody", {});
+  assert.equal(result.ok, true, result.text);
+  const view = JSON.parse(result.text) as {
+    records: Array<{ encounter: Record<string, unknown> | null }>;
+  };
+  const status = (
+    h.daemon.status("scribe") as {
+      ears: Array<{
+        canticleCustody: {
+          layers: { princeEncountered: unknown };
+          historyBasis: string[];
+        };
+      }>;
+    }
+  ).ears[0]!.canticleCustody;
+  return {
+    entries: view.records.map((record) => record.encounter ?? {}),
+    layers: status.layers.princeEncountered,
+    basis: status.historyBasis,
+  };
+}
+
+test("retention exception (🪨 on #172): a push whose ledger record the ledger's own prune evicted is still echoed by its token: one receipt marked absent, and no ledger row brought back", async () => {
+  const { h, host } = setup({ mode: "immediate" }, ON);
+  try {
+    const shim = h.attach("scribe", { sessionId: SESSION });
+    const push = await offered(h, host, shim, 1);
+    const pruned = h.store.pruneCanticleExposure({
+      maxAgeMs: 7 * 24 * 60 * 60 * 1_000,
+      maxRecords: 0,
+    });
+    assert.deepEqual(
+      pruned.evicted,
+      { scribe: 1 },
+      "the real prune evicted it",
+    );
+    assert.deepEqual(ledger(h), []);
+    const acked = await h.call(shim, "ack", { batch_id: push.meta.batch_id });
+    assert.match(acked.text, /^1 canticle record's push token echoed/u);
+    assert.deepEqual(receiptLedger(h), [
+      { batch_id: push.batchId, exposure: "absent" },
+    ]);
+    assert.deepEqual(ledger(h), [], "no ledger row resurrected");
+    const seen = await custodyLedger(h, shim);
+    assert.equal(seen.entries[0]!.exposure, "absent");
+    assert.deepEqual(seen.layers, {
+      tokens: 1,
+      scope: "token",
+      exposure: { echoed: 0, absent: 1, disabled: 0 },
+    });
+    assert.ok(
+      seen.basis.some((line) => /1 token receipt kept alone/u.test(line)),
+      seen.basis.join("\n"),
+    );
+  } finally {
+    h.dispose();
+  }
+});
+
+test("retention exception: with the ledger record present the receipt says echoed and the ledger is echoed; with the ledger off it says disabled; a present record that won't take the echo refuses both", async () => {
+  {
+    const { h, host } = setup({ mode: "immediate" }, ON);
+    try {
+      const shim = h.attach("scribe", { sessionId: SESSION });
+      const push = await offered(h, host, shim, 1);
+      await h.call(shim, "ack", { batch_id: push.meta.batch_id });
+      assert.deepEqual(receiptLedger(h), [
+        { batch_id: push.batchId, exposure: "echoed" },
+      ]);
+      assert.equal(ledger(h)[0]!.phase, "echoed");
+      assert.equal(
+        (await custodyLedger(h, shim)).entries[0]!.exposure,
+        "echoed",
+      );
+
+      // A record the ledger holds in another phase than custody's: neither write.
+      const other = await offered(h, host, shim, 2);
+      (h.store as unknown as { database: DatabaseSync }).database
+        .prepare(
+          "UPDATE canticle_exposure SET phase = 'unknown' WHERE batch_id = ?",
+        )
+        .run(other.batchId!);
+      const refused = await h.call(shim, "ack", {
+        batch_id: other.meta.batch_id,
+      });
+      assert.match(refused.text, /^0 canticle records echoed/u);
+      assert.equal(receiptLedger(h).length, 1);
+      assert.equal(
+        ledger(h).find((r) => r.batchId === other.batchId)!.phase,
+        "unknown",
+      );
+    } finally {
+      h.dispose();
+    }
+  }
+  {
+    const { h, host } = setup({ mode: "immediate" });
+    try {
+      const shim = h.attach("scribe", { sessionId: SESSION });
+      const push = await offered(h, host, shim, 1);
+      const acked = await h.call(shim, "ack", { batch_id: push.meta.batch_id });
+      assert.match(acked.text, /^1 canticle record's push token echoed/u);
+      assert.deepEqual(receiptLedger(h), [
+        { batch_id: push.batchId, exposure: "disabled" },
+      ]);
+      assert.deepEqual(ledger(h), []);
+      assert.equal(
+        (await custodyLedger(h, shim)).entries[0]!.exposure,
+        "disabled",
+      );
+    } finally {
+      h.dispose();
+    }
   }
 });
 
