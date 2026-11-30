@@ -128,7 +128,7 @@ import {
 } from "./github.ts";
 import type { Schedule, Wake } from "./wake-store.ts";
 import type { CompactionBoundary, EventStore, ReplyPart } from "./store.ts";
-import type { StoreReset } from "./store-recovery.ts";
+import { isDateTime, timeText, type StoreReset } from "./store-recovery.ts";
 import type {
   BatchKind,
   Clock,
@@ -4218,7 +4218,9 @@ export class Daemon {
     const missing =
       since < custodySince
         ? [
-            `custody is kept only from ${iso(custodySince)}, after the window starts`,
+            // A boundary outside the Date range (an old bad reset row) is shown, never
+            // thrown on (🌫's review of cb3ce22).
+            `custody is kept only from ${isDateTime(custodySince) ? iso(custodySince) : timeText(custodySince)}, after the window starts`,
           ]
         : [];
     return {
@@ -5305,13 +5307,15 @@ export class Daemon {
     if (latest === undefined) {
       return {};
     }
-    const at = new Date(latest.at).toISOString();
+    // timeText, not toISOString: a stored time outside the Date range (an old bad row)
+    // reads as not valid and never makes ear_status throw (🌫's review of cb3ce22).
+    const at = timeText(latest.at);
     // Deep Dive No. 2 §08: the start that set it aside never recorded it; a later one
     // did, from the marker left beside it before anything moved.
     const started =
       latest.recoveredFrom === undefined
         ? "frond-ear started a fresh store then."
-        : `the fresh store that start began did not complete, and this record was read back from ${latest.recoveredFrom} at ${new Date(latest.recoveredAt ?? latest.at).toISOString()}.`;
+        : `the fresh store that start began did not complete, and this record was read back from ${latest.recoveredFrom} at ${timeText(latest.recoveredAt ?? latest.at)}.`;
     const earlier =
       resets.length > 1
         ? ` It has been set aside ${resets.length} times; resets lists each.`
@@ -5321,7 +5325,7 @@ export class Daemon {
         said: `the ledger store was corrupt at start and was set aside at ${at}; ${started} Owed letters and wakes from before ${at} (and everything else the store held: queued events, schedules, canticle custody) are not in the live store. The old file is kept, never deleted, at ${latest.keptAt}; an owner can read it by hand (sqlite3 .recover, docs/recovery.md).${earlier}`,
         resets: resets.map((reset) => ({
           ...reset,
-          atIso: new Date(reset.at).toISOString(),
+          atIso: timeText(reset.at),
         })),
       },
     };

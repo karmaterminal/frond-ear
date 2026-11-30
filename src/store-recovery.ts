@@ -104,6 +104,35 @@ export class StoreSetAsideError extends Error {
   }
 }
 
+/** The furthest JavaScript's Date reaches either side of the epoch: ±8.64e15 ms. */
+const MAX_DATE_MS = 8_640_000_000_000_000;
+
+/**
+ * How far past this start's own clock a marker's `at` may be and still be believed. The
+ * writer stamps `at` from the clock of the start that set the store aside, so a later
+ * start sees it in the past unless the clock stepped back between them: an NTP step at
+ * boot is seconds, a hardware clock kept in local time is up to 14 hours. Past a day it
+ * is damage, not skew, and believing it would move the custody boundary there and leave
+ * custody unknown until then. A marker refused for this is not consumed: it stays
+ * pending, reported, and the first start whose clock has reached it believes it.
+ */
+const MARKER_FUTURE_SLACK_MS = 86_400_000;
+
+/** True when `ms` is a whole millisecond JavaScript's Date can hold. */
+export function isDateTime(ms: number): boolean {
+  return Number.isSafeInteger(ms) && Math.abs(ms) <= MAX_DATE_MS;
+}
+
+/**
+ * `ms` as an ISO time, or `<ms> (not a valid time)`: a stored time is shown, never
+ * thrown on (🌫's review of cb3ce22: one outside the Date range made ear_status throw).
+ */
+export function timeText(ms: number): string {
+  return isDateTime(ms)
+    ? new Date(ms).toISOString()
+    : `${String(ms)} (not a valid time)`;
+}
+
 export function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -285,7 +314,7 @@ function writeMarker(path: string, marker: string, content: ResetMarker): void {
     closeSync(fd);
   }
   const back = readFileSync(marker);
-  if (!back.equals(bytes) || "reason" in readMarker(path, marker)) {
+  if (!back.equals(bytes) || "reason" in readMarker(path, marker, content.at)) {
     throw new Error(
       `the reset marker reads back ${back.length} bytes, not the ${bytes.length} written`,
     );
@@ -319,7 +348,10 @@ function writeMarker(path: string, marker: string, content: ResetMarker): void {
  * cut off after its sidecars moved but before the database did, whose store was then
  * found again where it was and set aside by that start.
  */
-export function pendingResets(path: string): {
+export function pendingResets(
+  path: string,
+  now: number,
+): {
   pending: PendingReset[];
   ignored: IgnoredMarker[];
 } {
@@ -336,7 +368,7 @@ export function pendingResets(path: string): {
       continue;
     }
     const marker = join(directory, name);
-    const read = readMarker(path, marker);
+    const read = readMarker(path, marker, now);
     if ("reason" in read) {
       ignored.push({ marker, reason: read.reason });
       continue;
@@ -367,11 +399,13 @@ export function pendingResets(path: string): {
  * The marker at `marker` for the store at `path`, if it is whole, is a marker object
  * with every field of the right type, and agrees with itself; otherwise why not. Never
  * throws on what the file holds (🌫's review of fbef9c2: `null` read a property of null
- * and stopped a healthy store's start).
+ * and stopped a healthy store's start). `now` is the reading start's clock: `at` must be
+ * a time the writer could have stamped (see markerTimeProblem).
  */
 function readMarker(
   path: string,
   marker: string,
+  now: number,
 ): { marker: ResetMarker } | { reason: string } {
   let parsed: unknown;
   try {
@@ -413,12 +447,17 @@ function readMarker(
   }
   const keptAt = `${path}.corrupt-${name.slice(prefix.length, -MARKER_SUFFIX.length)}`;
   const allowed = [...SIDECARS, ""].map((suffix) => `${keptAt}${suffix}`);
-  if (
-    content.frondEar !== "store-reset-marker" ||
-    content.version !== 1 ||
-    !Number.isFinite(content.at)
-  ) {
+  if (content.frondEar !== "store-reset-marker" || content.version !== 1) {
     return { reason: "not a version 1 store-reset marker" };
+  }
+  const timeProblem = markerTimeProblem(
+    content.at as number,
+    content.atIso as string,
+    name.slice(prefix.length, -MARKER_SUFFIX.length),
+    now,
+  );
+  if (timeProblem !== undefined) {
+    return { reason: timeProblem };
   }
   if (content.store !== path) {
     return { reason: "names another store" };
@@ -443,6 +482,49 @@ function readMarker(
     };
   }
   return { marker: content as unknown as ResetMarker };
+}
+
+/**
+ * Why `at` is not a time this marker's writer stamped, or undefined when it is (🌫's
+ * review of cb3ce22: a finite `at` outside the Date range was recorded as a reset, moved
+ * the custody boundary to it, and made every later ear_status throw). The writer takes
+ * `at` from its clock, writes `atIso` as its ISO time and names the marker by its stamp,
+ * so all three agree; `at` is a whole millisecond from the epoch (a running clock reads
+ * no earlier) to a day past the reading start's clock (MARKER_FUTURE_SLACK_MS).
+ */
+function markerTimeProblem(
+  at: number,
+  atIso: string,
+  nameStamp: string,
+  now: number,
+): string | undefined {
+  const shown = String(at);
+  if (!Number.isInteger(at)) {
+    return `its at (${shown}) is not a whole millisecond`;
+  }
+  if (!isDateTime(at)) {
+    return `its at (${shown}) is outside the times JavaScript's Date can hold`;
+  }
+  if (at < 0) {
+    return `its at (${shown}) is before the Unix epoch`;
+  }
+  if (at > now + MARKER_FUTURE_SLACK_MS) {
+    return `its at (${timeText(at)}) is more than a day after this start's clock (${timeText(now)}); a start whose clock has reached it will believe it`;
+  }
+  if (atIso !== new Date(at).toISOString()) {
+    return `its atIso is not its at (${timeText(at)})`;
+  }
+  const own = stamp(at);
+  if (
+    nameStamp !== own &&
+    !(
+      nameStamp.startsWith(`${own}-`) &&
+      /^[1-9][0-9]*$/u.test(nameStamp.slice(own.length + 1))
+    )
+  ) {
+    return `its name's stamp is not its at (${timeText(at)})`;
+  }
+  return undefined;
 }
 
 /**

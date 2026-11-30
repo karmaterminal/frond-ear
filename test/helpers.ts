@@ -213,9 +213,11 @@ export function harness(
     /** A fake GitHub for wake_on (#111), and the token the daemon sends it. */
     githubFetch?: (url: string, init: RequestInit) => Promise<Response>;
     githubToken?: string;
+    /** Where the fake clock starts (default FakeClock's), for a store opened on real times. */
+    now?: number;
   } = {},
 ): Harness {
-  const clock = new FakeClock();
+  const clock = new FakeClock(options.now);
   const timers = new FakeTimers(clock);
   const directory = mkdtempSync(join(tmpdir(), "frond-ear-test-"));
   const store = new EventStore(

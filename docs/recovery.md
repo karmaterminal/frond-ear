@@ -78,12 +78,15 @@ database"), or a quick_check finding. Then it starts a fresh store and keeps goi
   start finds the marker with no record in the live store and records the reset from it, so
   `storeReset` still says it, adding that the fresh store did not complete and which marker it was
   read back from (journal: `"event":"store.reset_recovered"`). A marker is believed only when it
-  names this store, its own quarantine, and a move list ending on the database, and the
-  quarantined database itself is there. A set-aside cut off after the sidecars moved but before
+  names this store, its own quarantine, and a move list ending on the database, the quarantined
+  database itself is there, and its time is one the writer could have stamped: a whole
+  millisecond from the Unix epoch to a day past this start's clock, which its `atIso` and its name's
+  stamp both say. A marker more than a day ahead of the clock (a clock that stepped back) is left
+  pending and believed by the first start whose clock reaches it. A set-aside cut off after the sidecars moved but before
   the database did is not a reset: the database was still in place, so that start found it again
   and set it aside itself (the sidecars moved first stay under the earlier stamp; copy both stamps'
   files when you read the old store). A marker that is not believed (unreadable, not a marker object,
-  a field of the wrong type, or naming no moved database) never stops a healthy store's start and
+  a field of the wrong type, a time outside that window, or naming no moved database) never stops a healthy store's start and
   never makes a reset or moves custody: the journal lists each with why
   (`"event":"store.reset_markers_ignored"`, with a count), and it is left where it is for you to
   look at or remove. Once the live store holds the record, the marker is renamed

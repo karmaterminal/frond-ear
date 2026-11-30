@@ -766,7 +766,9 @@ export class EventStore {
     this.wakes = this.migrate();
     this.reset = reset;
     const markers =
-      path === ":memory:" ? { pending: [], ignored: [] } : pendingResets(path);
+      path === ":memory:"
+        ? { pending: [], ignored: [] }
+        : pendingResets(path, clock.now());
     this.ignoredMarkers = markers.ignored;
     this.recovered = this.recordResets(markers.pending, reset?.keptAt);
   }

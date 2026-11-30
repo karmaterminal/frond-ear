@@ -17,7 +17,7 @@ import fs, {
 } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
@@ -538,7 +538,9 @@ test(
       // What a start then finds where the store was: no store, or an empty one that reads ok.
       assert.ok(!existsSync(path) || statSync(path).size === 0);
 
-      const h = harness(testConfig(), { path });
+      // The child stamped its marker from the real clock; this start reads it at the
+      // real time too (a marker more than a day ahead of the clock is not believed).
+      const h = harness(testConfig(), { path, now: Date.now() });
       try {
         const status = h.daemon.status() as {
           storeReset?: {
@@ -1046,6 +1048,252 @@ test("a malformed marker beside a valid one: the valid reset is still recovered,
       assert.equal(again.canticleCustodySince(), AT);
     } finally {
       again.close();
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+// 🌫's review of cb3ce22: a marker's `at` is a time only if a set-aside could have stamped
+// it. A finite number outside the Date range (or a far-future or pre-epoch one) was
+// recorded as a reset, moved the custody boundary to it, and made ear_status throw
+// RangeError on that start and every start after. Such a marker is not believed and is
+// reported, like any malformed one; status never throws on a stored time.
+
+const DAY = 86_400_000;
+/** The last millisecond JavaScript's Date can hold (±8.64e15 ms from the epoch). */
+const MAX_DATE = 8_640_000_000_000_000;
+
+interface StatusWithReset {
+  storeReset?: {
+    said: string;
+    resets: Array<{ keptAt: string; atIso: string }>;
+  };
+}
+
+/** A valid marker at AT, beside one at AT + 1 s whose `at` text is replaced by `raw`. */
+function validBesideTampered(path: string, raw: string) {
+  writeFileSync(path, "garbage ".repeat(600));
+  const valid = setStoreAside(path, new Error("file is not a database"), AT);
+  writeFileSync(path, "garbage ".repeat(600));
+  const other = setStoreAside(
+    path,
+    new Error("file is not a database"),
+    AT + 1_000,
+  );
+  const stamp = other.keptAt.slice(`${path}.corrupt-`.length);
+  const file = marker(path, stamp).pending;
+  const text = readFileSync(file, "utf8");
+  const tampered = text.replace(`"at": ${AT + 1_000},`, `"at": ${raw},`);
+  assert.notEqual(tampered, text, "only the at field changed");
+  writeFileSync(file, tampered);
+  return { valid, file };
+}
+
+for (const [label, raw] of [
+  [
+    "the first millisecond past the Date range (🌫's repro)",
+    "8640000000000001",
+  ],
+  ["the last millisecond the Date range holds", String(MAX_DATE)],
+  ["1e100", "1e100"],
+  ["-1e100", "-1e100"],
+  ["the first millisecond the Date range holds", String(-MAX_DATE)],
+  ["Infinity (1e400 parses to it)", "1e400"],
+  ["-Infinity (-1e400)", "-1e400"],
+  ["a millisecond before the epoch", "-1"],
+  ["not a whole millisecond", String(AT + 1_000.5)],
+  ["a real time its atIso and name don't say", String(AT + 2_000)],
+] as const) {
+  test(`a marker whose at is ${label} is not believed: no reset, custody unchanged, ear_status renders, on every start; the valid one beside it is recovered once`, () => {
+    const directory = scratch();
+    const path = join(directory, "ear.db");
+    try {
+      const { valid, file } = validBesideTampered(path, raw);
+      const content = readFileSync(file, "utf8");
+      for (const start of [1, 2]) {
+        const h = harness(testConfig(), { path, now: AT + 10_000 * start });
+        try {
+          assert.deepEqual(
+            h.store.storeResets().map((row) => [row.keptAt, row.at]),
+            [[valid.keptAt, AT]],
+            `start ${start}: only the valid reset`,
+          );
+          assert.deepEqual(
+            h.store.recovered.map((row) => row.keptAt),
+            start === 1 ? [valid.keptAt] : [],
+            "recovered exactly once",
+          );
+          assert.deepEqual(
+            h.store.ignoredMarkers.map((item) => item.marker),
+            [file],
+            "the tampered marker reported",
+          );
+          assert.match(h.store.ignoredMarkers[0]?.reason ?? "", /\bat\b/u);
+          assert.equal(h.store.canticleCustodySince(), AT, "custody unchanged");
+          const status = h.daemon.status() as StatusWithReset;
+          assert.deepEqual(
+            status.storeReset?.resets.map((reset) => reset.atIso),
+            [new Date(AT).toISOString()],
+          );
+        } finally {
+          h.dispose();
+        }
+      }
+      assert.equal(
+        readFileSync(file, "utf8"),
+        content,
+        "the tampered marker left as it was, never recorded",
+      );
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+}
+
+/**
+ * A whole marker and its quarantined database at `at`, written by hand as the writer
+ * would: for a time the writer itself refuses to stamp.
+ */
+function handMarker(path: string, at: number) {
+  const iso = new Date(at).toISOString();
+  const keptAt = `${path}.corrupt-${iso.replace(/[-:]/gu, "")}`;
+  writeFileSync(keptAt, "garbage ".repeat(600));
+  writeFileSync(
+    keptAt.replace(".corrupt-", ".reset-").concat(".json"),
+    `${JSON.stringify(
+      {
+        frondEar: "store-reset-marker",
+        version: 1,
+        at,
+        atIso: iso,
+        store: path,
+        keptAt,
+        moving: [keptAt],
+        error: "file is not a database",
+      },
+      null,
+      2,
+    )}\n`,
+  );
+  return { keptAt };
+}
+
+test("a whole, self-consistent marker is believed only from the epoch to a day after this start's clock; one ahead of that is believed by the first start whose clock reaches it", () => {
+  const directory = scratch();
+  const path = join(directory, "ear.db");
+  const open = AT;
+  try {
+    const setAside = (at: number) => {
+      writeFileSync(path, "garbage ".repeat(600));
+      return setStoreAside(path, new Error("file is not a database"), at);
+    };
+    const epoch = setAside(0);
+    const edge = setAside(open + DAY);
+    const ahead = setAside(open + DAY + 1);
+    const before = handMarker(path, -1);
+    const farFuture = setAside(MAX_DATE);
+    const store = new EventStore(path, new FakeClock(open));
+    try {
+      assert.deepEqual(
+        store
+          .storeResets()
+          .map((row) => row.keptAt)
+          .sort(),
+        [epoch.keptAt, edge.keptAt].sort(),
+      );
+      assert.deepEqual(
+        store.ignoredMarkers.map((item) => basename(item.marker)).sort(),
+        [ahead, before, farFuture]
+          .map((reset) =>
+            basename(reset.keptAt)
+              .replace(".corrupt-", ".reset-")
+              .concat(".json"),
+          )
+          .sort(),
+      );
+      for (const item of store.ignoredMarkers) {
+        assert.match(item.reason, /\bat\b/u);
+      }
+      assert.equal(store.canticleCustodySince(), open + DAY);
+    } finally {
+      store.close();
+    }
+    // The writer holds to the same window: a start whose clock reads before the epoch
+    // refuses to set a corrupt store aside, and moves nothing.
+    const elsewhere = join(directory, "other", "ear.db");
+    mkdirSync(join(directory, "other"));
+    writeFileSync(elsewhere, "garbage ".repeat(600));
+    assert.throws(
+      () => setStoreAside(elsewhere, new Error("file is not a database"), -2),
+      (error: Error) =>
+        error.message.includes("refusing to start") &&
+        error.message.includes("Nothing was moved"),
+    );
+    assert.deepEqual(readdirSync(join(directory, "other")).sort(), [
+      "ear.db",
+      "ear.db.reset-19691231T235959.998Z.json",
+    ]);
+    // Not consumed: a later start whose clock has reached it believes it.
+    const later = new EventStore(path, new FakeClock(open + 2 * DAY));
+    try {
+      assert.deepEqual(
+        later.recovered.map((row) => row.keptAt),
+        [ahead.keptAt],
+      );
+      assert.equal(later.ignoredMarkers.length, 2, "pre-epoch and far future");
+      assert.equal(later.canticleCustodySince(), open + DAY + 1);
+    } finally {
+      later.close();
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("a stored reset or custody boundary outside the Date range (an old bad row) never makes ear_status throw: the time reads as not valid", () => {
+  const directory = scratch();
+  const path = join(directory, "ear.db");
+  try {
+    new EventStore(path, new FakeClock(AT)).close();
+    const owner = new DatabaseSync(path);
+    owner
+      .prepare(
+        `INSERT INTO store_resets (reset_at, kept_at, moved, error, recovered_from, recovered_at)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        MAX_DATE + 1,
+        `${path}.corrupt-x`,
+        "[]",
+        "file is not a database",
+        `${path}.reset-x.json`,
+        -1e100,
+      );
+    owner
+      .prepare(
+        "INSERT INTO runtime_state (name, value) VALUES ('canticle.custody.since', ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value",
+      )
+      .run(String(MAX_DATE + 1));
+    owner.close();
+    const h = harness(testConfig(), {
+      path,
+      now: AT,
+      canticleHear: () => ({}) as never,
+    });
+    try {
+      const status = h.daemon.status() as StatusWithReset & {
+        ears: Array<{ canticleCustody?: { reasons: string[] } }>;
+      };
+      assert.ok(status.storeReset);
+      assert.match(status.storeReset.said, /not a valid time/u);
+      assert.match(
+        status.storeReset.resets[0]?.atIso ?? "",
+        /not a valid time/u,
+      );
+      assert.ok(status.ears.some((ear) => ear.canticleCustody !== undefined));
+    } finally {
+      h.dispose();
     }
   } finally {
     rmSync(directory, { recursive: true, force: true });

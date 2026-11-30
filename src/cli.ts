@@ -47,6 +47,7 @@ import { runSend } from "./send.ts";
 import { listenTcp, listenUnix } from "./server.ts";
 import { ancestorPids, ChannelShim, TOOLS } from "./shim.ts";
 import { EventStore } from "./store.ts";
+import { timeText } from "./store-recovery.ts";
 import type { DiscordMessage } from "./types.ts";
 
 const USAGE = `frond-ear — Discord Gateway ear for long-running Claude Code sessions
@@ -147,7 +148,7 @@ async function runDaemon(argv: string[]): Promise<void> {
     logger.log("warn", "store.reset_recovered", {
       keptAt: reset.keptAt,
       marker: reset.recoveredFrom,
-      setAsideAt: new Date(reset.at).toISOString(),
+      setAsideAt: timeText(reset.at),
       found: reset.error,
     });
   }
