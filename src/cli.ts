@@ -8,7 +8,7 @@ import {
 } from "node:fs";
 import { spawn } from "node:child_process";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 
 import { connectToDaemon, request, tcpTarget, tcpToken } from "./client.ts";
@@ -21,10 +21,24 @@ import {
 } from "./config.ts";
 import { watchConfigFile } from "./config-watch.ts";
 import {
+  canticleViews,
   createCanticleSource,
   type CanticleSource,
 } from "./canticle/source.ts";
+import {
+  coverageOwner,
+  CoverageOwnerError,
+  CoverageRecorder,
+  CoverageStore,
+} from "./canticle/coverage.ts";
+import {
+  runCoverageExport,
+  runCoverageSignals,
+} from "./canticle/coverage-cli.ts";
+import { runCoverageValidate } from "./canticle/coverage-validate.ts";
 import { runExposure } from "./canticle/exposure-cli.ts";
+import { runHeldExport } from "./canticle/held-cli.ts";
+import { identityShape, runHouseExport } from "./canticle/house-cli.ts";
 import { Manifest } from "./canticle/manifest.ts";
 import { runConnectorEcho } from "./connector/echo.ts";
 import { Daemon } from "./daemon.ts";
@@ -44,6 +58,7 @@ import type { DaemonMessage } from "./protocol.ts";
 import { EAR_PROTOCOL_VERSION, LineConnection } from "./protocol.ts";
 import { HttpDiscordRest, RecordingRest } from "./rest.ts";
 import { runSend } from "./send.ts";
+import { runStatus } from "./status-cli.ts";
 import { listenTcp, listenUnix } from "./server.ts";
 import { ancestorPids, ChannelShim, TOOLS } from "./shim.ts";
 import { EventStore } from "./store.ts";
@@ -61,7 +76,11 @@ usage:
                                       or --config, --token-file; init prints the env to use)
   frond-ear daemon [--dry-run]        run the gateway daemon (config: FROND_EAR_CONFIG, default ./frond-ear.json)
   frond-ear shim                      run the Claude Code channel shim (stdio MCP; launched by Claude Code)
-  frond-ear status                    print daemon status as JSON
+  frond-ear status [--ear <name>]     print daemon status as JSON; --ear: only that ear's row and the
+                                      daemon-wide fields that aren't about another ear (#151); an unknown
+                                      ear or argument refuses with nothing on stdout. A presentation
+                                      scope, not an access boundary: no caller identity, so anyone who
+                                      can reach the daemon socket can ask for any ear's view
   frond-ear send --chat <id> <text…>  post text as the daemon's bot, from a script (e.g. an alert); only to
                                       chats an ear serves; marks nothing seen; exit 0 once Discord confirmed it
   frond-ear copilot-extension --ear <name> [--dir <path>]
@@ -96,6 +115,34 @@ usage:
                                       off by default): one record per canticle push, fenced before it went out,
                                       then offered, echoed or unknown. Reads the database read-only; hashes
                                       and provenance only, never payload text; no network side
+  frond-ear held-export --ear <name> --station <s> --stream <s> --epoch <n> --seq <n> [--before-hold]
+                                      print one held canticle record (hold/held tools) as p57#187's
+                                      heard-item.v0 JSON; --before-hold (before p57's hold, not the ear's) leaves receipt_observations empty.
+                                      Reads the database read-only; prints the record's text; no network side
+  frond-ear house-export --ear <name> [--offline]
+                                      print one JSON document an ear's house card renders from (ews-concept-new
+                                      frond-house §3.C.1): a reader profile from the ear's config (its tune as
+                                      may_read) and a deck of stations and streams, tuned and untuned, from the
+                                      manifest and the daemon's status and canticle_guide; --offline asks the
+                                      daemon nothing. Names and state words only: no payload text, key, id or path
+  frond-ear house-export --gap-names   print every name deck.gaps can carry, and which way each pushes (board held,
+                                      walk broken, not coverage), as JSON a reader holds its own table to
+  frond-ear coverage-export --ear <name> [--subject station:stream] [--cursor <c>]
+                                      print one page (128 rows) of an ear's canticle receiver coverage (#150;
+                                      config canticle.coverage, off by default) as coverage-export/0: intervals
+                                      this ear could observe each tuned station:stream, at one captured cut T.
+                                      evidence or unknown only, never quiet; times, reasons and counters only.
+                                      With canticle.coverage.signals, coverage-export/1: /0 plus signal accounting
+  frond-ear coverage-signals --ear <name> --subject station:stream [--after <c>]
+                                      print one page (128 rows) of one window's admission cursor (#150 slice 2;
+                                      canticle.coverage.signals) as coverage-signals/1: each novel or expired
+                                      arrival's identity metadata, never payload; a dropped row refuses the page
+  frond-ear coverage-validate [--file <coverage.db>] [--keep]
+                                      would coverage.db restore at this daemon's next start? Copies it read-only
+                                      (SQLite backup, -wal included) and checks the copy: rows (OK, or REFUSED with
+                                      each refused row's table, rowid, id and columns, never a value) and start (as
+                                      this environment's daemon: would restore, or would refuse and why) (#164).
+                                      Exit 0 the start would restore, 1 it would not, 2 unreadable
   frond-ear inject --chat <id> --author <id> [--guild <id>] [--name <n>] [--bot] [--mention] <text…>
                                       push a synthetic MESSAGE_CREATE (dry-run or FROND_EAR_ALLOW_INJECT=1)
   frond-ear connector-echo [--public-url https://<host>] [--auth none|bearer|oauth] …
@@ -139,6 +186,58 @@ async function runDaemon(argv: string[]): Promise<void> {
       logger,
     });
   }
+  // Receiver coverage (#150): only when the config turns it on, read at this start. Its own
+  // file beside the database; the source's ordered steps are its only input.
+  const coveragePath = join(dirname(runtime.databasePath), "coverage.db");
+  let coverage: CoverageRecorder | undefined;
+  /** Why coverage was refused at this start: its file is another daemon's, or won't open. */
+  let coverageRefused: string | undefined;
+  if (canticle && config.canticle?.coverage?.enabled) {
+    // The file is this daemon's alone (🌿 on #152): its database and endpoint name it.
+    const endpointTcp = tcpTarget(env);
+    const owner = coverageOwner({
+      databasePath: runtime.databasePath,
+      endpoint: endpointTcp
+        ? `${endpointTcp.host}:${endpointTcp.port}`
+        : runtime.socketPath,
+    });
+    // Coverage never stops the daemon from starting (🌿's P3 on #163): a file another daemon
+    // owns, or one that can't be opened (corrupt, truncated, unreadable), refuses coverage for
+    // this start, says why, and the ear runs without it. A file that opens but whose history
+    // can't be read is the recorder's own case: it refuses writes and says `restore_failed`.
+    let coverageStore: CoverageStore | undefined;
+    try {
+      coverageStore = new CoverageStore(coveragePath, owner);
+      coverage = new CoverageRecorder({
+        store: coverageStore,
+        contract: canticle.coverageContract,
+        ears: Object.keys(config.ears),
+        withhold: (name) => identityShape(name) !== null,
+        signals: config.canticle?.coverage?.signals === true,
+        logger,
+      });
+    } catch (error) {
+      coverage = undefined;
+      try {
+        coverageStore?.close();
+      } catch {
+        // Already closed, or never opened: nothing more to release.
+      }
+      coverageRefused =
+        error instanceof CoverageOwnerError
+          ? error.message
+          : // SQLite's fixed word for the result code, never its message: a message can quote
+            // the file (a trigger's text, a table's name; 🌿 on #166, frond-ear#164).
+            `coverage.db could not be opened (${coverageErrorWord(error)})`;
+      logger.log("error", "canticle.coverage_refused", {
+        reason: coverageRefused,
+      });
+    }
+    if (coverage !== undefined) {
+      canticle.setCoverageHooks(coverage);
+      coverage.start();
+    }
+  }
   const rest = runtime.dryRun
     ? new RecordingRest(
         (channelId, limit) =>
@@ -180,6 +279,9 @@ async function runDaemon(argv: string[]): Promise<void> {
       runtime.databasePath,
       `${runtime.databasePath}-wal`,
       `${runtime.databasePath}-shm`,
+      coveragePath,
+      `${coveragePath}-wal`,
+      `${coveragePath}-shm`,
       ...(env.DISCORD_BOT_TOKEN_FILE ? [env.DISCORD_BOT_TOKEN_FILE] : []),
       ...(env.FROND_EAR_TOKEN_FILE ? [env.FROND_EAR_TOKEN_FILE] : []),
       ...(env.FROND_EAR_GITHUB_TOKEN_FILE
@@ -192,10 +294,41 @@ async function runDaemon(argv: string[]): Promise<void> {
     gatewayStatus: () =>
       gateway?.status() ?? { state: runtime.dryRun ? "dry-run" : "disabled" },
     canticleStatus: () => canticle?.status() ?? { state: "disabled" },
-    ...(canticle
+    ...(canticle ? canticleViews(canticle) : {}),
+    ...(coverageRefused !== undefined
       ? {
-          canticleHear: (ear: string) => canticle!.hearView(ear),
-          canticleGuide: (ear: string) => canticle!.guideView(ear),
+          canticleCoverage: () => ({
+            ok: false,
+            text: `coverage was refused at the daemon's start: ${coverageRefused}`,
+          }),
+        }
+      : {}),
+    ...(coverage
+      ? {
+          canticleCoverage: (request: {
+            ear: string;
+            subject?: string;
+            cursor?: string;
+          }) => {
+            const result = coverage!.exportPage(request);
+            return result.ok
+              ? { ok: true, text: JSON.stringify(result.doc) }
+              : { ok: false, text: result.text };
+          },
+        }
+      : {}),
+    ...(coverage?.signals
+      ? {
+          canticleSignals: (request: {
+            ear: string;
+            subject: string;
+            after?: string;
+          }) => {
+            const result = coverage!.signalsPage(request);
+            return result.ok
+              ? { ok: true, text: JSON.stringify(result.doc) }
+              : { ok: false, text: result.text };
+          },
         }
       : {}),
   });
@@ -278,6 +411,7 @@ async function runDaemon(argv: string[]): Promise<void> {
     watcher.close();
     gateway?.stop();
     canticle?.stop();
+    coverage?.close();
     server.close();
     void daemon.shutdown().then(({ drained }) => {
       store.close();
@@ -872,6 +1006,13 @@ function runCopilotExtension(argv: string[]): void {
   );
 }
 
+/** What a coverage open failure may say: SQLite's fixed word, or the error's kind. Never its text. */
+function coverageErrorWord(error: unknown): string {
+  const errstr = (error as { errstr?: unknown } | null)?.errstr;
+  if (typeof errstr === "string") return `sqlite: ${errstr}`;
+  return error instanceof Error ? error.name : "error";
+}
+
 async function main(): Promise<void> {
   const [command, ...rest] = process.argv.slice(2);
   switch (command) {
@@ -897,11 +1038,13 @@ async function main(): Promise<void> {
     case "shim":
       runShim();
       return;
-    case "status": {
-      const result = await request({ type: "status" });
-      process.stdout.write(`${result.text}\n`);
+    case "status":
+      process.exitCode = await runStatus(rest, {
+        stdout: process.stdout,
+        stderr: process.stderr,
+        env: process.env,
+      });
       return;
-    }
     case "send":
       process.exitCode = await runSend(rest, {
         stdout: process.stdout,
@@ -954,6 +1097,41 @@ async function main(): Promise<void> {
       return;
     case "exposure":
       process.exitCode = await runExposure(rest, {
+        stdout: process.stdout,
+        stderr: process.stderr,
+        env: process.env,
+      });
+      return;
+    case "held-export":
+      process.exitCode = await runHeldExport(rest, {
+        stdout: process.stdout,
+        stderr: process.stderr,
+        env: process.env,
+      });
+      return;
+    case "coverage-export":
+      process.exitCode = await runCoverageExport(rest, {
+        stdout: process.stdout,
+        stderr: process.stderr,
+        env: process.env,
+      });
+      return;
+    case "coverage-signals":
+      process.exitCode = await runCoverageSignals(rest, {
+        stdout: process.stdout,
+        stderr: process.stderr,
+        env: process.env,
+      });
+      return;
+    case "coverage-validate":
+      process.exitCode = await runCoverageValidate(rest, {
+        stdout: process.stdout,
+        stderr: process.stderr,
+        env: process.env,
+      });
+      return;
+    case "house-export":
+      process.exitCode = await runHouseExport(rest, {
         stdout: process.stdout,
         stderr: process.stderr,
         env: process.env,
