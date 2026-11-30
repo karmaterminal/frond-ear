@@ -3775,7 +3775,6 @@ export class Daemon {
       sessionId: client.sessionId ?? null,
       generation: client.attachGeneration,
       boundary: this.boundary(ear),
-      exposureEnabled: this.config.canticle?.exposure.enabled === true,
     });
     if (echoed > 0) {
       this.logger.log("info", "canticle.echoed", {

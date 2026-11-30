@@ -327,7 +327,6 @@ test("(d) persistence: receipts and layers survive a reopen; rows from before #1
       sessionId: SESSION,
       generation: 1,
       boundary: "b-1",
-      exposureEnabled: false,
     });
     store.close();
     store = new EventStore(path, clock);
@@ -495,7 +494,7 @@ test("(f) history and ear_status name the layers, the token-only scope and the l
       princeEncountered: {
         tokens: 1,
         scope: "token",
-        exposure: { echoed: 0, absent: 0, disabled: 1 },
+        exposure: { echoed: 0, absent: 0, disabled: 1, unknown: 0 },
       },
       modelSeen: "unknown",
     };

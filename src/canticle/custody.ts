@@ -98,7 +98,7 @@ export interface CustodyLayers {
   princeEncountered: {
     tokens: number;
     scope: "token";
-    /** Where the exposure ledger stood for those receipts (#117): echoed, absent, disabled. */
+    /** Where the exposure ledger stood for those receipts (#117): echoed, absent, disabled, unknown. */
     exposure: Record<EncounterExposure, number>;
   };
   modelSeen: "unknown";
@@ -332,6 +332,7 @@ function custodyLayers(
         echoed: ledger("echoed"),
         absent: ledger("absent"),
         disabled: ledger("disabled"),
+        unknown: ledger("unknown"),
       },
     },
     modelSeen: "unknown",
@@ -359,7 +360,12 @@ function historyBasis(
       : "no push token named by a tool call after its return: no prince_encountered receipt",
     ...(exposure.absent > 0
       ? [
-          `${plural(exposure.absent, "token receipt")} kept alone: the exposure ledger's record of the push was already evicted by its retention, so the receipt is marked absent and no ledger row was brought back`,
+          `${plural(exposure.absent, "token receipt")} kept alone, marked absent: the push was pinned to the exposure ledger and no retained ledger row remains for it (the ledger's retention prunes offered rows; frond-ear doesn't record which push a prune took), and none was brought back`,
+        ]
+      : []),
+    ...(exposure.unknown > 0
+      ? [
+          `${plural(exposure.unknown, "token receipt")} with the exposure ledger's part unknown: the push was claimed before frond-ear pinned whether the ledger took part`,
         ]
       : []),
     ...(returnOnly > 0

@@ -1537,11 +1537,18 @@ not prove a distinct later turn. It records two things, and the receipt needs bo
   `returned_at` and `echoed_at` are the wall clock's readings as they were: a clock that steps back between the
   return and the call leaves `echoed_at` earlier than `returned_at`, and the echo still counts, because order, not
   time, decides. One decision governs the exposure ledger's `echoed` phase and the receipt: **both, or the receipt
-  alone marked `exposure: "absent"` when the ledger's own retention had already evicted its record of the push**.
-  Custody is the authority for the push and its token; the ledger is a separate, bounded view, so an evicted record
-  doesn't void a valid echo, and it is never brought back. A record the ledger still holds that won't take the echo
-  (another phase or session than custody's) refuses both. With the ledger off the receipt says `exposure:
-"disabled"`; `echoed` means the ledger took the echo in the same transaction, never anything else.
+  alone marked `exposure: "absent"` when the push was pinned to the ledger and no retained ledger row remains**.
+- Whether the exposure ledger takes part in a push is **pinned at the push's claim**, where its record is fenced or
+  not (`exposure_pin`: `ledger` or `off` on the custody rows), and the receipt's `exposure` is read from that pin,
+  never from the config at the echo, which may have changed since:
+
+  | `exposure` | Meaning                                                                                                                                                                                                                                                                                     |
+  | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+  | `echoed`   | The ledger held the push's record and took the echo in the same transaction. A record it holds takes the echo even if the ledger is off now. A record it holds that won't take the echo (another phase or session than custody's) refuses both writes.                                      |
+  | `absent`   | Pinned `ledger`, and no retained ledger row remains. The ledger's retention prunes offered rows, but frond-ear doesn't record which push a prune took, so this asserts no cause. Custody is the authority for the push and its token: the receipt stands alone, and no row is brought back. |
+  | `disabled` | Pinned `off`: the ledger was off at the claim and never had a record of the push, whatever the config says now.                                                                                                                                                                             |
+  | `unknown`  | No pin: the push was claimed before frond-ear kept it, so where the ledger stood can't be said. A receipt an earlier head of #172 wrote is kept on upgrade as `echoed` if it said so, else `unknown`.                                                                                       |
+
 - A tool call names the exact pushed token, which this daemon process keyed with its own secret (never stored, logged
   or sent to a tap). That is evidence the token was named, after the return was committed, and nothing more: it does
   not say the push, or any record it carried, was in that call's model input (`model_seen` stays unknown). The call

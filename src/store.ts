@@ -222,11 +222,14 @@ export interface CanticleEncounter {
   orderedBy: "committed_return";
   returnRow: number;
   /**
-   * The exposure ledger's record of the push when the receipt was written (#117): `echoed`
-   * (it was there and took the echo, in the same transaction), `absent` (the ledger is on but
-   * its bounded retention had already evicted the record; the receipt stands alone, since
-   * custody is the authority for the push and its token, and no ledger row is brought back)
-   * or `disabled` (the ledger is off and holds no record of it).
+   * The exposure ledger's record of the push when the receipt was written (#117), from the
+   * push's pin, never from the config at the echo: `echoed` (the ledger held it and took the
+   * echo, in the same transaction), `absent` (pinned `ledger`, and no retained ledger row
+   * remains for it; the ledger's retention prunes offered rows, but which push a prune took
+   * isn't recorded, so this asserts no cause; the receipt stands alone, since custody is the
+   * authority for the push and its token, and no ledger row is brought back), `disabled`
+   * (pinned `off`: the ledger never had a record of it) or `unknown` (no pin: claimed before
+   * the pin was kept).
    */
   exposure: EncounterExposure;
   /** When the host returned the push (custody's offered_at, the wall clock's), and to which session. */
@@ -240,7 +243,15 @@ export interface CanticleEncounter {
 }
 
 /** Where the exposure ledger stood when a token receipt was written (#170, #117). */
-export type EncounterExposure = "echoed" | "absent" | "disabled";
+export type EncounterExposure = "echoed" | "absent" | "disabled" | "unknown";
+
+/**
+ * Whether the exposure ledger took part in a push, pinned on its custody rows at the claim,
+ * where the ledger's record is fenced or not (#170 on #117): `ledger` (fenced) or `off` (the
+ * ledger was off for that push). Null for a `hear` row, and for a push claimed before the pin
+ * was kept: its ledger state at the echo is then `unknown`.
+ */
+export type ExposurePin = "ledger" | "off";
 
 /**
  * One exposure of a canticle record to an ear's session, as custody keeps it
@@ -259,6 +270,8 @@ export interface CanticleCustody extends Omit<CanticleExposure, "lineage"> {
   generation: number;
   /** This row's own receipt layer (#170): never past `host_returned`. */
   layer: CustodyLayer;
+  /** Whether the exposure ledger took part in this push, pinned at its claim (#170). */
+  exposurePin: ExposurePin | null;
   claimedAt: number;
   offeredAt: number | null;
   /**
@@ -292,6 +305,7 @@ interface CustodyRow {
   session_id: string | null;
   generation: number;
   layer: CustodyLayer;
+  exposure_pin: ExposurePin | null;
   identity: string;
   station: string;
   stream: string;
@@ -370,6 +384,7 @@ function mapCustody(
     generation: row.generation,
     // A row the host never returned is below host_returned, whatever an older daemon wrote.
     layer: row.offered_at === null ? "durable_queued" : row.layer,
+    exposurePin: row.exposure_pin ?? null,
     identity: row.identity,
     station: row.station,
     stream: row.stream,
@@ -833,6 +848,9 @@ const EXPOSURE_TABLE = `
 const CUSTODY_LAYER_COLUMN = `layer TEXT NOT NULL DEFAULT 'durable_queued'
           CHECK (layer IN ('durable_queued', 'host_returned'))`;
 
+/** A push's exposure-ledger pin (#170 on #117): null for `hear` and for older rows. */
+const EXPOSURE_PIN_COLUMN = `exposure_pin TEXT CHECK (exposure_pin IN ('ledger', 'off'))`;
+
 /**
  * The prince-encountered receipts (#170): one per canticle push whose exact token (its whole
  * batch_id) a tool call named after the push's return was committed, scoped to that token. Separate from custody, so an echo never changes a
@@ -842,7 +860,8 @@ const CUSTODY_LAYER_COLUMN = `layer TEXT NOT NULL DEFAULT 'durable_queued'
  * transaction) and `return_row` the custody row whose return it read. `returned_at` and
  * `echoed_at` are the wall clock's readings as they were, and may run backwards; no CHECK
  * compares them, and nothing clamps them. `exposure` says where the exposure ledger's record
- * of the push stood: echoed with it, absent (evicted by the ledger's retention) or disabled.
+ * of the push stood, from the push's pin: echoed with it, absent (pinned to the ledger, no
+ * retained row left), disabled (never in it) or unknown (no pin).
  */
 const ENCOUNTER_TABLE = `
       CREATE TABLE IF NOT EXISTS canticle_encounters (
@@ -854,7 +873,8 @@ const ENCOUNTER_TABLE = `
         generation INTEGER NOT NULL,
         ordered_by TEXT NOT NULL CHECK (ordered_by = 'committed_return'),
         return_row INTEGER NOT NULL,
-        exposure TEXT NOT NULL CHECK (exposure IN ('echoed', 'absent', 'disabled')),
+        exposure TEXT NOT NULL
+          CHECK (exposure IN ('echoed', 'absent', 'disabled', 'unknown')),
         returned_at INTEGER NOT NULL,
         return_session TEXT,
         echoed_at INTEGER NOT NULL,
@@ -1272,7 +1292,8 @@ export class EventStore {
         echo_boundary TEXT,
         echo_boundary_known INTEGER NOT NULL DEFAULT 0,
         lineage TEXT,
-        ${CUSTODY_LAYER_COLUMN}
+        ${CUSTODY_LAYER_COLUMN},
+        ${EXPOSURE_PIN_COLUMN}
       );
       CREATE INDEX IF NOT EXISTS canticle_custody_ear
         ON canticle_custody (ear, claimed_at);
@@ -1399,6 +1420,13 @@ export class EventStore {
     // Each row's receipt layer (#170). Older rows read as host_returned once the host
     // returned them, durable_queued before, never higher: an older daemon's push echo
     // stamped in place makes no encounter, since no receipt was kept for it.
+    // Each push's exposure-ledger pin (#170): rows from before it read as no pin (unknown).
+    if (!custodyColumns.has("exposure_pin")) {
+      this.database.exec(
+        `ALTER TABLE canticle_custody ADD COLUMN ${EXPOSURE_PIN_COLUMN}`,
+      );
+    }
+    this.upgradeEncounters();
     if (!custodyColumns.has("layer")) {
       this.whole(() => {
         this.database.exec(
@@ -2027,6 +2055,55 @@ export class EventStore {
     }
   }
 
+  /**
+   * A receipts table an earlier head of #172 made (its columns or CHECKs short of today's) is
+   * rebuilt in place, its rows kept: order evidence `committed_return` (every one of them was
+   * written only after the push's committed return), `return_row` the push's first custody
+   * row (0 if none is left), and `exposure` kept only when it is `echoed` (the ledger took the
+   * echo in that transaction). `absent` and `disabled` there were read off the config at the
+   * echo, not a pin, so they become `unknown`, as does a row that kept none.
+   */
+  private upgradeEncounters(): void {
+    const sql = (
+      this.database
+        .prepare(
+          "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'canticle_encounters'",
+        )
+        .get() as { sql: string } | undefined
+    )?.sql;
+    if (sql === undefined || sql.includes("'unknown'")) return;
+    const old = new Set(
+      (
+        this.database
+          .prepare("PRAGMA table_info(canticle_encounters)")
+          .all() as Array<{ name: string }>
+      ).map((column) => column.name),
+    );
+    const returnRow = old.has("return_row")
+      ? "o.return_row"
+      : `COALESCE((SELECT MIN(c.id) FROM canticle_custody c
+           WHERE c.ear = o.ear AND c.batch_id = o.batch_id), 0)`;
+    const exposure = old.has("exposure")
+      ? "CASE o.exposure WHEN 'echoed' THEN 'echoed' ELSE 'unknown' END"
+      : "'unknown'";
+    this.whole(() => {
+      this.database.exec(
+        "ALTER TABLE canticle_encounters RENAME TO canticle_encounters_before",
+      );
+      this.database.exec(ENCOUNTER_TABLE);
+      this.database.exec(
+        `INSERT INTO canticle_encounters (id, ear, batch_id, layer, scope, generation,
+           ordered_by, return_row, exposure, returned_at, return_session, echoed_at, tool,
+           echo_session, echo_boundary, echo_boundary_known)
+         SELECT o.id, o.ear, o.batch_id, 'prince_encountered', 'token', o.generation,
+           'committed_return', ${returnRow}, ${exposure}, o.returned_at, o.return_session,
+           o.echoed_at, o.tool, o.echo_session, o.echo_boundary, o.echo_boundary_known
+           FROM canticle_encounters_before o`,
+      );
+      this.database.exec("DROP TABLE canticle_encounters_before");
+    });
+  }
+
   // ---- canticle custody (binary-canticle#161) ------------------------------------
 
   /**
@@ -2066,9 +2143,11 @@ export class EventStore {
       const insert = this.database.prepare(
         `INSERT INTO canticle_custody (ear, path, mode, batch_id, session_id, generation,
            identity, station, stream, key_id, epoch, seq, digest, shown, claimed_at, lineage,
-           layer)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'durable_queued')`,
+           layer, exposure_pin)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'durable_queued', ?)`,
       );
+      // Whether the exposure ledger takes part in this push, decided here with its fence.
+      const pin: ExposurePin = fence !== undefined ? "ledger" : "off";
       for (const exposure of exposures) {
         insert.run(
           ear,
@@ -2087,6 +2166,7 @@ export class EventStore {
           exposure.shown,
           now,
           lineageOf(exposure),
+          pin,
         );
       }
       // The exposure ledger's fence (#117), in the claim: durable before the push goes out.
@@ -2242,8 +2322,6 @@ export class EventStore {
       sessionId: string | null;
       generation: number;
       boundary: CompactionBoundary;
-      /** Whether the exposure ledger (config `canticle.exposure.enabled`) is on now. */
-      exposureEnabled: boolean;
     },
   ): number {
     return this.transaction(() => {
@@ -2254,7 +2332,7 @@ export class EventStore {
       // between the return and the call doesn't make the call earlier in order.
       const returned = this.database
         .prepare(
-          `SELECT id, generation, offered_at, offer_session FROM canticle_custody
+          `SELECT id, generation, offered_at, offer_session, exposure_pin FROM canticle_custody
             WHERE ear = ? AND batch_id = ? AND offered_at IS NOT NULL
               AND (offer_session = ? OR (offer_session IS NULL AND generation = ?))
             ORDER BY id LIMIT 1`,
@@ -2265,6 +2343,7 @@ export class EventStore {
             generation: number;
             offered_at: number;
             offer_session: string | null;
+            exposure_pin: ExposurePin | null;
           }
         | undefined;
       if (
@@ -2279,9 +2358,12 @@ export class EventStore {
       }
       // Eligible: the ledger's echo (#117) and the receipt, both or neither while the
       // ledger holds the push's record. A record it holds that won't take the echo (another
-      // phase or session than custody's) refuses both. One its bounded retention already
-      // evicted leaves the receipt alone, marked `absent`, and isn't brought back; with the
-      // ledger off and no record, `disabled`. Never `echoed` unless its echo applied here.
+      // phase or session than custody's) refuses both. Without a record, the push's pin says
+      // where it stood, never the config now (which may have changed since): pinned
+      // `ledger` with no retained row, the receipt stands alone, `absent`, asserting no cause,
+      // and nothing is brought back; pinned `off`, `disabled`; no pin, `unknown`. A record
+      // the ledger still holds takes the echo whatever the config says now. Never `echoed`
+      // unless its echo applied here.
       const held =
         this.database
           .prepare(
@@ -2293,7 +2375,12 @@ export class EventStore {
         if (this.echoCanticleExposure(ear, batchId, echo) !== 1) return 0;
         exposure = "echoed";
       } else {
-        exposure = echo.exposureEnabled ? "absent" : "disabled";
+        exposure =
+          returned.exposure_pin === "ledger"
+            ? "absent"
+            : returned.exposure_pin === "off"
+              ? "disabled"
+              : "unknown";
       }
       this.database
         .prepare(

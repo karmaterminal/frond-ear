@@ -875,7 +875,7 @@ test("status: ear_status carries the custody summary for the last hour, and cant
         princeEncountered: {
           tokens: 0,
           scope: "token",
-          exposure: { echoed: 0, absent: 0, disabled: 0 },
+          exposure: { echoed: 0, absent: 0, disabled: 0, unknown: 0 },
         },
         modelSeen: "unknown",
       },
