@@ -215,7 +215,13 @@ export interface CanticleEncounter {
   scope: "token";
   /** The push's attach generation, by which its token is keyed. */
   generation: number;
-  /** When the host returned the push (custody's offered_at), and to which session. */
+  /**
+   * What says the echo came after the return, in order: the return committed before the
+   * echo's own transaction read it (`returnRow`, the custody row it read). Not the times.
+   */
+  orderedBy: "committed_return";
+  returnRow: number;
+  /** When the host returned the push (custody's offered_at, the wall clock's), and to which session. */
   returnedAt: number;
   returnSession: string | null;
   /** When the call naming the token came, which tool, from which session, under which boundary. */
@@ -307,6 +313,8 @@ interface EncounterRow {
   layer: "prince_encountered";
   scope: "token";
   generation: number;
+  ordered_by: "committed_return";
+  return_row: number;
   returned_at: number;
   return_session: string | null;
   echoed_at: number;
@@ -324,6 +332,8 @@ function mapEncounter(row: EncounterRow): CanticleEncounter {
     layer: row.layer,
     scope: row.scope,
     generation: row.generation,
+    orderedBy: row.ordered_by,
+    returnRow: row.return_row,
     returnedAt: row.returned_at,
     returnSession: row.return_session,
     echoedAt: row.echoed_at,
@@ -814,7 +824,11 @@ const CUSTODY_LAYER_COLUMN = `layer TEXT NOT NULL DEFAULT 'durable_queued'
  * The prince-encountered receipts (#170): one per canticle push whose exact token (its whole
  * batch_id) a tool call named after the push's return was committed, scoped to that token. Separate from custody, so an echo never changes a
  * payload row. Its CHECKs hold the layer and the scope to the only values a token echo can
- * prove, and the echo to no earlier than the return; there is no model_seen column.
+ * prove; there is no model_seen column. Order, not its times, says the echo came after the
+ * return: `ordered_by` names that evidence (the committed return, read inside the echo's own
+ * transaction) and `return_row` the custody row whose return it read. `returned_at` and
+ * `echoed_at` are the wall clock's readings as they were, and may run backwards; no CHECK
+ * compares them, and nothing clamps them.
  */
 const ENCOUNTER_TABLE = `
       CREATE TABLE IF NOT EXISTS canticle_encounters (
@@ -824,6 +838,8 @@ const ENCOUNTER_TABLE = `
         layer TEXT NOT NULL CHECK (layer = 'prince_encountered'),
         scope TEXT NOT NULL CHECK (scope = 'token'),
         generation INTEGER NOT NULL,
+        ordered_by TEXT NOT NULL CHECK (ordered_by = 'committed_return'),
+        return_row INTEGER NOT NULL,
         returned_at INTEGER NOT NULL,
         return_session TEXT,
         echoed_at INTEGER NOT NULL,
@@ -831,7 +847,6 @@ const ENCOUNTER_TABLE = `
         echo_session TEXT,
         echo_boundary TEXT,
         echo_boundary_known INTEGER NOT NULL DEFAULT 0,
-        CHECK (echoed_at >= returned_at),
         UNIQUE (ear, batch_id)
       );`;
 
@@ -2215,37 +2230,59 @@ export class EventStore {
     },
   ): number {
     return this.transaction(() => {
-      // The ledger takes the echo on its own terms (the session it was offered to).
-      this.echoCanticleExposure(ear, batchId, echo);
-      const recorded = Number(
+      // One decision governs both writes, by order and never by the wall clock (🌻 on
+      // #172): the push's return is committed (offered_at set) and read here, inside the
+      // echo's own transaction, to the same session, and no receipt for the token is kept
+      // yet. The times are recorded as the clock gave them; a clock that stepped back
+      // between the return and the call doesn't make the call earlier in order.
+      const returned = this.database
+        .prepare(
+          `SELECT id, generation, offered_at, offer_session FROM canticle_custody
+            WHERE ear = ? AND batch_id = ? AND offered_at IS NOT NULL
+              AND (offer_session = ? OR (offer_session IS NULL AND generation = ?))
+            ORDER BY id LIMIT 1`,
+        )
+        .get(ear, batchId, echo.sessionId, echo.generation) as
+        | {
+            id: number;
+            generation: number;
+            offered_at: number;
+            offer_session: string | null;
+          }
+        | undefined;
+      if (
+        returned === undefined ||
         this.database
           .prepare(
-            `INSERT INTO canticle_encounters (ear, batch_id, layer, scope, generation,
-               returned_at, return_session, echoed_at, tool, echo_session, echo_boundary,
-               echo_boundary_known)
-             SELECT ear, batch_id, 'prince_encountered', 'token', generation, offered_at,
-               offer_session, ?, ?, ?, ?, ?
-               FROM canticle_custody
-              WHERE ear = ? AND batch_id = ?
-                AND offered_at IS NOT NULL AND offered_at <= ?
-                AND (offer_session = ? OR (offer_session IS NULL AND generation = ?))
-              ORDER BY id LIMIT 1
-             ON CONFLICT (ear, batch_id) DO NOTHING`,
+            "SELECT 1 AS hit FROM canticle_encounters WHERE ear = ? AND batch_id = ?",
           )
-          .run(
-            echo.at,
-            echo.kind,
-            echo.sessionId,
-            echo.boundary ?? null,
-            echo.boundary === undefined ? 0 : 1,
-            ear,
-            batchId,
-            echo.at,
-            echo.sessionId,
-            echo.generation,
-          ).changes,
-      );
-      if (recorded === 0) return 0;
+          .get(ear, batchId) !== undefined
+      ) {
+        return 0;
+      }
+      // Eligible: the ledger's echo (#117) and the receipt, both or neither.
+      this.echoCanticleExposure(ear, batchId, echo);
+      this.database
+        .prepare(
+          `INSERT INTO canticle_encounters (ear, batch_id, layer, scope, generation,
+             ordered_by, return_row, returned_at, return_session, echoed_at, tool,
+             echo_session, echo_boundary, echo_boundary_known)
+           VALUES (?, ?, 'prince_encountered', 'token', ?, 'committed_return', ?, ?, ?, ?, ?,
+             ?, ?, ?)`,
+        )
+        .run(
+          ear,
+          batchId,
+          returned.generation,
+          returned.id,
+          returned.offered_at,
+          returned.offer_session,
+          echo.at,
+          echo.kind,
+          echo.sessionId,
+          echo.boundary ?? null,
+          echo.boundary === undefined ? 0 : 1,
+        );
       return (
         this.database
           .prepare(

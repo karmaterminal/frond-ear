@@ -1533,7 +1533,10 @@ not prove a distinct later turn. It records two things, and the receipt needs bo
 
 - The push's return, `offered_at`, is committed before the echo's own transaction reads it: an `ack` that names the
   push before the shim's `offered` arrives records nothing, and the `offered` that follows doesn't make it one. The
-  receipt keeps `returned_at` beside `echoed_at` (a CHECK keeps the echo no earlier).
+  receipt keeps `ordered_by: committed_return` and `return_row` (the custody row whose committed return it read).
+  `returned_at` and `echoed_at` are the wall clock's readings as they were: a clock that steps back between the
+  return and the call leaves `echoed_at` earlier than `returned_at`, and the echo still counts, because order, not
+  time, decides. One decision governs the exposure ledger's `echoed` phase and the receipt: both or neither.
 - A tool call names the exact pushed token, which this daemon process keyed with its own secret (never stored, logged
   or sent to a tap). That is evidence the token was named, after the return was committed, and nothing more: it does
   not say the push, or any record it carried, was in that call's model input (`model_seen` stays unknown). The call

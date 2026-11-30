@@ -432,6 +432,7 @@ function encounterEntry(encounter: CanticleEncounter): object {
     layer: encounter.layer,
     scope: encounter.scope,
     batchId: encounter.batchId,
+    orderedBy: encounter.orderedBy,
     returnedAt: encounter.returnedAt,
     echoedAt: encounter.echoedAt,
     by: encounter.tool,
