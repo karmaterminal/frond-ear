@@ -187,10 +187,50 @@ export interface ExposureLineage {
 }
 
 /**
+ * The receipt layer (binary-canticle RFC-0002 §0.5) one custody row proves by itself
+ * (frond-ear#170): `durable_queued` while the store holds the record for one reader and the
+ * host hasn't returned it, `host_returned` once the host said it handed it to the session (a
+ * push's `offered`, `hear`'s or `held`'s return). Never past `host_returned`: the schema's
+ * CHECK refuses any other value, so no code path can write `model_seen` or
+ * `prince_encountered` on a payload row.
+ */
+export type CustodyLayer = "durable_queued" | "host_returned";
+
+/**
+ * A separate prince-encountered receipt (frond-ear#170, 🪨's rule on 2026-11-30): a later
+ * tool call named canticle push `batchId`'s whole batch_id, delivery token and all. It is
+ * scoped to that token only: it says nothing of whether any record the push carried was
+ * read, understood or used, and nothing of model input (`model_seen` stays unknown). "Later"
+ * is what frond-ear records: the push's return (`returnedAt`, the shim's `offered`) was
+ * committed before the echo's transaction read it, and the token is keyed by this process's
+ * secret, which only the pushed event carried, so the call that named it came from a model
+ * step whose input held the push. frond-ear keeps no Claude Code turn id; it does not tell a
+ * later step within one prompt from a later prompt.
+ */
+export interface CanticleEncounter {
+  id: number;
+  ear: string;
+  batchId: number;
+  layer: "prince_encountered";
+  scope: "token";
+  /** The push's attach generation, by which its token is keyed. */
+  generation: number;
+  /** When the host returned the push (custody's offered_at), and to which session. */
+  returnedAt: number;
+  returnSession: string | null;
+  /** When the call naming the token came, which tool, from which session, under which boundary. */
+  echoedAt: number;
+  tool: string;
+  echoSession: string | null;
+  echoBoundary: CompactionBoundary;
+}
+
+/**
  * One exposure of a canticle record to an ear's session, as custody keeps it
  * (binary-canticle#161): claimed (deduplicated and handed to the session's connection),
- * offered (the host handed it to the session), echoed (the session named its batch_id, or
- * `hear` returned it). Each step carries the session and its compaction boundary then.
+ * offered (the host handed it to the session), and for `hear` a return stamp. A push's
+ * echo is never written here: it is a separate token-scoped receipt (`encounter`, #170).
+ * Each step carries the session and its compaction boundary then.
  */
 export interface CanticleCustody extends Omit<CanticleExposure, "lineage"> {
   id: number;
@@ -200,6 +240,8 @@ export interface CanticleCustody extends Omit<CanticleExposure, "lineage"> {
   /** The session holding the ear, as frond-ear knows it; null when its shim gave none. */
   sessionId: string | null;
   generation: number;
+  /** This row's own receipt layer (#170): never past `host_returned`. */
+  layer: CustodyLayer;
   claimedAt: number;
   offeredAt: number | null;
   /**
@@ -208,13 +250,18 @@ export interface CanticleCustody extends Omit<CanticleExposure, "lineage"> {
    */
   offerSession: string | null;
   offerBoundary: CompactionBoundary;
+  /**
+   * `hear`'s (or `held`'s) return stamp, `echoKind` `hear`, at the tool's return: a
+   * host_returned stamp, never an encounter (#123). A push row keeps none since #170; one
+   * stamped by an older daemon (another `echoKind`) is kept as it was and read as nothing.
+   */
   echoedAt: number | null;
-  /** The tool whose call named the batch, or `hear`. */
   echoKind: string | null;
-  /** The batch the echo named: this one, or a later one of the same session. */
   echoBatch: number | null;
   echoSession: string | null;
   echoBoundary: CompactionBoundary;
+  /** The token-scoped receipt for the push that carried this row, if one was recorded. */
+  encounter: CanticleEncounter | null;
   /** Null for custody kept before frond-ear kept lineage. */
   lineage: ExposureLineage | null;
 }
@@ -227,6 +274,7 @@ interface CustodyRow {
   batch_id: number | null;
   session_id: string | null;
   generation: number;
+  layer: CustodyLayer;
   identity: string;
   station: string;
   stream: string;
@@ -252,7 +300,43 @@ interface CustodyRow {
 const boundaryOf = (value: string | null, known: number): CompactionBoundary =>
   known === 1 ? value : undefined;
 
-function mapCustody(row: CustodyRow): CanticleCustody {
+interface EncounterRow {
+  id: number;
+  ear: string;
+  batch_id: number;
+  layer: "prince_encountered";
+  scope: "token";
+  generation: number;
+  returned_at: number;
+  return_session: string | null;
+  echoed_at: number;
+  tool: string;
+  echo_session: string | null;
+  echo_boundary: string | null;
+  echo_boundary_known: number;
+}
+
+function mapEncounter(row: EncounterRow): CanticleEncounter {
+  return {
+    id: row.id,
+    ear: row.ear,
+    batchId: row.batch_id,
+    layer: row.layer,
+    scope: row.scope,
+    generation: row.generation,
+    returnedAt: row.returned_at,
+    returnSession: row.return_session,
+    echoedAt: row.echoed_at,
+    tool: row.tool,
+    echoSession: row.echo_session,
+    echoBoundary: boundaryOf(row.echo_boundary, row.echo_boundary_known),
+  };
+}
+
+function mapCustody(
+  row: CustodyRow,
+  encounter: CanticleEncounter | null,
+): CanticleCustody {
   return {
     id: row.id,
     ear: row.ear,
@@ -261,6 +345,8 @@ function mapCustody(row: CustodyRow): CanticleCustody {
     batchId: row.batch_id,
     sessionId: row.session_id,
     generation: row.generation,
+    // A row the host never returned is below host_returned, whatever an older daemon wrote.
+    layer: row.offered_at === null ? "durable_queued" : row.layer,
     identity: row.identity,
     station: row.station,
     stream: row.stream,
@@ -278,6 +364,7 @@ function mapCustody(row: CustodyRow): CanticleCustody {
     echoBatch: row.echo_batch,
     echoSession: row.echo_session,
     echoBoundary: boundaryOf(row.echo_boundary, row.echo_boundary_known),
+    encounter,
     lineage:
       row.lineage === null
         ? null
@@ -714,6 +801,40 @@ const EXPOSURE_TABLE = `
       CREATE INDEX IF NOT EXISTS canticle_exposure_ear
         ON canticle_exposure (ear, fenced_at);`;
 
+/**
+ * Each custody row's own receipt layer (#170), capped at host_returned by its CHECK: a
+ * payload row can never read `model_seen` or `prince_encountered`. A row is written
+ * `durable_queued` at the claim and moved to `host_returned` at the host's return; an older
+ * store gains the column with its offered rows `host_returned` and the rest `durable_queued`.
+ */
+const CUSTODY_LAYER_COLUMN = `layer TEXT NOT NULL DEFAULT 'durable_queued'
+          CHECK (layer IN ('durable_queued', 'host_returned'))`;
+
+/**
+ * The prince-encountered receipts (#170): one per canticle push whose whole batch_id a later
+ * tool call named, scoped to that token. Separate from custody, so an echo never changes a
+ * payload row. Its CHECKs hold the layer and the scope to the only values a token echo can
+ * prove, and the echo to no earlier than the return; there is no model_seen column.
+ */
+const ENCOUNTER_TABLE = `
+      CREATE TABLE IF NOT EXISTS canticle_encounters (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ear TEXT NOT NULL,
+        batch_id INTEGER NOT NULL,
+        layer TEXT NOT NULL CHECK (layer = 'prince_encountered'),
+        scope TEXT NOT NULL CHECK (scope = 'token'),
+        generation INTEGER NOT NULL,
+        returned_at INTEGER NOT NULL,
+        return_session TEXT,
+        echoed_at INTEGER NOT NULL,
+        tool TEXT NOT NULL,
+        echo_session TEXT,
+        echo_boundary TEXT,
+        echo_boundary_known INTEGER NOT NULL DEFAULT 0,
+        CHECK (echoed_at >= returned_at),
+        UNIQUE (ear, batch_id)
+      );`;
+
 interface ExposureRow {
   pending_id: string;
   ear: string;
@@ -1120,10 +1241,12 @@ export class EventStore {
         echo_session TEXT,
         echo_boundary TEXT,
         echo_boundary_known INTEGER NOT NULL DEFAULT 0,
-        lineage TEXT
+        lineage TEXT,
+        ${CUSTODY_LAYER_COLUMN}
       );
       CREATE INDEX IF NOT EXISTS canticle_custody_ear
         ON canticle_custody (ear, claimed_at);
+      ${ENCOUNTER_TABLE}
       CREATE INDEX IF NOT EXISTS canticle_custody_batch
         ON canticle_custody (ear, batch_id);
       CREATE INDEX IF NOT EXISTS canticle_custody_claimed
@@ -1242,6 +1365,19 @@ export class EventStore {
       this.database.exec(
         "ALTER TABLE canticle_custody ADD COLUMN lineage TEXT",
       );
+    }
+    // Each row's receipt layer (#170). Older rows read as host_returned once the host
+    // returned them, durable_queued before, never higher: an older daemon's push echo
+    // stamped in place makes no encounter, since no receipt was kept for it.
+    if (!custodyColumns.has("layer")) {
+      this.whole(() => {
+        this.database.exec(
+          `ALTER TABLE canticle_custody ADD COLUMN ${CUSTODY_LAYER_COLUMN}`,
+        );
+        this.database.exec(
+          "UPDATE canticle_custody SET layer = 'host_returned' WHERE offered_at IS NOT NULL",
+        );
+      });
     }
     // Letters name heard canticle records by reference; older letters name none.
     const letterColumns = new Set(
@@ -1899,8 +2035,9 @@ export class EventStore {
         .run(batchId, ear, cursor.name, cursor.before);
       const insert = this.database.prepare(
         `INSERT INTO canticle_custody (ear, path, mode, batch_id, session_id, generation,
-           identity, station, stream, key_id, epoch, seq, digest, shown, claimed_at, lineage)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           identity, station, stream, key_id, epoch, seq, digest, shown, claimed_at, lineage,
+           layer)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'durable_queued')`,
       );
       for (const exposure of exposures) {
         insert.run(
@@ -1991,7 +2128,7 @@ export class EventStore {
         this.database
           .prepare(
             `UPDATE canticle_custody SET offered_at = ?, offer_session = ?, offer_boundary = ?,
-               offer_boundary_known = ?
+               offer_boundary_known = ?, layer = 'host_returned'
              WHERE ear = ? AND batch_id = ? AND offered_at IS NULL`,
           )
           .run(
@@ -2051,15 +2188,19 @@ export class EventStore {
   }
 
   /**
-   * The session named canticle batch `batchId` in a tool call: that batch's records, and
-   * no other's, are echoed, if the host confirmed it to this same session and they aren't
-   * echoed yet. Unlike a Discord batch, it settles nothing earlier: the session can only
-   * vouch for the push it names (🍃 on #112). The same session is the one the offer went
-   * to, by id; only an offer made while no id was known falls back to the attach. A
-   * session that changed within one attach (a /clear) never echoes what the one before it
-   * was shown, and a push the host never confirmed echoes nothing. The exposure ledger's
-   * echo (#117) is in the same transaction, so the two never disagree. Returns how many
-   * records were echoed.
+   * The session named canticle batch `batchId`, delivery token and all, in a tool call (the
+   * daemon checked the token): a separate prince-encountered receipt for that push's token is
+   * recorded (#170), if the host returned the push to this same session and no receipt for it
+   * is kept yet. The custody rows the push carried are never changed: their layer stays
+   * host_returned, and the receipt is scoped to the token, never to a record. It settles
+   * nothing earlier: the session can only vouch for the push it names (🍃 on #112). The
+   * same session is the one the offer went to, by id; only an offer made while no id was
+   * known falls back to the attach. A session that changed within one attach (a /clear)
+   * never echoes what the one before it was shown, and a push the host never returned
+   * records nothing, then or later: the return must be committed before the echo's own
+   * transaction reads it, which is how frond-ear knows the echo came after it. The exposure
+   * ledger's echo (#117) is in the same transaction, so the two never disagree. Returns how
+   * many records the echoed push carried (0 when no receipt was recorded).
    */
   public echoCanticleCustody(
     ear: string,
@@ -2075,34 +2216,51 @@ export class EventStore {
     return this.transaction(() => {
       // The ledger takes the echo on its own terms (the session it was offered to).
       this.echoCanticleExposure(ear, batchId, echo);
-      return Number(
+      const recorded = Number(
         this.database
           .prepare(
-            `UPDATE canticle_custody SET echoed_at = ?, echo_kind = ?, echo_batch = ?,
-               echo_session = ?, echo_boundary = ?, echo_boundary_known = ?
-             WHERE ear = ? AND batch_id = ?
-               AND offered_at IS NOT NULL AND echoed_at IS NULL
-               AND (offer_session = ? OR (offer_session IS NULL AND generation = ?))`,
+            `INSERT INTO canticle_encounters (ear, batch_id, layer, scope, generation,
+               returned_at, return_session, echoed_at, tool, echo_session, echo_boundary,
+               echo_boundary_known)
+             SELECT ear, batch_id, 'prince_encountered', 'token', generation, offered_at,
+               offer_session, ?, ?, ?, ?, ?
+               FROM canticle_custody
+              WHERE ear = ? AND batch_id = ?
+                AND offered_at IS NOT NULL AND offered_at <= ?
+                AND (offer_session = ? OR (offer_session IS NULL AND generation = ?))
+              ORDER BY id LIMIT 1
+             ON CONFLICT (ear, batch_id) DO NOTHING`,
           )
           .run(
             echo.at,
             echo.kind,
-            batchId,
             echo.sessionId,
             echo.boundary ?? null,
             echo.boundary === undefined ? 0 : 1,
             ear,
             batchId,
+            echo.at,
             echo.sessionId,
             echo.generation,
           ).changes,
       );
+      if (recorded === 0) return 0;
+      return (
+        this.database
+          .prepare(
+            "SELECT COUNT(*) AS n FROM canticle_custody WHERE ear = ? AND batch_id = ?",
+          )
+          .get(ear, batchId) as { n: number }
+      ).n;
     });
   }
 
   /**
-   * `hear` returned these records' payloads to the session: each is an exposure offered
-   * and echoed at once, at the tool's return, under the session's boundary then.
+   * `hear` (or `held`) returned these records' payloads to the session: each is an exposure
+   * host_returned at the tool's return, under the session's boundary then, with the return
+   * stamped as its echo (`echo_kind` `hear`). That stamp is not an encounter (#123, #170):
+   * it is written by the return itself, before any model step has seen the result, and no
+   * later call can name a `hear` exposure, since it carries no token.
    */
   public recordCanticleHear(
     ear: string,
@@ -2115,8 +2273,9 @@ export class EventStore {
       `INSERT INTO canticle_custody (ear, path, mode, batch_id, session_id, generation,
          identity, station, stream, key_id, epoch, seq, digest, shown, claimed_at,
          offered_at, offer_session, offer_boundary, offer_boundary_known, echoed_at,
-         echo_kind, echo_session, echo_boundary, echo_boundary_known, lineage)
-       VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'hear', ?, ?, ?, ?)`,
+         echo_kind, echo_session, echo_boundary, echo_boundary_known, lineage, layer)
+       VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'hear', ?, ?, ?, ?,
+         'host_returned')`,
     );
     const known = boundary === undefined ? 0 : 1;
     this.atomically(() => {
@@ -2367,7 +2526,7 @@ export class EventStore {
           "SELECT * FROM canticle_custody WHERE ear = ? AND claimed_at >= ? ORDER BY id",
         )
         .all(ear, since) as unknown as CustodyRow[]
-    ).map(mapCustody);
+    ).map(this.withEncounter(ear));
   }
 
   /** The ear's custody rows for these record identities, oldest first. */
@@ -2383,7 +2542,30 @@ export class EventStore {
         (identity) => query.all(ear, identity) as unknown as CustodyRow[],
       )
       .sort((a, b) => a.id - b.id)
-      .map(mapCustody);
+      .map(this.withEncounter(ear));
+  }
+
+  /**
+   * Maps custody rows with the token-scoped receipt (#170) of the push each one went out
+   * in, if any: read beside the row, never written into it.
+   */
+  private withEncounter(ear: string): (row: CustodyRow) => CanticleCustody {
+    const query = this.database.prepare(
+      "SELECT * FROM canticle_encounters WHERE ear = ? AND batch_id = ?",
+    );
+    const byBatch = new Map<number, CanticleEncounter | null>();
+    return (row) => {
+      if (row.batch_id === null) return mapCustody(row, null);
+      let encounter = byBatch.get(row.batch_id);
+      if (encounter === undefined) {
+        const found = query.get(ear, row.batch_id) as unknown as
+          | EncounterRow
+          | undefined;
+        encounter = found === undefined ? null : mapEncounter(found);
+        byBatch.set(row.batch_id, encounter);
+      }
+      return mapCustody(row, encounter);
+    };
   }
 
   /**
@@ -3973,6 +4155,14 @@ export class EventStore {
       if (custody > 0 && this.canticleCustodySince() < cutoff) {
         this.setRuntimeState(CUSTODY_SINCE, String(cutoff));
       }
+      // A token's encounter receipt goes with the last custody row of its push.
+      this.database
+        .prepare(
+          `DELETE FROM canticle_encounters WHERE NOT EXISTS (
+             SELECT 1 FROM canticle_custody c
+              WHERE c.ear = canticle_encounters.ear AND c.batch_id = canticle_encounters.batch_id)`,
+        )
+        .run();
       // A push's saved cursor goes with its confirmation, release or revert; one whose
       // batch is gone otherwise has nothing left to give back to.
       this.database

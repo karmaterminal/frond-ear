@@ -413,11 +413,12 @@ test("echo is atomic: a failure between the ledger's echo and custody's leaves t
   try {
     const shim = h.attach("scribe", { sessionId: SESSION });
     const push = await offered(h, host, shim, 1);
-    // Custody's own echo fails after the ledger's has run: a fault injected between them.
+    // Custody's own echo (its token receipt, #170) fails after the ledger's has run: a
+    // fault injected between them.
     const database = (h.store as unknown as { database: DatabaseSync })
       .database;
     database.exec(`CREATE TEMP TRIGGER exposure_test_fault
-      BEFORE UPDATE OF echoed_at ON canticle_custody
+      BEFORE INSERT ON canticle_encounters
       BEGIN SELECT RAISE(ABORT, 'injected between the two echoes'); END`);
     const echo = {
       at: h.clock.now(),
@@ -437,7 +438,7 @@ test("echo is atomic: a failure between the ledger's echo and custody's leaves t
     );
     assert.equal(ledger(h)[0]!.echoed, null);
     assert.ok(
-      h.store.canticleCustody("scribe", 0).every((r) => r.echoedAt === null),
+      h.store.canticleCustody("scribe", 0).every((r) => r.encounter === null),
       "custody's echo never happened",
     );
     // Without the fault the same echo lands in both, whole.
@@ -445,7 +446,7 @@ test("echo is atomic: a failure between the ledger's echo and custody's leaves t
     assert.equal(h.store.echoCanticleCustody("scribe", push.batchId!, echo), 1);
     assert.equal(ledger(h)[0]!.phase, "echoed");
     assert.ok(
-      h.store.canticleCustody("scribe", 0).every((r) => r.echoedAt !== null),
+      h.store.canticleCustody("scribe", 0).every((r) => r.encounter !== null),
     );
   } finally {
     h.dispose();

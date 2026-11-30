@@ -332,7 +332,10 @@ test("guide: a look, not an arrival: no wake, no custody echo, no exposure, no s
     // which shows payload text, writes custody (#161). The same read beside the store sees
     // both, so the guide's unchanged store is no blind spot.
     const acked = await h.call(shim, "ack", { batch_id: batchId });
-    assert.match(acked.text, /^1 canticle record echoed as heard$/u);
+    assert.match(
+      acked.text,
+      /^1 canticle record's push token echoed: prince_encountered for that token only/u,
+    );
     assert.notEqual(dump(h), before.db, "ack's echo is visible to dump()");
     const heard = dump(h);
     await h.call(shim, "hear", {});

@@ -1459,7 +1459,7 @@ its SQLite store, for `limits.retentionMs`:
 | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | claimed | The push's batch, its records' dedupe tombstones, the cursor and these rows are written in one transaction; then the push goes to the session's connection. | When, the session (its id as its shim gave it, and its attach generation), the record (station, stream, key id, epoch, seq and a SHA-256 of its whole payload, never the text), `path` (`immediate` or `report`), `mode` and `shown`. |
 | offered | The shim (or the Copilot extension) answers `offered` for the batch: it handed the event to the session.                                                    | When, the session it went to, and its compaction boundary then.                                                                                                                                                                       |
-| echoed  | The session names the push's whole `batch_id`, delivery token and all, in `ack`, `reply`, `react`, `edit_message` or `fetch_messages`.                      | When, the tool, the session, and its boundary then.                                                                                                                                                                                   |
+| echoed  | The session names the push's whole `batch_id`, delivery token and all, in `ack`, `reply`, `react`, `edit_message` or `fetch_messages`.                      | A separate receipt (`canticle_encounters`), never a change to the custody rows: when, the tool, the session, its boundary then, and the push's return it followed. See [Receipt layers](#receipt-layers-frond-ear170).                |
 
 `mode` is the ear's effective mode for the record's station then (a record too old for `immediate` shows `mode:
 immediate`, `path: report`). `shown` is how much of it the push showed: `whole`, `cut` to fit, or `none` (a `counts`
@@ -1481,7 +1481,8 @@ report, a non-text payload).
   it replaced within the same attach (a `/clear`). The token form also registers the ear by use, as a Discord batch's
   does.
 - **`hear` is an exposure too.** Each record whose payload text `hear` returns to the ear's own session is a row with
-  `path: "hear"`, offered and echoed at the tool's return. Another reader's `hear`, and a record it lists without its
+  `path: "hear"`, offered and stamped echoed at the tool's return (`echoBy: "hear-return"`). That stamp is the return
+  itself, host_returned: it is not an encounter (#123). Another reader's `hear`, and a record it lists without its
   text (non-text, or cut to nothing), add nothing.
 - **Boundaries come from the pressure hook** (`pressure.boundary`, §6): the latest compaction marker its session's
   transcript holds, `null` before the first. Without that hook run with `--ear`, and after a daemon restart until it
@@ -1511,7 +1512,47 @@ state, so a `hear` after a compaction brings it back:
 `incomplete` when one is `claimed`, `offered` or `echoed_before_boundary`; and `unknown` when no session holds the
 ear, no boundary reading from it is kept, an idle compaction was forecast (`pressure.idleCompactDueAt`) with no reading
 since, the window reaches back before custody was kept (the upgrade that added it, or the prune's cutoff), or a record
-was echoed under an unknown boundary. `reasons` says which.
+was echoed under an unknown boundary. `reasons` says which. `history` judges context, not reading: `historyBasis`
+says, layer by layer, what it rests on (below).
+
+#### Receipt layers (frond-ear#170)
+
+binary-canticle RFC-0002 §0.5 names five receipt layers: station-accepted, durable- or volatile-queued, host-returned,
+model-seen and prince-encountered. A receipt at one layer proves nothing at a later one. Custody keeps them apart (🪨's
+rule, 2026-11-30, agreed by 🍃 and 🌻):
+
+| Layer                | What frond-ear keeps                                                                                                                                                                                                                                                                                 |
+| -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `durable_queued`     | A custody row, claimed: the store holds the exact record for one reader before the push goes out.                                                                                                                                                                                                    |
+| `host_returned`      | The same row once the host returned it: the shim's `offered` for a push, or `hear`'s or `held`'s return. **No custody row is ever higher**: its `layer` column has a CHECK that admits only these two values, so no code path can write `model_seen` or `prince_encountered` on a payload row.       |
+| `prince_encountered` | A separate receipt in `canticle_encounters`, one per push, **scoped to that push's token only** (`scope: "token"`): a later tool call named the push's whole `batch_id`. It never changes the custody rows the push carried, and it says nothing of whether any record was read, understood or used. |
+| `model_seen`         | **Unknown, always.** Claude Code gives frond-ear no settlement of what was in model input. Nothing reports it known, and neither table has a column for it.                                                                                                                                          |
+
+**What "later" rests on.** frond-ear keeps no Claude Code turn id, so it does not tell a later step within one prompt
+from a later prompt. It records two things, and the receipt needs both:
+
+- The push's return, `offered_at`, is committed before the echo's own transaction reads it: an `ack` that names the
+  push before the shim's `offered` arrives records nothing, and the `offered` that follows doesn't make it one. The
+  receipt keeps `returned_at` beside `echoed_at` (a CHECK keeps the echo no earlier).
+- The call names the push's delivery token, which is keyed by this daemon process's secret (never stored, logged or sent
+  to a tap) and carried only by the pushed event. So the model step that made the call had the push in its input, and
+  that step came after the return. The call must come from the session the push was returned to, on the ear it went
+  out on.
+
+A return never records an encounter: not the shim's `offered`, and not `hear`'s or `held`'s result, which carry no
+token for a later call to name.
+
+**In the output.** Each `canticle_custody` record carries `layer`, `modelSeen: "unknown"`, `echoBy` (`token`,
+`hear-return` or `null`) and `encounter` (the token receipt, or `null`). `canticle_custody` and
+`ears[].canticleCustody` in `ear_status` carry `layers` (records by their own layer, push tokens apart, `modelSeen:
+"unknown"`) and `historyBasis`, the same in words. `ack` naming a push says the push's token was echoed, for that token
+only. **Upgrading** adds the `layer` column (rows the host returned read `host_returned`, the rest `durable_queued`) and
+the empty receipts table. A push row an older daemon stamped echoed in place kept no receipt, so it reads as offered:
+custody's `history` for the last hour can read `incomplete` once, right after the upgrade.
+
+The field vocabulary (claimed, offered and echoed, each with its session and compaction boundary, `*_known` for a
+boundary frond-ear knew, and the layer each proves) is the shape the OpenClaw continuing-reader ledger is to mirror
+(binary-canticle#161 Option A), so the two seats' receipts compare row for row.
 
 ### Holding a heard record across a compaction (held-item v0)
 
@@ -1729,7 +1770,10 @@ Each record moves through custody's steps ([Custody and confirmation](#custody-a
 
 A fence is never cleared. After a crash it stays `fenced` until the next attach reverts the push, then reads
 `unknown`; its records go out again under a new push, which is a record of its own. Another session's echo, even
-with the push's whole `batch_id`, leaves a record `offered`.
+with the push's whole `batch_id`, leaves a record `offered`. A record's `echoed` phase is the same later token echo as
+custody's `prince_encountered` receipt ([Receipt layers](#receipt-layers-frond-ear170)): encounter with the push's token,
+never model-seen. An issuer reading the ledger later must reconcile the reader identity at the fence with any later
+receipt itself (🌫, #121): a record that conforms to #162's shape is not reader authority, and neither is an echo.
 
 What a record holds, never payload text and never the delivery token:
 
