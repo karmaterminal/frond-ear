@@ -560,6 +560,37 @@ test("echo is atomic the other way: a failure in the ledger's echo leaves no rec
   }
 });
 
+test("echo refused is refused for both: with no committed return in custody (its rows pruned before the ledger's), the ledger's offered record stays offered and no receipt is written", async () => {
+  const { h, host } = setup({ mode: "immediate" }, ON);
+  try {
+    const shim = h.attach("scribe", { sessionId: SESSION });
+    const push = await offered(h, host, shim, 1);
+    const database = (h.store as unknown as { database: DatabaseSync })
+      .database;
+    // Custody's retention can end before the ledger's (maxAgeMs): its rows go first.
+    database
+      .prepare("DELETE FROM canticle_custody WHERE batch_id = ?")
+      .run(push.batchId!);
+    const echo = {
+      at: h.clock.now(),
+      kind: "ack",
+      sessionId: SESSION,
+      generation: 1,
+      boundary: undefined,
+    };
+    assert.equal(h.store.echoCanticleCustody("scribe", push.batchId!, echo), 0);
+    assert.equal(
+      ledger(h)[0]!.phase,
+      "offered",
+      "the ledger isn't echoed alone",
+    );
+    assert.equal(ledger(h)[0]!.echoed, null);
+    assert.deepEqual(receipts(h), []);
+  } finally {
+    h.dispose();
+  }
+});
+
 test("offer is atomic: a failure after the ledger's offer, in a push of several records, leaves the claim, the ledger and every custody row as they were, alone or inside a caller's transaction", async () => {
   const { h, host } = setup({ mode: "immediate" }, ON);
   try {
