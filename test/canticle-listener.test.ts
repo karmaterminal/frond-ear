@@ -1266,3 +1266,24 @@ test("#175 (🌿 F-B1): a journal record that raises the epoch resets the kept b
   r.hear(beacon(2, 2, ENTRY, T0 + 700), T0 + 700);
   assert.equal(st.bseq, 2n, "epoch 2's next beacon is new, not a duplicate");
 });
+
+test("#191 intake check: a copy past the item's local expiry is refused expired, not a repeat", () => {
+  // bc#191 found its intake's repeat memory ran to the dedup cap, so a copy after the item's local
+  // expiry was dropped as a repeat and refreshed presence. Here every copy is parsed first, and the
+  // expiry check (wire.ts parse) runs before the dedup lookup, so the kept entry never makes one a
+  // repeat. Heard late in its life: the cap is ≫ its local expiry.
+  const l = listener();
+  const it = item({ seq: 1, issued: T0 - 30_000, ttlMs: 30_400 });
+  assert.deepEqual(kinds(l.hear(it, T0)), ["item"]);
+  const [entry] = [...l.dedup.values()];
+  assert.ok(entry!.retain > T0 + 20_000, "the entry is kept to the cap");
+  const st = l.stations.get(kid.toString("hex"))!;
+  const heard = st.lastStreamItem.get(CHATTER);
+  assert.deepEqual(kinds(l.hear(it, T0 + 450)), ["evidence:expired"]);
+  assert.equal(st.lastStreamItem.get(CHATTER), heard, "presence not refreshed");
+  // Control: inside its local expiry, a copy is still a benign repeat (§7.4).
+  const l2 = listener();
+  const live = item({ seq: 1, issued: T0 - 30_000, ttlMs: 60_000 });
+  assert.deepEqual(kinds(l2.hear(live, T0)), ["item"]);
+  assert.deepEqual(kinds(l2.hear(live, T0 + 450)), []);
+});

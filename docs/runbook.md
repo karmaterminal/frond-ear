@@ -774,6 +774,16 @@ by default.
    `pending`, `unsupported` for a daemon that doesn't serve snapshots, or `truncated`), and `hear` says so:
    items and presence from before the join may be missing.
 
+   **What a restart keeps (`embedded`, binary-canticle#175, #191).** The listener's safety state keeps each
+   station key's beacon mark (epoch, bseq) and δ̂ floor, so after a restart a captured old beacon is a duplicate
+   and a captured item is refused `expired`, not delivered as fresh. A changed δ̂ is journaled before the next
+   datagram is heard. A moved mark is saved within 10 s (`MARK_SAVE_MS`) plus one tick, or before the next
+   datagram once it is 8 beacons (`MARK_SAVE_BEACONS`) past its saved value, whichever comes first (RFC-0001
+   §8.2). Beacons are counted by bseq, so lost ones count too. A crash therefore loses at most 7 beacons of mark,
+   fewer than the 16 δ̂ samples, at any beacon period. The cost is one checkpoint per 8 beacons of the fastest
+   station: every 4 s at a 500 ms period. If that checkpoint fails, receive health goes `failed`
+   (`state_not_durable`) until a tick's checkpoint works.
+
 3. Check with `ear_status`: `canticle.state` should be `listening`, and `counts.datagrams` should rise when a
    station is on air. With `host-daemon`, `canticle.state` should be `connected`, and the other fields read:
 

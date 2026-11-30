@@ -53,7 +53,14 @@ export const SKEW_MS = 5_000;
  * `dirty` once it has, so after a crash only beacons this recent can be heard as new again.
  */
 export const MARK_SAVE_MS = 10_000;
-const OFFSET_SAMPLES = 16;
+/**
+ * ... and how far (binary-canticle#191): a mark this many beacons past its saved value is saved
+ * before the next datagram. It must stay under OFFSET_SAMPLES, so the beacons a crash can lose
+ * never replace every kept δ̂ sample (at a 500 ms period 10 s alone held 20). 8 leaves at least
+ * half the window honest, at one save per 8 beacons of the fastest key.
+ */
+export const MARK_SAVE_BEACONS = 8;
+export const OFFSET_SAMPLES = 16;
 const LIVE_STATE = CLASS_BY_NAME.get("live-state")!.code;
 
 /** How many dedup entries' lifetimes a mark of class c lasts: ⌈(default TTL + max TTL + skew) / default TTL⌉ (§7.4). */
@@ -347,9 +354,14 @@ export class Listener {
   readonly maxSkewMs: number | undefined;
   /** True when the restored state had no beacon marks (before v4): as exposed as a first join. */
   loadedWithoutMarks = false;
-  /** Beacon marks as last saved, and when (binary-canticle#175). */
-  #marksSaved = new Map<string, bigint>();
+  /**
+   * Beacon marks as last saved, [epoch, bseq] per key, and when (binary-canticle#175): `tick()`
+   * sets `dirty` for a mark that has moved after MARK_SAVE_MS, and a beacon sets `markDue` for one
+   * MARK_SAVE_BEACONS ahead (#191), which the caller saves before the next datagram.
+   */
+  #marksSaved = new Map<string, [number, bigint]>();
   #marksSavedAt = 0;
+  #markDue = false;
   #nowSeen = 0;
 
   constructor(manifest: Manifest, options: ListenerOptions) {
@@ -379,9 +391,7 @@ export class Listener {
       options.restore != null &&
       options.restore.beacons === undefined &&
       Object.keys(options.restore.epochs).length > 0;
-    this.#marksSaved = new Map(
-      [...this.stations].map(([k, st]) => [k, st.bseq]),
-    );
+    this.#marksSaved = this.#marks();
   }
 
   // ------------------------------------------------------------ persisted safety state
@@ -402,13 +412,26 @@ export class Listener {
     return this.#urgent;
   }
 
+  /**
+   * True when a beacon mark is MARK_SAVE_BEACONS or more past its saved value (binary-canticle#191):
+   * the caller must save (checkpoint) before it hears the next datagram. Implies `dirty`.
+   */
+  get markDue(): boolean {
+    return this.#markDue;
+  }
+
+  #marks(): Map<string, [number, bigint]> {
+    return new Map(
+      [...this.stations].map(([k, st]) => [k, [st.epochHwm, st.bseq]]),
+    );
+  }
+
   markSaved(): void {
     this.#dirty = false;
     this.#urgent = false;
-    this.#marksSaved = new Map(
-      [...this.stations].map(([k, st]) => [k, st.bseq]),
-    );
+    this.#marksSaved = this.#marks();
     this.#marksSavedAt = this.#nowSeen;
+    this.#markDue = false;
     this.#raised = undefined;
     this.#raisedIdents.clear();
   }
@@ -729,6 +752,16 @@ export class Listener {
       return events; // older or repeated beacon
     }
     st.bseq = b.bseq;
+    // The count bound (#191): by bseq distance from the saved mark of this epoch, so lost beacons
+    // count too. A mark of another epoch says nothing about this one: counted from 0.
+    const saved = this.#marksSaved.get(kid);
+    if (
+      b.bseq - (saved?.[0] === b.epoch ? saved[1] : 0n) >=
+      BigInt(MARK_SAVE_BEACONS)
+    ) {
+      this.#dirty = true;
+      this.#markDue = true;
+    }
     const floor = st.offsets.length > 0 ? Math.min(...st.offsets) : undefined;
     st.offsets.push(nowMs - b.wallclock);
     if (st.offsets.length > OFFSET_SAMPLES) st.offsets.shift();
@@ -1362,7 +1395,8 @@ export class Listener {
     this.#nowSeen = nowMs;
     if (nowMs - this.#marksSavedAt >= MARK_SAVE_MS) {
       for (const [k, st] of this.stations) {
-        if (st.bseq !== (this.#marksSaved.get(k) ?? 0n)) {
+        const [epoch, bseq] = this.#marksSaved.get(k) ?? [0, 0n];
+        if (st.epochHwm !== epoch || st.bseq !== bseq) {
           this.#dirty = true;
           break;
         }
