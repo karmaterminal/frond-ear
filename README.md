@@ -16,7 +16,7 @@ Existing Discord MCP plugins are pull-based: a session only learns about new mes
 - keeps unmentioned room chatter as context
 - breaks bot-to-bot loops
 
-It then **pushes** the result into a live Claude Code session as [channel](https://code.claude.com/docs/en/channels) events. Events that arrive while Claude is busy wait for its next turn, and they are never typed in as if they were user input. Claude answers through the shim's nineteen tools: `reply` (with optional `files`, off until an ear names its `sendFileRoots`), `react` and `edit_message` post; `fetch_messages`, `inbox`, `fetch_attachment` and `hear` read; `ack` marks events seen; `set_attention` and `set_canticle_delivery` narrow what it hears, and `wake_grant` lets it opt in, for a TTL, to be woken by more canticle classes on one stream; `leave_letter` and `letters` let a session leave text for itself that comes back after its next compaction, and `hold_compaction` holds an idle compaction off (docs/runbook.md, Letters); `schedule` and `wake_on` (GitHub, off by default) leave the daemon a wake owed to the session until it acks it, surviving crashes, restarts and `/clear`, and `schedules` lists, reads and cancels them (docs/runbook.md, Schedules and wakes); `canticle_custody` says which canticle records the session heard and whether they are still in its context; and `ear_status` checks that the ear works. Every post goes through one egress gate that records what canticle the session had heard at that moment, and can refuse by policy (`canticle.roomPolicy`, observe by default; docs/runbook.md, Room output and source use).
+It then **pushes** the result into a live Claude Code session as [channel](https://code.claude.com/docs/en/channels) events. Events that arrive while Claude is busy wait for its next turn, and they are never typed in as if they were user input. Claude answers through the shim's twenty tools: `reply` (with optional `files`, off until an ear names its `sendFileRoots`), `react` and `edit_message` post; `fetch_messages`, `inbox`, `fetch_attachment` and `hear` read; `ack` marks events seen; `set_attention` and `set_canticle_delivery` narrow what it hears, and `wake_grant` lets it opt in, for a TTL, to be woken by more canticle classes on one stream; `leave_letter` and `letters` let a session leave text for itself that comes back after its next compaction, and `hold_compaction` holds an idle compaction off (docs/runbook.md, Letters); `schedule` and `wake_on` (GitHub, off by default) leave the daemon a wake owed to the session until it acks it, surviving crashes, restarts and `/clear`, and `schedules` lists, reads and cancels them (docs/runbook.md, Schedules and wakes); `canticle_custody` says which canticle records the session heard and whether they are still in its context; `canticle_guide` lists what is on air, one row per station:stream, metadata only and marking nothing heard (docs/runbook.md, The guide); and `ear_status` checks that the ear works. Every post goes through one egress gate that records what canticle the session had heard at that moment, and can refuse by policy (`canticle.roomPolicy`, observe by default; docs/runbook.md, Room output and source use).
 
 ```
 Discord ──ws──▶ frond-ear daemon ──unix socket──▶ frond-ear shim ──stdio (MCP channel)──▶ Claude Code
@@ -25,7 +25,7 @@ Discord ──ws──▶ frond-ear daemon ──unix socket──▶ frond-ear 
 ```
 
 - **Trust comes from the verified author ID, never from message text.** Each message is classed as `principal`, `peer_agent` or `ambient`. The class travels in channel attributes that message content cannot forge, and operator-authored channel instructions tell Claude how to weigh each one.
-- **Nothing is lost while a session is away.** A durable ledger tracks every event through `queued → offered → seen`, and anything still waiting is delivered when the session reattaches.
+- **What arrives while a session is away waits for it, within bounds.** A durable ledger tracks each event through `queued → offered → seen`; what it offered and nobody acted on is deleted after `limits.retentionMs` (14 days). When a session reattaches, what is still queued is delivered, and what an earlier attach was offered but never acted on is only counted in a digest: `inbox` reads it until the session next acts in that chat. Past `limits.maxPendingPerEar` (500 by default) unseen events, an ear drops its oldest, room context first, and counts the drops in `status`. After a Gateway outage the read-back is capped, and a `catch_up` notice, sent once, says what it couldn't read back. [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) has what is promised and what isn't.
 - **No Anthropic credentials needed.** The shim rides on the Claude Code session's own login.
 - **No runtime dependencies.** Node ≥ 22.18 runs the TypeScript directly.
 
@@ -112,7 +112,9 @@ session wakes, and its answer appears in the channel.
 
 For a Copilot CLI session, steps 3 and 4 are the three steps under
 [GitHub Copilot CLI](#github-copilot-cli) instead. That path is covered by tests against a fake
-session, but no live Copilot CLI attach has been proved yet.
+session, and a live Copilot CLI attach was proved once, on 2026-11-08, with Copilot CLI 1.0.106
+and frond-ear at `3ccfdc6`: the canary acked, a mention came in and a reply went out
+([#92](https://github.com/karmaterminal/frond-ear/issues/92#issuecomment-6728770048)).
 
 **If a step fails,** start with `doctor` and the `fix:` lines it prints. The failures a new
 install usually meets:
@@ -166,5 +168,6 @@ auth mode, and the proof steps for the seat and figs. The Discord facade is a la
 
 - [`docs/spike/2026-09-claude-channel-gateway.md`](docs/spike/2026-09-claude-channel-gateway.md) explains the design: an assessment of prior work, Claude Code channels, the OpenClaw patterns it borrows, and the trust model and its limits.
 - [`docs/runbook.md`](docs/runbook.md) covers setup and operation.
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) maps the parts and how a message moves, and lists what is promised and what isn't, with the code that keeps each promise.
 - [`docs/connector.md`](docs/connector.md) covers the claude.ai connector's echo step (#53).
 - The roadmap is epic karmaterminal/frond-ear#2.
