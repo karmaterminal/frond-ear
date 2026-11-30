@@ -585,6 +585,20 @@ export class CanticleReceptor {
     // (≤ TICK_MS), so neither a flood of admissions nor keyed churn serialises the state
     // per datagram. A full journal is checkpointed early, keeping it bounded.
     const record = this.#listener.takeJournal();
+    if (this.#listener.markDue) {
+      // A beacon mark MARK_SAVE_BEACONS past its saved value is saved before the next datagram
+      // (binary-canticle#191, RFC-0001 §8.2), so a crash loses fewer beacons of it than the δ̂
+      // window holds. The checkpoint holds the record just taken too. If it fails, fail closed as
+      // for a guard: a restart would forget the mark. Not durable: the tick's checkpoint retries,
+      // so a failing store isn't written once per datagram.
+      if (this.#notDurable !== undefined) return;
+      try {
+        this.#save();
+      } catch (error) {
+        this.#failDurability(error);
+      }
+      return;
+    }
     if (record === undefined) return;
     // Not durable: append nothing after a possibly torn tail; the tick's checkpoint retries.
     if (this.#notDurable !== undefined) return;
