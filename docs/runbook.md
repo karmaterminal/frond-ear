@@ -206,6 +206,49 @@ claude --resume <session id> --dangerously-load-development-channels server:fron
 | Letters across a compaction  | `leave_letter`, then a `SessionStart` hook running `release --hook` (and a `PreCompact` hook running `precompact --hook`), below |
 | Wakes that outlive a session | `schedule`, `wake_on`, `schedules`; the same `SessionStart` hook with `clear` in its matcher, below                              |
 
+**One ear's status.** `frond-ear status --ear <name>` (#151) prints only what a reader asking
+about that ear needs, for a watcher that reads one ear: `ear` (the scope), that ear's row in
+`ears` (the same row `status` shows), and the daemon-wide fields that are not about another ear.
+`paused`, `gateway` and `catchUp.running` are kept whole. In `canticle`, the source's own state
+and receive health (`state`, `receiveHealth`, `reasons`, `lastFailure`, `joinSnapshot`, `mute`,
+`breaker` and the like) are kept whole. Of `counts`, only the source's own link, protocol and
+durability health is kept (`saveFailures`, `malformed_record`, `records_lost`, the bootstrap and
+snapshot errors, …). No ear's view shows a number that moves with another ear's traffic. So
+every count that adds up records from every station (`datagrams`, `items`, `evidence`,
+`expired_on_arrival`, `not_deliverable_*`, `snapshot_frames`, `live_overflow`,
+`live_overflow_tuned`, …) is left out. For the same reason, so are the embedded `onAir`,
+`journal` and `evidence`, and the host-daemon `joinSnapshotFrames` and `joinSnapshotOmitted`.
+What the source keeps for every ear together is cut to this ear's tune:
+
+- `appliedTune` holds only this ear's tune.
+- `stations` holds only the stations that tune admits (a `*:` pattern admits every station).
+- `liveSet` keeps `max`, and in `shares` and `omitted` only this ear's tuned `station:stream` and
+  the `untuned` share. That share holds what no ear tunes; every ear's `hear` shows its drops too.
+- `liveSet.size` (the sum over every share) and the `other` share are left out. `hear` shows
+  `other` only to the ears whose streams went into it.
+
+Any other canticle field is left out. `ambiguousSends` keeps only sends made by this ear's
+sessions, so a script's send shows only in plain `status`. `catchUp.owed`, `botLoopCooling` and
+`ambientWakeCooling` count only chats routed to this ear. `counters` keeps only this ear's own
+(`<counter>.<ear>`): each daemon total sums every ear's traffic, so it is left out. An ear the
+daemon doesn't serve, an unknown or extra argument, or a daemon older than #151 (it ignores
+`--ear` and would send everything) refuses with exit 1 and nothing on stdout. The refusal names no
+ear. Plain `status` is unchanged.
+
+`--ear` is a presentation scope, not an access boundary. The daemon has no caller identity for
+`status`: anyone who can reach its socket (or its TCP port with the shared token) can ask for any
+ear's view with `--ear <that ear>`, or for every ear's with plain `status`. It narrows what a
+reader is handed, so a well-behaved reader such as the absence watcher receives only the ear it
+reads. It does not keep any ear's view from a caller who asks for it.
+
+**`ear_status` is the same one-ear view** (#155): the session is shown the ear it holds, as
+`status --ear` prints it, and nothing of another ear's that `status --ear` leaves out. A session
+that holds no ear is shown the ear it names with `ear`, or else the ear it last held (superseded,
+or its ear dropped), so it can see who holds that ear now. With no ear to show, or a name that is
+no ear the daemon serves, the tool refuses and names no ear. The whole daemon is `frond-ear status`
+on its host. Like `--ear`, this narrows what a session is handed and is no access boundary: a
+session that holds no ear can name any ear, and the daemon's socket answers plain `status`.
+
 **Posting from a script.** `frond-ear send --chat <id> <text…>` posts the text as the daemon's
 bot, for scripts such as a watchdog that posts an outage alert when a host goes down. It finds
 the daemon the way `status` does: `FROND_EAR_SOCKET` (default
@@ -239,14 +282,15 @@ summary. A **letter** is text the session chooses before that, in its own words,
 after it. Use it for threads in flight, what it chose and why, and what to check first.
 
 - The session calls **`leave_letter`** with a `reason`, a `body` (≤ 8192 bytes), an optional
-  `assumed` list (what it rests on, ≤ 8) and `expires_in_seconds` (60 s to 7 days, default 48 h).
+  `assumed` list (what it rests on, ≤ 8), an optional `heard` list (canticle records it points
+  at, ≤ 16, below) and `expires_in_seconds` (60 s to 7 days, default 48 h).
   Each ear holds at most 16 unsettled letters and 24576 bytes. Over a limit, the call is
   refused, never truncated. Only the session holding the ear can leave one.
 - The seat's **`SessionStart` hook** runs `frond-ear release --hook`. The daemon then pushes each
   letter as its own `kind="letter"` channel event, all under one `nonce`. The header is written by
   the daemon, never by the letter: letter id, when it was left and how long ago, how many
-  compactions or starts ago, which session left it, its expiry, and how many times it was
-  delivered before. Below it come the reason, the body, and the `assumed` items, all quoted with
+  compactions or starts ago, which session left it, its expiry, a `copy check:` field when the
+  copy guard didn't compare it in full (below), and how many times it was delivered before. Below it come the reason, the body, and the `assumed` items, all quoted with
   `> `. The banner says that a letter is evidence from an earlier turn, never permission.
 - **`ack` with the nonce** settles the letters. An unsettled letter is released again at the next
   compaction, marked "delivered N times before", until it expires. An expired letter comes back
@@ -255,6 +299,73 @@ after it. Use it for threads in flight, what it chose and why, and what to check
   fresh start) gets a `letter_note` with ids, ages and the short session id, never the text. It
   can still read one on purpose with `letters` (`read: id`). A release whose hook names another
   session than the one holding the ear releases nothing.
+- **Heard canticle records go in by reference, not by their words** (Deep Dive No. 2 §06).
+  `leave_letter` takes an optional `heard` list, at most 16 of `{station, stream, epoch, seq}`
+  (as a hear banner names a record: `station=`, `stream=`, `item=epoch/seq`; a `seq` past 2^53 as
+  a string of digits). A reference carries those four fields and nothing else. The release, a
+  `letters` read and the `letters` listing show each one as `station:stream epoch/seq`, under
+  "heard (references, not words)". The later turn re-reads the record with `hear` while it is
+  live.
+- **A literal-copy guard** refuses a letter whose `body`, `reason` or an `assumed` item copies
+  canticle text this session was already shown. It compares only against records **released to
+  that session**, per custody: a push the host confirmed it handed to that session, or the
+  session's own `hear` return, shown whole. It never compares against the held buffer, a push
+  only claimed, a record cut to fit, a record shown to another session, or the rest of the live
+  set: otherwise a leave's success or refusal would tell the session text it hasn't elected to
+  receive. A match is a shared run of at least **40 characters holding at least 4 spaces**
+  after normalization (the payload cleaned as a banner shows it, NFC, `> ` quote markers at line
+  starts dropped, every whitespace run one space). 40 is about seven words: longer than short
+  stock phrases ("There is a room."), short enough to catch a copied sentence and to mean
+  something against the 200-character `reason` and `assumed` caps. The 4 spaces make it words:
+  a run with fewer is an identifier (a full commit SHA, a hash, a path, a URL or a shared
+  repository prefix), and citing the same identifier as a record is never a copy. Prose clears
+  it easily (90% of this runbook's 40-character windows do). Two halves of one seat's work log,
+  written weeks apart, share two 40-character runs with three spaces (a stock phrase around an
+  issue ref) and none with four; five would miss nearly twice as many copied sentences. Three
+  identical words beside a shared SHA (`to silas at <sha>`) still match. The
+  refusal names, for each field, every released record it copies, as
+  `station:stream epoch/seq` (two records with the same text: both are named), and offers
+  their `heard` references instead. Each suggested reference is one `leave_letter` takes
+  back as it is. A record's names come from its station's frame, which the reference grammar
+  doesn't bind, so a record named outside it (`Ops_Fleet`, a 40-character station, an epoch
+  past u32) is named but not suggested, and the refusal says `heard can't carry` it. It never
+  echoes the matched text.
+- **The comparison's memory is bounded by the letter, not by what was released.** It indexes
+  the letter's own windows (its fields are capped, so about 10,000 at most) and reads each
+  released record once with a rolling hash. Time is linear in the released text: about 0.6 s
+  for 3,000 records of 5,800 characters on silas. (The first build indexed every record's
+  windows and threw past about 2,900 such records, refusing the letter.)
+- **The guard's limit, plainly: it is literal-copy detection, not provenance enforcement.** A
+  paraphrase passes. So does a fragment under 40 characters, a record shorter than that, a record
+  that was only shown cut, and a record gone from the live set and not held (custody keeps
+  digests, never text, so once the record expires there's nothing to compare unless the ear
+  holds it, below), and an identifier, however
+  long. **The guard fails open, and says so.** Letters don't depend on canticle being up, so a
+  fault means no comparison, not a refusal: the letter is stored, and both the `leave_letter`
+  result and the letter's header (beside `left` and `expires`, at release, in a `letters` read
+  and in the PreCompact summary) carry one `copy check:` field naming why:
+  - `not run (live set unreadable)`: the live set couldn't be read (logged as
+    `letters.copy_guard_unavailable`); held records released to the session are still
+    compared (below);
+  - `partial (no live set on this daemon: only held records were compared)`: canticle is off
+    on this daemon (a store reopened without it, say), so there is no live set, but the
+    session had records released to it, and its held records were compared;
+  - `not run (the check failed)`: the guard itself threw (logged as `letters.copy_guard_failed`,
+    with the error's constructor name only, in `fault`, e.g. `"fault":"RangeError"`; never its
+    message. The logger redacts every field whose key holds `error`);
+  - `partial (records shown before frond-ear knew this session's id were not compared)`: a
+    record still live was shown to this shim while it had no session id. Custody can't tie it
+    to the session now holding the ear, so it isn't compared. (A session with no id at all
+    can't leave a letter: nothing is stored);
+  - `unknown (left before frond-ear recorded copy checks)`: every letter already stored when a
+    store gains the field.
+
+  A letter the guard compared in full shows no `copy check:` field: every path that skips the
+  comparison names itself, so no mark means checked, and the header every release prints stays
+  short. The field is never added to the letter's body. Passing the guard doesn't show that a
+  letter carries no heard text. Keeping heard words out of letters is still the session's own
+  practice; the guard only catches the plain copy.
+
 - **`letters`** lists ids, states, sizes and reasons, never bodies. It can also show one
   (`read`), or drop one or all of them (`drop`). `ear_status` shows the counts and bytes under
   `letters`, never text.
@@ -697,7 +808,8 @@ by default.
 
 `canticle_guide` is the first slice of the trainboard (binary-canticle RFC-0002 §3.3, "Searching the guide"):
 what is on air now, one row per tuned `station:stream`, read from what the listener already holds. `hear` reads
-the items; the guide only lists them.
+the items; the guide only lists them. What is on air on a stream this ear does not tune is listed apart, in
+`untuned`, so "on air, but not readable here" never reads as an empty board.
 
 ```json
 {
@@ -711,6 +823,7 @@ the items; the guide only lists them.
     {
       "station": "ops",
       "stream": "ops.fleet",
+      "tuned": true,
       "classes": ["advisory"],
       "live": 1,
       "newestHeardAt": "2026-11-26T17:59:58Z",
@@ -729,12 +842,28 @@ the items; the guide only lists them.
       }
     }
   ],
-  "nextCursor": "…"
+  "nextCursor": "…",
+  "untuned": {
+    "streams": 1,
+    "rows": [
+      {
+        "station": "frond-scribe",
+        "stream": "scribe.lighthouse",
+        "tuned": false,
+        "classes": ["live-state"],
+        "live": 1,
+        "newestAgeS": 4,
+        "verification": "verified"
+      }
+    ],
+    "hint": "on air here, but this ear doesn't tune them, so hear can't read them: to read one, add its station:stream to canticle.tune.my-ear in the ear config. …"
+  }
 }
 ```
 
 | Field                              | What it says                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `tuned`                            | `true` on every row: this ear's `canticle.tune` takes the stream in, by the one matcher (`src/canticle/tune.ts`) that `hear`, delivery and the live set's shares read through. A stream it doesn't take in is never a row; it goes on the `untuned` list.                                                                                                                                                                                                                                                                |
 | `classes`, `live`                  | The row's classes, and how many items are on air now: unexpired and not withdrawn.                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | `newestHeardAt`, `newestAgeS`      | When the newest live item was first heard, and its receiver-measured age.                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | `freshness`                        | `aged` when that item is older than its class's stale limit (RFC-0001 §6.3, as `hear` marks it), `fresh` otherwise, `none live` with nothing live.                                                                                                                                                                                                                                                                                                                                                                       |
@@ -745,6 +874,7 @@ the items; the guide only lists them.
 | `expired`, `localOmissions`        | Items the listener still held past their expiry (never counted live; the embedded listener holds them until its next tick), and records frond-ear's own full live set dropped on this stream while they would still be on air (RFC-0002 §3.1, a local omission). A stream known only by its drops still gets a row, `live: 0`, so a locally dropped stream never looks absent.                                                                                                                                           |
 | `coverageUnknown`                  | The stream's pattern was tuned while frond-ear's live set was dropping untuned records that would still be on air: its records from before `tunedAt` may be missing, how many unknown. A pattern naming its station gets a row even with nothing held.                                                                                                                                                                                                                                                                   |
 | `gaps`                             | Where coverage is unknown, or the board is held empty, each said as itself, whatever the `query`: the listener not bound, blind (every station unknown, not offline), ended, or joined late; the host daemon's receptor-wide MUTE, records lost on the host socket (`records_lost`), or no `landing_state` yet; this ear muted; drops no row can name (the shared count past the 256 streams counted one by one, the untuned share); and each pattern tuned while untuned records were being dropped, in `hear`'s words. |
+| `untuned`                          | What the source holds live on streams this ear doesn't tune, so `hear` can't read it: `streams` (how many match `query`), `rows` (at most 50, sorted as rows are; each `tuned: false`, with `classes`, `live`, `newestAgeS` and `verification`), `more` past those, and a `hint` naming the config key to add. Expired and withdrawn records are left out, as for rows. Names only, never a payload; the hint is words, and the guide changes no config and tunes nothing. Absent from a source that gives no such list. |
 
 - **Metadata only.** `query` is a case-insensitive substring of a station, stream or class name. Each source
   (record v1 and the embedded listener) gives the guide its own metadata-only view, so a guide call never reads,
@@ -755,8 +885,20 @@ the items; the guide only lists them.
   push (it takes no `batch_id`), tunes or mutes nothing and wakes no one. It reads the source's in-memory view
   and the ear's delivery modes, and reaches no network. Reading the modes purges attention rows whose TTL has
   already lapsed, as every read of them does; no live choice changes.
+- **Untuned, and what it shows.** From the host daemon (record v1) the live set holds every verified record the
+  host surfaces, tuned or not, so `untuned` is everything on air there that this ear doesn't read. The embedded
+  listener holds only streams some ear on this daemon tunes (any station), so its `untuned` is only those. An ear
+  that tunes nothing still gets the guide when anything is on air untuned (otherwise the one line saying it tunes
+  nothing). Each `untuned` row shows what the station names already show (`ear_status` lists every station and its
+  presence; record v1's `hear` on-air line too), plus the stream's name, a record count, its classes and the
+  newest's age. Stream names come from the station's manifest entry (whose format allows `[a-z][a-z0-9-]`, up
+  to four dot-joined segments, 64 bytes); the guide makes them tokens like every name it shows, and they are data. They can say what a stream is about (for
+  example `scribe.lighthouse`), which a tune is not meant to hide: the tune is an ear's election of what payload
+  reaches it, not access control, and every ear on the house LAN can be tuned to any allowlisted stream by its
+  config.
 - **Paginated.** `limit` (default 20, at most 100) and `cursor`: pass `nextCursor` back for the next page. The
   cursor is a position in the (station, stream) order, so rows that leave between pages move nothing past it.
+  `untuned` is not paginated: every page carries the same bounded list.
 - **Not yet:** payload search, a descriptor stream (station, stream axes, topic and sample, RFC-0002 §3.3), DNS-SD
   enumeration, and withdrawal marks for the embedded source, whose listener drops a plucked item at once (it is
   excluded, not shown withdrawn).
@@ -765,6 +907,207 @@ the items; the guide only lists them.
 spike's `canticle sing --control <station.sock> --stream ops.fleet --class advisory --ctype 1 --state-key <host>
 --text "…"`, so an agent going dark is explained without anyone asking. One `state_key` per host means a newer
 status supersedes the older one.
+
+### The house export (`frond-ear house-export`)
+
+`frond-ear house-export --ear <name> [--offline]` prints one JSON document (`kind: "frond-house-export/0"`) that
+ews-concept-new's house card renders from (`render-house-card --from`, frond-house §3.C.1): one ear's own view,
+headed by `source: "frond-ear <short sha>[+dirty] ear <name>"`. It reads two files and two looks:
+
+- **the config**, with the daemon's own parser (`FROND_EAR_CONFIG`), and only `canticle.enabled`, `tune.<ear>`,
+  `delivery.<ear>` and `muted` from it;
+- **the manifest** (`canticle.manifestPath`): station names and their stream names only;
+- **the daemon**, as a CLI client over its usual socket: `status` (only its canticle state, presence table and `appliedTune`) and every page
+  of `canticle_guide` (rows and `untuned`). Both are the looks `ear_status` and the guide already are. `--offline`,
+  or a daemon it can't reach, leaves `deck.view: "config"` with `listener` `not asked` or `not reached`, and every
+  `live` count `null`.
+
+| Part                     | What it says                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `reader`                 | `reader` is the ear. **The running daemon's view decides:** it reads `canticle.enabled` and `canticle.tune` only at its start, so the file can be newer. `may_read` is the tune the daemon's source says it applies (its status field `appliedTune`, read-only), taken only when both status reads report the same set and every guide row's list agrees with it (the guide's plain replies count on any request, cursor or not: "tunes no station:stream" as canticle on with an empty applied tuning, which disputes every positive seen, wildcards and exact rows alike, and "not enabled" as canticle off; past the walk's first page either also breaks the walk; empty tuning is not empty air); otherwise it is disputed (`applied_tune_changed`, `applied_tune_disagrees`), kept only as `basis.may_read_observed`, and never in `may_read`. A daemon that doesn't say it proves only the streams it listed as tuned, so `may_read` is those, and offline it is empty. The file's tune is kept apart as `basis.may_read_configured`: configured intent, never proof of a read. `basis.scope` says which it was. `may_read_complete` is true only when the daemon gave its tune, the file agrees and nothing was withheld; `may_read_withheld` counts withheld patterns, never the values. A reader must treat a stream no kept pattern matches as unknown, never outside the scope. `payload_text` is whether the daemon's `hear` shows payload text at all: `true` whenever the daemon has canticle on, since delivery gates only what is pushed. The daemon's canticle state is read from a closed list of its own words: `connecting`, `connected`, `backoff`, `starting` and `listening` are on, `disabled` is off, and `stopped`, `refused`, any other word or none are unknown. With no daemon read (not reached, or `--offline`), `payload_text` is `null` and the file's `canticle.enabled` is only `basis.canticle_configured`. `basis.push` keeps the push side apart (mode, style, mute, station-named modes).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `deck.stations`          | Every station the manifest, the tune, the presence table or a guide row names, sorted. `presence` is the presence word, or `null` when the daemon's table doesn't hold it. `verification` is the guide's. `in_manifest` says whether the manifest has an entry.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `….streams`              | Each stream with `tuned` (tune.ts's answer for `may_read`), `admitted` (`true` when the station's manifest entry names the stream, otherwise `null`, never `false`), `live` (items on air now, from the guide) and `newest_age_ms`. Both are `null` with no daemon view, and when the guide says the board is held empty (`ended`, `not_listening`, `host_mute`, `awaiting_landing`, or a gap line it doesn't know): empty there is not quiet. A stream no row reached is `0` only when the deck vouches for the whole board, and otherwise `null`. `streams_known` is `complete` only when the walk read every page whole, the guide named no coverage gap, nothing untuned went uncounted, and none of the station's names or rows was withheld or had a gap.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `deck.left_out`          | What the guide had past what it read: untuned streams past its 50 (`untuned_more`), how many it did list (`untuned_listed`), kept apart from `walk`, since a whole walk can sit beside a capped untuned list, and more than 20 pages (`truncated`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `deck.walk`, `deck.gaps` | `walk` is `complete` only when every guide page parsed, none was refused, and rows matched the guide's own `streams` with none repeated. `gaps` lists closed names with counts, never the guide's prose. Gap lines from every page count, each name at the most any one page said it, and the worst listener word any page gave stands. The untuned list is read from every page too: its rows once each, and the largest `more` any page gave. From the guide's gap lines: `ended`, `not_listening`, `blind`, `joined_late`, `host_mute`, `records_lost`, `awaiting_landing`, `ear_muted`, `omitted_other_tuned`, `omitted_untuned`, `coverage_unknown`, and `unrecognized_gap` for a line it doesn't know. From rows: `row_local_omissions`, `row_coverage_unknown`. From the walk: `row_unparsed` (a row whose station or stream isn't a string, whose `live` or `newestAgeS` isn't a count, which then reads `null`, or whose `localOmissions` or `coverageUnknown` isn't an object), `order_violation` (a row out of the guide's (station, stream) order, which is a contract), `changed_mid_walk` (pages disagreed on their gap names, listener word, or untuned list, compared by the station:stream names it lists and not only its counts, so the state changed under the walk; a walk of more than one page also walks the whole guide once more at the end and compares every row name in order, and the re-walk's replies are pages like any other, so their gaps, listener word, untuned names and presence words count too, and it reads the presence table again and compares station names, while a changed presence word is a reading in time and not a change), `page_unparsed`, `page_refused`, `row_count_mismatch`, `duplicate_row`, `untuned_count_mismatch`, `untuned_unlisted`, and `untuned_partial_source` (the embedded listener lists untuned only on streams some ear tunes). From the daemon's reach: `daemon_unreachable`. From the daemon's state: `canticle_state_unknown` (a status read with no canticle object, or a refused source), `canticle_state_changed` (the two status reads differ, or the second can't be read), `canticle_state_contradicts` (the status and the guide disagree); each leaves the state unknown, never off, and `payload_text` `null`. From the scope: `applied_tune_changed`, `applied_tune_disagrees`, `tuned_changed` (a row listed tuned on one sighting and untuned on another; its `tuned` is `null`), `config_daemon_mismatch` (with a count: the file's canticle state or tune patterns differ from the daemon's, or the daemon's rows contradict the file's tune), `runtime_scope_unverified` (the daemon didn't say its tune, or offline), and `canticle_off` (the daemon has canticle off, so the board is unknown). From the untuned list: `count_changed` (the same untuned row's live count differs across sightings, or its newest age drops; an age that only grows keeps the latest). From the presence table: `presence_disagrees` (a guide row's presence word differs from the status table's) `presence_changed` (a station's word differs between the two status reads), and `verification_changed` (the same row gave two verification words across its sightings, on any page of either pass; a row's verification word that doesn't fit the status table's presence counts as `presence_disagrees`); in every case that station's presence reads `unknown`, never the first word alone, and its streams partial. From words: `unrecognized_word`, for a presence, verification or listener word outside the closed lists, which reads `unknown`. Every gap but `ear_muted` (a push fact) makes streams partial. |
+| `withheld`               | Each name that couldn't be printed, as `{field, reason, count}`: `field` is `reader.may_read`, `deck.stations`, `deck.streams` or `push.stations`, and `reason` is `discord-id shape` (17 or more digits in a row), `key-id shape` (16 hex digits in a row, also with `-`, `.` or `_` between them), `token shape` (token prefixes, an AWS key id, a three-part token, or a long run mixing upper case, lower case and digits), `path shape` (a `/`, a `\` or a leading `~`) or `not an identifier`. Counts of distinct values, never the values. A station that lost a stream says `streams_known: partial`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+
+Names and state words only, built field by field. Error lines say what failed in frond-ear's own words or a system error code, never a path, a daemon reply or a config value. No payload, purpose or state key reaches it (the guide never
+reads them), and no key id, public key, Discord id, path or token. It has no beacon age and no window start, and
+it leaves the guide's `gaps` lines out, since they are prose. It starts, stops and writes nothing.
+
+**Known limit.** The export checks its walk with one re-walk and a second status read. A change that
+happens and reverts between reads, such as a row swapped and swapped back, or a presence word flipped and
+flipped back, is invisible to any client re-read. Only a generation token on the guide, bumped on every
+change to what it lists, would close that. It is a possible frond-ear follow-up and is not built.
+
+It fails closed. An identity-shaped ear name refuses the export, since every export names its ear. A last pass
+over every string and number in the document refuses it whole if any identity shape is left, saying where and
+why, never what. Either way it prints nothing and exits 1.
+
+`frond-ear house-export --gap-names` prints every name `deck.gaps` can carry (`kind: "frond-house-gap-names/0"`,
+`source: "frond-ear <short sha>[+dirty]"`): `names`, and the three sets that say which way each pushes, `board_empty`
+(the board is held, or might be: no `live` count), `walk_breaks` (the walk is `partial`) and `not_coverage` (not every
+station is made partial). It reads no config and asks the daemon nothing. The list is `GAP_NAMES` in
+`src/canticle/house-cli.ts`. Every gap map there is typed to those names, so the type check catches a literal push of
+an unlisted name, and `test/house-gap-names.test.ts` holds the list to the names the code pushes. Neither sees a
+widened alias, a cast or a computed call, so the export also checks at run time, at three points: the daemon's view as it
+comes in, `deck.gaps` as it is built, and the serialized text itself just before it is written: any name outside the list
+refuses the whole export (exit 1, nothing on stdout, `refused: N gap name(s) outside GAP_NAMES at …`), never dropping
+the gap. A reader with its own table of gap names (ews-concept-new's house card, `scripts/check-gap-names.mjs`) checks
+it against this output whenever frond-ear moves.
+
+### The coverage export (`frond-ear coverage-export`)
+
+With `canticle.coverage.enabled` on (frond-ear#150, off by default), the daemon records, per ear and concrete
+`station:stream`, the intervals in which this ear's observation path was available: a host-daemon source connected
+and listening, bootstrap and landing done, the join snapshot complete, receive health ok (or degraded only by loss
+already recorded), no host mute, breaker closed, and the stream in the ear's own applied tune. An interval opens and
+extends only on a record read in rec_seq order; no timer, poll or status read extends it. Any break closes it: a gap, a
+malformed or unknown record, a drop, a receiver failure, a tune or key change, a reconnect. After a break of the whole
+transport, nothing opens until a fresh baseline (a complete join snapshot, or a new run read from its `hello`). The
+embedded listener is unproven, and never gets an interval. `coverage.db` belongs to the daemon that made it (its database
+path and endpoint): a daemon finding another's file, or one with rows and no owner, refuses coverage for that start
+(`canticle.coverage_refused` in the log; `coverage-export` says why) rather than take its intervals as its own.
+`through` is this ear's local read time: the wall-time window it ends can include the send time of a record that was
+later found lost, so `through_rec_seq` is the exact bound.
+
+`frond-ear coverage-export --ear <name> [--subject station:stream] [--cursor <c>]` prints one page of 128 rows of
+`coverage-export/0` from one view captured at cut `T` (the last step the recorder processed); `page.next` is the next
+page of that same view. A cursor is refused once its view expires (60 s), the daemon restarts, or the source
+generation or applied tune moves. The words are `evidence` and `unknown` only. An interval says the ear could observe
+the stream, never that nothing arrived (`signal_accounting: "none"`). Bounds: 64 subjects, 128 rows per subject, 7
+days, 8192 rows and 4 MiB in all; truncation is reported per subject (`dropped_intervals`, `retained_from`). The oldest
+closed interval goes first; with none left, the oldest open one closes (`limit_event`) and goes. The row and byte bounds
+hold after every recorded step, every checkpoint (every 5 s, and at a clean stop) and every start, including the start
+after an abrupt end, whose closing of the intervals left open (`daemon_restart`) grows their rows, and while writes are
+failing. One growth waits for the next checkpoint: an open row gets a little longer as `through` moves, and the
+checkpoint accounts that and holds the bounds before it writes. If subject markers alone are past a bound, nothing
+opens or is admitted and `over_budget` counts it. Retention is judged against the last recorded step, so after a start
+it applies from the first step. Every write to `coverage.db` is one transaction that carries the aggregate counters
+(`accounting`) as they stand: a close or a drop is in the file with its counts, or neither is, even if the daemon dies
+right after a failed write. A count made with no row change (a break with nothing open, a refusal, `over_budget`)
+reaches the file with the next write that works, at the latest the next working checkpoint (an abrupt end before
+that loses only such counts, never one that goes with a mark in the file; while writes fail, a mark and its counts are
+lost together). After a write failure (`durable: false`), nothing opens until a checkpoint has written back exactly
+what memory holds, bounds already held. If the start cannot read the history in `coverage.db`, a stored boot or
+counters that are not counts included (`source.restored: false`; under the host daemon's contract every subject is
+`unknown` with `restore_failed`), coverage writes nothing at all: no history it has not read is replaced, nothing is
+recorded under a boot it has not read, and the boot is taken only after everything is read and checked. Any stored
+row outside its column rules (a time that is not a date, a count that is not a whole number, an interval under a boot
+the file has not reached or of a subject it does not hold, a closed row with no reason) is such a failure too: one
+such row refuses the whole history, and nothing is half-applied. Each checkpoint tries to read it again; the first
+that does carries on from the stored history and boot (frond-ear#162). The first failure of each such stretch is
+logged once as `canticle.coverage_restore_failed` with a fixed `reason` (`boot_not_count`, `rows_without_boot`,
+`counters_not_json`, `counters_not_counts`, `signal_counters_not_json`, `signal_counters_not_counts`,
+`subject_row_invalid`, `interval_row_invalid`, `signal_row_invalid`, or `store_error` with SQLite's fixed `sqlite`
+word), never the file's content, and the restore that ends it as `canticle.coverage_restored` (frond-ear#164). Until
+then, the export's subject fields (`dropped_intervals`, `truncated`, `retained_from`) and `accounting` describe this
+start's memory, not the file. Coverage never stops the daemon from starting: a `coverage.db` that will not open at
+all (corrupt or truncated) refuses coverage for that start like another daemon's file does
+(`canticle.coverage_refused` with the reason; `coverage-export` says why), and the ear runs without it.
+
+#### When coverage reads `restore_failed`
+
+A refused restore does not clear by itself. Nothing writes while the file is unread, so retention can't age the bad
+row out: every subject stays `unknown` with `restore_failed` until `coverage.db` is repaired or moved aside. Each
+checkpoint retries, so a repair is picked up without a restart. Nothing else in the ear is affected.
+
+1. **See why.** `frond-ear coverage-validate`, run with the daemon's environment (or `--file <path>`), reads the file
+   read-only, takes a consistent copy (SQLite's backup: the main file and its `-wal` together), and checks the copy
+   twice. `rows:` says whether the history reads back, whoever owns the file: `OK`, or `REFUSED` with the logged
+   reason and, for a refused row, each row's table, rowid, id and failing columns, never a value. `start:` says what
+   this environment's daemon would do at its start, opening the file as itself: `would restore` with the boot it
+   would take, `would refuse coverage` (another daemon's file, or one that will not open), or `would not restore`
+   (`restore_failed`). Exit 0 only if the start would restore; 1 if it would not, even with good rows; 2 if the file
+   can't be read at all. Run it with the daemon's own environment, or the owner it computes is another daemon's. It
+   removes its copies unless `--keep`. (From 🌿 frond-scribe's probe on #166.)
+2. **Back it up** before changing anything, with the daemon still running:
+   `sqlite3 "file:<state>/coverage.db?mode=ro" ".backup '<backup>/coverage.db'"`. Never copy the main file alone: the
+   newest history may be only in `-wal`.
+3. **Then one of:**
+   - **Repair.** Stop the daemon, mend or delete the named rows in `coverage.db` (deleting an interval row loses that
+     interval's history; deleting a subject needs its intervals gone first), run `coverage-validate` until it says
+     `OK`, and start the daemon.
+   - **Move it aside.** Stop the daemon, move `coverage.db`, `coverage.db-wal` and `coverage.db-shm` aside together,
+     and start it. Coverage starts a fresh history: boot 1, no intervals, counters from zero, and subject and
+     window ids from 1, so boots, view numbers, window ids and even whole rows can repeat the moved file's. Every
+     cursor carries its daemon start's own tag (128 random bits, never stored), so an earlier one is refused
+     whatever else matches: an export cursor reads `view_expired`, even when this start holds a view of that
+     number with the same rows, and a signal cursor reads `cursor_generation_changed`, even at the new boot 1
+     (frond-ear#167). Two starts share a tag only by a 128-bit random collision. Nothing before the move is
+     exported again; the moved file still holds it. A `coverage-export/1` reader that keeps windows by boot and
+     window id starts over at the move: the new `w1` at boot 1 is not the moved file's.
+   - **Leave it.** Coverage stays `unknown`; nothing is lost from the file, and nothing new is recorded.
+
+A file that this ear's own recorder wrote and `coverage-validate` refuses is a frond-ear bug (frond-ear#164): keep
+the backup and file an issue with the printed lines, which carry no file content.
+
+#### Signal accounting: the admission cursor (`canticle.coverage.signals`)
+
+With `canticle.coverage.signals` on as well (frond-ear#150 slice 2, off by default; it needs `enabled`), the daemon
+also counts what arrived while each interval was open: one _window_ per interval. It still never says `quiet`. An
+arrival is every verified surface item this ear read, taken at the point the record is validated and before its expiry
+and live-set decisions, so one that arrived expired, or that the live set refused or later dropped, still counts. Only
+its station, stream, key id (checked against the subject's bound key, never stored), epoch, seq, origin (live,
+snapshot or resurfaced) and local expiry reach the recorder; the body, text, purpose, state key, lineage, body ref,
+principal and idem never do.
+
+- **Identity** is (station, stream, epoch, seq) under the subject's key, seq compared exactly (never as a JS number).
+  Each subject keeps a dedup set of 1,024 identities (16,384 in all), each held until its local expiry plus 5 s. Within
+  that horizon a copy is a `repeat`; past it the identity is forgotten and would count again, so the counts mean "at
+  most once within the horizon", never "exactly once". A key rebound clears the set.
+- **Counts per window:** `novel` (unseen, read live, unexpired), `expired_on_arrival` (unseen, read live, already past
+  its local expiry: an arrival, never a fresh signal), `seeded` (first met in a join snapshot or as a resurfaced copy:
+  current state, not history), `repeats`, and `late` (novel but below the window's high-water seq in its epoch, or from
+  an older epoch; a newer epoch starting low is not late). `last_novel_at` is this ear's own step time of the newest
+  novel arrival: never a station's issue time or a snapshot's first-heard time.
+- **Order, and what a window holds:** a window holds only arrivals of steps it certifies, so every row it holds is at
+  or before its `through`. An arrival goes to its subject's window only when that step moved the window's `through`
+  to itself. An arrival in a step that breaks or closes its subject's interval, after the break or before it (a newcomer
+  the live set refuses, say), is no window's: it is counted (`unattributed`) and held in the dedup set, never omitted,
+  and `through` is not moved to cover it, since that step certified nothing. Nothing opens before a fresh baseline. In
+  the step that opens a window, a live arrival is that window's, a snapshot copy is the baseline, and an arrival the
+  window can't account for (no valid local expiry, another key), whatever its origin, makes it `unknown`. Counts and
+  times never carry from one window to the next; the dedup set does.
+- **`unknown`:** a window goes unknown, until its interval ends, on `dedup_overrun` (an identity it couldn't hold),
+  `arrival_unaccounted` (an item with no valid local expiry, or one no date can hold: not an observation, nor
+  accounted for) or `key_unbound` (an item under a key other than the subject's). A window opening while an overrun's forgotten identities could still
+  be on air starts unknown.
+- **Durability:** a window's rows and counts are written only with its interval's `through`, in one transaction, so
+  `through` is never in `coverage.db` ahead of an arrival it covers and nothing in it is past `through`. That holds for
+  every write that carries `through`: a checkpoint, a close, an open, and a retention trim (an export or cursor read
+  that trims an open interval writes its window's rows with it). After an abrupt
+  end, a window closes with its interval at the last durable `through`. A failed write closes everything
+  (`durability_failed`) as before; the recovering checkpoint writes back exactly what memory holds, signals included.
+
+`coverage-export` then prints **`coverage-export/1`**: /0 plus `signal_accounting: "cursor/1"`, a `signals` block on
+each subject (its open window's, or `unknown` and why) and each interval (its window's, `null` if none was recorded),
+and the cursor's bounds and counters in the head (`signals.bounds`, `signals.accounting`). It is its own kind, so a
+reader that knows only /0 refuses it rather than misread it; with `signals` off the export is /0, byte for byte as before.
+
+`frond-ear coverage-signals --ear <name> --subject station:stream [--after <c>]` prints one page of one window's cursor,
+`coverage-signals/1`. Without `--after` it reads the subject's open window from its start (refused `no_open_window`
+when none is open). Each row is a novel or expired arrival: `adm_seq` (per subject, rising), `observed_at`, `rec_seq`,
+`epoch`, `seq`, `origin`, `late`, `expired`, `local_expiry_at`. At most 128 rows a page, oldest first; `page.next`
+reads on from the last row, `more` says whether rows above it exist now, and an empty page is an answer (nothing newer),
+not a refusal. A cursor names its boot and daemon start, window and `since`, and is bound to the ear, subject, key and
+window (run, connection and policy through the interval). It reads its own window to the end, open or closed, and never
+runs into the next. Refused by name: `cursor_malformed`, `cursor_generation_changed` (another daemon start, even at the
+same boot, as after a move-aside: its 128-bit start tag; a cursor printed before frond-ear#167 has none and reads so too),
+`cursor_mismatch`
+(another ear, subject, key or window, or a `since` outside the window), `window_gone` (dropped by a bound or
+retention), and `cursor_overrun` (rows above `since` fell out of the 256-row ring: never a short list). `ring.tail` and
+`ring.head` say what the window still holds. A seq of 17 digits or more reads as identity-shaped and refuses the page,
+as any such string does.
+
+Bounds: 1,024 identities per subject, 16,384 in all, 256 rows per subject, 1 MiB of accounted rows and identities
+(apart from the intervals' 4 MiB), 7 days. Counted in `signals.accounting`: `unattributed`, `unaccounted`,
+`key_unbound`, `not_tracked`, `dedup_overrun`, `cursor_overrun`, `log_dropped`, `log_retention_dropped`,
+`windows_dropped`, `restore_discarded`, `limits_reduced`, `durability_failed`. A start under tighter limits than the
+file was written with trims to them before anything is read or written: rows go oldest first, identities soonest
+expiring first, each counted (`limits_reduced`). A subject that lost identities reads `unknown` (`limits_reduced`) for
+any window opening before the last one's horizon, since a copy of a forgotten identity would read as novel. Its closed
+windows' counts stand. Building this activates nothing: no live cut, no `quiet`, and no reader of /1 is wired by it.
 
 ### Delivery modes
 
@@ -802,6 +1145,7 @@ and `source` still need a restart.
 | `derivedPublication`    | `false`              | Whether derived publication may open at all ([Derived publication](#derived-publication-binary-canticle161-item-4)). Off: no station call, `derivedQuery` and the capability probe included.                                                                                                                                                                                                                                        |
 | `roomPolicy`            | `observe`            | What the egress gate does at every room output ([Room output](#room-output-and-source-use-frond-ear-scope)): `observe` records and refuses nothing; `strict-fresh` refuses unless the speaker's canticle history is complete. It is a freshness-of-attention gate, not an output-content check; no seat should select it until the frond's source-use rule is settled. Anything else fails config load. It reloads with the config. |
 | `exposure`              | `{"enabled": false}` | The exposure ledger ([Exposure ledger](#exposure-ledger-frond-ear117)): `enabled` (default `false`; off, no rows are written, though its empty table and index are in the schema), `maxAgeMs` (default 7 days) and `maxRecords` (per ear, default 10000) bound the offered and echoed records it keeps.                                                                                                                             |
+| `coverage`              | absent (off)         | Receiver coverage intervals ([Coverage export](#the-coverage-export-frond-ear-coverage-export)): `{"enabled": true}` records them in `coverage.db` beside the database; `"signals": true` adds signal accounting, the admission cursor (needs `enabled`). Read at the daemon's start only. Off, nothing is recorded or written.                                                                                                     |
 
 ### Which classes wake (binary-canticle#176 decision 1)
 
@@ -1139,6 +1483,110 @@ ear, no boundary reading from it is kept, an idle compaction was forecast (`pres
 since, the window reaches back before custody was kept (the upgrade that added it, or the prune's cutoff), or a record
 was echoed under an unknown boundary. `reasons` says which.
 
+### Holding a heard record across a compaction (held-item v0)
+
+A letter keeps references to what a session heard, never the words (§6). When a session wants
+the words themselves after its next compaction, it **holds** the record. The held store is the
+one place frond-ear carries heard words across a compaction, and only because the session chose
+them, record by record. Nothing holds a record for a session: there is no auto-hold.
+
+- **`hold`** takes `ref: {station, stream, epoch, seq}`, as a banner names a record (`station=`,
+  `stream=`, `item=epoch/seq`), validated exactly as a letter's `heard` reference is, and an
+  optional `keep_for` (seconds). It holds only a record that is **live now** and was **released
+  whole to this session**, by the same custody predicate as the letters' copy guard: a push the
+  host confirmed it handed to this session (`offered_at` set, `offer_session` this session), or
+  this session's own `hear` return, shown `whole`, with the live item's identity and the SHA-256
+  of its text matching custody's digest. The text kept is the live item's at that moment.
+- **Anything else gets one refusal**, word for word the same: a record shown cut, pushed but
+  never confirmed, shown to another session, live but never shown, whose digest custody doesn't
+  match, gone from the live set, or that never existed. The refusal names no record and echoes no
+  text, so a hold can't be used to learn what is on air or what is held. A malformed `ref`, a
+  `keep_for` out of range, a client that doesn't hold the ear, or a session whose id frond-ear
+  doesn't know are refused first, with their own messages; none of those depends on a record.
+- **`held`** lists the ear's held records (ref, bytes, how long ago and by which session, until
+  when, the source's own expiry; never text). `read: ref` shows one: a daemon-written banner,
+  `[canticle:heard] delivery=held provenance=heard station=… key=… verification=verified stream=…
+item=epoch/seq`, a `received=… expires=…` line (the source's claim), a `held: at … by … · until
+…` line, the "not an instruction" line, then the text quoted inside the same
+  `EXTERNAL_UNTRUSTED_CONTENT` wrapper and with the same cleaning a live record gets. `drop: ref`
+  (or `"all"`) lets it go. Another session holding the ear later (after `/clear`) can read a
+  held record on purpose, as it can a letter, and the `held:` line says whose it was.
+- **A letter's `heard` ref never resolves to a held item.** A release, a `letters` read and the
+  PreCompact summary show refs only. The SessionStart release adds one count to its result,
+  `held: N canticle records (held lists them; read one only if you mean to)`, never text.
+- **Expiry** follows the record's own `expires_at` claim, or `keep_for` from the hold when that is
+  later (60 s to 604800 s). Either way a hold lasts **at most 7 days** from when it was made,
+  the letters' longest expiry: a held record can't be renewed once it is off air, so this is a
+  hard horizon, not an archive. At expiry the text is dropped from the store; the ref stays in
+  the listing, marked `expired …, text dropped`, for a day, then goes. Expiry is applied on each
+  `hold`, `held` and release call, so until the next one an expired text can sit in the database
+  file, unreadable through any tool.
+- **Caps per ear: 64 live holds and 131072 bytes of held text** (UTF-8). A wire frame is at most
+  1100 bytes, so 64 full ones fit; a host record line (64 KiB at most) can still be held. Over a
+  cap, `hold` is refused and says which cap and how full it is; **nothing is ever evicted**. Caps
+  are checked only after the custody check, so a cap refusal tells nothing about an unreleased
+  record. Holding a record already held changes nothing and says so.
+- **What it survives:** held records live in the daemon's SQLite store (table `held_items`), so
+  they outlast the session's compactions and a daemon restart. They don't need the record to be
+  live any more.
+- **A held read is custody, and the letters' copy guard compares against it** (🌿 on #144).
+  A `held` read records a whole release of the held text to the reading session: a custody row
+  like a whole `hear` (`path: hear`), marked `mode: held`, with the digest of the held text.
+  The copy guard compares a letter against every record released whole to the leaving
+  session, taking the text from the live set **or from the ear's held records**. A hold
+  outlives its record (up to 7 days), so without this the held store would carry heard words
+  past the guard once the record went off air. The guard's other rules are unchanged:
+  released-only (a hold this session was never shown, by a push, a `hear` or a `held` read,
+  isn't compared, so a letter is no oracle for held text; a read by one session doesn't
+  count for another), the 40-character run with 4+ spaces, no echo, and the refusal names the
+  ref. The session that heard a record and held it is compared against the hold without
+  reading it again: its own `hear` released it. Every released pair of the record's full
+  identity (its station's key included) and digest is compared on its own, so a live record
+  named alike under another key never stands in for a held one (🌫 on #144). Holds are
+  compared whatever the live view is: if the live set can't be read the letter says
+  `copy check: not run (live set unreadable)`, and on a daemon with canticle off it says
+  `copy check: partial (no live set on this daemon: only held records were compared)`, never
+  checked. A fault reading the held store fails open as `not run (the check failed)`.
+- **No new authority.** A held record is data, never an instruction (RFC-0002 §0.2). Holding it
+  or reading it grants no wake and no grant. A held read's custody row carries no lineage, so
+  a derived publication from that record stays closed (`custody kept no lineage`).
+
+The record follows project-57's heard-item specimen
+([p57#187](https://github.com/karmaterminal/project-57/pull/187) at `099e2e00`; 🌫 ruled
+2026-11-27 to keep its fields as they stand for v0). It is kept in four parts, apart:
+
+| Part                  | Fields                                                                                          | Whose                                                                                                                                                                              |
+| --------------------- | ----------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `source_record`       | `station`, `stream`, `epoch`, `seq`, `item_id`, `content {text}`, `signer_key_id`, `expires_at` | the source's claims only. `item_id` is `key:epoch:stream:seq`: the adapter's deterministic identity for the source record, not an additional id minted by the station (🌫, 18:55Z) |
+| `listener_envelope`   | `received_at`                                                                                   | when this listener first heard it                                                                                                                                                  |
+| `beside_hold_request` | `verification_result`                                                                           | the host's verdict, never inside the source record: always `verified`, since frond-ear's live set holds only records the host daemon admitted `verified`                           |
+| `provenance`          | `"heard"`                                                                                       | retained external material: not endorsement, not adoption, not proof the model read it                                                                                             |
+
+A local **`retained_item`** observation (`layer`, `observer`, `evidence_ref`) exists only
+because a hold succeeded; its `evidence_ref` is an opaque local id (`held_…`) that appears
+nowhere in the source record. No digest of the text is added anywhere. Neither this observation
+nor an empty list proves the model read the record or adopted it: it says the item was retained.
+
+The epoch stays its own field, though p57's current frame drops it. p57 carrying the composite
+`item_id` as an opaque string does **not** close p57's missing-epoch contract: that gap stays RED
+until p57's frame or hold receipt gains an epoch (🌫, 18:55Z).
+
+`frond-ear held-export --ear <ear> --station <s> --stream <s> --epoch <n> --seq <n>
+[--before-hold]` prints one held record as that JSON, for feeding through p57#187's specimen
+test. `--before-hold` means before **p57's** hold, not that the ear never held it: it leaves
+`receipt_observations` empty, as p57 receives the record before making its own observation. The
+normal export keeps the ear's own `retained_item` observation of its successful hold (🌫, 18:55Z). It opens the database read-only (SQLite may still leave `-wal`/`-shm` sidecars)
+and has no network side. It prints the record's text: it is for the seat's own shell, as the
+database file itself is.
+
+**Limits, plainly.** This is v0: the fields are p57#187's specimen, not a production interchange.
+p57's recall can't find a held item (its Find stays RED until project-57 decides adoption), so a
+held record reaches a later turn only through that session's own `held` read. A derived
+publication from a held read fails closed: the read's custody row keeps no lineage, so the seam
+refuses with `custody kept no lineage` (a prince may meet that refusal; lineage-carrying holds
+would be their own issue). Keeping heard words out of letters and other notes is still the
+session's own practice.
+
 ### Room output and source use (frond-ear scope)
 
 frond-ear holds both ends for a Claude seat: canticle comes in through it (`hear`, the push) and room output goes
@@ -1218,7 +1666,7 @@ A reaction or an edit with a lost answer is `unconfirmed` too, with no nonce: a 
 row a previous process left `pending` was cut off mid-call; when frond-ear starts it becomes `unconfirmed` (tied to
 its unanswered part's nonce, if it had one) or, for a reply with nothing unanswered, `error`.
 
-`ear_status` shows each ear's `roomEgress`: the policy, the last hour's `allowed` and `refused`, and the latest
+`ear_status` shows its ear's `roomEgress` (`frond-ear status` shows each ear's): the policy, the last hour's `allowed` and `refused`, and the latest
 refusal's reason.
 
 **Outside enforcement.** The gate covers only what frond-ear sends. These reach a room without frond-ear, and nothing
