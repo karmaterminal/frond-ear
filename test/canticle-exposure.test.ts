@@ -39,6 +39,7 @@ import {
   offered,
   OPS,
   order,
+  pressure,
   pushes,
   SESSION,
   setup,
@@ -448,6 +449,112 @@ test("echo is atomic: a failure between the ledger's echo and custody's leaves t
     assert.ok(
       h.store.canticleCustody("scribe", 0).every((r) => r.encounter !== null),
     );
+  } finally {
+    h.dispose();
+  }
+});
+
+/** Custody's token receipts (#170), raw. */
+const receipts = (h: Harness) =>
+  (h.store as unknown as { database: DatabaseSync }).database
+    .prepare(
+      "SELECT batch_id, ordered_by, returned_at, echoed_at, tool FROM canticle_encounters ORDER BY id",
+    )
+    .all()
+    .map((row) => ({ ...row })) as Array<Record<string, unknown>>;
+
+test("echo by order, not the wall clock (🌻 on #172): a valid echo after a committed return, with the clock stepped back, echoes the ledger and records the receipt together; a replay changes neither, and a same-tick echo still counts", async () => {
+  const { h, host } = setup({ mode: "immediate" }, ON);
+  try {
+    const shim = h.attach("scribe", { sessionId: SESSION });
+    await pressure(h, "b-1");
+    const push = await offered(h, host, shim, 1);
+    const returnedAt = h.clock.now();
+    const database = (h.store as unknown as { database: DatabaseSync })
+      .database;
+    const payload = () =>
+      database.prepare("SELECT * FROM canticle_custody ORDER BY id").all();
+    const before = payload();
+    // The wall clock steps back after the return committed: order, not time, decides.
+    h.clock.advance(-1_000);
+    const acked = await h.call(shim, "ack", { batch_id: push.meta.batch_id });
+    assert.equal(acked.ok, true, acked.text);
+    assert.match(acked.text, /^1 canticle record's push token echoed/u);
+    const echoed = ledger(h).find((r) => r.batchId === push.batchId)!;
+    assert.equal(echoed.phase, "echoed");
+    assert.equal(
+      echoed.echoed?.at,
+      returnedAt - 1_000,
+      "kept as the clock said",
+    );
+    assert.deepEqual(receipts(h), [
+      {
+        batch_id: push.batchId,
+        ordered_by: "committed_return",
+        returned_at: returnedAt,
+        echoed_at: returnedAt - 1_000,
+        tool: "ack",
+      },
+    ]);
+
+    assert.deepEqual(payload(), before, "the payload rows are unchanged");
+    const receipt = receipts(h);
+
+    // A replay of the same id changes neither the ledger nor the receipt.
+    h.clock.advance(5_000);
+    const again = await h.call(shim, "ack", { batch_id: push.meta.batch_id });
+    assert.match(again.text, /^0 canticle records echoed/u);
+    assert.deepEqual(
+      ledger(h).find((r) => r.batchId === push.batchId)!.echoed,
+      echoed.echoed,
+    );
+    assert.deepEqual(
+      receipts(h),
+      receipt,
+      "no second receipt, the first unchanged",
+    );
+
+    // Same tick as the return: the call still comes after it in order.
+    const second = await offered(h, host, shim, 2);
+    const same = await h.call(shim, "ack", { batch_id: second.meta.batch_id });
+    assert.match(same.text, /^1 canticle record's push token echoed/u);
+    assert.equal(
+      ledger(h).find((r) => r.batchId === second.batchId)!.phase,
+      "echoed",
+    );
+    assert.equal(receipts(h).length, 2);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("echo is atomic the other way: a failure in the ledger's echo leaves no receipt either", async () => {
+  const { h, host } = setup({ mode: "immediate" }, ON);
+  try {
+    const shim = h.attach("scribe", { sessionId: SESSION });
+    const push = await offered(h, host, shim, 1);
+    const database = (h.store as unknown as { database: DatabaseSync })
+      .database;
+    database.exec(`CREATE TEMP TRIGGER exposure_test_ledger_fault
+      BEFORE UPDATE OF phase ON canticle_exposure WHEN NEW.phase = 'echoed'
+      BEGIN SELECT RAISE(ABORT, 'injected in the ledger echo'); END`);
+    const echo = {
+      at: h.clock.now(),
+      kind: "ack",
+      sessionId: SESSION,
+      generation: 1,
+      boundary: undefined,
+    };
+    assert.throws(
+      () => h.store.echoCanticleCustody("scribe", push.batchId!, echo),
+      /injected in the ledger echo/u,
+    );
+    assert.equal(ledger(h)[0]!.phase, "offered");
+    assert.deepEqual(receipts(h), [], "no receipt without the ledger's echo");
+    database.exec("DROP TRIGGER exposure_test_ledger_fault");
+    assert.equal(h.store.echoCanticleCustody("scribe", push.batchId!, echo), 1);
+    assert.equal(ledger(h)[0]!.phase, "echoed");
+    assert.equal(receipts(h).length, 1);
   } finally {
     h.dispose();
   }
