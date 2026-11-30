@@ -15,9 +15,10 @@ import type { StructuredLogger } from "../logger.ts";
 import type { Clock, Timers } from "../types.ts";
 import type { HeardProvenance, SourceTuple } from "./exposure.ts";
 import { systemClock, systemTimers } from "../types.ts";
-import { CLASSES, SCOPE_NAMES } from "./ids.ts";
+import { CLASSES, EXPIRED_SHOWN_MS, expiryIsNews, SCOPE_NAMES } from "./ids.ts";
 import { Listener, type ListenerEvent, type SafetyState } from "./listener.ts";
 import type { Manifest } from "./manifest.ts";
+import { tunes } from "./tune.ts";
 import {
   FLAG_EXERCISE,
   FLAG_REFRESH,
@@ -111,6 +112,28 @@ export interface LiveItem {
   provenance: () => HeardProvenance;
 }
 
+/**
+ * A record this ear's tuned streams had on view that its station withdrew (#67): plucked,
+ * or over record v1 revoked, quarantined or retracted for its expiry. What a session it
+ * was pushed to is told in a withdrawn note: never its payload, only where it was.
+ */
+export interface Withdrawal {
+  station: string;
+  key: string;
+  stream: string;
+  epoch: number;
+  seq: string;
+  class: string;
+  reason: string;
+  /** When this binding heard the withdrawal. */
+  at: number;
+  /** The record's local expiry: after it, no tombstone of it holds and nothing is owed. */
+  until: number;
+}
+
+/** Withdrawals a source keeps for delivery to read, newest kept; each until its `until`. */
+export const MAX_WITHDRAWALS = 4_096;
+
 export interface HearView {
   now: number;
   /** Whether this ear tunes any station:stream at all. */
@@ -154,6 +177,32 @@ export interface HearView {
    * manifest there, and the host admits as `verified` only a class the key is granted.
    */
   capability?: (key: string) => ReadonlySet<string> | undefined;
+  /**
+   * Records withdrawn from this ear's tuned streams while on view (#67): what delivery
+   * tells a session they were pushed to, until their local expiry. Plucked, revoked or
+   * quarantined, and for a class whose expiry is news, run out on view; from either source.
+   * Superseded, lapsed or lost records are not withdrawals. Not the guide's `withdrawn`
+   * marks below (#133), which exclude expiry; `hearView` only, never the guide's view.
+   */
+  withdrawals?: Withdrawal[];
+  /**
+   * Record v1: tuned records the host daemon withdrew from this ear's live set (a PLUCK, a
+   * revocation or a quarantine: `retract` reasons other than supersession and expiry),
+   * each kept until the record would have left anyway, so the guide shows them withdrawn
+   * and never live (RFC-0002 §2.2). Not set by the embedded receptor, whose listener drops
+   * a plucked item from its live set at once.
+   */
+  withdrawn?: Array<{
+    station: string;
+    stream: string;
+    key: string;
+    class: string;
+    /** `key:epoch:stream:seq`, as delivery's `identity` spells it. */
+    identity: string;
+    reason: string;
+    at: number;
+    until: number;
+  }>;
   /** Record v1: the untuned share's drops, while any of them would still be on air. */
   untunedOmitted?: { count: number; from: number; to: number; until: number };
   /**
@@ -167,6 +216,90 @@ export interface HearView {
     dropped: number;
     until: number;
   }>;
+}
+
+/** The `LiveItem` fields a guide item has. */
+type GuideField =
+  | "station"
+  | "key"
+  | "stream"
+  | "seq"
+  | "epoch"
+  | "class"
+  | "heardAt"
+  | "ageMs"
+  | "expiresInMs";
+
+/**
+ * One record as the guide sees it (binary-canticle RFC-0002 §3.3): metadata only. A source
+ * builds it without reading, decoding, copying or hashing the record's body, text,
+ * purpose, state key, body ref or provenance, so a guide call touches no payload at all.
+ * Every other `LiveItem` field is `never` here, a field added later included (#138): no
+ * `LiveItem` is a `GuideItem`, and no `HearView` a `GuideSourceView`, so an adapter pointed
+ * at `hearView` where `guideView` belongs, or a projection spreading the item, fails tsc.
+ */
+export type GuideItem = GuideMetadata & {
+  [K in Exclude<keyof LiveItem, GuideField>]?: never;
+};
+
+/**
+ * What the guide reads of a `GuideItem`: its metadata fields and no other. A `never` field
+ * still reads as `undefined`, so the guide reads items as this, where any other is TS2339.
+ */
+export type GuideMetadata = Pick<LiveItem, GuideField>;
+
+/**
+ * What `canticle_guide` reads from a source: the `hear` view's metadata, its items as
+ * `GuideItem`s, and what holds the board empty that `hear`'s view leaves unsaid.
+ */
+/**
+ * The `HearView` fields a guide view carries: a whitelist, so a field added to `HearView` later
+ * stays out of the guide until someone names it here (#138, 🍃's review). Every other `HearView`
+ * field is `never` in a `GuideSourceView`, so spreading a view that carries one fails tsc.
+ */
+export type GuideViewField =
+  | "now"
+  | "tuned"
+  | "listening"
+  | "ended"
+  | "blind"
+  | "joinedLate"
+  | "breaker"
+  | "lastDatagramAt"
+  | "stations"
+  | "omitted"
+  | "otherOmitted"
+  | "withdrawn"
+  | "untunedOmitted"
+  | "retuned";
+
+export type GuideSourceView = Pick<HearView, GuideViewField> & {
+  [K in Exclude<
+    keyof HearView,
+    GuideViewField | "items" | "capability"
+  >]?: never;
+} & GuideSourceExtras;
+
+interface GuideSourceExtras {
+  items: GuideItem[];
+  /**
+   * Never here: every `HearView` declares it, so a whole `HearView` spread into a guide
+   * view fails tsc too (#138). One taken apart first, or cast, still compiles; the
+   * adapters' tests, counting payload reads through the real sources, catch those.
+   */
+  capability?: never;
+  /** Record v1: the host daemon's receptor-wide MUTE (§14.8), while it holds. */
+  hostMute?: { until: number | null; by: string | null };
+  /** Record v1: records were lost on the host socket, and the live set was cleared. */
+  recordsLost?: boolean;
+  /** Record v1: this connection's `landing_state` hasn't come yet, so nothing is deliverable. */
+  awaitingLanding?: boolean;
+  /**
+   * Live records the source holds on streams this ear does not tune (`tunes`, the matcher
+   * `items` pass), metadata only like `items`: on air, but not readable here, since `hear`
+   * reads through the tune. Held, deliverable, unexpired and not withdrawn, as `items` are.
+   */
+  untuned?: GuideItem[];
 }
 
 export interface ReceptorOptions {
@@ -189,19 +322,6 @@ type ReceptorState = "starting" | "listening" | "backoff" | "stopped";
 export type ReceptorHealth =
   | { state: "ok" }
   | { state: "failed"; reason: "state_not_durable"; error: string };
-
-/** "station:stream" tune patterns → does this item belong to this ear? */
-function tuned(
-  patterns: readonly string[],
-  station: string,
-  stream: string,
-): boolean {
-  return patterns.some((p) => {
-    const at = p.indexOf(":");
-    const s = p.slice(0, at);
-    return (s === "*" || s === station) && p.slice(at + 1) === stream;
-  });
-}
 
 /** §14.13 `root=`: the declared lineage root, or the item itself when it has none. */
 function rootOf(
@@ -304,6 +424,8 @@ export class CanticleReceptor {
   #tickHandle: unknown;
   #retryHandle: unknown;
   #lastDatagramAt: number | undefined;
+  /** Identity → a pluck of a record that was on view (#67), until its local expiry. */
+  readonly #withdrawals = new Map<string, Withdrawal>();
   #journalRecords = 0;
   #journalBytes = 0;
   /** Set while a raised guard isn't durable; cleared by the next checkpoint that lands. */
@@ -516,10 +638,14 @@ export class CanticleReceptor {
   #apply(events: ListenerEvent[]): void {
     for (const e of events) {
       if (e.event === "item") this.#counts.items += 1;
-      else if (e.event === "withdrawn") this.#counts.withdrawn += 1;
-      else if (e.event === "superseded") this.#counts.superseded += 1;
-      else if (e.event === "expired") this.#counts.expired += 1;
-      else if (e.event === "evidence") {
+      else if (e.event === "withdrawn") {
+        this.#counts.withdrawn += 1;
+        this.#keepWithdrawn(e, "plucked");
+      } else if (e.event === "superseded") this.#counts.superseded += 1;
+      else if (e.event === "expired") {
+        this.#counts.expired += 1;
+        this.#keepWithdrawn(e, "expired");
+      } else if (e.event === "evidence") {
         this.#counts.evidence += 1;
         this.#options.logger.log("debug", "canticle.evidence", {
           station: e.station,
@@ -527,6 +653,52 @@ export class CanticleReceptor {
         });
       }
     }
+  }
+
+  /**
+   * A record that was current, plucked or run out (the listener's own expiry: the
+   * positive evidence it ran out on view), kept for delivery's withdrawn notes (#67).
+   * An expiry only for a class whose expiry is news, shown for `EXPIRED_SHOWN_MS`.
+   */
+  #keepWithdrawn(e: ListenerEvent, reason: "plucked" | "expired"): void {
+    const { epoch, cls, localExpiry } = e.data as {
+      epoch?: number;
+      cls?: string;
+      localExpiry?: number;
+    };
+    if (
+      e.stream === undefined ||
+      e.seq === undefined ||
+      epoch === undefined ||
+      cls === undefined ||
+      localExpiry === undefined ||
+      (reason === "expired" && !expiryIsNews(cls))
+    ) {
+      return;
+    }
+    const now = this.#clock.now();
+    for (const [id, w] of this.#withdrawals) {
+      if (w.until <= now) this.#withdrawals.delete(id);
+    }
+    if (this.#withdrawals.size >= MAX_WITHDRAWALS) {
+      this.#withdrawals.delete(this.#withdrawals.keys().next().value!);
+    }
+    const station =
+      this.#options.manifest.entry(Buffer.from(e.keyId, "hex"))?.name ??
+      e.keyId;
+    const seq = e.seq.toString();
+    this.#withdrawals.set(`${e.keyId}:${epoch}:${e.stream}:${seq}`, {
+      station,
+      key: e.keyId,
+      stream: e.stream,
+      epoch,
+      seq,
+      class: cls,
+      reason,
+      at: reason === "expired" ? localExpiry : now,
+      until:
+        reason === "expired" ? localExpiry + EXPIRED_SHOWN_MS : localExpiry,
+    });
   }
 
   /** Checkpoint: the full snapshot replaces the old one and empties the journal. */
@@ -556,6 +728,40 @@ export class CanticleReceptor {
         };
   }
 
+  /**
+   * What one ear's guide lists now: the same records as `live`, metadata only. It never
+   * reads a record's body, purpose, state key or body ref (RFC-0002 §3.3).
+   */
+  #guideItems(ear: string): { items: GuideItem[]; untuned: GuideItem[] } {
+    if (this.#notDurable !== undefined) return { items: [], untuned: [] };
+    const tune = this.#options.config.tune;
+    const patterns = Object.hasOwn(tune, ear) ? (tune[ear] ?? []) : [];
+    const now = this.#clock.now();
+    const items: GuideItem[] = [];
+    const untuned: GuideItem[] = [];
+    for (const h of this.#listener.current.values()) {
+      const entry = this.#options.manifest.entry(Buffer.from(h.kid, "hex"));
+      const station = entry?.name ?? h.kid;
+      const it = h.item;
+      const stream = entry?.streamNames.get(it.stream);
+      if (stream === undefined) continue;
+      const out = tunes(patterns, station, stream) ? items : untuned;
+      const offset = this.#listener.clockOffset(h.kid);
+      out.push({
+        station,
+        key: h.kid,
+        stream,
+        seq: it.seq.toString(),
+        epoch: it.epoch,
+        class: CLASSES.get(it.cls)?.name ?? String(it.cls),
+        heardAt: h.firstHeard,
+        ageMs: Math.max(0, now - it.issuedAt - offset),
+        expiresInMs: Math.max(0, h.localExpiry - now),
+      });
+    }
+    return { items, untuned };
+  }
+
   /** What one ear hears right now: live items on its tuned station:streams. */
   live(ear: string): LiveItem[] {
     if (this.#notDurable !== undefined) return [];
@@ -569,7 +775,7 @@ export class CanticleReceptor {
       const stream = this.#options.manifest
         .entry(Buffer.from(h.kid, "hex"))
         ?.streamNames.get(h.item.stream);
-      if (stream === undefined || !tuned(patterns, station, stream)) continue;
+      if (stream === undefined || !tunes(patterns, station, stream)) continue;
       const it = h.item;
       const offset = this.#listener.clockOffset(h.kid);
       out.push({
@@ -623,6 +829,51 @@ export class CanticleReceptor {
    * station going quiet together (station silence ≠ transport blindness).
    */
   hearView(ear: string): HearView {
+    const tune = this.#options.config.tune;
+    const patterns = Object.hasOwn(tune, ear) ? (tune[ear] ?? []) : [];
+    return {
+      ...this.#viewOf(ear),
+      items: this.live(ear),
+      ...this.#withdrawalsFor(patterns, this.#clock.now()),
+      capability: (key) => {
+        if (!CANTICLE_KEY_HEX.test(key)) return undefined;
+        const entry = this.#options.manifest.entry(Buffer.from(key, "hex"));
+        if (entry === undefined || entry.revoked) return undefined;
+        return new Set(
+          [...entry.classes].flatMap((code) => {
+            const name = CLASSES.get(code)?.name;
+            return name === undefined ? [] : [name];
+          }),
+        );
+      },
+    };
+  }
+
+  /** `hearView` for the guide: metadata only, no body read (RFC-0002 §3.3). */
+  guideView(ear: string): GuideSourceView {
+    // `withdrawals` is the note evidence `hear` keeps (#134), not guide metadata (#138).
+    const { withdrawals: _hearOnly, ...view } = this.#viewOf(ear);
+    const { items, untuned } = this.#guideItems(ear);
+    // An untuned row's verification reads its station's presence, which `#viewOf` keeps
+    // to tuned stations (hear's on-air line); ear_status shows every station's anyway.
+    const named = new Set(view.stations.map((s) => s.name));
+    const stations = [...view.stations];
+    for (const kid of this.#listener.stations.keys()) {
+      const name =
+        this.#options.manifest.entry(Buffer.from(kid, "hex"))?.name ?? kid;
+      if (named.has(name) || !untuned.some((i) => i.station === name)) continue;
+      named.add(name);
+      stations.push({
+        name,
+        presence: view.blind
+          ? "unknown"
+          : this.#listener.presenceState(kid, view.now),
+      });
+    }
+    return { ...view, stations, items, untuned };
+  }
+
+  #viewOf(ear: string): Omit<HearView, "items" | "capability"> {
     const now = this.#clock.now();
     const blind =
       this.#state !== "listening" ||
@@ -649,19 +900,18 @@ export class CanticleReceptor {
       blind,
       lastDatagramAt: this.#lastDatagramAt,
       stations,
-      items: this.live(ear),
-      capability: (key) => {
-        if (!CANTICLE_KEY_HEX.test(key)) return undefined;
-        const entry = this.#options.manifest.entry(Buffer.from(key, "hex"));
-        if (entry === undefined || entry.revoked) return undefined;
-        return new Set(
-          [...entry.classes].flatMap((code) => {
-            const name = CLASSES.get(code)?.name;
-            return name === undefined ? [] : [name];
-          }),
-        );
-      },
     };
+  }
+
+  /** This ear's share of what was withdrawn, while it holds (#67). */
+  #withdrawalsFor(
+    patterns: readonly string[],
+    now: number,
+  ): { withdrawals?: Withdrawal[] } {
+    const withdrawals = [...this.#withdrawals.values()].filter(
+      (w) => w.until > now && tunes(patterns, w.station, w.stream),
+    );
+    return withdrawals.length > 0 ? { withdrawals } : {};
   }
 
   status(): object {
@@ -680,6 +930,14 @@ export class CanticleReceptor {
         [...this.#listener.stations.keys()].map((kid) => [
           this.#options.manifest.entry(Buffer.from(kid, "hex"))?.name ?? kid,
           this.#listener.presenceState(kid, now),
+        ]),
+      ),
+
+      // The tune this receptor applies, per ear: fixed at its start (house-export reads it).
+      appliedTune: Object.fromEntries(
+        Object.entries(this.#options.config.tune).map(([ear, patterns]) => [
+          ear,
+          [...patterns],
         ]),
       ),
     };
