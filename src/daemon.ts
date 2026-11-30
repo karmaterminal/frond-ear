@@ -151,6 +151,7 @@ import type {
   HeardRef,
   ReplyPart,
 } from "./store.ts";
+import { isDateTime, timeText, type StoreReset } from "./store-recovery.ts";
 import type {
   BatchKind,
   Clock,
@@ -4555,7 +4556,9 @@ export class Daemon {
     const missing =
       since < custodySince
         ? [
-            `custody is kept only from ${iso(custodySince)}, after the window starts`,
+            // A boundary outside the Date range (an old bad reset row) is shown, never
+            // thrown on (🌫's review of cb3ce22).
+            `custody is kept only from ${isDateTime(custodySince) ? iso(custodySince) : timeText(custodySince)}, after the window starts`,
           ]
         : [];
     return {
@@ -5627,6 +5630,46 @@ export class Daemon {
     };
   }
 
+  /**
+   * A corrupt store set aside at start (#115), said plainly: what is not in the live
+   * store, since when, and where the old file is kept. Said for as long as the fresh
+   * store holds the record.
+   */
+  private storeResetView(): {
+    storeReset?: {
+      said: string;
+      resets: Array<StoreReset & { atIso: string }>;
+    };
+  } {
+    const resets = this.store.storeResets();
+    const latest = resets.at(-1);
+    if (latest === undefined) {
+      return {};
+    }
+    // timeText, not toISOString: a stored time outside the Date range (an old bad row)
+    // reads as not valid and never makes ear_status throw (🌫's review of cb3ce22).
+    const at = timeText(latest.at);
+    // Deep Dive No. 2 §08: the start that set it aside never recorded it; a later one
+    // did, from the marker left beside it before anything moved.
+    const started =
+      latest.recoveredFrom === undefined
+        ? "frond-ear started a fresh store then."
+        : `the fresh store that start began did not complete, and this record was read back from ${latest.recoveredFrom} at ${timeText(latest.recoveredAt ?? latest.at)}.`;
+    const earlier =
+      resets.length > 1
+        ? ` It has been set aside ${resets.length} times; resets lists each.`
+        : "";
+    return {
+      storeReset: {
+        said: `the ledger store was corrupt at start and was set aside at ${at}; ${started} Owed letters and wakes from before ${at} (and everything else the store held: queued events, schedules, canticle custody) are not in the live store. The old file is kept, never deleted, at ${latest.keptAt}; an owner can read it by hand (sqlite3 .recover, docs/recovery.md).${earlier}`,
+        resets: resets.map((reset) => ({
+          ...reset,
+          atIso: timeText(reset.at),
+        })),
+      },
+    };
+  }
+
   public status(onlyEar?: string): object {
     const ears = Object.entries(this.config.ears)
       .filter(([name]) => onlyEar === undefined || name === onlyEar)
@@ -5680,6 +5723,7 @@ export class Daemon {
         };
       });
     return {
+      ...this.storeResetView(),
       paused: this.config.paused,
       gateway: this.options.gatewayStatus?.() ?? { state: "disabled" },
       canticle: this.options.canticleStatus?.() ?? { state: "disabled" },
@@ -5714,7 +5758,9 @@ export class Daemon {
    * the very row `status` carries, and of the daemon-wide fields only what isn't about
    * another ear:
    * - kept whole: `paused` (one switch for every ear), `gateway` (the bot's one Discord
-   *   link) and `catchUp.running` (one read-back for every chat);
+   *   link), `catchUp.running` (one read-back for every chat) and `storeReset` when the
+   *   store was set aside (#115: one ledger for every ear, so each ear's owed letters and
+   *   wakes from before it are gone alike; paths and SQLite's words, no ear's content);
    * - `canticle`: the one source's own state and health whole; what it keeps by station
    *   or `station:stream` for every ear together (`appliedTune`, `stations`, `liveSet`)
    *   cut to this ear's tune; every tally of every station's records left out
@@ -5735,6 +5781,7 @@ export class Daemon {
       return undefined;
     }
     const view = this.status(name) as {
+      storeReset?: object;
       paused: boolean;
       gateway: object;
       canticle: object;
@@ -5748,6 +5795,7 @@ export class Daemon {
     const owns = (chatId: string) => this.earForChat(chatId) === name;
     return {
       ear: name,
+      ...(view.storeReset ? { storeReset: view.storeReset } : {}),
       paused: view.paused,
       gateway: view.gateway,
       canticle: canticleStatusFor(view.canticle, name),

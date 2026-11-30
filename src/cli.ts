@@ -63,6 +63,7 @@ import { runStatus } from "./status-cli.ts";
 import { listenTcp, listenUnix } from "./server.ts";
 import { ancestorPids, ChannelShim, TOOLS } from "./shim.ts";
 import { EventStore } from "./store.ts";
+import { timeText } from "./store-recovery.ts";
 import type { DiscordMessage } from "./types.ts";
 
 const USAGE = `frond-ear — Discord Gateway ear for long-running Claude Code sessions
@@ -177,7 +178,38 @@ async function runDaemon(argv: string[]): Promise<void> {
   // The real path the lock was taken for: the store, its sidecars and the lock agree on
   // one name for the ledger.
   const databasePath = databaseLock?.database ?? runtime.databasePath;
+  // #115: the store opens (and a corrupt one is set aside, and pending reset markers are
+  // read) only under the lock, at the locked canonical path: the quarantine and its
+  // marker sit beside the database the lock names, and no second daemon can race the
+  // set-aside or record the same reset.
   const store = new EventStore(databasePath);
+  if (store.reset) {
+    // #115: said once here, and in ear_status for as long as the record stands.
+    logger.log("warn", "store.set_aside", {
+      keptAt: store.reset.keptAt,
+      moved: store.reset.moved,
+      // SQLite's own words or quick_check's page findings, never ledger text ("error"
+      // is a key the logger redacts wholesale).
+      found: store.reset.error,
+    });
+  }
+  if (store.ignoredMarkers.length > 0) {
+    // Pending reset markers not believed (malformed, or naming no moved database):
+    // reported, never acted on, and they never stop a healthy store's start.
+    logger.log("warn", "store.reset_markers_ignored", {
+      count: store.ignoredMarkers.length,
+      markers: store.ignoredMarkers,
+    });
+  }
+  for (const reset of store.recovered) {
+    // A reset an earlier start set aside but never recorded, read back from its marker.
+    logger.log("warn", "store.reset_recovered", {
+      keptAt: reset.keptAt,
+      marker: reset.recoveredFrom,
+      setAsideAt: timeText(reset.at),
+      found: reset.error,
+    });
+  }
   const pruned = store.prune(config.limits.retentionMs);
 
   let gateway: DiscordGateway | undefined;

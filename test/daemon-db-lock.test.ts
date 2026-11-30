@@ -8,6 +8,9 @@ import {
   linkSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -469,4 +472,100 @@ test("lockDatabase: every name for one database takes the one lock, and a multip
     );
   }
   assert.equal(existsSync(`${hard}.lock`), false);
+});
+
+// #115 composed with #130: the corrupt-store set-aside and the reset-marker recovery run
+// inside the store's constructor, so they run only under the lock and on the canonical
+// path the lock was taken for.
+
+test("a corrupt database under a held lock is never set aside: the daemon refuses on the lock first (#115 under #130)", async (t) => {
+  const setup = fixture(t);
+  const lock = lockDatabase(setup.databasePath);
+  t.after(() => lock?.release());
+  const garbage = Buffer.from("not a database at all ".repeat(400));
+  writeFileSync(setup.databasePath, garbage);
+
+  const second = spawnDaemon(t, setup.envB);
+  const code = await exitWithin(second, 8_000);
+  assert.notEqual(code, undefined, "the daemon is running without the lock");
+  assert.notEqual(code, 0);
+  assert.match(
+    second.stderr(),
+    /another frond-ear daemon already holds the database/u,
+  );
+  assert.doesNotMatch(second.stderr(), /store\.set_aside/u);
+  // Nothing moved, no marker: the holder's database is exactly as it was.
+  // equals, not deepEqual: a failing deepEqual diffs the two buffers byte by byte.
+  assert.ok(
+    readFileSync(setup.databasePath).equals(garbage),
+    "the holder's database is unchanged",
+  );
+  assert.deepEqual(
+    readdirSync(join(setup.directory, "state")).filter(
+      (name) => name.includes(".corrupt-") || name.includes(".reset-"),
+    ),
+    [],
+  );
+});
+
+test("a corrupt database reached through a symlink to the file is set aside under its real name, beside the lock (#115 under #130)", async (t) => {
+  const setup = fixture(t);
+  const state = join(setup.directory, "state");
+  mkdirSync(state, { recursive: true });
+  const garbage = Buffer.from("not a database at all ".repeat(400));
+  writeFileSync(setup.databasePath, garbage);
+  const alias = join(state, "alias.db");
+  symlinkSync(setup.databasePath, alias);
+
+  const daemon = spawnDaemon(t, { ...setup.envA, FROND_EAR_DATABASE: alias });
+  await waitFor(
+    () =>
+      existsSync(setup.envA.FROND_EAR_SOCKET!)
+        ? true
+        : daemon.child.exitCode !== null
+          ? (() => {
+              throw new Error(
+                `the daemon exited ${daemon.child.exitCode}: ${daemon.stderr()}`,
+              );
+            })()
+          : undefined,
+    "the daemon's socket",
+  );
+  const names = readdirSync(state);
+  const kept = names.filter((name) =>
+    /^ear\.db\.corrupt-[0-9T.Z]+$/u.test(name),
+  );
+  assert.equal(
+    kept.length,
+    1,
+    `set aside under the real name: ${names.join(", ")}`,
+  );
+  assert.ok(
+    readFileSync(join(state, kept[0]!)).equals(garbage),
+    "the quarantine is the corrupt database, whole",
+  );
+  assert.deepEqual(
+    names.filter((name) => name.startsWith("alias.db.")),
+    [],
+    "nothing was set aside under the symlink's name",
+  );
+  assert.equal(
+    readlinkSync(alias),
+    setup.databasePath,
+    "the symlink was not moved",
+  );
+  assert.ok(
+    names.includes(
+      `ear.db.reset-${kept[0]!.slice("ear.db.corrupt-".length)}.recorded.json`,
+    ),
+    "its marker beside it, recorded",
+  );
+  assert.ok(names.includes("ear.db.lock"), "the lock beside the real database");
+  assert.match(daemon.stderr(), /store\.set_aside/u);
+  const status = await run(["status"], setup.envA);
+  assert.equal(status.code, 0);
+  assert.ok(
+    status.stdout.includes(join(state, kept[0]!)),
+    "ear_status names the quarantine",
+  );
 });
