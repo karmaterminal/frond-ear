@@ -4034,7 +4034,7 @@ export class Daemon {
           return seen.refused !== undefined
             ? `0 canticle records echoed: ${CANTICLE_REFUSED[seen.refused]}`
             : seen.echoed > 0
-              ? `${seen.echoed} canticle record${seen.echoed === 1 ? "" : "s"} echoed as heard`
+              ? `${seen.echoed} canticle record${seen.echoed === 1 ? "'s" : "s'"} push token echoed: prince_encountered for that token only, never for a record it carried; model_seen unknown`
               : seen.note === true
                 ? "0 canticle records echoed: that push was a coverage note and carried no record"
                 : "0 canticle records echoed: already echoed, or the push was never confirmed delivered to this session";
@@ -4058,7 +4058,7 @@ export class Daemon {
           throw new Error("stream must be station:stream (station may be *)");
         }
         // A read, not a wake: it marks no Discord event seen. What it shows this ear's
-        // own session is custody, an exposure echoed at its return (#161).
+        // own session is custody, an exposure host_returned at its return (#161, #170).
         const { text, heard } = hearResult(this.options.canticleHear(ear), {
           stream,
           limit: numberArg(args, "limit", 10, 50),
@@ -4506,7 +4506,7 @@ export class Daemon {
     return text;
   }
 
-  /** `hear` showed these payloads to the ear's own session: custody, echoed at the return. */
+  /** `hear` showed these payloads to the ear's own session: custody, host_returned at the return. */
   private recordHear(
     client: Client,
     ear: string,
@@ -4623,6 +4623,8 @@ export class Daemon {
             boundary === undefined ? null : (reading?.receivedAt ?? null),
         },
         counts: view.counts,
+        layers: view.layers,
+        historyBasis: view.historyBasis,
         records: newest.slice(0, limit).map(custodyEntry),
         ...(newest.length > limit ? { omitted: newest.length - limit } : {}),
         publication: gate.open
@@ -4785,6 +4787,8 @@ export class Daemon {
       history: view.history,
       reasons: view.reasons,
       counts: view.counts,
+      layers: view.layers,
+      historyBasis: view.historyBasis,
     };
   }
 

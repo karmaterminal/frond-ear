@@ -39,6 +39,7 @@ import {
   offered,
   OPS,
   order,
+  pressure,
   pushes,
   SESSION,
   setup,
@@ -413,11 +414,12 @@ test("echo is atomic: a failure between the ledger's echo and custody's leaves t
   try {
     const shim = h.attach("scribe", { sessionId: SESSION });
     const push = await offered(h, host, shim, 1);
-    // Custody's own echo fails after the ledger's has run: a fault injected between them.
+    // Custody's own echo (its token receipt, #170) fails after the ledger's has run: a
+    // fault injected between them.
     const database = (h.store as unknown as { database: DatabaseSync })
       .database;
     database.exec(`CREATE TEMP TRIGGER exposure_test_fault
-      BEFORE UPDATE OF echoed_at ON canticle_custody
+      BEFORE INSERT ON canticle_encounters
       BEGIN SELECT RAISE(ABORT, 'injected between the two echoes'); END`);
     const echo = {
       at: h.clock.now(),
@@ -437,7 +439,7 @@ test("echo is atomic: a failure between the ledger's echo and custody's leaves t
     );
     assert.equal(ledger(h)[0]!.echoed, null);
     assert.ok(
-      h.store.canticleCustody("scribe", 0).every((r) => r.echoedAt === null),
+      h.store.canticleCustody("scribe", 0).every((r) => r.encounter === null),
       "custody's echo never happened",
     );
     // Without the fault the same echo lands in both, whole.
@@ -445,10 +447,527 @@ test("echo is atomic: a failure between the ledger's echo and custody's leaves t
     assert.equal(h.store.echoCanticleCustody("scribe", push.batchId!, echo), 1);
     assert.equal(ledger(h)[0]!.phase, "echoed");
     assert.ok(
-      h.store.canticleCustody("scribe", 0).every((r) => r.echoedAt !== null),
+      h.store.canticleCustody("scribe", 0).every((r) => r.encounter !== null),
     );
   } finally {
     h.dispose();
+  }
+});
+
+/** Custody's token receipts (#170), raw. */
+const receipts = (h: Harness) =>
+  (h.store as unknown as { database: DatabaseSync }).database
+    .prepare(
+      "SELECT batch_id, ordered_by, returned_at, echoed_at, tool FROM canticle_encounters ORDER BY id",
+    )
+    .all()
+    .map((row) => ({ ...row })) as Array<Record<string, unknown>>;
+
+test("echo by order, not the wall clock (🌻 on #172): a valid echo after a committed return, with the clock stepped back, echoes the ledger and records the receipt together; a replay changes neither, and a same-tick echo still counts", async () => {
+  const { h, host } = setup({ mode: "immediate" }, ON);
+  try {
+    const shim = h.attach("scribe", { sessionId: SESSION });
+    await pressure(h, "b-1");
+    const push = await offered(h, host, shim, 1);
+    const returnedAt = h.clock.now();
+    const database = (h.store as unknown as { database: DatabaseSync })
+      .database;
+    const payload = () =>
+      database.prepare("SELECT * FROM canticle_custody ORDER BY id").all();
+    const before = payload();
+    // The wall clock steps back after the return committed: order, not time, decides.
+    h.clock.advance(-1_000);
+    const acked = await h.call(shim, "ack", { batch_id: push.meta.batch_id });
+    assert.equal(acked.ok, true, acked.text);
+    assert.match(acked.text, /^1 canticle record's push token echoed/u);
+    const echoed = ledger(h).find((r) => r.batchId === push.batchId)!;
+    assert.equal(echoed.phase, "echoed");
+    assert.equal(
+      echoed.echoed?.at,
+      returnedAt - 1_000,
+      "kept as the clock said",
+    );
+    assert.deepEqual(receipts(h), [
+      {
+        batch_id: push.batchId,
+        ordered_by: "committed_return",
+        returned_at: returnedAt,
+        echoed_at: returnedAt - 1_000,
+        tool: "ack",
+      },
+    ]);
+
+    assert.deepEqual(payload(), before, "the payload rows are unchanged");
+    const receipt = receipts(h);
+
+    // A replay of the same id changes neither the ledger nor the receipt.
+    h.clock.advance(5_000);
+    const again = await h.call(shim, "ack", { batch_id: push.meta.batch_id });
+    assert.match(again.text, /^0 canticle records echoed/u);
+    assert.deepEqual(
+      ledger(h).find((r) => r.batchId === push.batchId)!.echoed,
+      echoed.echoed,
+    );
+    assert.deepEqual(
+      receipts(h),
+      receipt,
+      "no second receipt, the first unchanged",
+    );
+
+    // Same tick as the return: the call still comes after it in order.
+    const second = await offered(h, host, shim, 2);
+    const same = await h.call(shim, "ack", { batch_id: second.meta.batch_id });
+    assert.match(same.text, /^1 canticle record's push token echoed/u);
+    assert.equal(
+      ledger(h).find((r) => r.batchId === second.batchId)!.phase,
+      "echoed",
+    );
+    assert.equal(receipts(h).length, 2);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("echo is atomic the other way: a failure in the ledger's echo leaves no receipt either", async () => {
+  const { h, host } = setup({ mode: "immediate" }, ON);
+  try {
+    const shim = h.attach("scribe", { sessionId: SESSION });
+    const push = await offered(h, host, shim, 1);
+    const database = (h.store as unknown as { database: DatabaseSync })
+      .database;
+    database.exec(`CREATE TEMP TRIGGER exposure_test_ledger_fault
+      BEFORE UPDATE OF phase ON canticle_exposure WHEN NEW.phase = 'echoed'
+      BEGIN SELECT RAISE(ABORT, 'injected in the ledger echo'); END`);
+    const echo = {
+      at: h.clock.now(),
+      kind: "ack",
+      sessionId: SESSION,
+      generation: 1,
+      boundary: undefined,
+    };
+    assert.throws(
+      () => h.store.echoCanticleCustody("scribe", push.batchId!, echo),
+      /injected in the ledger echo/u,
+    );
+    assert.equal(ledger(h)[0]!.phase, "offered");
+    assert.deepEqual(receipts(h), [], "no receipt without the ledger's echo");
+    database.exec("DROP TRIGGER exposure_test_ledger_fault");
+    assert.equal(h.store.echoCanticleCustody("scribe", push.batchId!, echo), 1);
+    assert.equal(ledger(h)[0]!.phase, "echoed");
+    assert.equal(receipts(h).length, 1);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("echo refused is refused for both: with no committed return in custody (its rows pruned before the ledger's), the ledger's offered record stays offered and no receipt is written", async () => {
+  const { h, host } = setup({ mode: "immediate" }, ON);
+  try {
+    const shim = h.attach("scribe", { sessionId: SESSION });
+    const push = await offered(h, host, shim, 1);
+    const database = (h.store as unknown as { database: DatabaseSync })
+      .database;
+    // Custody's retention can end before the ledger's (maxAgeMs): its rows go first.
+    database
+      .prepare("DELETE FROM canticle_custody WHERE batch_id = ?")
+      .run(push.batchId!);
+    const echo = {
+      at: h.clock.now(),
+      kind: "ack",
+      sessionId: SESSION,
+      generation: 1,
+      boundary: undefined,
+    };
+    assert.equal(h.store.echoCanticleCustody("scribe", push.batchId!, echo), 0);
+    assert.equal(
+      ledger(h)[0]!.phase,
+      "offered",
+      "the ledger isn't echoed alone",
+    );
+    assert.equal(ledger(h)[0]!.echoed, null);
+    assert.deepEqual(receipts(h), []);
+  } finally {
+    h.dispose();
+  }
+});
+
+/** Each receipt's record of the exposure ledger (#170 on #117), raw. */
+const receiptLedger = (h: Harness) =>
+  (h.store as unknown as { database: DatabaseSync }).database
+    .prepare("SELECT batch_id, exposure FROM canticle_encounters ORDER BY id")
+    .all()
+    .map((row) => ({ ...row })) as Array<Record<string, unknown>>;
+
+/** canticle_custody's records and ear_status's custody layers, for scribe. */
+async function custodyLedger(
+  h: Harness,
+  shim: ReturnType<Harness["attach"]>,
+): Promise<{
+  entries: Array<Record<string, unknown>>;
+  layers: unknown;
+  basis: string[];
+}> {
+  const result = await h.call(shim, "canticle_custody", {});
+  assert.equal(result.ok, true, result.text);
+  const view = JSON.parse(result.text) as {
+    records: Array<{ encounter: Record<string, unknown> | null }>;
+  };
+  const status = (
+    h.daemon.status("scribe") as {
+      ears: Array<{
+        canticleCustody: {
+          layers: { princeEncountered: unknown };
+          historyBasis: string[];
+        };
+      }>;
+    }
+  ).ears[0]!.canticleCustody;
+  return {
+    entries: view.records.map((record) => record.encounter ?? {}),
+    layers: status.layers.princeEncountered,
+    basis: status.historyBasis,
+  };
+}
+
+test("retention exception (🪨 on #172): a push whose ledger record the ledger's own prune evicted is still echoed by its token: one receipt marked absent, and no ledger row brought back", async () => {
+  const { h, host } = setup({ mode: "immediate" }, ON);
+  try {
+    const shim = h.attach("scribe", { sessionId: SESSION });
+    const push = await offered(h, host, shim, 1);
+    const pruned = h.store.pruneCanticleExposure({
+      maxAgeMs: 7 * 24 * 60 * 60 * 1_000,
+      maxRecords: 0,
+    });
+    assert.deepEqual(
+      pruned.evicted,
+      { scribe: 1 },
+      "the real prune evicted it",
+    );
+    assert.deepEqual(ledger(h), []);
+    const acked = await h.call(shim, "ack", { batch_id: push.meta.batch_id });
+    assert.match(acked.text, /^1 canticle record's push token echoed/u);
+    assert.deepEqual(receiptLedger(h), [
+      { batch_id: push.batchId, exposure: "absent" },
+    ]);
+    assert.deepEqual(ledger(h), [], "no ledger row resurrected");
+    const seen = await custodyLedger(h, shim);
+    assert.equal(seen.entries[0]!.exposure, "absent");
+    assert.deepEqual(seen.layers, {
+      tokens: 1,
+      scope: "token",
+      exposure: { echoed: 0, absent: 1, disabled: 0, unknown: 0 },
+    });
+    assert.ok(
+      seen.basis.some((line) =>
+        /1 token receipt kept alone, marked absent: the push was pinned to the exposure ledger and no retained ledger row remains/u.test(
+          line,
+        ),
+      ),
+      seen.basis.join("\n"),
+    );
+  } finally {
+    h.dispose();
+  }
+});
+
+test("retention exception: with the ledger record present the receipt says echoed and the ledger is echoed; with the ledger off it says disabled; a present record that won't take the echo refuses both", async () => {
+  {
+    const { h, host } = setup({ mode: "immediate" }, ON);
+    try {
+      const shim = h.attach("scribe", { sessionId: SESSION });
+      const push = await offered(h, host, shim, 1);
+      await h.call(shim, "ack", { batch_id: push.meta.batch_id });
+      assert.deepEqual(receiptLedger(h), [
+        { batch_id: push.batchId, exposure: "echoed" },
+      ]);
+      assert.equal(ledger(h)[0]!.phase, "echoed");
+      assert.equal(
+        (await custodyLedger(h, shim)).entries[0]!.exposure,
+        "echoed",
+      );
+
+      // A record the ledger holds in another phase than custody's: neither write.
+      const other = await offered(h, host, shim, 2);
+      (h.store as unknown as { database: DatabaseSync }).database
+        .prepare(
+          "UPDATE canticle_exposure SET phase = 'unknown' WHERE batch_id = ?",
+        )
+        .run(other.batchId!);
+      const refused = await h.call(shim, "ack", {
+        batch_id: other.meta.batch_id,
+      });
+      assert.match(refused.text, /^0 canticle records echoed/u);
+      assert.equal(receiptLedger(h).length, 1);
+      assert.equal(
+        ledger(h).find((r) => r.batchId === other.batchId)!.phase,
+        "unknown",
+      );
+    } finally {
+      h.dispose();
+    }
+  }
+  {
+    const { h, host } = setup({ mode: "immediate" });
+    try {
+      const shim = h.attach("scribe", { sessionId: SESSION });
+      const push = await offered(h, host, shim, 1);
+      const acked = await h.call(shim, "ack", { batch_id: push.meta.batch_id });
+      assert.match(acked.text, /^1 canticle record's push token echoed/u);
+      assert.deepEqual(receiptLedger(h), [
+        { batch_id: push.batchId, exposure: "disabled" },
+      ]);
+      assert.deepEqual(ledger(h), []);
+      assert.equal(
+        (await custodyLedger(h, shim)).entries[0]!.exposure,
+        "disabled",
+      );
+    } finally {
+      h.dispose();
+    }
+  }
+});
+
+/** The exposure state of each token receipt in canticle_custody, and the basis lines. */
+async function pinnedView(h: Harness, shim: ReturnType<Harness["attach"]>) {
+  const seen = await custodyLedger(h, shim);
+  return {
+    exposure: seen.entries.map((entry) => entry.exposure),
+    layers: seen.layers,
+    basis: seen.basis,
+  };
+}
+
+const OFF = { exposure: { enabled: false } };
+
+test("pin, not the config now (🪨 and 🌻 on #172): a push returned while the ledger was off, then the ledger turned on, echoes as disabled, never absent", async () => {
+  const { h, host } = setup({ mode: "immediate" });
+  try {
+    const shim = h.attach("scribe", { sessionId: SESSION });
+    const push = await offered(h, host, shim, 1);
+    h.daemon.reloadConfig(canticleConfig({ mode: "immediate" }, ON));
+    const acked = await h.call(shim, "ack", { batch_id: push.meta.batch_id });
+    assert.match(acked.text, /^1 canticle record's push token echoed/u);
+    assert.deepEqual(receiptLedger(h), [
+      { batch_id: push.batchId, exposure: "disabled" },
+    ]);
+    assert.deepEqual(ledger(h), []);
+    const seen = await pinnedView(h, shim);
+    assert.deepEqual(seen.exposure, ["disabled"]);
+    assert.ok(
+      !seen.basis.some((line) => /absent|evict/u.test(line)),
+      seen.basis.join("\n"),
+    );
+  } finally {
+    h.dispose();
+  }
+});
+
+test("pin, not the config now: a push pinned to the ledger whose row the real prune took, then the ledger turned off, echoes as absent, never disabled", async () => {
+  const { h, host } = setup({ mode: "immediate" }, ON);
+  try {
+    const shim = h.attach("scribe", { sessionId: SESSION });
+    const push = await offered(h, host, shim, 1);
+    assert.deepEqual(
+      h.store.pruneCanticleExposure({
+        maxAgeMs: 7 * 24 * 60 * 60 * 1_000,
+        maxRecords: 0,
+      }).evicted,
+      { scribe: 1 },
+    );
+    h.daemon.reloadConfig(canticleConfig({ mode: "immediate" }, OFF));
+    await h.call(shim, "ack", { batch_id: push.meta.batch_id });
+    assert.deepEqual(receiptLedger(h), [
+      { batch_id: push.batchId, exposure: "absent" },
+    ]);
+    assert.deepEqual(ledger(h), [], "nothing brought back");
+  } finally {
+    h.dispose();
+  }
+});
+
+test("pin, not the config now (🌻's reverse control): a push whose ledger row is still there, with the ledger turned off since, takes the echo in the ledger: echoed", async () => {
+  const { h, host } = setup({ mode: "immediate" }, ON);
+  try {
+    const shim = h.attach("scribe", { sessionId: SESSION });
+    const push = await offered(h, host, shim, 1);
+    h.daemon.reloadConfig(canticleConfig({ mode: "immediate" }, OFF));
+    const acked = await h.call(shim, "ack", { batch_id: push.meta.batch_id });
+    assert.match(acked.text, /^1 canticle record's push token echoed/u);
+    assert.deepEqual(receiptLedger(h), [
+      { batch_id: push.batchId, exposure: "echoed" },
+    ]);
+    assert.equal(ledger(h)[0]!.phase, "echoed");
+  } finally {
+    h.dispose();
+  }
+});
+
+test("pin across a reopen with the other config: off then on reads disabled; on, pruned, then off reads absent", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "frond-ear-pin-"));
+  try {
+    for (const [first, second, pruneFirst, expected] of [
+      [OFF, ON, false, "disabled"],
+      [ON, OFF, true, "absent"],
+    ] as const) {
+      const path = join(directory, `${expected}.db`);
+      const one = setup({ mode: "immediate" }, first, {}, { path });
+      let batch: number;
+      try {
+        const shim = one.h.attach("scribe", { sessionId: SESSION });
+        batch = (await offered(one.h, one.host, shim, 1)).batchId!;
+        if (pruneFirst) {
+          one.h.store.pruneCanticleExposure({
+            maxAgeMs: 7 * 24 * 60 * 60 * 1_000,
+            maxRecords: 0,
+          });
+        }
+      } finally {
+        one.h.dispose();
+      }
+      // The token was keyed by the first process, so the echo goes to the store itself.
+      const two = setup({ mode: "immediate" }, second, {}, { path });
+      try {
+        assert.equal(
+          two.h.store.echoCanticleCustody("scribe", batch, {
+            at: two.h.clock.now(),
+            kind: "ack",
+            sessionId: SESSION,
+            generation: 1,
+            boundary: undefined,
+          }),
+          1,
+        );
+        assert.deepEqual(receiptLedger(two.h), [
+          { batch_id: batch, exposure: expected },
+        ]);
+      } finally {
+        two.h.dispose();
+      }
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("pin: a push claimed before the pin was kept echoes as unknown, and custody and ear_status say so", async () => {
+  const { h, host } = setup({ mode: "immediate" });
+  try {
+    const shim = h.attach("scribe", { sessionId: SESSION });
+    const push = await offered(h, host, shim, 1);
+    (h.store as unknown as { database: DatabaseSync }).database
+      .prepare(
+        "UPDATE canticle_custody SET exposure_pin = NULL WHERE batch_id = ?",
+      )
+      .run(push.batchId!);
+    await h.call(shim, "ack", { batch_id: push.meta.batch_id });
+    assert.deepEqual(receiptLedger(h), [
+      { batch_id: push.batchId, exposure: "unknown" },
+    ]);
+    const seen = await pinnedView(h, shim);
+    assert.deepEqual(seen.exposure, ["unknown"]);
+    assert.deepEqual(seen.layers, {
+      tokens: 1,
+      scope: "token",
+      exposure: { echoed: 0, absent: 0, disabled: 0, unknown: 1 },
+    });
+    assert.ok(
+      seen.basis.some((line) =>
+        /1 token receipt with the exposure ledger's part unknown/u.test(line),
+      ),
+      seen.basis.join("\n"),
+    );
+  } finally {
+    h.dispose();
+  }
+});
+
+test("upgrade: a receipts table from an earlier head of #172 is rebuilt with its rows kept; only an echoed exposure survives as such, the rest read unknown", () => {
+  const directory = mkdtempSync(join(tmpdir(), "frond-ear-receipts-"));
+  try {
+    for (const shape of ["4e31752", "98f7825"] as const) {
+      const path = join(directory, `${shape}.db`);
+      new EventStore(path).close();
+      const db = new DatabaseSync(path);
+      db.exec("DROP TABLE canticle_encounters");
+      db.exec(
+        shape === "4e31752"
+          ? `CREATE TABLE canticle_encounters (
+               id INTEGER PRIMARY KEY AUTOINCREMENT, ear TEXT NOT NULL, batch_id INTEGER NOT NULL,
+               layer TEXT NOT NULL CHECK (layer = 'prince_encountered'),
+               scope TEXT NOT NULL CHECK (scope = 'token'), generation INTEGER NOT NULL,
+               returned_at INTEGER NOT NULL, return_session TEXT, echoed_at INTEGER NOT NULL,
+               tool TEXT NOT NULL, echo_session TEXT, echo_boundary TEXT,
+               echo_boundary_known INTEGER NOT NULL DEFAULT 0,
+               CHECK (echoed_at >= returned_at), UNIQUE (ear, batch_id))`
+          : `CREATE TABLE canticle_encounters (
+               id INTEGER PRIMARY KEY AUTOINCREMENT, ear TEXT NOT NULL, batch_id INTEGER NOT NULL,
+               layer TEXT NOT NULL CHECK (layer = 'prince_encountered'),
+               scope TEXT NOT NULL CHECK (scope = 'token'), generation INTEGER NOT NULL,
+               ordered_by TEXT NOT NULL CHECK (ordered_by = 'committed_return'),
+               return_row INTEGER NOT NULL,
+               exposure TEXT NOT NULL CHECK (exposure IN ('echoed', 'absent', 'disabled')),
+               returned_at INTEGER NOT NULL, return_session TEXT, echoed_at INTEGER NOT NULL,
+               tool TEXT NOT NULL, echo_session TEXT, echo_boundary TEXT,
+               echo_boundary_known INTEGER NOT NULL DEFAULT 0, UNIQUE (ear, batch_id))`,
+      );
+      if (shape === "4e31752") {
+        db.exec(`INSERT INTO canticle_encounters (ear, batch_id, layer, scope, generation,
+                   returned_at, echoed_at, tool)
+                 VALUES ('scribe', 3, 'prince_encountered', 'token', 1, 10, 11, 'ack')`);
+      } else {
+        db.exec(`INSERT INTO canticle_encounters (ear, batch_id, layer, scope, generation,
+                   ordered_by, return_row, exposure, returned_at, echoed_at, tool)
+                 VALUES ('scribe', 3, 'prince_encountered', 'token', 1, 'committed_return', 7,
+                   'echoed', 10, 11, 'ack'),
+                        ('scribe', 4, 'prince_encountered', 'token', 1, 'committed_return', 8,
+                   'absent', 10, 11, 'ack')`);
+      }
+      db.close();
+      new EventStore(path).close();
+      const after = new DatabaseSync(path);
+      const rows = after
+        .prepare(
+          "SELECT batch_id, ordered_by, return_row, exposure, returned_at, echoed_at FROM canticle_encounters ORDER BY id",
+        )
+        .all()
+        .map((row) => ({ ...row }));
+      assert.deepEqual(
+        rows,
+        shape === "4e31752"
+          ? [
+              {
+                batch_id: 3,
+                ordered_by: "committed_return",
+                return_row: 0,
+                exposure: "unknown",
+                returned_at: 10,
+                echoed_at: 11,
+              },
+            ]
+          : [
+              {
+                batch_id: 3,
+                ordered_by: "committed_return",
+                return_row: 7,
+                exposure: "echoed",
+                returned_at: 10,
+                echoed_at: 11,
+              },
+              {
+                batch_id: 4,
+                ordered_by: "committed_return",
+                return_row: 8,
+                exposure: "unknown",
+                returned_at: 10,
+                echoed_at: 11,
+              },
+            ],
+        shape,
+      );
+      after.close();
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
   }
 });
 

@@ -25,7 +25,11 @@
 
 import { createHash } from "node:crypto";
 
-import type { CustodyState, CustodyView } from "./canticle/custody.ts";
+import {
+  echoOf,
+  type CustodyState,
+  type CustodyView,
+} from "./canticle/custody.ts";
 import type { OutboundFile } from "./outbound-files.ts";
 import { definitive, type DiscordRest } from "./rest.ts";
 import type { CompactionBoundary, EgressResend, EventStore } from "./store.ts";
@@ -120,7 +124,7 @@ export function roomDecision(
 /** The records a view holds as echoed (in any state), by id and digest. */
 export function echoedSources(view: CustodyView): EgressSource[] {
   return view.records
-    .filter((record) => record.exposure.echoedAt !== null)
+    .filter((record) => echoOf(record.exposure) !== null)
     .map((record) => ({
       identity: record.exposure.identity,
       digest: record.exposure.digest,
