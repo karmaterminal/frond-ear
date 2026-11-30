@@ -27,7 +27,7 @@ export interface EarConfig {
   dmMode: "mentions" | "silent";
   /** Ask Claude to ack a nonce on attach, proving the channel is registered. */
   attachCanary: boolean;
-  /** Operator-authored text appended to the channel instructions. */
+  /** The seat's own text in the channel instructions: after the trust rules, before the guidance. */
   instructions: string;
   /**
    * Absolute directories a reply's `files` must resolve under (frond-ear#99). Empty, the
@@ -151,6 +151,14 @@ export interface CanticleConfig {
   roomPolicy: RoomPolicy;
   /** The exposure ledger (#117): off by default, and off it writes nothing. */
   exposure: CanticleExposureConfig;
+  /**
+   * Receiver coverage intervals (#150): off by default, and off nothing is recorded or
+   * written. On, the daemon keeps coverage.db beside its database, read by
+   * `frond-ear coverage-export`. Read at the daemon's start only. `signals` (#150 slice 2,
+   * needs `enabled`) adds signal accounting, the admission cursor: the export becomes
+   * coverage-export/1, and `frond-ear coverage-signals` reads one window's cursor.
+   */
+  coverage?: { enabled: boolean; signals?: boolean };
 }
 
 /**
@@ -235,6 +243,12 @@ export interface CanticleEarDelivery {
    * window when `windowMs` is under a minute (at most 360), so a busy band's reports fit.
    */
   maxPushesPerHour: number;
+  /**
+   * Withdrawn notes per rolling hour, at most (#67): their own budget, apart from
+   * `maxPushesPerHour`, so a burst of plucks can't hold back a real push, nor a busy band
+   * a note. Past it, notes wait while their tombstones hold.
+   */
+  maxWithdrawnPerHour: number;
 }
 
 /** RFC-0001 §14.10: wakes are coalesced over at least 5 s. */
@@ -434,6 +448,34 @@ function parseCanticle(
     derivedPublication: value.derivedPublication === true,
     roomPolicy: roomPolicy as RoomPolicy,
     exposure: parseExposure(value.exposure),
+    ...(value.coverage !== undefined
+      ? { coverage: parseCoverage(value.coverage) }
+      : {}),
+  };
+}
+
+function parseCoverage(value: unknown): {
+  enabled: boolean;
+  signals?: boolean;
+} {
+  if (!isObject(value)) throw new Error("canticle.coverage must be an object");
+  for (const key of Object.keys(value)) {
+    if (key !== "enabled" && key !== "signals")
+      throw new Error(
+        `canticle.coverage.${key}: unknown key (it takes enabled and signals)`,
+      );
+  }
+  if (value.enabled !== undefined && typeof value.enabled !== "boolean")
+    throw new Error("canticle.coverage.enabled must be true or false");
+  if (value.signals !== undefined && typeof value.signals !== "boolean")
+    throw new Error("canticle.coverage.signals must be true or false");
+  if (value.signals === true && value.enabled !== true)
+    throw new Error(
+      "canticle.coverage.signals needs canticle.coverage.enabled: signal accounting rides on the intervals",
+    );
+  return {
+    enabled: value.enabled === true,
+    ...(value.signals !== undefined ? { signals: value.signals === true } : {}),
   };
 }
 
@@ -585,6 +627,12 @@ function parseDelivery(value: unknown, name: string): CanticleEarDelivery {
         CANTICLE_MAX_PUSHES_PER_HOUR,
         Math.max(60, Math.ceil(3_600_000 / windowMs)),
       ),
+      1,
+      CANTICLE_MAX_PUSHES_PER_HOUR,
+    ),
+    maxWithdrawnPerHour: bounded(
+      "maxWithdrawnPerHour",
+      30,
       1,
       CANTICLE_MAX_PUSHES_PER_HOUR,
     ),

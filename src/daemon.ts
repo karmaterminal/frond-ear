@@ -25,6 +25,7 @@ import {
 import {
   CanticleDelivery,
   exposure,
+  identity as canticleIdentity,
   MAX_WAKE_GRANT_MS,
 } from "./canticle/delivery.ts";
 import {
@@ -43,6 +44,7 @@ import {
   type DerivedOutcome,
   type DerivedRoute,
 } from "./canticle/derived.ts";
+import { canticleStatusFor } from "./canticle/ear-scope.ts";
 import { messageText } from "./components.ts";
 import { CANTICLE_KEY_ID, CANTICLE_STATION, type Config } from "./config.ts";
 import {
@@ -83,19 +85,35 @@ import {
   type OutboundFile,
 } from "./outbound-files.ts";
 import { chunkMessage, definitive, RestError } from "./rest.ts";
+import { guideView } from "./canticle/guide.ts";
 import { hearResult, iso, type HeardItem } from "./canticle/hear.ts";
+import {
+  HOLD_REFUSED,
+  heldCount,
+  heldExposure,
+  heldReleaseNote,
+  heldTool,
+  holdRecord,
+  parseHold,
+  releasedLive,
+} from "./canticle/held.ts";
 import { CLASS_BY_NAME } from "./canticle/ids.ts";
 import {
+  COPY_UNCHECKED,
   LETTER_LIMITS,
   leaveLetter,
   listLetters,
   parseLeave,
+  faultName,
+  refuseCopies,
+  type LeaveRequest,
+  type ReleasedRecord,
   releaseCount,
   releaseLetters,
   renderLetter,
   summaryLetters,
 } from "./letters.ts";
-import type { HearView } from "./canticle/receptor.ts";
+import type { GuideSourceView, HearView } from "./canticle/receptor.ts";
 import {
   WAKE_LIMITS,
   attentionAt,
@@ -126,7 +144,13 @@ import {
   type PollOutcome,
 } from "./github.ts";
 import type { Schedule, Wake } from "./wake-store.ts";
-import type { CompactionBoundary, EventStore, ReplyPart } from "./store.ts";
+import type {
+  AmbiguousSend,
+  CompactionBoundary,
+  EventStore,
+  HeardRef,
+  ReplyPart,
+} from "./store.ts";
 import type {
   BatchKind,
   Clock,
@@ -156,6 +180,32 @@ export interface DaemonOptions {
    * tool reads it, and so do the delivery modes that push to a session (frond-ear#65).
    */
   canticleHear?: (ear: string) => HearView;
+  /**
+   * The same records as `canticleHear`, metadata only (binary-canticle RFC-0002 §3.3):
+   * `canticle_guide` reads this, so a guide call touches no payload in any source.
+   */
+  canticleGuide?: (ear: string) => GuideSourceView;
+  /**
+   * One page of coverage-export/0 (#150), when the daemon records coverage. It changes no
+   * evidence and serves pages from an in-memory view, but capturing a view (a first page)
+   * applies retention at its cut T first: rows that ended past the horizon are dropped,
+   * starts are trimmed, and those changes are written to coverage.db. A later page writes
+   * nothing.
+   */
+  canticleCoverage?: (request: {
+    ear: string;
+    subject?: string;
+    cursor?: string;
+  }) => { ok: boolean; text: string };
+  /**
+   * One page of a window's admission cursor (coverage-signals/1, #150 slice 2), when the daemon
+   * records coverage with signals. Like a first export page, it applies retention at its cut.
+   */
+  canticleSignals?: (request: {
+    ear: string;
+    subject: string;
+    after?: string;
+  }) => { ok: boolean; text: string };
   /** Directory for `fetch_attachment` (one subdirectory per ear). Absent: the tool is off. */
   attachmentsDir?: string;
   /**
@@ -755,6 +805,7 @@ export class Daemon {
           },
           push: (ear, batchId, notification) =>
             this.pushCanticle(ear, batchId, notification),
+          notice: (ear, notification) => this.pushNotice(ear, notification),
           silenced: (ear) =>
             this.store
               .attentionOverrides(ear, this.clock.now())
@@ -769,16 +820,23 @@ export class Daemon {
   /**
    * A notice outside the Discord ledger (no batch_id, nothing to confirm or mark seen):
    * to the ear's attached session, and to its taps, which see what the session is sent.
+   * Returns whether the session's connection took it; a tap's failure is not the
+   * session's.
    */
   private pushNotice(
     ear: string,
     notification: { content: string; meta: Record<string, string> },
-  ): void {
+  ): boolean {
     const event = { type: "event", batchId: null, ...notification } as const;
-    this.attached.get(ear)?.connection.send(event);
+    const taken = this.attached.get(ear)?.connection.send(event) ?? false;
     for (const tap of this.taps.get(ear) ?? []) {
-      tap.connection.send(event);
+      try {
+        tap.connection.send(event);
+      } catch {
+        // A tap's failure never changes what the session was sent (🪨 on #134).
+      }
     }
+    return taken;
   }
 
   /**
@@ -1642,14 +1700,77 @@ export class Daemon {
           this.turnSession(client, client.ear, message.sessionId);
         }
         return;
-      case "status":
+      case "status": {
+        // `frond-ear status --ear <name>` (#151) asks for one ear's view. A name that is
+        // no ear here refuses whole, and names no ear, so the refusal lists none.
+        const scope = (message as { ear?: unknown }).ear;
+        if (scope === undefined) {
+          client.connection.send({
+            type: "result",
+            id: message.id,
+            ok: true,
+            text: JSON.stringify(this.status(), null, 2),
+          });
+          return;
+        }
+        const view =
+          typeof scope === "string" ? this.earStatus(scope) : undefined;
         client.connection.send({
           type: "result",
           id: message.id,
-          ok: true,
-          text: JSON.stringify(this.status(), null, 2),
+          ...(view
+            ? { ok: true, text: JSON.stringify(view, null, 2) }
+            : {
+                ok: false,
+                text: "refused: --ear names no ear this daemon serves; nothing else was sent",
+              }),
         });
         return;
+      }
+      case "coverage_export": {
+        const coverage = this.options.canticleCoverage;
+        const ear = typeof message.ear === "string" ? message.ear : "";
+        client.connection.send({
+          type: "result",
+          id: message.id,
+          ...(coverage === undefined
+            ? {
+                ok: false,
+                text: "coverage recording is not enabled (canticle.coverage.enabled, read at the daemon's start)",
+              }
+            : coverage({
+                ear,
+                ...(typeof message.subject === "string"
+                  ? { subject: message.subject }
+                  : {}),
+                ...(typeof message.cursor === "string"
+                  ? { cursor: message.cursor }
+                  : {}),
+              })),
+        });
+        return;
+      }
+      case "coverage_signals": {
+        const signals = this.options.canticleSignals;
+        client.connection.send({
+          type: "result",
+          id: message.id,
+          ...(signals === undefined
+            ? {
+                ok: false,
+                text: "signal accounting is not enabled (canticle.coverage.signals, read at the daemon's start)",
+              }
+            : signals({
+                ear: typeof message.ear === "string" ? message.ear : "",
+                subject:
+                  typeof message.subject === "string" ? message.subject : "",
+                ...(typeof message.after === "string"
+                  ? { after: message.after }
+                  : {}),
+              })),
+        });
+        return;
+      }
       case "inject":
         if (!this.options.allowInject || this.closing) {
           client.connection.send({
@@ -2574,8 +2695,11 @@ export class Daemon {
       held: release.held,
       expired: release.expired,
     });
+    // Counts only, never text: a held record comes back by the session's own held read.
+    const held = heldReleaseNote(heldCount(this.store, ear, this.clock.now()));
+    const also = held === "" ? "" : `; ${held}`;
     if (release.notifications.length === 0) {
-      return `no letters for ear ${ear}`;
+      return `no letters for ear ${ear}${also}`;
     }
     const parts = [`${release.delivered} delivered`];
     if (release.held > 0) {
@@ -2585,7 +2709,7 @@ export class Daemon {
       parts.push(`${release.expired} expired`);
     }
     const events = release.notifications.length;
-    return `letters for ear ${ear}: ${parts.join(", ")}; sent as ${events} channel event${events === 1 ? "" : "s"}`;
+    return `letters for ear ${ear}: ${parts.join(", ")}; sent as ${events} channel event${events === 1 ? "" : "s"}${also}`;
   }
 
   // ---- schedules and wakes (#111) ---------------------------------------------------
@@ -3946,6 +4070,8 @@ export class Daemon {
       }
       case "canticle_custody":
         return this.canticleCustody(client, args);
+      case "canticle_guide":
+        return this.canticleGuide(client, args);
       case "fetch_attachment":
         return this.fetchAttachment(args);
       case "hold_compaction":
@@ -3957,12 +4083,22 @@ export class Daemon {
             "frond-ear does not know this session's id (its shim had no CLAUDE_CODE_SESSION_ID), so it cannot record who left the letter; nothing was stored",
           );
         }
+        const request = parseLeave(args);
+        // Throws only to refuse a copy; anything else the guard meets lets the letter
+        // through, marked with why it wasn't compared.
+        const unchecked = this.copyCheck(
+          ear,
+          client,
+          client.sessionId,
+          request,
+        );
         return leaveLetter(
           this.store,
           ear,
           client.sessionId,
           this.clock.now(),
-          parseLeave(args),
+          request,
+          unchecked,
         );
       }
       case "letters": {
@@ -3997,6 +4133,39 @@ export class Daemon {
         }
         return listLetters(this.store, ear, now, client.sessionId ?? null);
       }
+      case "hold": {
+        const ear = this.requireHolder(client, "hold a canticle record");
+        if (!client.sessionId) {
+          throw new Error(
+            "frond-ear does not know this session's id (its shim had no CLAUDE_CODE_SESSION_ID), so it cannot tell what was shown to this session; nothing was held",
+          );
+        }
+        return this.holdCanticle(ear, client.sessionId, args);
+      }
+      case "held": {
+        const ear = this.requireHolder(client, "read its held records");
+        const now = this.clock.now();
+        // A read shows the session heard text: custody, a whole release to the reader,
+        // so the letters' copy guard compares its letters against the hold (🌿 on #144).
+        return heldTool(
+          this.store,
+          ear,
+          client.sessionId ?? null,
+          now,
+          args,
+          (item) =>
+            this.store.recordCanticleHear(
+              ear,
+              {
+                generation: client.attachGeneration,
+                sessionId: client.sessionId ?? null,
+              },
+              [heldExposure(item)],
+              now,
+              this.boundary(ear),
+            ),
+        );
+      }
       case "schedule":
         return this.scheduleTool(client, args);
       case "schedules":
@@ -4004,14 +4173,34 @@ export class Daemon {
       case "wake_on":
         return this.wakeOnTool(client, args);
       case "ear_status":
-        return JSON.stringify(
-          this.status(client.ear ?? stringArg(args, "ear")),
-          null,
-          2,
-        );
+        return this.earStatusTool(client, args);
       default:
         throw new Error(`unknown tool ${tool}`);
     }
+  }
+
+  /**
+   * ear_status (#155): one ear's view, the one `frond-ear status --ear` prints
+   * (`earStatus`), so a session is shown its own ear's state and nothing of another ear's.
+   * The ear is the one this session holds; for a session that holds none, the ear it
+   * names, or else the ear it last held (superseded, or its ear dropped), so it can see
+   * who holds that ear now. With no ear, or a name that is no ear this daemon serves, it
+   * refuses, and the refusal names no ear. The whole daemon's status is `frond-ear status`.
+   */
+  private earStatusTool(client: Client, args: Record<string, unknown>): string {
+    const name = client.ear ?? stringArg(args, "ear") ?? client.attachedAs;
+    if (name === undefined) {
+      throw new Error(
+        "ear_status shows one ear: this session holds none, so name it with ear",
+      );
+    }
+    const view = this.earStatus(name);
+    if (!view) {
+      throw new Error(
+        "ear_status: that is no ear this daemon serves; nothing was shown",
+      );
+    }
+    return JSON.stringify(view, null, 2);
   }
 
   /**
@@ -4151,6 +4340,170 @@ export class Daemon {
     );
   }
 
+  /**
+   * The letters' copy guard (#142): refuses a letter that copies canticle text already
+   * released to `sessionId` (by throwing), or returns why it didn't compare all of it
+   * (`COPY_UNCHECKED`), null when it did. It is a check on copies, not a gate letters
+   * depend on: a live set it can't read, or any fault of its own, lets the letter through
+   * and says so in the letter, so a later turn can tell "checked" from "never checked".
+   */
+  private copyCheck(
+    ear: string,
+    client: Client,
+    sessionId: string,
+    request: LeaveRequest,
+  ): string | null {
+    const failed = (error: unknown): void => {
+      // Not `error`: the logger redacts that key, and the name is all this logs.
+      this.logger.log("warn", "letters.copy_guard_failed", {
+        ear,
+        fault: faultName(error),
+      });
+    };
+    let released: { records: ReleasedRecord[]; unchecked: string | null };
+    try {
+      released = this.releasedCanticle(ear, client, sessionId);
+    } catch (error) {
+      failed(error);
+      return COPY_UNCHECKED.failed;
+    }
+    return (
+      refuseCopies(request, released.records, failed) ?? released.unchecked
+    );
+  }
+
+  /**
+   * The canticle records already released to `sessionId` on this ear, with the text it was
+   * shown, for the letters' copy guard: custody's whole exposures to that session (a push
+   * the host confirmed, its own `hear`, its own `held` read), joined by identity and payload
+   * digest to the text frond-ear still has: the live set, and the ear's held records (🌿 on
+   * #144: a hold outlives its record, so the live set alone would let held words past the
+   * guard). Never the delivery buffer, the rest of the live set, or a hold not released to
+   * this session: comparing a letter against text the session hasn't elected to receive
+   * would make the write an oracle for it. A record neither live nor held has no text here,
+   * so it can't be compared. `unchecked` says when what it returns isn't all there was to
+   * compare: the live set couldn't be read, or a record was shown to this shim before
+   * frond-ear knew the session's id.
+   */
+  private releasedCanticle(
+    ear: string,
+    client: Client,
+    sessionId: string,
+  ): { records: ReleasedRecord[]; unchecked: string | null } {
+    const shown = this.store.canticleReleasedTo(ear, sessionId);
+    const unnamed = this.store.canticleReleasedUnnamed(
+      ear,
+      client.attachGeneration,
+    );
+    if (shown.size === 0 && unnamed.size === 0) {
+      return { records: [], unchecked: null };
+    }
+    // Holds are compared whatever the live view is (🌫 on #144): with canticle off there is
+    // no live set, but a store reopened under it still has holds a session can read.
+    const view = this.options.canticleHear;
+    let items: HearView["items"] = [];
+    let live: string | null = view ? null : COPY_UNCHECKED.unavailable;
+    if (view) {
+      try {
+        items = view(ear).items;
+      } catch (error) {
+        // The held records are still compared; the letter says the live set wasn't.
+        live = COPY_UNCHECKED.unreadable;
+        this.logger.log("warn", "letters.copy_guard_unavailable", {
+          ear,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    const records: ReleasedRecord[] = [];
+    let unchecked: string | null = null;
+    // Every released (identity, digest) pair is compared on its own: the identity holds the
+    // station's key, so two records named alike under different keys never stand in for
+    // each other (🌫 on #144), and only an exact pair already taken is skipped.
+    const compared = new Set<string>();
+    const consider = (identity: string, ref: HeardRef, text: string): void => {
+      const digest = createHash("sha256").update(text, "utf8").digest("hex");
+      if (shown.get(identity)?.has(digest)) {
+        const pair = `${identity}\u0000${digest}`;
+        if (!compared.has(pair)) {
+          compared.add(pair);
+          records.push({ ...ref, text });
+        }
+      } else if (unnamed.get(identity)?.has(digest)) {
+        unchecked = COPY_UNCHECKED.unnamed;
+      }
+    };
+    for (const item of items) {
+      if (item.text === undefined || item.text === "") {
+        continue;
+      }
+      const { station, stream, epoch, seq } = item;
+      consider(
+        canticleIdentity(item),
+        { station, stream, epoch, seq },
+        item.text,
+      );
+    }
+    // Held text released to this session: a hold outlives its record. A fault reading the
+    // store reaches copyCheck, which fails open.
+    for (const item of this.store.heldItems(ear)) {
+      if (item.text === null || item.text === "") {
+        continue;
+      }
+      const { station, stream, epoch, seq } = item;
+      consider(item.itemId, { station, stream, epoch, seq }, item.text);
+    }
+    return { records, unchecked: live ?? unchecked };
+  }
+
+  /**
+   * The hold tool (the held state): keeps the live record `ref` names only if custody says it
+   * was released whole to `sessionId`, by the copy guard's own predicate (`canticleReleasedTo`:
+   * a push the host confirmed to that session, or its own `hear`, shown whole), with the live
+   * item's identity and digest matching. Every other case, an unknown record included, gets
+   * `HOLD_REFUSED` and nothing else, so a hold is no oracle for text the session never
+   * received. Caps are checked only after that, so they tell nothing either.
+   */
+  private holdCanticle(
+    ear: string,
+    sessionId: string,
+    args: Record<string, unknown>,
+  ): string {
+    const request = parseHold(args);
+    const view = this.options.canticleHear;
+    if (!view) {
+      throw new Error(
+        "canticle is not enabled on this daemon (config canticle.enabled); nothing was held",
+      );
+    }
+    let items: HearView["items"];
+    try {
+      items = view(ear).items;
+    } catch {
+      throw new Error(
+        "not held: canticle's live set can't be read right now (see ear_status); nothing was stored",
+      );
+    }
+    const item = releasedLive(
+      request.ref,
+      items,
+      this.store.canticleReleasedTo(ear, sessionId),
+    );
+    if (item === undefined) {
+      throw new Error(HOLD_REFUSED);
+    }
+    const text = holdRecord(
+      this.store,
+      ear,
+      sessionId,
+      this.clock.now(),
+      request,
+      item,
+    );
+    this.logger.log("info", "canticle.held", { ear });
+    return text;
+  }
+
   /** `hear` showed these payloads to the ear's own session: custody, echoed at the return. */
   private recordHear(
     client: Client,
@@ -4272,6 +4625,42 @@ export class Daemon {
           ? `open: the derived op may publish from these ${gate.sources.length} records`
           : gate.reason,
       },
+      null,
+      2,
+    );
+  }
+
+  /**
+   * The canticle_guide tool (binary-canticle RFC-0002 §3.3, the trainboard's first slice):
+   * what is on air now, one row per tuned station:stream, from the listener's own view.
+   * A look, not an arrival: it reads the source's metadata-only view (no payload is read,
+   * decoded or copied for it) and the ear's delivery modes. It records no custody or
+   * exposure, marks no event seen, echoes no push, tunes or mutes nothing, wakes no one,
+   * and reaches no network. Reading the modes purges attention rows whose TTL has already
+   * lapsed, as every read of them does; no live choice changes.
+   */
+  private canticleGuide(client: Client, args: Record<string, unknown>): string {
+    const ear = this.readableEar(client, args);
+    if (!this.options.canticleGuide) {
+      return "canticle is not enabled on this daemon (config canticle.enabled).";
+    }
+    const query = stringArg(args, "query");
+    const cursor = stringArg(args, "cursor");
+    const limit = numberArg(args, "limit", 20, 100);
+    const view = this.options.canticleGuide(ear);
+    // An ear that tunes nothing still sees what is on air untuned, when anything is.
+    if (!view.tuned && (view.untuned ?? []).length === 0) {
+      return "canticle: this ear tunes no station:stream (config canticle.tune).";
+    }
+    const delivery = this.canticle;
+    return JSON.stringify(
+      guideView(view, {
+        ear,
+        query,
+        cursor,
+        limit,
+        mode: (target) => delivery?.modeOf(ear, target) ?? "off",
+      }),
       null,
       2,
     );
@@ -5315,6 +5704,70 @@ export class Daemon {
       botLoopCooling: this.botLimiter.cooling(this.clock.now()),
       ambientWakeCooling: this.ambientLimiter.cooling(this.clock.now()),
       counters: this.store.counters(),
+    };
+  }
+
+  /**
+   * One ear's status (`frond-ear status --ear <name>`, #151), or undefined for a name
+   * that is no ear this daemon serves. A reader asking about one ear gets that ear's row,
+   * the very row `status` carries, and of the daemon-wide fields only what isn't about
+   * another ear:
+   * - kept whole: `paused` (one switch for every ear), `gateway` (the bot's one Discord
+   *   link) and `catchUp.running` (one read-back for every chat);
+   * - `canticle`: the one source's own state and health whole; what it keeps by station
+   *   or `station:stream` for every ear together (`appliedTune`, `stations`, `liveSet`)
+   *   cut to this ear's tune; every tally of every station's records left out
+   *   (canticleStatusFor says how, and why);
+   * - `ambiguousSends`: only sends this ear's sessions made, as its attach shows them
+   *   (#49); a script's send is no session's and stays in `status` alone;
+   * - `catchUp.owed`, `botLoopCooling`, `ambientWakeCooling`: only chats routed to this
+   *   ear; `catchUp.last` as ear_status already filters it;
+   * - `counters`: only this ear's own (`<counter>.<ear>`). The daemon totals are left
+   *   out: each sums every ear's traffic, so beside this ear's row they would tell the
+   *   others' activity.
+   * `ear` names the scope, so a CLI can tell this from an older daemon's whole status.
+   * A presentation scope, not an access boundary: `status` has no caller identity, so any
+   * client of the socket may ask for any ear's view.
+   */
+  public earStatus(name: string): object | undefined {
+    if (!Object.hasOwn(this.config.ears, name)) {
+      return undefined;
+    }
+    const view = this.status(name) as {
+      paused: boolean;
+      gateway: object;
+      canticle: object;
+      ears: object[];
+      ambiguousSends: AmbiguousSend[];
+      catchUp: { owed: number; running: boolean; last: object | null };
+      botLoopCooling: string[];
+      ambientWakeCooling: string[];
+      counters: Record<string, number>;
+    };
+    const owns = (chatId: string) => this.earForChat(chatId) === name;
+    return {
+      ear: name,
+      paused: view.paused,
+      gateway: view.gateway,
+      canticle: canticleStatusFor(view.canticle, name),
+      ears: view.ears,
+      ambiguousSends: view.ambiguousSends.filter(
+        (send) => send.sessionEar === name,
+      ),
+      catchUp: {
+        ...view.catchUp,
+        owed: this.store.owedCatchUps().filter((owed) => owns(owed.chatId))
+          .length,
+      },
+      botLoopCooling: view.botLoopCooling.filter(owns),
+      ambientWakeCooling: view.ambientWakeCooling.filter(owns),
+      counters: Object.fromEntries(
+        Object.entries(view.counters).filter(
+          ([counter]) =>
+            counter.includes(".") &&
+            counter.slice(counter.indexOf(".") + 1) === name,
+        ),
+      ),
     };
   }
 
