@@ -12,6 +12,7 @@ import { randomBytes } from "node:crypto";
 
 import { cleanName, cleanText } from "../render.ts";
 import type { HearView, LiveItem } from "./receptor.ts";
+import { tunes } from "./tune.ts";
 
 /** Receiver-measured age (now − issued_at − δ̂) above which an item is marked `aged` (§6.3). */
 export const STALE_AFTER_MS: Readonly<Record<string, number>> = {
@@ -45,9 +46,9 @@ export function token(value: unknown): string {
 /** A quoted banner value: single-line and quote-free. */
 const quotedName = (value: string) => cleanName(value).replace(/"/gu, "'");
 
-const digits = (value: unknown) =>
+export const digits = (value: unknown) =>
   /^\d{1,20}$/u.test(String(value)) ? String(value) : "unavailable";
-const hex = (value: unknown, length: number) =>
+export const hex = (value: unknown, length: number) =>
   /^[0-9a-f]+$/iu.test(String(value))
     ? String(value).slice(0, length)
     : "unavailable";
@@ -62,9 +63,18 @@ function stripLookalikes(text: string): string {
     );
 }
 
-function quoted(text: string): string {
+/**
+ * A payload's text as a banner shows it, before the `> ` quoting: cleaned, and with any
+ * look-alike of our own frame defused. The letters' copy guard compares against this form.
+ */
+export function shownText(text: string): string {
   // Clean first: removing invisible controls can join a look-alike back together.
-  return stripLookalikes(cleanText(text))
+  return stripLookalikes(cleanText(text));
+}
+
+/** A payload as every banner shows it: cleaned, look-alikes defused, each line quoted "> ". */
+export function quoted(text: string): string {
+  return shownText(text)
     .split("\n")
     .map((line) => `> ${line}`)
     .join("\n");
@@ -77,8 +87,14 @@ function prefix(text: string, n: number): string {
   return text.slice(0, code >= 0xd800 && code <= 0xdbff ? end - 1 : end);
 }
 
-/** §14.13: only the payload goes inside the untrusted wrapper; the banner stays out. */
-function wrapped(item: LiveItem, payload: string): string[] {
+/**
+ * §14.13: only the payload goes inside the untrusted wrapper; the banner stays out. A held
+ * record (held.ts) is read back inside the same wrapper.
+ */
+export function wrapped(
+  item: Pick<LiveItem, "station" | "key">,
+  payload: string,
+): string[] {
   const id = randomBytes(6).toString("hex");
   return [
     `<<<EXTERNAL_UNTRUSTED_CONTENT id="${id}">>>`,
@@ -308,11 +324,7 @@ export function hearResult(
   if (options.delivery !== undefined) head.push(options.delivery);
   const wanted = options.stream;
   const narrow = wanted
-    ? (station: string, stream: string) => {
-        const at = wanted.indexOf(":");
-        const s = wanted.slice(0, at);
-        return (s === "*" || s === station) && wanted.slice(at + 1) === stream;
-      }
+    ? (station: string, stream: string) => tunes([wanted], station, stream)
     : undefined;
   head.push(...omissionLines(view, narrow));
   if (view.stations.length > 0) {

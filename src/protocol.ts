@@ -23,7 +23,24 @@ export type ClientMessage =
     }
   | { type: "offered"; batchId: number }
   | { type: "call"; id: number; tool: string; args: Record<string, unknown> }
-  | { type: "status"; id: number }
+  /** `ear` (#151): only that ear's view; an ear the daemon doesn't serve refuses. */
+  | { type: "status"; id: number; ear?: string }
+  /** `frond-ear coverage-export` (#150): one read-only page of coverage-export/0. */
+  | {
+      type: "coverage_export";
+      id: number;
+      ear: string;
+      subject?: string;
+      cursor?: string;
+    }
+  /** `frond-ear coverage-signals` (#150 slice 2): one page of a window's admission cursor. */
+  | {
+      type: "coverage_signals";
+      id: number;
+      ear: string;
+      subject: string;
+      after?: string;
+    }
   | { type: "inject"; id: number; message: unknown }
   | { type: "session"; sessionId: string; source?: string }
   /** A seat's SessionStart hook: release the ear's letters (#88). */
@@ -72,6 +89,8 @@ export type ClientMessage =
       idleFloor?: number;
       /** The hook event that read it; only PostToolUse and UserPromptSubmit can show a notice (#107). */
       event?: string;
+      /** tokens is null because the newest usage was invalid, not because a compaction ran (#109). */
+      unknown?: true;
       /** The hook's CLAUDE_PID, as on a release (#111). */
       hostPid?: number;
     };

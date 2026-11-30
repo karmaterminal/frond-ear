@@ -46,9 +46,11 @@ function letter(store: EventStore, body = "owed: finish the review") {
     body,
     bytes: body.length,
     assumed: [],
+    heard: [],
     leftAt: AT - 60_000,
     expiresAt: AT + 86_400_000,
     releasesAtLeave: 0,
+    copyUnchecked: null,
   });
 }
 
