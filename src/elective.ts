@@ -11,10 +11,14 @@
  *    `compaction.enabled`, the holder's own known session, a letter left since the last
  *    release, no hold standing, one in flight per ear, a cooldown);
  * 2. **firing**: that same session's Stop hook (`compact-seam --hook`) said its turn
- *    ended; after a settle wait the daemon checks the pane runs this session's Claude
- *    (its pid among the shim's ancestors) and reads idle (an empty prompt, no busy
- *    marker), then types `/compact <focus>` with `send-keys -l` and, after a short delay,
- *    a separate Enter. A pane that doesn't read idle types nothing and stays armed;
+ *    ended; after a settle wait the daemon resolves the configured target once to its
+ *    `%pane_id` (a name follows the active pane on every command, #178), checks that
+ *    pane runs this session's Claude (its pid among the shim's ancestors) and reads idle
+ *    (an empty prompt, no busy marker), re-checks the same pane and pid, types
+ *    `/compact <focus>` with `send-keys -l`, re-checks again, and only then sends a
+ *    separate Enter, every command naming only the %pane_id. A pane that doesn't read
+ *    idle types nothing and stays armed. A pane that changes after the text gets no Enter
+ *    anywhere: failed as `possible-stranded-draft`;
  * 3. **fired**: done only when the seat's SessionStart hook reports `source=compact` for
  *    the same session; anything else, or the proof timeout, is failed. Never retried.
  *
@@ -208,6 +212,9 @@ export function paneIdle(capture: string): PaneVerdict {
   }
   return { idle: true };
 }
+
+/** One display-message answers both: the pane's stable id and its process. */
+const PANE_FORMAT = "#{pane_id} #{pane_pid}";
 
 /** One tmux command: argv only, never a shell. */
 export type TmuxRunner = (
@@ -489,6 +496,58 @@ export class ElectiveCompaction {
     });
   }
 
+  /**
+   * What a tmux target names now: its %pane_id and pane_pid, from one display-message.
+   * Unreadable when tmux fails or answers in any other shape (no pane, a dead server).
+   */
+  private async paneIdentity(
+    argv: (...rest: string[]) => string[],
+    target: string,
+  ): Promise<
+    | { kind: "pane"; paneId: string; panePid: number }
+    | { kind: "unreadable"; why: string }
+  > {
+    const answer = await this.deps.tmux(
+      argv("display-message", "-p", "-t", target, PANE_FORMAT),
+    );
+    if (answer.code !== 0) {
+      return { kind: "unreadable", why: `exit ${answer.code}` };
+    }
+    const match = /^(%\d{1,9}) (\d{1,10})$/u.exec(answer.stdout.trim());
+    const panePid = Number(match?.[2]);
+    if (!match?.[1] || !Number.isSafeInteger(panePid) || panePid <= 1) {
+      return { kind: "unreadable", why: "no pane id and pid in its answer" };
+    }
+    return { kind: "pane", paneId: match[1], panePid };
+  }
+
+  /**
+   * Null when `paneId` still exists, still runs `panePid`, and that pid is still among the
+   * ancestors of the shim holding the ear for this session; otherwise what changed.
+   */
+  private async samePane(
+    argv: (...rest: string[]) => string[],
+    ear: string,
+    sessionId: string,
+    paneId: string,
+    panePid: number,
+  ): Promise<string | null> {
+    const now = await this.paneIdentity(argv, paneId);
+    if (now.kind === "unreadable") {
+      return `it is gone or unreadable: ${now.why}`;
+    }
+    if (now.paneId !== paneId) {
+      return `tmux answered for ${now.paneId}`;
+    }
+    if (now.panePid !== panePid) {
+      return "its process changed (respawned)";
+    }
+    if (!(this.deps.hostPids(ear, sessionId) ?? []).includes(panePid)) {
+      return "it no longer runs the Claude Code holding the ear for this session";
+    }
+    return null;
+  }
+
   /** The seam: check, then type. Never throws; every exit leaves a state. */
   private async seam(request: Request): Promise<void> {
     const { ear, sessionId } = request;
@@ -534,27 +593,29 @@ export class ElectiveCompaction {
     this.deps.typing(ear, true);
     let typed = false;
     try {
-      const pane = await this.deps.tmux(
-        argv("display-message", "-p", "-t", target, "#{pane_pid}"),
-      );
+      // Resolve the configured target once, to the pane's own id (#178, 🩸): a session
+      // or window name follows whichever pane is active, on every command, so a pane
+      // switch after the check would send the keys somewhere else. Every later command
+      // names only this %pane_id; tmux never reuses one while its server runs.
+      const resolved = await this.paneIdentity(argv, target);
       if (!this.live(request, "firing")) {
         return;
       }
-      if (pane.code !== 0) {
-        this.skip(request, `tmux could not read the pane (exit ${pane.code})`);
+      if (resolved.kind === "unreadable") {
+        this.skip(request, `tmux could not resolve the pane (${resolved.why})`);
         return;
       }
-      const panePid = Number(pane.stdout.trim());
-      if (!Number.isSafeInteger(panePid) || !pids.includes(panePid)) {
+      const { paneId, panePid } = resolved;
+      if (!pids.includes(panePid)) {
         this.settle(
           request,
           "failed",
-          `the configured pane (${target}) does not run this session's Claude Code: its pid is not among the shim's ancestors. Check ears.${ear}.compaction.tmuxTarget`,
+          `the configured pane (${target}, now ${paneId}) does not run this session's Claude Code: its pid is not among the shim's ancestors. Check ears.${ear}.compaction.tmuxTarget`,
         );
         return;
       }
       const capture = await this.deps.tmux(
-        argv("capture-pane", "-p", "-t", target),
+        argv("capture-pane", "-p", "-t", paneId),
       );
       if (!this.live(request, "firing")) {
         return;
@@ -562,7 +623,7 @@ export class ElectiveCompaction {
       if (capture.code !== 0) {
         this.skip(
           request,
-          `tmux could not capture the pane (exit ${capture.code})`,
+          `tmux could not capture pane ${paneId} (exit ${capture.code})`,
         );
         return;
       }
@@ -571,23 +632,57 @@ export class ElectiveCompaction {
         this.skip(request, verdict.why);
         return;
       }
+      // Re-checked right before the keys: the same pane, the same process, still this
+      // session's. A pane gone or respawned since the read gets nothing.
+      const before = await this.samePane(argv, ear, sessionId, paneId, panePid);
+      if (!this.live(request, "firing")) {
+        return;
+      }
+      if (before !== null) {
+        this.settle(
+          request,
+          "failed",
+          `pane ${paneId} changed between the read and the keys (${before}); nothing was typed`,
+        );
+        return;
+      }
       typed = true;
       const text = await this.deps.tmux(
-        argv("send-keys", "-t", target, "-l", compactCommand(request.focus)),
+        argv("send-keys", "-t", paneId, "-l", compactCommand(request.focus)),
       );
       if (text.code !== 0) {
         this.settle(
           request,
           "failed",
-          `tmux refused the keys (exit ${text.code}); check the pane: part of the command may sit in the input box`,
+          `tmux refused the keys for pane ${paneId} (exit ${text.code}); check it: part of the command may sit in its input box`,
         );
         return;
       }
-      // From here the text is in the box: Enter goes whatever else happened, or it
-      // would sit there as a draft and block channel injection.
       await this.delay(ELECTIVE_LIMITS.enterDelayMs);
+      // Enter only into the pane the text went to, still the same process. If that pane
+      // changed identity meanwhile, an Enter there would submit into something that is
+      // not this session; none is sent, and the typed text may sit stranded as a draft
+      // in that pane (it blocks channel injection there). Said, never hidden.
+      const between = await this.samePane(
+        argv,
+        ear,
+        sessionId,
+        paneId,
+        panePid,
+      );
+      if (this.requests.get(ear) !== request) {
+        return;
+      }
+      if (between !== null) {
+        this.settle(
+          request,
+          "failed",
+          `possible-stranded-draft: the /compact text was typed into pane ${paneId}, which then changed before Enter (${between}). No Enter was sent, to that pane or any other, so /compact ${request.focus === "" ? "" : "(with your focus) "}may be sitting unsubmitted in pane ${paneId}; if that pane still exists, its draft blocks channel injection there until someone clears it by hand`,
+        );
+        return;
+      }
       const enter = await this.deps.tmux(
-        argv("send-keys", "-t", target, "Enter"),
+        argv("send-keys", "-t", paneId, "Enter"),
       );
       if (this.requests.get(ear) !== request) {
         return;
@@ -596,7 +691,7 @@ export class ElectiveCompaction {
         this.settle(
           request,
           "failed",
-          `the /compact was typed but Enter failed (exit ${enter.code}): it may sit as a draft in the input box`,
+          `the /compact was typed but Enter failed (exit ${enter.code}): it may sit as a draft in pane ${paneId}'s input box`,
         );
         return;
       }

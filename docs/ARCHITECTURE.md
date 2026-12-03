@@ -151,6 +151,10 @@ A session can ask for its own compaction with `request_compaction`, and direct i
   Claude process (its `pane_pid` is among the shim's ancestor pids) and `paneIdle` finds an empty
   prompt and no busy marker. The idle check fails closed: a pane that isn't idle stays armed.
   Discord batches for the ear wait while it types.
+- **One pane, by id.** The target is resolved once per seam to its `%pane_id` and `pane_pid`, and
+  every later tmux command names only that id. The id and the pid are checked again right before
+  the text and before `Enter` (#178). A change before the text sends nothing. A change after it
+  sends no `Enter` and fails as `possible-stranded-draft`, and the session is told.
 - **Literal keys, argv only**: `send-keys -l`, then a separate `Enter`.
 - **Proof**: done only on a `SessionStart` with `source=compact` for the same session (the
   release hook); otherwise failed, with no retry. The outcome goes to the session as a

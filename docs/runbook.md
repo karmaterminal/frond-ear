@@ -526,21 +526,35 @@ command into the seat's own tmux pane, only after the turn has ended.
      `reason` is one line of 1 to 200 characters.
 2. **The seam.** The seat's `Stop` hook runs `frond-ear compact-seam --ear <ear> --hook`. When it
    names the session that armed the request, the daemon waits 1.5 s and then:
-   - asks tmux for the configured pane's pid (`display-message -p -t <target> '#{pane_pid}'`).
-     That pid must be among the ancestor pids the shim reported (#111), so the pane runs this
-     session's Claude Code. Otherwise the request **fails** (wrong target), and nothing is typed;
-   - reads the pane (`capture-pane -p -t <target>`). It is **idle** only when the last prompt line
+   - **resolves the target once** to the pane's own id and process:
+     `display-message -p -t <target> '#{pane_id} #{pane_pid}'`. A session or window name follows
+     whichever pane is active, on every command, so after this one call every tmux command names
+     only that `%pane_id` (#178; tmux never reuses a pane id while its server runs). The pid must
+     be among the ancestor pids the shim reported (#111), so the pane runs this session's Claude
+     Code. Otherwise the request **fails** (wrong target), and nothing is typed;
+   - reads the pane (`capture-pane -p -t <%pane_id>`). It is **idle** only when the last prompt line
      (`>` or `❯`) is empty, the box's bottom border is directly under it, and no busy marker
      (`esc to interrupt`, a running hook) shows just above the box. A draft, a multi-line draft, a
      dialog (`❯ 1. Yes`), a placeholder hint or an unrecognized screen is not idle: nothing is
      typed, `skips` and `lastSkip` say why, and the request waits for the next `Stop`. An armed
      request that finds no idle seam within 30 minutes fails.
-3. **The relay.** `tmux send-keys -t <target> -l "/compact <focus>"`, then 300 ms later a separate
-   `tmux send-keys -t <target> Enter`, run as argv (`execFile`), never through a shell. The ear's
-   Discord batches wait from the pane read until Enter, so a push can't start a turn under the
-   keys; they flow once Enter is sent. Canticle pushes, wakes and Claude Code's own background
-   notifications are not held. Once the text is typed, Enter always follows, since a `/compact`
-   left in the box would block channel injection.
+3. **The relay.** Right before the text, the pane is checked again: the same `%pane_id`, still
+   there, with the same `pane_pid`, still among this session's shim ancestors. If any of that
+   changed (the pane was killed or respawned), the request **fails** and no key is sent. Then
+   `tmux send-keys -t <%pane_id> -l "/compact <focus>"`, run as argv (`execFile`), never through
+   a shell. 300 ms later the same check runs again, and only if it passes does a separate
+   `tmux send-keys -t <%pane_id> Enter` follow. The ear's Discord batches wait from the pane read
+   until Enter, so a push can't start a turn under the keys; they flow once Enter is sent.
+   Canticle pushes, wakes and Claude Code's own background notifications are not held.
+   - **Stranded draft.** If the check between the text and Enter fails, the text is already in
+     that pane's input box, and Enter can't safely go anywhere: not to the pane, which is no
+     longer this session's, and never to another pane. No Enter is sent. The request **fails**
+     with a reason starting `possible-stranded-draft`, and the session's event says that
+     `/compact …` may be sitting unsubmitted in that pane. If the pane still exists, the draft
+     blocks channel injection there until someone clears it by hand. Nothing is retried.
+   - Between the last check and each `send-keys` there is still a window of one tmux call. A
+     pane respawned exactly there would take the keys into its new process. A pane id can't be
+     moved to another pane, though, so the keys can never reach a different pane.
 4. **The proof.** The request is **done** only when the seat's `SessionStart` hook
    (`release --hook`, already installed for letters) reports `source=compact` for the **same
    session id** within 10 minutes. Any other `SessionStart` meanwhile (another session's compact,
@@ -568,9 +582,13 @@ auto compaction, say) cancels it, and so does another session taking the ear.
 }
 ```
 
-`tmuxTarget` is what `tmux -t` takes: a session name, `session:window.pane` or a `%pane` id, never
-starting with `-`. `enabled: true` without one refuses to load, because frond-ear never guesses a
-pane. `tmuxSocket` (an absolute path, passed as `-S`) is for a seat whose tmux isn't on the default
+`tmuxTarget` is what `tmux -t` takes: a session name, `session:window.pane` or a `%pane_id`, never
+starting with `-`. **A `%pane_id` is recommended** (`tmux display-message -p -t <seat> '#{pane_id}'`
+reads it): it names one pane and nothing else. It has to be updated when the seat's tmux is
+recreated (seat-rez starts a new pane with a new id), and until then the request fails at the pid
+check, never types elsewhere. A name works too, and it is still resolved once per seam to a
+`%pane_id` that every later command uses. `enabled: true` without a target refuses to load,
+because frond-ear never guesses a pane. `tmuxSocket` (an absolute path, passed as `-S`) is for a seat whose tmux isn't on the default
 socket. The daemon runs `tmux` as its own user, so the pane must be on a tmux server that user can
 reach, on the daemon's host.
 

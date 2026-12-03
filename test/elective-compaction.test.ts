@@ -89,11 +89,29 @@ const HISTORY_ONLY = ["> what was asked", "", "⏺ the answer"].join("\n");
 
 // ---- fakes ---------------------------------------------------------------------------
 
+/** The seat's own pane, and a second pane in the same tmux session (another program). */
+const PANE = "%7";
+const OTHER_PANE = "%8";
+
+interface FakePane {
+  pid: number;
+  capture: string;
+}
+
+/**
+ * A tmux server in miniature. A pane id (`%7`) names that pane while it exists; any
+ * other target (a session or window name) names whichever pane is active *at that
+ * call*, as real tmux resolves it on every command (🩸 on #178).
+ */
 interface FakeTmux {
   run: TmuxRunner;
   calls: string[][];
+  panes: Map<string, FakePane>;
+  active: string;
+  /** The seat pane's capture (kept as `pane` for the rows that only change the screen). */
   pane: string;
-  pid: number;
+  /** Runs after each call is recorded and before it is answered: the world moving. */
+  onCall?: (argv: string[], index: number) => void;
   /** A deferred answer for the next `send-keys -l`, to hold the typing window open. */
   holdLiteral?: { resolve: () => void; promise: Promise<void> };
 }
@@ -101,15 +119,30 @@ interface FakeTmux {
 function fakeTmux(pane = IDLE_BOX): FakeTmux {
   const fake: FakeTmux = {
     calls: [],
+    panes: new Map([
+      [PANE, { pid: PANE_PID, capture: "" }],
+      [OTHER_PANE, { pid: 31_337, capture: IDLE_BOX }],
+    ]),
+    active: PANE,
     pane,
-    pid: PANE_PID,
     run: async (argv) => {
       fake.calls.push([...argv]);
+      fake.onCall?.(argv, fake.calls.length - 1);
+      const target = argv[argv.indexOf("-t") + 1] ?? "";
+      const id = target.startsWith("%") ? target : fake.active;
+      const found = fake.panes.get(id);
+      if (!found) {
+        // tmux 3.8 answers display-message for a killed %pane_id with a blank line and
+        // exit 0 (checked on a private server); other commands exit 1.
+        return argv.includes("display-message")
+          ? { code: 0, stdout: " \n" }
+          : { code: 1, stdout: "" };
+      }
       if (argv.includes("display-message")) {
-        return { code: 0, stdout: `${fake.pid}\n` };
+        return { code: 0, stdout: `${id} ${found.pid}\n` };
       }
       if (argv.includes("capture-pane")) {
-        return { code: 0, stdout: fake.pane };
+        return { code: 0, stdout: id === PANE ? fake.pane : found.capture };
       }
       if (argv.includes("-l") && fake.holdLiteral) {
         await fake.holdLiteral.promise;
@@ -575,17 +608,23 @@ test("fires after Stop with an idle pane: exact argv, literal text, then a separ
     const shim = attach(h);
     await armed(h, shim, "  keep the PR   thread ");
     await seam(h);
+    // The name is resolved once; every later command names the pane's own id, and the
+    // pane is re-checked right before each send.
     assert.deepEqual(tmux.calls, [
-      ["display-message", "-p", "-t", TARGET, "#{pane_pid}"],
-      ["capture-pane", "-p", "-t", TARGET],
-      ["send-keys", "-t", TARGET, "-l", "/compact keep the PR thread"],
+      ["display-message", "-p", "-t", TARGET, "#{pane_id} #{pane_pid}"],
+      ["capture-pane", "-p", "-t", PANE],
+      ["display-message", "-p", "-t", PANE, "#{pane_id} #{pane_pid}"],
+      ["send-keys", "-t", PANE, "-l", "/compact keep the PR thread"],
     ]);
     h.timers.advance(ELECTIVE_LIMITS.enterDelayMs - 1);
     await settle();
     assert.equal(sendKeys(tmux).length, 1, "Enter waits for its delay");
     h.timers.advance(1);
     await settle();
-    assert.deepEqual(tmux.calls.at(-1), ["send-keys", "-t", TARGET, "Enter"]);
+    assert.deepEqual(tmux.calls.slice(-2), [
+      ["display-message", "-p", "-t", PANE, "#{pane_id} #{pane_pid}"],
+      ["send-keys", "-t", PANE, "Enter"],
+    ]);
     const state = await view(h, shim);
     assert.equal(state.state, "fired");
     assert.equal(typeof state.request?.firedAt, "number");
@@ -606,12 +645,15 @@ test("a configured tmux socket goes first, as -S <path>", async () => {
     const shim = attach(h);
     await armed(h, shim, "");
     await fire(h);
-    assert.deepEqual(tmux.calls.at(-2), [
+    for (const call of tmux.calls) {
+      assert.deepEqual(call.slice(0, 2), ["-S", "/run/user/1000/tmux-seat"]);
+    }
+    assert.deepEqual(sendKeys(tmux)[0], [
       "-S",
       "/run/user/1000/tmux-seat",
       "send-keys",
       "-t",
-      TARGET,
+      PANE,
       "-l",
       "/compact",
     ]);
@@ -625,7 +667,7 @@ test("a pane that doesn't run this session's Claude is never typed into: failed,
   try {
     const shim = attach(h);
     await armed(h, shim);
-    tmux.pid = 999;
+    tmux.panes.set(PANE, { pid: 999, capture: "" });
     await seam(h);
     assert.equal(sendKeys(tmux).length, 0);
     const state = await view(h, shim);
@@ -675,11 +717,156 @@ test("Discord batches wait while the daemon types, and flow once Enter is sent",
     await settle();
     h.timers.advance(ELECTIVE_LIMITS.enterDelayMs);
     await settle();
-    assert.deepEqual(tmux.calls.at(-1), ["send-keys", "-t", TARGET, "Enter"]);
+    assert.deepEqual(tmux.calls.at(-1), ["send-keys", "-t", PANE, "Enter"]);
     assert.equal(
       shim.connection.events().filter((event) => event.batchId !== null).length,
       before + 1,
       "the held batch goes out after Enter",
+    );
+  } finally {
+    h.dispose();
+  }
+});
+
+// ---- the pane is resolved once (🩸 on #178) -------------------------------------------
+
+test("the active pane switching after the check: capture and both sends still go to the original %pane_id", async () => {
+  const { h, tmux } = setup();
+  try {
+    const shim = attach(h);
+    await armed(h, shim);
+    // Right after the name resolved (to the seat's pane, which passed the pid check),
+    // someone selects the other pane in the session: the name now means that one.
+    tmux.onCall = (_argv, index) => {
+      if (index === 1) {
+        tmux.active = OTHER_PANE;
+      }
+    };
+    await fire(h);
+    assert.equal((await view(h, shim)).state, "fired");
+    const after = tmux.calls.slice(1);
+    assert.ok(after.length >= 5);
+    for (const call of after) {
+      assert.ok(call.includes(PANE), `names ${PANE}: ${call.join(" ")}`);
+      assert.ok(!call.includes(TARGET), `never the name: ${call.join(" ")}`);
+      assert.ok(!call.includes(OTHER_PANE), call.join(" "));
+    }
+    assert.deepEqual(
+      sendKeys(tmux).map((call) => call[2]),
+      [PANE, PANE],
+      "the text and the Enter both went to the seat's pane",
+    );
+  } finally {
+    h.dispose();
+  }
+});
+
+test("every tmux call after the first names the %pane_id, never the configured name", async () => {
+  const { h, tmux } = setup();
+  try {
+    const shim = attach(h);
+    await armed(h, shim);
+    await fire(h);
+    assert.deepEqual(tmux.calls[0]?.slice(-2), [
+      TARGET,
+      "#{pane_id} #{pane_pid}",
+    ]);
+    for (const call of tmux.calls.slice(1)) {
+      assert.equal(call[call.indexOf("-t") + 1], PANE, call.join(" "));
+    }
+  } finally {
+    h.dispose();
+  }
+});
+
+test("a %pane_id configured directly is used as it is", async () => {
+  const { h, tmux } = setup({
+    compaction: { enabled: true, tmuxTarget: PANE },
+  });
+  try {
+    const shim = attach(h);
+    await armed(h, shim);
+    tmux.active = OTHER_PANE;
+    await fire(h);
+    assert.equal((await view(h, shim)).state, "fired");
+    for (const call of tmux.calls) {
+      assert.equal(call[call.indexOf("-t") + 1], PANE, call.join(" "));
+    }
+  } finally {
+    h.dispose();
+  }
+});
+
+test("the pane disappears between the read and the keys: aborted, no keys", async () => {
+  const { h, tmux } = setup();
+  try {
+    const shim = attach(h);
+    await armed(h, shim);
+    // Gone after the idle read, just as the pre-send re-check asks for it.
+    tmux.onCall = (argv) => {
+      if (argv.includes("display-message") && argv.includes(PANE)) {
+        tmux.panes.delete(PANE);
+      }
+    };
+    await fire(h);
+    assert.equal(sendKeys(tmux).length, 0);
+    const state = await view(h, shim);
+    assert.equal(state.last?.state, "failed");
+    assert.match(state.last?.why ?? "", /gone/u);
+    assert.match(state.last?.why ?? "", /nothing was typed/u);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("the pane respawns (a new pid) between the read and the keys: aborted, no keys", async () => {
+  const { h, tmux } = setup();
+  try {
+    const shim = attach(h);
+    await armed(h, shim);
+    tmux.onCall = (argv) => {
+      if (argv.includes("capture-pane")) {
+        tmux.panes.set(PANE, { pid: PANE_PID + 50, capture: "" });
+      }
+    };
+    await fire(h);
+    assert.equal(sendKeys(tmux).length, 0);
+    const state = await view(h, shim);
+    assert.equal(state.last?.state, "failed");
+    assert.match(state.last?.why ?? "", /respawned/u);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("the pane changes between the text and Enter: no Enter anywhere, failed as possible-stranded-draft, and the session is told", async () => {
+  const { h, tmux } = setup();
+  try {
+    const shim = attach(h);
+    await armed(h, shim);
+    tmux.onCall = (argv) => {
+      if (argv.includes("-l")) {
+        tmux.panes.set(PANE, { pid: PANE_PID + 50, capture: "" });
+      }
+    };
+    await fire(h);
+    assert.equal(sendKeys(tmux).length, 1, "the text only");
+    assert.ok(
+      !tmux.calls.some((call) => call.includes("Enter")),
+      "no Enter into any pane, the original or another",
+    );
+    const state = await view(h, shim);
+    assert.equal(state.last?.state, "failed");
+    assert.match(state.last?.why ?? "", /^possible-stranded-draft: /u);
+    assert.doesNotMatch(state.last?.why ?? "", /nothing was typed/u);
+    const told = shim.connection
+      .events()
+      .filter((event) => event.meta.kind === "elective_compaction");
+    assert.equal(told.length, 1);
+    assert.match(told[0]?.content ?? "", /possible-stranded-draft/u);
+    assert.match(
+      told[0]?.content ?? "",
+      /\/compact .* may be sitting unsubmitted in pane %7/u,
     );
   } finally {
     h.dispose();
