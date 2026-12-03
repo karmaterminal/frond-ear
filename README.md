@@ -103,7 +103,7 @@ claude --dangerously-load-development-channels server:frond-ear
 
 The session gets a `kind="attach"` event and acks its nonce; `ear_status` should then show the gateway `connected` and the ear's delivery `confirmed`. @mention the bot from your account in one of the ear's `mentions` channels, and the answer appears there. To let the ear's tools run without a prompt, put `{ "permissions": { "allow": ["mcp__frond-ear"] } }` in that directory's `.claude/settings.local.json`.
 
-**Install the hooks.** Without them, letters never come back, frond-ear can't follow the session across `/clear` or `/resume` (which wakes depend on), and nothing warns before a compaction. Put them in the session's `.claude/settings.json`, with your own paths and ear name, and run them with the same socket environment as the daemon (`FROND_EAR_SOCKET`, if you set it):
+**Install the hooks.** Without them, letters never come back, frond-ear can't follow the session across `/clear` or `/resume` (which wakes depend on), and nothing warns before a compaction. Merge them into the session's existing `.claude/settings.json` (keep any hooks already there; don't replace the file with this example), with your own paths and ear name, and run them with the same socket environment as the daemon (`FROND_EAR_SOCKET`, if you set it):
 
 ```json
 {
@@ -155,7 +155,7 @@ Every hook command exits 0 under `--hook`, so a daemon that is down never blocks
 
 ### GitHub Copilot CLI
 
-An ear can feed a Copilot CLI session instead (`target: "copilot-extension"`). A Copilot CLI extension takes the shim's place, joins the live session, and offers the same tools. Install it with `node src/cli.ts copilot-extension --ear <name>`, which writes to `$COPILOT_HOME/extensions/frond-ear/`, and start Copilot with `copilot --experimental`. Re-run the install after upgrading frond-ear, since it copies the tool schemas and the daemon's address. The `release` and `precompact` commands also read Copilot CLI's hook input (`sessionId`). The [runbook](docs/runbook.md) has the rest.
+An ear can feed a Copilot CLI session instead (`target: "copilot-extension"`). A Copilot CLI extension takes the shim's place, joins the live session, and offers the same tools. Install it with `node src/cli.ts copilot-extension --ear <name>`, which writes to `$COPILOT_HOME/extensions/frond-ear/`, and start Copilot with `copilot --experimental`. Re-run the install after upgrading frond-ear, since it copies the tool schemas and the daemon's address. The `release` and `precompact` commands also read Copilot CLI's hook input (`sessionId`), but that alone doesn't prove the post-compaction letter path end to end: the letters and hooks setup above is for **Claude Code**, and Copilot compaction parity is not yet established. The [runbook](docs/runbook.md) has the rest.
 
 ## Docs
 
