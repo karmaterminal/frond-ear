@@ -4,11 +4,11 @@ import {
   copyFileSync,
   mkdirSync,
   readFileSync,
-  watch,
   writeFileSync,
 } from "node:fs";
+import { spawn } from "node:child_process";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 
 import { connectToDaemon, request, tcpTarget, tcpToken } from "./client.ts";
@@ -16,25 +16,54 @@ import {
   defaultSocketPath,
   loadConfigFile,
   readBotToken,
+  readGithubToken,
   runtimeOptions,
 } from "./config.ts";
+import { watchConfigFile } from "./config-watch.ts";
 import {
+  canticleViews,
   createCanticleSource,
   type CanticleSource,
 } from "./canticle/source.ts";
+import {
+  coverageOwner,
+  CoverageOwnerError,
+  CoverageRecorder,
+  CoverageStore,
+} from "./canticle/coverage.ts";
+import {
+  runCoverageExport,
+  runCoverageSignals,
+} from "./canticle/coverage-cli.ts";
+import { runCoverageValidate } from "./canticle/coverage-validate.ts";
+import { runExposure } from "./canticle/exposure-cli.ts";
+import { runHeldExport } from "./canticle/held-cli.ts";
+import { identityShape, runHouseExport } from "./canticle/house-cli.ts";
 import { Manifest } from "./canticle/manifest.ts";
 import { runConnectorEcho } from "./connector/echo.ts";
 import { Daemon } from "./daemon.ts";
+import { databaseLockPath, lockDatabase } from "./db-lock.ts";
+import { LETTER_HINT, hookInput } from "./letters.ts";
 import { DiscordGateway } from "./gateway.ts";
+import { watchdogOutcome } from "./watchdog.ts";
 import { StructuredLogger } from "./logger.ts";
 import { runDoctor, runInit } from "./onboard.ts";
+import {
+  holdReading,
+  pendingTokens,
+  pressureHookRequested,
+  readTail,
+  runPressureCommand,
+} from "./pressure.ts";
 import type { DaemonMessage } from "./protocol.ts";
 import { EAR_PROTOCOL_VERSION, LineConnection } from "./protocol.ts";
 import { HttpDiscordRest, RecordingRest } from "./rest.ts";
 import { runSend } from "./send.ts";
+import { runStatus } from "./status-cli.ts";
 import { listenTcp, listenUnix } from "./server.ts";
-import { ChannelShim, TOOLS } from "./shim.ts";
+import { ancestorPids, ChannelShim, TOOLS } from "./shim.ts";
 import { EventStore } from "./store.ts";
+import { timeText } from "./store-recovery.ts";
 import type { DiscordMessage } from "./types.ts";
 
 const USAGE = `frond-ear — Discord Gateway ear for long-running Claude Code sessions
@@ -49,13 +78,73 @@ usage:
                                       or --config, --token-file; init prints the env to use)
   frond-ear daemon [--dry-run]        run the gateway daemon (config: FROND_EAR_CONFIG, default ./frond-ear.json)
   frond-ear shim                      run the Claude Code channel shim (stdio MCP; launched by Claude Code)
-  frond-ear status                    print daemon status as JSON
+  frond-ear status [--ear <name>]     print daemon status as JSON; --ear: only that ear's row and the
+                                      daemon-wide fields that aren't about another ear (#151); an unknown
+                                      ear or argument refuses with nothing on stdout. A presentation
+                                      scope, not an access boundary: no caller identity, so anyone who
+                                      can reach the daemon socket can ask for any ear's view
   frond-ear send --chat <id> <text…>  post text as the daemon's bot, from a script (e.g. an alert); only to
                                       chats an ear serves; marks nothing seen; exit 0 once Discord confirmed it
   frond-ear copilot-extension --ear <name> [--dir <path>]
                                       install the Copilot CLI extension for an ear
                                       (default dir $COPILOT_HOME/extensions/frond-ear; run copilot --experimental)
+  frond-ear quota [--json]            this Claude seat's subscription quota (CLAUDE_CONFIG_DIR): weekly and
+                                      5-hour use, reset, level ok|burn|near|exhausted|unknown; read-only, the
+                                      token goes only to api.anthropic.com. The pressure hook says the level
+                                      on each change when FROND_EAR_QUOTA=claude
   frond-ear tap --ear <name>          stream the batches pushed to an ear's attached session (read-only;\n                                      wakes a session without channel push; a shim must be attached)
+  frond-ear release --ear <name> [--source <s>] [--session <id>] [--hook]
+                                      release an ear's letters (#88) to its attached session; for a
+                                      SessionStart hook (matcher startup|compact|clear|resume): --hook reads the
+                                      hook's JSON on stdin (session_id, source) and CLAUDE_PID, which ties
+                                      a /clear's new session to the shim (#111), and always exits 0
+  frond-ear precompact --ear <name> [--session <id>] [--hook]
+                                      print the session's unsettled letters (#102) as compaction-summary
+                                      instructions; for a PreCompact hook: --hook reads session_id on
+                                      stdin, prints nothing on any failure and exits 0, except exit 2 when
+                                      the session's hold_compaction blocks an auto compaction under
+                                      FROND_EAR_HOLD_CEILING tokens (#107; unset: never blocks)
+  frond-ear pressure --hook [--ear <name>] [--bands 150k,200k,300k,450k,650k]
+                                      context pressure for a PostToolUse / UserPromptSubmit / Stop hook: reads
+                                      the transcript's latest token usage and adds one line to the session's
+                                      context on crossing into a new band; with --ear (or FROND_EAR_EAR) also
+                                      reports the reading to the daemon for ear_status (best effort, ≤1 s;
+                                      a PostCompact hook only reports); always exits 0
+  frond-ear pressure --transcript <path>
+                                      print a transcript's latest context size
+  frond-ear exposure --ear <name> [--since <ISO time | epoch ms>] [--json]
+                                      print an ear's canticle exposure ledger (#117; config canticle.exposure,
+                                      off by default): one record per canticle push, fenced before it went out,
+                                      then offered, echoed or unknown. Reads the database read-only; hashes
+                                      and provenance only, never payload text; no network side
+  frond-ear held-export --ear <name> --station <s> --stream <s> --epoch <n> --seq <n> [--before-hold]
+                                      print one held canticle record (hold/held tools) as p57#187's
+                                      heard-item.v0 JSON; --before-hold (before p57's hold, not the ear's) leaves receipt_observations empty.
+                                      Reads the database read-only; prints the record's text; no network side
+  frond-ear house-export --ear <name> [--offline]
+                                      print one JSON document an ear's house card renders from (ews-concept-new
+                                      frond-house §3.C.1): a reader profile from the ear's config (its tune as
+                                      may_read) and a deck of stations and streams, tuned and untuned, from the
+                                      manifest and the daemon's status and canticle_guide; --offline asks the
+                                      daemon nothing. Names and state words only: no payload text, key, id or path
+  frond-ear house-export --gap-names   print every name deck.gaps can carry, and which way each pushes (board held,
+                                      walk broken, not coverage), as JSON a reader holds its own table to
+  frond-ear coverage-export --ear <name> [--subject station:stream] [--cursor <c>]
+                                      print one page (128 rows) of an ear's canticle receiver coverage (#150;
+                                      config canticle.coverage, off by default) as coverage-export/0: intervals
+                                      this ear could observe each tuned station:stream, at one captured cut T.
+                                      evidence or unknown only, never quiet; times, reasons and counters only.
+                                      With canticle.coverage.signals, coverage-export/1: /0 plus signal accounting
+  frond-ear coverage-signals --ear <name> --subject station:stream [--after <c>]
+                                      print one page (128 rows) of one window's admission cursor (#150 slice 2;
+                                      canticle.coverage.signals) as coverage-signals/1: each novel or expired
+                                      arrival's identity metadata, never payload; a dropped row refuses the page
+  frond-ear coverage-validate [--file <coverage.db>] [--keep]
+                                      would coverage.db restore at this daemon's next start? Copies it read-only
+                                      (SQLite backup, -wal included) and checks the copy: rows (OK, or REFUSED with
+                                      each refused row's table, rowid, id and columns, never a value) and start (as
+                                      this environment's daemon: would restore, or would refuse and why) (#164).
+                                      Exit 0 the start would restore, 1 it would not, 2 unreadable
   frond-ear inject --chat <id> --author <id> [--guild <id>] [--name <n>] [--bot] [--mention] <text…>
                                       push a synthetic MESSAGE_CREATE (dry-run or FROND_EAR_ALLOW_INJECT=1)
   frond-ear connector-echo [--public-url https://<host>] [--auth none|bearer|oauth] …
@@ -80,8 +169,47 @@ async function runDaemon(argv: string[]): Promise<void> {
   const runtime = runtimeOptions(env, { dryRun: values["dry-run"] === true });
   const config = loadConfigFile(runtime.configPath);
   const token = runtime.dryRun ? "" : readBotToken(env);
+  // wake_on's read-only token (#111): only in the daemon, never logged or passed on.
+  const githubToken = readGithubToken(env);
   const logger = new StructuredLogger(undefined, token ? [token] : []);
-  const store = new EventStore(runtime.databasePath);
+  // Before the first write (F1): opening the store migrates, prunes, and the daemon
+  // repairs and reconciles. A second daemon must refuse here, not at the socket.
+  const databaseLock = lockDatabase(runtime.databasePath);
+  // The real path the lock was taken for: the store, its sidecars and the lock agree on
+  // one name for the ledger.
+  const databasePath = databaseLock?.database ?? runtime.databasePath;
+  // #115: the store opens (and a corrupt one is set aside, and pending reset markers are
+  // read) only under the lock, at the locked canonical path: the quarantine and its
+  // marker sit beside the database the lock names, and no second daemon can race the
+  // set-aside or record the same reset.
+  const store = new EventStore(databasePath);
+  if (store.reset) {
+    // #115: said once here, and in ear_status for as long as the record stands.
+    logger.log("warn", "store.set_aside", {
+      keptAt: store.reset.keptAt,
+      moved: store.reset.moved,
+      // SQLite's own words or quick_check's page findings, never ledger text ("error"
+      // is a key the logger redacts wholesale).
+      found: store.reset.error,
+    });
+  }
+  if (store.ignoredMarkers.length > 0) {
+    // Pending reset markers not believed (malformed, or naming no moved database):
+    // reported, never acted on, and they never stop a healthy store's start.
+    logger.log("warn", "store.reset_markers_ignored", {
+      count: store.ignoredMarkers.length,
+      markers: store.ignoredMarkers,
+    });
+  }
+  for (const reset of store.recovered) {
+    // A reset an earlier start set aside but never recorded, read back from its marker.
+    logger.log("warn", "store.reset_recovered", {
+      keptAt: reset.keptAt,
+      marker: reset.recoveredFrom,
+      setAsideAt: timeText(reset.at),
+      found: reset.error,
+    });
+  }
   const pruned = store.prune(config.limits.retentionMs);
 
   let gateway: DiscordGateway | undefined;
@@ -96,6 +224,58 @@ async function runDaemon(argv: string[]): Promise<void> {
       store,
       logger,
     });
+  }
+  // Receiver coverage (#150): only when the config turns it on, read at this start. Its own
+  // file beside the database; the source's ordered steps are its only input.
+  const coveragePath = join(dirname(runtime.databasePath), "coverage.db");
+  let coverage: CoverageRecorder | undefined;
+  /** Why coverage was refused at this start: its file is another daemon's, or won't open. */
+  let coverageRefused: string | undefined;
+  if (canticle && config.canticle?.coverage?.enabled) {
+    // The file is this daemon's alone (🌿 on #152): its database and endpoint name it.
+    const endpointTcp = tcpTarget(env);
+    const owner = coverageOwner({
+      databasePath: runtime.databasePath,
+      endpoint: endpointTcp
+        ? `${endpointTcp.host}:${endpointTcp.port}`
+        : runtime.socketPath,
+    });
+    // Coverage never stops the daemon from starting (🌿's P3 on #163): a file another daemon
+    // owns, or one that can't be opened (corrupt, truncated, unreadable), refuses coverage for
+    // this start, says why, and the ear runs without it. A file that opens but whose history
+    // can't be read is the recorder's own case: it refuses writes and says `restore_failed`.
+    let coverageStore: CoverageStore | undefined;
+    try {
+      coverageStore = new CoverageStore(coveragePath, owner);
+      coverage = new CoverageRecorder({
+        store: coverageStore,
+        contract: canticle.coverageContract,
+        ears: Object.keys(config.ears),
+        withhold: (name) => identityShape(name) !== null,
+        signals: config.canticle?.coverage?.signals === true,
+        logger,
+      });
+    } catch (error) {
+      coverage = undefined;
+      try {
+        coverageStore?.close();
+      } catch {
+        // Already closed, or never opened: nothing more to release.
+      }
+      coverageRefused =
+        error instanceof CoverageOwnerError
+          ? error.message
+          : // SQLite's fixed word for the result code, never its message: a message can quote
+            // the file (a trigger's text, a table's name; 🌿 on #166, frond-ear#164).
+            `coverage.db could not be opened (${coverageErrorWord(error)})`;
+      logger.log("error", "canticle.coverage_refused", {
+        reason: coverageRefused,
+      });
+    }
+    if (coverage !== undefined) {
+      canticle.setCoverageHooks(coverage);
+      coverage.start();
+    }
   }
   const rest = runtime.dryRun
     ? new RecordingRest(
@@ -118,7 +298,7 @@ async function runDaemon(argv: string[]): Promise<void> {
         // (the structured logger redacts message text by design).
         (call) =>
           process.stderr.write(
-            `dry-run ${call.method} → ${call.channelId}${call.replyTo ? ` (reply to ${call.replyTo})` : ""}${call.emoji ? ` ${call.emoji}` : ""}${call.content ? `:\n${call.content}` : ""}\n`,
+            `dry-run ${call.method} → ${call.channelId}${call.replyTo ? ` (reply to ${call.replyTo})` : ""}${call.emoji ? ` ${call.emoji}` : ""}${call.files ? ` [files: ${call.files.map((file) => `${file.name} ${file.size} B`).join(", ")}]` : ""}${call.content ? `:\n${call.content}` : ""}\n`,
           ),
       )
     : new HttpDiscordRest({ token, apiBase: runtime.apiBase });
@@ -133,15 +313,85 @@ async function runDaemon(argv: string[]): Promise<void> {
     rest,
     logger,
     attachmentsDir: runtime.attachmentsPath,
+    protectedPaths: [
+      runtime.configPath,
+      runtime.databasePath,
+      `${runtime.databasePath}-wal`,
+      `${runtime.databasePath}-shm`,
+      databaseLockPath(runtime.databasePath),
+      ...(databasePath === runtime.databasePath
+        ? []
+        : [databasePath, `${databasePath}-wal`, `${databasePath}-shm`]),
+      ...(databaseLock ? [databaseLock.path] : []),
+      coveragePath,
+      `${coveragePath}-wal`,
+      `${coveragePath}-shm`,
+      ...(env.DISCORD_BOT_TOKEN_FILE ? [env.DISCORD_BOT_TOKEN_FILE] : []),
+      ...(env.FROND_EAR_TOKEN_FILE ? [env.FROND_EAR_TOKEN_FILE] : []),
+      ...(env.FROND_EAR_GITHUB_TOKEN_FILE
+        ? [env.FROND_EAR_GITHUB_TOKEN_FILE]
+        : []),
+    ],
+    ...(githubToken ? { githubToken } : {}),
     allowInject: runtime.allowInject,
     ...(sharedToken ? { token: sharedToken } : {}),
     gatewayStatus: () =>
       gateway?.status() ?? { state: runtime.dryRun ? "dry-run" : "disabled" },
     canticleStatus: () => canticle?.status() ?? { state: "disabled" },
-    ...(canticle
-      ? { canticleHear: (ear: string) => canticle!.hearView(ear) }
+    ...(canticle ? canticleViews(canticle) : {}),
+    ...(coverageRefused !== undefined
+      ? {
+          canticleCoverage: () => ({
+            ok: false,
+            text: `coverage was refused at the daemon's start: ${coverageRefused}`,
+          }),
+        }
+      : {}),
+    ...(coverage
+      ? {
+          canticleCoverage: (request: {
+            ear: string;
+            subject?: string;
+            cursor?: string;
+          }) => {
+            const result = coverage!.exportPage(request);
+            return result.ok
+              ? { ok: true, text: JSON.stringify(result.doc) }
+              : { ok: false, text: result.text };
+          },
+        }
+      : {}),
+    ...(coverage?.signals
+      ? {
+          canticleSignals: (request: {
+            ear: string;
+            subject: string;
+            after?: string;
+          }) => {
+            const result = coverage!.signalsPage(request);
+            return result.ok
+              ? { ok: true, text: JSON.stringify(result.doc) }
+              : { ok: false, text: result.text };
+          },
+        }
       : {}),
   });
+  // Signal handlers go in before the socket can be seen: a SIGTERM from a
+  // supervisor that saw it would otherwise meet the default disposition and
+  // kill the daemon past shutdown (stale socket, store left open). A signal
+  // that lands before startup ends is held until everything shutdown closes
+  // exists.
+  let started = false;
+  let signalled = false;
+  const onSignal = (): void => {
+    if (started) {
+      shutdown(0);
+    } else {
+      signalled = true;
+    }
+  };
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
   const server = tcp
     ? await listenTcp(daemon, tcp.host, tcp.port)
     : await listenUnix(daemon, runtime.socketPath);
@@ -177,7 +427,7 @@ async function runDaemon(argv: string[]): Promise<void> {
   canticle?.start();
 
   let reloadTimer: NodeJS.Timeout | undefined;
-  const watcher = watch(runtime.configPath, () => {
+  const watcher = watchConfigFile(runtime.configPath, () => {
     clearTimeout(reloadTimer);
     reloadTimer = setTimeout(() => {
       try {
@@ -205,16 +455,20 @@ async function runDaemon(argv: string[]): Promise<void> {
     watcher.close();
     gateway?.stop();
     canticle?.stop();
+    coverage?.close();
     server.close();
     void daemon.shutdown().then(({ drained }) => {
       store.close();
+      databaseLock?.release();
       logger.log("info", "daemon.stopped", { code, drained });
       process.exitCode = code;
       setTimeout(() => process.exit(code), 500).unref();
     });
   }
-  process.on("SIGINT", () => shutdown(0));
-  process.on("SIGTERM", () => shutdown(0));
+  started = true;
+  if (signalled) {
+    shutdown(0);
+  }
 }
 
 function runShim(): void {
@@ -225,10 +479,381 @@ function runShim(): void {
     connect: connectToDaemon(env),
     ear: env.FROND_EAR_EAR || undefined,
     sessionId: env.CLAUDE_CODE_SESSION_ID || undefined,
+    hostPids: ancestorPids(),
     token: tcpTarget(env) ? tcpToken(env) : undefined,
   });
   shim.start();
   process.stdin.on("end", () => process.exit(0));
+}
+
+/**
+ * A SessionStart hook's knock (#88): ask the daemon to release an ear's letters.
+ * Under --hook the hook's own JSON (stdin) names the session and the source,
+ * every outcome is one line on stdout (which Claude Code adds to the session's
+ * context), and the exit code is 0, so a down daemon never blocks a session start.
+ */
+async function runRelease(argv: string[]): Promise<void> {
+  let values: {
+    ear?: string;
+    source?: string;
+    session?: string;
+    hook?: boolean;
+  };
+  try {
+    ({ values } = parseArgs({
+      args: argv,
+      options: {
+        ear: { type: "string" },
+        source: { type: "string" },
+        session: { type: "string" },
+        hook: { type: "boolean" },
+      },
+    }));
+  } catch (error) {
+    // --hook always exits 0, bad arguments included; without it, 1 (never 2).
+    process.stdout.write(
+      `frond-ear: letters not released (${error instanceof Error ? error.message : String(error)})\n`,
+    );
+    process.exitCode = argv.includes("--hook") ? 0 : 1;
+    return;
+  }
+  const hook = values.hook === true;
+  let source = values.source;
+  let sessionId = values.session;
+  if (hook && !process.stdin.isTTY) {
+    try {
+      // Claude Code sends session_id, Copilot CLI sessionId (#92); either names it.
+      const input = hookInput(await readStdin(64 * 1024));
+      sessionId ??= input.sessionId;
+      source ??= input.source;
+    } catch {
+      // Unreadable stdin names no session, and the daemon releases nothing without one.
+    }
+  }
+  const ear = values.ear ?? process.env.FROND_EAR_EAR;
+  const hostPid = hook
+    ? Number(process.env.CLAUDE_PID) || undefined
+    : undefined;
+  try {
+    if (!ear) {
+      throw new Error("release needs --ear <name> (or FROND_EAR_EAR)");
+    }
+    const result = await request(
+      {
+        type: "release",
+        ear,
+        ...(source ? { source } : {}),
+        ...(sessionId ? { sessionId } : {}),
+        // Claude Code gives its hooks CLAUDE_PID: the daemon ties this hook to the shim
+        // that process spawned, so a /clear's new session id reaches the ear (#111).
+        ...(hostPid ? { hostPid } : {}),
+      },
+      process.env,
+      5_000,
+    );
+    process.stdout.write(`frond-ear: ${result.text}\n`);
+    if (hook && result.ok) {
+      // Only when the daemon answered ok: a down daemon, or one that refused this
+      // ear, can't take a letter either.
+      process.stdout.write(`frond-ear: ${LETTER_HINT}\n`);
+    }
+    process.exitCode = result.ok || hook ? 0 : 1;
+  } catch (error) {
+    if (!hook) {
+      throw error;
+    }
+    process.stdout.write(
+      `frond-ear: letters not released (${error instanceof Error ? error.message : String(error)})\n`,
+    );
+    process.exitCode = 0;
+  }
+}
+
+/**
+ * A PreCompact hook (#102). Claude Code uses the hook's stdout as instructions for the
+ * compaction summary, so stdout carries the letters or nothing at all: an error there
+ * would land in the summary. Under --hook every failure goes to stderr and the exit
+ * code is 0, since exit 2 blocks the compaction. Exit 2 comes from one path only: the
+ * daemon answered that this session's hold blocks this compaction (#107).
+ */
+async function runPrecompact(argv: string[]): Promise<void> {
+  const hookRequested = argv.includes("--hook");
+  let values: { ear?: string; session?: string; hook?: boolean };
+  try {
+    ({ values } = parseArgs({
+      args: argv,
+      options: {
+        ear: { type: "string" },
+        session: { type: "string" },
+        hook: { type: "boolean" },
+      },
+    }));
+  } catch (error) {
+    // Bad arguments must never block a compaction: exit 2 is the code that does,
+    // so a PreCompact entry misconfigured without --hook exits 1, never 2.
+    process.stderr.write(
+      `frond-ear precompact: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+    process.exitCode = hookRequested ? 0 : 1;
+    return;
+  }
+  const hook = values.hook === true;
+  // Under --hook only the hook's own stdin names the session being compacted: a
+  // --session flag could otherwise print one session's letters into another's
+  // summary (#103 review).
+  let sessionId = hook ? undefined : values.session;
+  if (hook && values.session !== undefined) {
+    process.stderr.write(
+      "frond-ear precompact: --session is ignored under --hook; the hook's stdin names the session\n",
+    );
+  }
+  let trigger: string | undefined;
+  let tokens: number | undefined;
+  if (hook && process.env[PRECOMPACT_CHILD] !== "1") {
+    // The whole hook is bounded (#107): the work runs in a child this process can
+    // kill, since a timer can't fire while its own thread is stuck in a synchronous
+    // read (a FIFO, a stalled filesystem, a token file; #108 F2).
+    await precompactWatchdog(argv);
+    return;
+  }
+  if (hook && !process.stdin.isTTY) {
+    try {
+      const input = hookInput(await readStdin(64 * 1024, PRECOMPACT_STDIN_MS));
+      sessionId = input.sessionId;
+      trigger = input.trigger;
+      if (input.transcriptPath) {
+        try {
+          // Read now, at PreCompact: the daemon's last report can predate the tool
+          // result that crossed the ceiling.
+          const reading = holdReading(readTail(input.transcriptPath));
+          if (reading.tokens !== undefined) {
+            tokens = reading.tokens + pendingTokens(reading.pendingBytes);
+          }
+        } catch {
+          // No reading: a hold never blocks without one (#107).
+        }
+      }
+    } catch {
+      // Unreadable stdin names no session; the daemon prints nothing without one.
+    }
+  }
+  const ceiling = holdCeiling(process.env.FROND_EAR_HOLD_CEILING);
+  const ear = values.ear ?? process.env.FROND_EAR_EAR;
+  try {
+    if (!ear) {
+      throw new Error("precompact needs --ear <name> (or FROND_EAR_EAR)");
+    }
+    const result = await request(
+      {
+        type: "precompact",
+        ear,
+        ...(sessionId ? { sessionId } : {}),
+        ...(trigger ? { trigger } : {}),
+        ...(tokens !== undefined ? { tokens } : {}),
+        ...(ceiling !== undefined ? { ceiling } : {}),
+      },
+      process.env,
+      hook ? PRECOMPACT_DAEMON_MS : 5_000,
+    );
+    if (
+      hook &&
+      result.ok &&
+      typeof result.block === "string" &&
+      result.block !== ""
+    ) {
+      // The one blocking path (#107): the daemon answered that this session's own
+      // hold blocks this auto compaction. stdout stays empty: no summary is written.
+      process.stderr.write(`${oneLine(result.block, 400)}\n`);
+      process.exitCode = 2;
+      return;
+    }
+    if (result.ok && result.text !== "") {
+      process.stdout.write(`${result.text}\n`);
+    } else {
+      process.stderr.write(
+        `frond-ear precompact: ${result.ok ? "no unsettled letters to carry" : result.text}\n`,
+      );
+    }
+    process.exitCode = result.ok || hook ? 0 : 1;
+  } catch (error) {
+    process.stderr.write(
+      `frond-ear precompact: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+    process.exitCode = hook ? 0 : 1;
+  }
+}
+
+/** The PreCompact hook's whole run, its stdin read and its daemon ask (#107). */
+const PRECOMPACT_DEADLINE_MS = 4_000;
+const PRECOMPACT_CHILD = "FROND_EAR_PRECOMPACT_CHILD";
+/** Letters stay under 9,500 characters; anything past this is not ours to print. */
+const PRECOMPACT_MAX_OUTPUT = 64 * 1024;
+
+/**
+ * Runs `precompact --hook` in a child with the same arguments and stdin, and kills it
+ * at the deadline (#108 F2). Only a child that exits by itself is believed: exit 2
+ * passes through with its stderr and an empty stdout, exit 0 with its stdout (the
+ * letters). Killed, crashed, oversized or anything else: nothing on stdout, exit 0,
+ * and the compaction goes ahead.
+ */
+function precompactWatchdog(argv: string[]): Promise<void> {
+  return new Promise((resolve) => {
+    let out = "";
+    let err = "";
+    let overflow = false;
+    let settled = false;
+    // Set once the worker exists: drops the signal and exit handlers below.
+    let release = () => {};
+    const finish = (code: number, stdout: string, stderr: string) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      release();
+      if (stdout !== "") {
+        process.stdout.write(stdout);
+      }
+      if (stderr !== "") {
+        process.stderr.write(stderr);
+      }
+      process.exitCode = code;
+      // Our own stdin may never end; nothing else is left to wait for.
+      process.stdin.destroy();
+      resolve();
+    };
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(
+        process.execPath,
+        [...process.execArgv, process.argv[1] ?? "", "precompact", ...argv],
+        {
+          env: {
+            ...process.env,
+            [PRECOMPACT_CHILD]: "1",
+            NODE_NO_WARNINGS: "1",
+          },
+          stdio: ["pipe", "pipe", "pipe"],
+        },
+      );
+    } catch (error) {
+      finish(
+        0,
+        "",
+        `frond-ear precompact: ${error instanceof Error ? error.message : String(error)}; the compaction goes ahead\n`,
+      );
+      return;
+    }
+    // The worker is ours: if this process is told to stop (Claude Code cancelling
+    // the hook, a hook timeout, ^C) or exits any other way, the worker goes with it,
+    // even while it is stuck in a read no timer of its own could interrupt (#108 F6).
+    const killWorker = () => {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGKILL");
+      }
+    };
+    const onSignal = (signal: NodeJS.Signals) => {
+      killWorker();
+      process.stderr.write(
+        `frond-ear precompact: ${signal}; the worker was stopped and the compaction goes ahead\n`,
+      );
+      process.exit(0);
+    };
+    const signals: NodeJS.Signals[] = ["SIGTERM", "SIGINT", "SIGHUP"];
+    for (const signal of signals) {
+      process.on(signal, onSignal);
+    }
+    process.on("exit", killWorker);
+    release = () => {
+      for (const signal of signals) {
+        process.off(signal, onSignal);
+      }
+      process.off("exit", killWorker);
+    };
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      finish(
+        0,
+        "",
+        `frond-ear precompact: deadline (${PRECOMPACT_DEADLINE_MS} ms) passed; the compaction goes ahead\n`,
+      );
+    }, PRECOMPACT_DEADLINE_MS);
+    const take = (chunk: Buffer, into: "out" | "err") => {
+      if (into === "out") {
+        out += chunk.toString();
+      } else {
+        err += chunk.toString();
+      }
+      if (out.length + err.length > PRECOMPACT_MAX_OUTPUT && !overflow) {
+        overflow = true;
+        child.kill("SIGKILL");
+      }
+    };
+    child.stdout?.on("data", (chunk: Buffer) => take(chunk, "out"));
+    child.stderr?.on("data", (chunk: Buffer) => take(chunk, "err"));
+    child.stdin?.on("error", () => {
+      // The child stopped reading (it timed out or exited): nothing to do.
+    });
+    if (!process.stdin.isTTY && child.stdin) {
+      process.stdin.pipe(child.stdin);
+    } else {
+      child.stdin?.end();
+    }
+    child.on("error", (error) =>
+      finish(
+        0,
+        "",
+        `frond-ear precompact: ${error.message}; the compaction goes ahead\n`,
+      ),
+    );
+    child.on("close", (code, signal) => {
+      const outcome = watchdogOutcome({ code, signal, overflow, out, err });
+      finish(outcome.code, outcome.stdout, outcome.stderr);
+    });
+  });
+}
+const PRECOMPACT_STDIN_MS = 1_000;
+const PRECOMPACT_DAEMON_MS = 2_500;
+
+/**
+ * The seat's hold ceiling (#107) from FROND_EAR_HOLD_CEILING: a whole number of
+ * tokens, about 60% of the model's window. Unset or unusable: undefined, and then a
+ * hold never blocks.
+ */
+function holdCeiling(value: string | undefined): number | undefined {
+  if (value === undefined || !/^\d{1,8}$/u.test(value.trim())) {
+    return undefined;
+  }
+  const number = Number(value.trim());
+  return number > 0 ? number : undefined;
+}
+
+/** One line, no control characters, at most `max` characters. */
+function oneLine(text: string, max: number): string {
+  const flat = text.replace(/[\u0000-\u001f\u007f-\u009f]+/gu, " ").trim();
+  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+}
+
+function readStdin(maxBytes: number, timeoutMs?: number): Promise<string> {
+  return new Promise((resolve, reject) => {
+    if (timeoutMs !== undefined) {
+      setTimeout(() => {
+        reject(new Error("stdin did not end in time"));
+        process.stdin.destroy();
+      }, timeoutMs).unref();
+    }
+    let data = "";
+    process.stdin.setEncoding("utf8");
+    process.stdin.on("data", (chunk: string) => {
+      data += chunk;
+      if (Buffer.byteLength(data) > maxBytes) {
+        reject(new Error("stdin too large"));
+        process.stdin.destroy();
+      }
+    });
+    process.stdin.on("end", () => resolve(data));
+    process.stdin.on("error", reject);
+  });
 }
 
 async function runInject(argv: string[]): Promise<void> {
@@ -324,9 +949,13 @@ function runTap(argv: string[]): void {
           return;
         }
         if (message.type === "event" && message.batchId !== null) {
-          const chat = message.meta.chat_id ?? "?";
+          // A canticle push is a batch too (binary-canticle#161), with no chat.
+          const where =
+            message.meta.chat_id !== undefined
+              ? `chat_id=${message.meta.chat_id}`
+              : `kind=${message.meta.kind ?? "?"}`;
           process.stdout.write(
-            `[frond-ear] ear=${ear} batch_id=${message.batchId} chat_id=${chat}\n${message.content}\n`,
+            `[frond-ear] ear=${ear} batch_id=${message.batchId} ${where}\n${message.content}\n`,
           );
         }
       },
@@ -422,6 +1051,13 @@ function runCopilotExtension(argv: string[]): void {
   );
 }
 
+/** What a coverage open failure may say: SQLite's fixed word, or the error's kind. Never its text. */
+function coverageErrorWord(error: unknown): string {
+  const errstr = (error as { errstr?: unknown } | null)?.errstr;
+  if (typeof errstr === "string") return `sqlite: ${errstr}`;
+  return error instanceof Error ? error.name : "error";
+}
+
 async function main(): Promise<void> {
   const [command, ...rest] = process.argv.slice(2);
   switch (command) {
@@ -447,11 +1083,13 @@ async function main(): Promise<void> {
     case "shim":
       runShim();
       return;
-    case "status": {
-      const result = await request({ type: "status" });
-      process.stdout.write(`${result.text}\n`);
+    case "status":
+      process.exitCode = await runStatus(rest, {
+        stdout: process.stdout,
+        stderr: process.stderr,
+        env: process.env,
+      });
       return;
-    }
     case "send":
       process.exitCode = await runSend(rest, {
         stdout: process.stdout,
@@ -462,11 +1100,87 @@ async function main(): Promise<void> {
     case "inject":
       await runInject(rest);
       return;
+    case "release":
+      await runRelease(rest);
+      return;
+    case "precompact":
+      await runPrecompact(rest);
+      return;
+    case "pressure":
+      process.exitCode = await runPressureCommand(rest, {
+        // Only the hook reads stdin. A hand run from a shell whose stdin is a
+        // pipe or socket that never ends (an agent's tool shell) would wait on it
+        // forever. PostToolUse's JSON carries the whole tool response, so the cap
+        // is wide; past it the gauge just stays quiet.
+        stdin:
+          pressureHookRequested(rest) && !process.stdin.isTTY
+            ? await readStdin(32 * 1024 * 1024).catch(() => "")
+            : "",
+        stdout: process.stdout,
+        stderr: process.stderr,
+        env: process.env,
+      });
+      return;
+    case "quota": {
+      // A person's check: always a fresh read; the hook's announced level is left alone.
+      const { readQuota, quotaSummary } = await import("./quota.ts");
+      const now = Date.now();
+      const reading = await readQuota(process.env, now);
+      process.stdout.write(
+        rest.includes("--json")
+          ? `${JSON.stringify(reading)}\n`
+          : `${[quotaSummary(reading, now), `level ${reading.level}`, reading.problem].filter(Boolean).join("; ")}\n`,
+      );
+      process.exitCode = reading.level === "unknown" ? 1 : 0;
+      return;
+    }
     case "tap":
       runTap(rest);
       return;
     case "copilot-extension":
       runCopilotExtension(rest);
+      return;
+    case "exposure":
+      process.exitCode = await runExposure(rest, {
+        stdout: process.stdout,
+        stderr: process.stderr,
+        env: process.env,
+      });
+      return;
+    case "held-export":
+      process.exitCode = await runHeldExport(rest, {
+        stdout: process.stdout,
+        stderr: process.stderr,
+        env: process.env,
+      });
+      return;
+    case "coverage-export":
+      process.exitCode = await runCoverageExport(rest, {
+        stdout: process.stdout,
+        stderr: process.stderr,
+        env: process.env,
+      });
+      return;
+    case "coverage-signals":
+      process.exitCode = await runCoverageSignals(rest, {
+        stdout: process.stdout,
+        stderr: process.stderr,
+        env: process.env,
+      });
+      return;
+    case "coverage-validate":
+      process.exitCode = await runCoverageValidate(rest, {
+        stdout: process.stdout,
+        stderr: process.stderr,
+        env: process.env,
+      });
+      return;
+    case "house-export":
+      process.exitCode = await runHouseExport(rest, {
+        stdout: process.stdout,
+        stderr: process.stderr,
+        env: process.env,
+      });
       return;
     case "connector-echo":
       process.exitCode = await runConnectorEcho(rest, {
@@ -482,7 +1196,9 @@ async function main(): Promise<void> {
       return;
     default:
       process.stderr.write(`unknown command ${command}\n\n${USAGE}`);
-      process.exitCode = 2;
+      // 1, never 2: frond-ear runs inside Claude Code hooks, where exit 2 blocks
+      // (refuses a prompt, blocks a compaction); a typo'd subcommand must not.
+      process.exitCode = 1;
   }
 }
 

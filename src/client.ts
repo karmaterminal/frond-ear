@@ -38,9 +38,35 @@ export function connectToDaemon(env: NodeJS.ProcessEnv): () => Socket {
 }
 
 export type CliRequest =
-  | { type: "status" }
+  | { type: "status"; ear?: string }
+  | { type: "coverage_export"; ear: string; subject?: string; cursor?: string }
+  | { type: "coverage_signals"; ear: string; subject: string; after?: string }
   | { type: "inject"; message: DiscordMessage }
-  | { type: "call"; tool: string; args: Record<string, unknown> };
+  | { type: "call"; tool: string; args: Record<string, unknown> }
+  | { type: "release"; ear: string; source?: string; sessionId?: string }
+  | {
+      type: "precompact";
+      ear: string;
+      sessionId?: string;
+      trigger?: string;
+      tokens?: number;
+      ceiling?: number;
+    }
+  | {
+      type: "pressure";
+      ear: string;
+      sessionId: string;
+      tokens: number | null;
+      band: number | null;
+      boundary: string | null;
+      at: number;
+      boundaryAt?: number;
+      idleFloor?: number;
+      event?: string;
+      unknown?: true;
+      /** The hook's CLAUDE_PID, as on a release (#111). */
+      hostPid?: number;
+    };
 
 /**
  * `request` stopped waiting. The daemon may have taken the request and still be
@@ -57,7 +83,7 @@ export function request(
   message: CliRequest,
   env: NodeJS.ProcessEnv = process.env,
   timeoutMs?: number,
-): Promise<{ ok: boolean; text: string }> {
+): Promise<{ ok: boolean; text: string; block?: string; notice?: string }> {
   return new Promise((resolve, reject) => {
     // Read before connecting: an unreadable token file rejects here instead of
     // throwing from the socket's connect handler.
@@ -90,7 +116,14 @@ export function request(
           connection.send({ ...message, id: 1 });
         } else if (reply.type === "result") {
           connection.close();
-          done({ ok: reply.ok, text: reply.text });
+          done({
+            ok: reply.ok,
+            text: reply.text,
+            ...(typeof reply.block === "string" ? { block: reply.block } : {}),
+            ...(typeof reply.notice === "string"
+              ? { notice: reply.notice }
+              : {}),
+          });
         }
       },
       () => fail(new Error("daemon closed the connection")),

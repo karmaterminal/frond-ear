@@ -188,16 +188,27 @@ test("dry-run daemon + channel shim + MCP client: inject → <channel> notificat
   const tools = await client.listTools();
   assert.deepEqual(tools.tools.map((tool) => tool.name).sort(), [
     "ack",
+    "canticle_custody",
+    "canticle_guide",
     "ear_status",
     "edit_message",
     "fetch_attachment",
     "fetch_messages",
     "hear",
+    "held",
+    "hold",
+    "hold_compaction",
     "inbox",
+    "leave_letter",
+    "letters",
     "react",
     "reply",
+    "schedule",
+    "schedules",
     "set_attention",
     "set_canticle_delivery",
+    "wake_grant",
+    "wake_on",
   ]);
 
   // Attach canary arrives; acking it registers the ear.

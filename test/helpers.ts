@@ -1,4 +1,6 @@
-import type { HearView } from "../src/canticle/receptor.ts";
+import type { DerivedRoute } from "../src/canticle/derived.ts";
+import type { GuideSourceView, HearView } from "../src/canticle/receptor.ts";
+import { canticleViews, type CanticleSource } from "../src/canticle/source.ts";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -139,8 +141,10 @@ export class MemoryConnection implements Connection {
   public readonly received: DaemonMessage[] = [];
   public closed = false;
 
-  public send(message: DaemonMessage | ClientMessage): void {
+  /** Takes every message, as a live socket would; a dead one is tested on a real socket. */
+  public send(message: DaemonMessage | ClientMessage): boolean {
     this.received.push(message as DaemonMessage);
+    return true;
   }
 
   public close(): void {
@@ -170,6 +174,8 @@ export interface Harness {
   daemon: Daemon;
   logs: string[];
   directory: string;
+  /** The source `canticleSource` built, unstarted; `dispose` stops it. */
+  canticle: CanticleSource | undefined;
   attach(
     ear?: string,
     extra?: Partial<Extract<ClientMessage, { type: "hello" }>>,
@@ -195,15 +201,45 @@ export function harness(
     nonce?: string;
     path?: string;
     canticleHear?: (ear: string) => HearView;
+    /** The metadata-only view `canticle_guide` reads (RFC-0002 §3.3). */
+    canticleGuide?: (ear: string) => GuideSourceView;
+    /**
+     * A canticle source on the daemon's own store, read through `canticleViews` as cli.ts
+     * wires it (#138), in place of `canticleHear` and `canticleGuide`.
+     */
+    canticleSource?: (store: EventStore) => CanticleSource;
+    /** The canticle source's status, as ear_status (and `frond-ear status`) show it. */
+    canticleStatus?: () => object;
+    /** One page of coverage-export/0 (#150). */
+    canticleCoverage?: (request: {
+      ear: string;
+      subject?: string;
+      cursor?: string;
+    }) => { ok: boolean; text: string };
+    /** One page of a window's admission cursor (#150 slice 2). */
+    canticleSignals?: (request: {
+      ear: string;
+      subject: string;
+      after?: string;
+    }) => { ok: boolean; text: string };
     gatewayStatus?: () => { state: string; closeCode?: number };
     env?: NodeJS.ProcessEnv;
     /** The TCP shared token, for a test that serves this daemon over listenTcp. */
     token?: string;
     /** Channel history, newest first, for fetch_messages and the read-back. */
     history?: (channelId: string, limit: number) => DiscordMessage[];
+    /** Paths a reply's files never include (the real daemon passes its own state). */
+    protectedPaths?: string[];
+    /** The owner's derived-publication route: an issuer and a station's control socket. */
+    derivedRoute?: DerivedRoute;
+    /** A fake GitHub for wake_on (#111), and the token the daemon sends it. */
+    githubFetch?: (url: string, init: RequestInit) => Promise<Response>;
+    githubToken?: string;
+    /** Where the fake clock starts (default FakeClock's), for a store opened on real times. */
+    now?: number;
   } = {},
 ): Harness {
-  const clock = new FakeClock();
+  const clock = new FakeClock(options.now);
   const timers = new FakeTimers(clock);
   const directory = mkdtempSync(join(tmpdir(), "frond-ear-test-"));
   const store = new EventStore(
@@ -212,6 +248,7 @@ export function harness(
   );
   const rest = new RecordingRest(options.history);
   const logs: string[] = [];
+  const canticle = options.canticleSource?.(store);
   const daemon = new Daemon({
     config,
     store,
@@ -222,10 +259,27 @@ export function harness(
     allowInject: true,
     nonce: () => options.nonce ?? "nonce-1",
     ...(options.canticleHear ? { canticleHear: options.canticleHear } : {}),
+    ...(options.canticleGuide ? { canticleGuide: options.canticleGuide } : {}),
+    ...(canticle ? canticleViews(canticle) : {}),
+    ...(options.canticleStatus
+      ? { canticleStatus: options.canticleStatus }
+      : {}),
     ...(options.gatewayStatus ? { gatewayStatus: options.gatewayStatus } : {}),
+    ...(options.canticleCoverage
+      ? { canticleCoverage: options.canticleCoverage }
+      : {}),
+    ...(options.canticleSignals
+      ? { canticleSignals: options.canticleSignals }
+      : {}),
     attachmentsDir: join(directory, "attachments"),
     ...(options.env ? { env: options.env } : {}),
     ...(options.token ? { token: options.token } : {}),
+    ...(options.protectedPaths
+      ? { protectedPaths: options.protectedPaths }
+      : {}),
+    ...(options.derivedRoute ? { derivedRoute: options.derivedRoute } : {}),
+    ...(options.githubFetch ? { githubFetch: options.githubFetch } : {}),
+    ...(options.githubToken ? { githubToken: options.githubToken } : {}),
   });
   let callId = 0;
   const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
@@ -237,6 +291,7 @@ export function harness(
     daemon,
     logs,
     directory,
+    canticle,
     attach(ear, extra = {}) {
       const connection = new MemoryConnection();
       const handlers = daemon.connect(connection, { requireToken: false });
@@ -263,6 +318,7 @@ export function harness(
       return result;
     },
     dispose() {
+      canticle?.stop(); // before the store closes (a receptor saves to it), as cli.ts does
       daemon.shutdown();
       store.close();
       rmSync(directory, { recursive: true, force: true });

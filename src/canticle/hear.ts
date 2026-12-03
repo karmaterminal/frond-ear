@@ -12,9 +12,10 @@ import { randomBytes } from "node:crypto";
 
 import { cleanName, cleanText } from "../render.ts";
 import type { HearView, LiveItem } from "./receptor.ts";
+import { tunes } from "./tune.ts";
 
 /** Receiver-measured age (now − issued_at − δ̂) above which an item is marked `aged` (§6.3). */
-const STALE_AFTER_MS: Readonly<Record<string, number>> = {
+export const STALE_AFTER_MS: Readonly<Record<string, number>> = {
   "live-state": 60_000,
   alarm: 120_000,
   advisory: 300_000,
@@ -45,9 +46,9 @@ export function token(value: unknown): string {
 /** A quoted banner value: single-line and quote-free. */
 const quotedName = (value: string) => cleanName(value).replace(/"/gu, "'");
 
-const digits = (value: unknown) =>
+export const digits = (value: unknown) =>
   /^\d{1,20}$/u.test(String(value)) ? String(value) : "unavailable";
-const hex = (value: unknown, length: number) =>
+export const hex = (value: unknown, length: number) =>
   /^[0-9a-f]+$/iu.test(String(value))
     ? String(value).slice(0, length)
     : "unavailable";
@@ -62,9 +63,18 @@ function stripLookalikes(text: string): string {
     );
 }
 
-function quoted(text: string): string {
+/**
+ * A payload's text as a banner shows it, before the `> ` quoting: cleaned, and with any
+ * look-alike of our own frame defused. The letters' copy guard compares against this form.
+ */
+export function shownText(text: string): string {
   // Clean first: removing invisible controls can join a look-alike back together.
-  return stripLookalikes(cleanText(text))
+  return stripLookalikes(cleanText(text));
+}
+
+/** A payload as every banner shows it: cleaned, look-alikes defused, each line quoted "> ". */
+export function quoted(text: string): string {
+  return shownText(text)
     .split("\n")
     .map((line) => `> ${line}`)
     .join("\n");
@@ -77,8 +87,14 @@ function prefix(text: string, n: number): string {
   return text.slice(0, code >= 0xd800 && code <= 0xdbff ? end - 1 : end);
 }
 
-/** §14.13: only the payload goes inside the untrusted wrapper; the banner stays out. */
-function wrapped(item: LiveItem, payload: string): string[] {
+/**
+ * §14.13: only the payload goes inside the untrusted wrapper; the banner stays out. A held
+ * record (held.ts) is read back inside the same wrapper.
+ */
+export function wrapped(
+  item: Pick<LiveItem, "station" | "key">,
+  payload: string,
+): string[] {
   const id = randomBytes(6).toString("hex");
   return [
     `<<<EXTERNAL_UNTRUSTED_CONTENT id="${id}">>>`,
@@ -184,6 +200,73 @@ export interface HearOptions {
   stream?: string | undefined;
   limit: number;
   maxChars: number;
+  /**
+   * What delivery says of this ear's pushes now (`CanticleDelivery.hearNote`): why they
+   * are held, and what the next push will report that it hasn't told yet.
+   */
+  delivery?: string | undefined;
+}
+
+/** Local-omission lines `hear` names one by one; the rest are counted. */
+const MAX_OMISSION_LINES = 5;
+
+/**
+ * What frond-ear's own live set dropped that this ear would hear (binary-canticle#168
+ * §2.7a local omissions): each tuned stream while a record it lost would still be on air,
+ * the shared count past the streams it names one by one (a stream filter can't tell what
+ * that holds, so it shows either way), the untuned share likewise, and a pattern tuned
+ * while that share was dropping records.
+ */
+export function omissionLines(
+  view: HearView,
+  only?: (station: string, stream: string) => boolean,
+): string[] {
+  const now = view.now;
+  const streams = (view.omitted ?? [])
+    .filter((o) => o.count > 0 && o.until > now)
+    .filter((o) => only === undefined || only(o.station, o.stream))
+    .sort((a, b) =>
+      a.station === b.station
+        ? a.stream < b.stream
+          ? -1
+          : 1
+        : a.station < b.station
+          ? -1
+          : 1,
+    );
+  const lines = streams
+    .slice(0, MAX_OMISSION_LINES)
+    .map(
+      (o) =>
+        `local omission (live_overflow): ${token(o.station)}:${token(o.stream)}: ${o.count} record${o.count === 1 ? "" : "s"} dropped by frond-ear's full live set between ${iso(o.from)} and ${iso(o.to)}; they would be on air until ${iso(o.until)}.`,
+    );
+  if (streams.length > MAX_OMISSION_LINES) {
+    lines.push(
+      `(${streams.length - MAX_OMISSION_LINES} more tuned streams lost records to frond-ear's full live set; ear_status counts them.)`,
+    );
+  }
+  const other = view.otherOmitted;
+  if (other !== undefined && other.count > 0 && other.until > now) {
+    lines.push(
+      `local omission (live_overflow): other tuned streams: ${other.count} record${other.count === 1 ? "" : "s"} dropped by frond-ear's full live set between ${iso(other.from)} and ${iso(other.to)}, past the 256 streams it names one by one, so which streams is unknown; they would be on air until ${iso(other.until)}.`,
+    );
+  }
+  const untuned = view.untunedOmitted;
+  if (untuned !== undefined && untuned.until > now && only === undefined) {
+    lines.push(
+      `local omission (live_overflow): untuned streams: ${untuned.count} record${untuned.count === 1 ? "" : "s"} dropped by frond-ear's full live set between ${iso(untuned.from)} and ${iso(untuned.to)}, on air until ${iso(untuned.until)}; tuned streams keep shares of their own.`,
+    );
+  }
+  for (const r of view.retuned ?? []) {
+    if (r.until <= now) continue;
+    const at = r.pattern.indexOf(":");
+    const station = r.pattern.slice(0, at);
+    const pattern = `${station === "*" ? "*" : token(station)}:${token(r.pattern.slice(at + 1))}`;
+    lines.push(
+      `coverage unknown: ${pattern} was tuned at ${iso(r.at)}, while frond-ear's live set was dropping untuned records (${r.dropped} that would be on air until ${iso(r.until)}); its records from before then may be missing, how many unknown (local omission, live_overflow).`,
+    );
+  }
+  return lines;
 }
 
 /**
@@ -193,9 +276,29 @@ export interface HearOptions {
  * left out and counted. If even that listing can't fit, a short bounded notice.
  */
 export function renderHear(view: HearView, options: HearOptions): string {
+  return hearResult(view, options).text;
+}
+
+/** An item whose payload text a `hear` result shows: `whole`, or `cut` to fit. */
+export interface HeardItem {
+  item: LiveItem;
+  shown: "whole" | "cut";
+}
+
+/**
+ * `renderHear`, and the items whose payload text the result shows, at least in part
+ * (custody of a `hear`, binary-canticle#161). An item left out, shown without its text
+ * (non-text, or cut to nothing) or not rendered at all is not among them.
+ */
+export function hearResult(
+  view: HearView,
+  options: HearOptions,
+): { text: string; heard: HeardItem[] } {
   const max = options.maxChars;
-  const bounded = (text: string) =>
-    text.length <= max ? text : `${text.slice(0, Math.max(0, max - 1))}…`;
+  const bounded = (text: string) => ({
+    text: text.length <= max ? text : `${text.slice(0, Math.max(0, max - 1))}…`,
+    heard: [],
+  });
   if (!view.tuned) {
     return bounded(
       "canticle: this ear tunes no station:stream (config canticle.tune).",
@@ -218,17 +321,18 @@ export function renderHear(view: HearView, options: HearOptions): string {
     );
   }
   if (view.joinedLate && !view.ended) head.push(joinedLate(view.joinedLate));
+  if (options.delivery !== undefined) head.push(options.delivery);
+  const wanted = options.stream;
+  const narrow = wanted
+    ? (station: string, stream: string) => tunes([wanted], station, stream)
+    : undefined;
+  head.push(...omissionLines(view, narrow));
   if (view.stations.length > 0) {
     head.push(onAir(view.stations, Math.floor(max / 4)));
   }
   let items = view.items;
-  if (options.stream) {
-    const at = options.stream.indexOf(":");
-    const station = options.stream.slice(0, at);
-    const stream = options.stream.slice(at + 1);
-    items = items.filter(
-      (i) => (station === "*" || i.station === station) && i.stream === stream,
-    );
+  if (narrow !== undefined) {
+    items = items.filter((i) => narrow(i.station, i.stream));
   }
   // Freshest first; the least remaining life last (it'll be gone soonest anyway).
   items = [...items].sort((a, b) => b.heardAt - a.heardAt);
@@ -257,18 +361,25 @@ export function renderHear(view: HearView, options: HearOptions): string {
   };
   const fits = (shown: string[]) => assemble(shown).length <= max;
   const shown: string[] = [];
+  const heard: HeardItem[] = [];
   for (const item of items.slice(0, options.limit)) {
+    let rendered = true;
     // One malformed item must not empty the whole call.
     const render = (textChars?: number) => {
       try {
+        rendered = true;
         return renderItem(item, view.now, textChars);
       } catch {
+        rendered = false;
         return `[canticle:heard] item from "${quotedName(String(item.station))}" could not be rendered; not shown`;
       }
     };
     const full = render();
     if (fits([...shown, full])) {
       shown.push(full);
+      if (rendered && item.text !== undefined) {
+        heard.push({ item, shown: "whole" });
+      }
       continue;
     }
     // Too big whole: show as much payload as fits, the frame intact.
@@ -282,11 +393,12 @@ export function renderHear(view: HearView, options: HearOptions): string {
         else hi = mid - 1;
       }
       shown.push(render(lo));
+      if (rendered && lo > 0) heard.push({ item, shown: "cut" });
     }
     break;
   }
   const out = assemble(shown);
-  if (out.length <= max) return out;
+  if (out.length <= max) return { text: out, heard };
   return bounded(
     `canticle: ${total} live item${total === 1 ? "" : "s"}; the listing doesn't fit limits.maxNotificationChars (${max}). Narrow with stream or raise it.`,
   );

@@ -12,14 +12,88 @@ export type ClientMessage =
       ear?: string;
       pid?: number;
       sessionId?: string;
+      /**
+       * The shim's parent process and its ancestors, nearest first (#111): the Claude Code
+       * process that spawned it is among them, so a SessionStart hook naming that process
+       * (its CLAUDE_PID) can be tied to this shim across a /clear.
+       */
+      hostPids?: number[];
       client?: { name: string; version: string };
       token?: string;
     }
   | { type: "offered"; batchId: number }
   | { type: "call"; id: number; tool: string; args: Record<string, unknown> }
-  | { type: "status"; id: number }
+  /** `ear` (#151): only that ear's view; an ear the daemon doesn't serve refuses. */
+  | { type: "status"; id: number; ear?: string }
+  /** `frond-ear coverage-export` (#150): one read-only page of coverage-export/0. */
+  | {
+      type: "coverage_export";
+      id: number;
+      ear: string;
+      subject?: string;
+      cursor?: string;
+    }
+  /** `frond-ear coverage-signals` (#150 slice 2): one page of a window's admission cursor. */
+  | {
+      type: "coverage_signals";
+      id: number;
+      ear: string;
+      subject: string;
+      after?: string;
+    }
   | { type: "inject"; id: number; message: unknown }
-  | { type: "session"; sessionId: string; source?: string };
+  | { type: "session"; sessionId: string; source?: string }
+  /** A seat's SessionStart hook: release the ear's letters (#88). */
+  | {
+      type: "release";
+      id: number;
+      ear: string;
+      source?: string;
+      sessionId?: string;
+      /** The hook's CLAUDE_PID: the Claude Code process whose session it names (#111). */
+      hostPid?: number;
+    }
+  /**
+   * A seat's PreCompact hook: the letters to carry into the summary (#102), and
+   * whether the session's compaction hold (#107) blocks this compaction. `trigger`
+   * is the hook's own ("auto" or "manual"); `tokens` the transcript's latest context
+   * reading; `ceiling` the seat's lower ceiling, if it set one.
+   */
+  | {
+      type: "precompact";
+      id: number;
+      ear: string;
+      sessionId?: string;
+      trigger?: string;
+      tokens?: number;
+      ceiling?: number;
+    }
+  /**
+   * A seat's pressure hook: its latest context reading, for ear_status (#98).
+   * `tokens` is null right after a compaction with no usage since; `band` the
+   * highest band reached (null under the first); `boundary` the latest compaction
+   * marker the hook read; `at` when that evidence was written (epoch ms);
+   * `idleFloor` the seat's CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS, when set.
+   */
+  | {
+      type: "pressure";
+      id: number;
+      ear: string;
+      sessionId: string;
+      tokens: number | null;
+      band: number | null;
+      boundary: string | null;
+      at: number;
+      /** The boundary marker's own time, when known (#108). */
+      boundaryAt?: number;
+      idleFloor?: number;
+      /** The hook event that read it; only PostToolUse and UserPromptSubmit can show a notice (#107). */
+      event?: string;
+      /** tokens is null because the newest usage was invalid, not because a compaction ran (#109). */
+      unknown?: true;
+      /** The hook's CLAUDE_PID, as on a release (#111). */
+      hostPid?: number;
+    };
 
 /** Messages from the daemon to a client. */
 export type DaemonMessage =
@@ -43,11 +117,19 @@ export type DaemonMessage =
       id: number;
       ok: boolean;
       text: string;
+      /** precompact only (#107): why the session's hold blocks this compaction. */
+      block?: string;
+      /** pressure only (#107): a one-time line for the session, e.g. its hold ended. */
+      notice?: string;
     }
   | { type: "detached"; reason: string };
 
 export interface Connection {
-  send(message: DaemonMessage | ClientMessage): void;
+  /**
+   * Whether the connection took the message: false when it can no longer carry one. True
+   * is no delivery receipt; only the peer's answer (a shim's `offered`) is.
+   */
+  send(message: DaemonMessage | ClientMessage): boolean;
   close(): void;
 }
 
@@ -99,10 +181,24 @@ export class LineConnection implements Connection {
     });
   }
 
-  public send(message: DaemonMessage | ClientMessage): void {
-    if (!this.closed) {
-      this.socket.write(`${JSON.stringify(message)}\n`);
+  /**
+   * False, writing nothing, once the socket can't carry a write: closed, destroyed (its
+   * close event may still be to come), or ended by the peer. No peer half-closes this
+   * protocol, so an end read means the peer is gone, though the socket would still
+   * take the write. A write that fails after this returns surfaces as the close.
+   */
+  public send(message: DaemonMessage | ClientMessage): boolean {
+    const socket = this.socket;
+    if (
+      this.closed ||
+      socket.destroyed ||
+      !socket.writable ||
+      socket.readableEnded
+    ) {
+      return false;
     }
+    socket.write(`${JSON.stringify(message)}\n`);
+    return true;
   }
 
   public close(): void {

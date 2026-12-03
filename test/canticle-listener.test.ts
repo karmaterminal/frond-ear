@@ -1,13 +1,17 @@
 // Listener behaviour beyond the spike's vectors: bounded state (binary-canticle#60),
 // refusals that leave state untouched, scope / hop / warm-up / beacon paths.
 import assert from "node:assert/strict";
-import { createPrivateKey, sign } from "node:crypto";
+import { createPrivateKey, sign, type KeyObject } from "node:crypto";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import * as cbor from "../src/canticle/cbor.ts";
-import { streamId } from "../src/canticle/ids.ts";
-import { Listener, SKEW_MS } from "../src/canticle/listener.ts";
+import { CLASSES, CLASS_BY_NAME, streamId } from "../src/canticle/ids.ts";
+import {
+  Listener,
+  SKEW_MS,
+  type SafetyState,
+} from "../src/canticle/listener.ts";
 import { Manifest } from "../src/canticle/manifest.ts";
 import {
   KIND_BEACON,
@@ -23,26 +27,39 @@ const vectors = JSON.parse(
   ),
 ) as {
   keys: Record<string, { secret: string; key_id: string }>;
-  manifest: unknown;
+  manifest: { stations: Array<Record<string, unknown> & { name: string }> };
 };
 const manifest = Manifest.fromJson(vectors.manifest);
 const T0 = 1_790_000_000_000;
 const CHATTER = streamId("chatter");
 const THREAT = streamId("lens.threat");
 
-const sk = createPrivateKey({
-  key: Buffer.from(
-    "302e020100300506032b657004220420" + vectors.keys.test1!.secret,
-    "hex",
-  ),
-  format: "der",
-  type: "pkcs8",
-});
-const kid = Buffer.from(vectors.keys.test1!.key_id, "hex");
+interface Signer {
+  sk: KeyObject;
+  kid: Buffer;
+}
+
+function signer(name: string): Signer {
+  return {
+    sk: createPrivateKey({
+      key: Buffer.from(
+        "302e020100300506032b657004220420" + vectors.keys[name]!.secret,
+        "hex",
+      ),
+      format: "der",
+      type: "pkcs8",
+    }),
+    kid: Buffer.from(vectors.keys[name]!.key_id, "hex"),
+  };
+}
+
+const TEST1 = signer("test1");
+const { kid } = TEST1;
 
 function frame(
   kind: number,
   fields: Record<number, cbor.CborValue | number>,
+  { sk, kid }: Signer = TEST1,
 ): Uint8Array {
   const m: cbor.CborMap = new Map();
   for (const [k, v] of Object.entries(fields))
@@ -67,6 +84,7 @@ interface ItemOpts {
   hop?: number;
   scope?: number;
   text?: string;
+  as?: Signer;
 }
 
 function item(o: ItemOpts): Uint8Array {
@@ -84,7 +102,7 @@ function item(o: ItemOpts): Uint8Array {
     13: o.scope ?? 1,
   };
   if (o.stateKey !== undefined) f[10] = o.stateKey;
-  return frame(KIND_ITEM, f);
+  return frame(KIND_ITEM, f, o.as);
 }
 
 function beacon(
@@ -190,6 +208,284 @@ test("the default mark limit lets an honest key churn state_keys within its shar
     at += 70_000; // past the previous dedup slot
     l.tick(at);
   }
+});
+
+// ---- binary-canticle#67 / #117: the derived mark limit's factor is capped at the keyed classes' largest
+
+/** The vector manifest's stations, granted `classes` instead (none revoked). */
+const granted = (classes: string[], names = ["test1"]) =>
+  Manifest.fromJson({
+    stations: vectors.manifest.stations
+      .filter((s) => names.includes(s.name))
+      .map((s) => ({ ...s, classes, revoked: false })),
+  });
+const FINDING_REF = CLASS_BY_NAME.get("finding-ref")!.code;
+const ADVISORY = CLASS_BY_NAME.get("advisory")!.code;
+// A 1 s item's dedup slot is gone after its expiry + skew (6 s); its mark lasts that + the class max TTL.
+const STEP_MS = 7_000;
+const shortLived = (
+  seq: number,
+  at: number,
+  stateKey: string,
+  cls = FINDING_REF,
+  as: Signer = TEST1,
+  text?: string,
+) =>
+  item({
+    seq,
+    cls,
+    stateKey,
+    issued: at,
+    ttlMs: 1_000,
+    as,
+    ...(text === undefined ? {} : { text }),
+  });
+// The three vector stations' keys; `granted(…, THREE_STATIONS)` lists test3 unrevoked.
+const THREE_STATIONS = ["test1", "test2", "test3"];
+const signers = ["test1", "test2", "test3-revoked"].map(signer);
+// How many dedup lifetimes a mark of each class lasts, ⌈(default TTL + max TTL + skew) / default TTL⌉,
+// from the class table; the cap is the largest among keyed classes (state_key required, §6.2).
+const factorOf = new Map(
+  [...CLASSES.values()].map((c) => [
+    c.name,
+    Math.ceil(
+      ((c.defaultTtlS + c.maxTtlS) * 1000 + SKEW_MS) / (c.defaultTtlS * 1000),
+    ),
+  ]),
+);
+const CAP = Math.max(
+  ...[...CLASSES.values()]
+    .filter((c) => c.keyed)
+    .map((c) => factorOf.get(c.name)!),
+);
+const overQuota = (evs: { event: string; data: Record<string, unknown> }[]) =>
+  evs.filter((e) => e.event === "evidence" && e.data.reason === "over-quota")
+    .length;
+
+test("the mark limit's factor is capped at the keyed classes' largest, derived from the class table (#67)", () => {
+  assert.deepEqual(Object.fromEntries(factorOf), {
+    chatter: 7,
+    ambient: 14,
+    "live-state": 7,
+    advisory: 6,
+    "finding-ref": 98,
+    regulatory: 8,
+    alarm: 6,
+    control: 8,
+    root: 3,
+  });
+  assert.equal(CAP, 8); // regulatory, control
+  // At a dedup quota of 1 the limit is the factor itself. Classes at or under the cap keep theirs;
+  // finding-ref (98) and ambient (14) stop at 8. The factor is still the largest over every granted
+  // class, keyed or not, so advisory (unkeyed, 6) beside finding-ref gets 8, not 6.
+  for (const [classes, factor] of [
+    [["finding-ref"], 8], // main: 98
+    [["ambient"], 8], // main: 14
+    [["chatter", "finding-ref"], 8], // main: 98
+    [["advisory", "finding-ref"], 8], // main: 98 (the binary-canticle#115 profile)
+    [["regulatory"], 8],
+    [["control"], 8],
+    [["chatter", "live-state", "root"], 7],
+    [["advisory"], 6],
+    [["alarm"], 6],
+    [["root"], 3],
+  ] as const) {
+    const l = new Listener(granted([...classes]), {
+      ephemeral: true,
+      warmup: false,
+      perKeyQuota: 1,
+    });
+    const cls = CLASS_BY_NAME.get(classes[0])!.code;
+    let admitted = 0;
+    let refused = 0;
+    for (let i = 0; i <= CAP; i++) {
+      const at = T0 + i * STEP_MS;
+      l.tick(at);
+      const evs = l.hear(shortLived(i + 1, at, `k${i}`, cls), at);
+      admitted += kinds(evs).filter((k) => k === "item").length;
+      refused += overQuota(evs);
+    }
+    assert.deepEqual(
+      [admitted, refused, l.hwm.size],
+      [factor, CAP + 1 - factor, factor],
+      classes.join("+"),
+    );
+  }
+});
+
+test("a key granted finding-ref churning state_keys holds at most quota × 8 marks (#67)", () => {
+  const l = new Listener(granted(["finding-ref"]), {
+    ephemeral: true,
+    warmup: false,
+    perKeyQuota: 2,
+  });
+  let admitted = 0;
+  let refused = 0;
+  for (let i = 0; i < 60; i++) {
+    const at = T0 + i * STEP_MS;
+    l.tick(at);
+    for (let j = 0; j < 2; j++) {
+      const evs = l.hear(shortLived(2 * i + j + 1, at, `f${i}.${j}`), at);
+      admitted += kinds(evs).filter((k) => k === "item").length;
+      refused += overQuota(evs);
+    }
+    assert.ok(l.hwm.size <= 16, `round ${i}: ${l.hwm.size} marks`);
+  }
+  assert.deepEqual(
+    [admitted, refused, l.hwm.size, l.hwmPerKey.get(kid.toString("hex"))],
+    [16, 104, 16, 16], // main: 120 admitted, 0 refused
+  );
+  const at = T0 + 60 * STEP_MS;
+  assert.deepEqual(
+    kinds(l.hear(shortLived(200, at, "f0.0"), at)),
+    ["item"],
+    "a marked state_key needs no new mark",
+  );
+});
+
+test("the mark cap holds per key when several keys saturate together (#67)", () => {
+  // Equal shares (no per-key quota, capacity ≥ keys): each key holds its own quota × 8 and none
+  // locks another out. 30 / 3 leaves no remainder, so the sum is exactly 8 × the dedup capacity.
+  const l = new Listener(granted(["finding-ref"], THREE_STATIONS), {
+    ephemeral: true,
+    warmup: false,
+    dedupCapacity: 30,
+  });
+  for (let i = 0; i < 12; i++) {
+    const at = T0 + i * STEP_MS;
+    l.tick(at);
+    for (const as of signers) {
+      for (let j = 0; j < 10; j++) {
+        l.hear(
+          shortLived(10 * i + j + 1, at, `f${i}.${j}`, FINDING_REF, as),
+          at,
+        );
+      }
+    }
+  }
+  assert.deepEqual(
+    signers.map((s) => l.hwmPerKey.get(s.kid.toString("hex"))),
+    [80, 80, 80], // main: 120 each
+  );
+  assert.equal(l.hwm.size, 8 * 30);
+});
+
+test("the 8 × capacity sum over keys holds only for equal shares (#67)", () => {
+  // The cap is per key: the sum is 8 × the per-key dedup quotas. An explicit per-key quota, or the
+  // floor of 1 with more keys than capacity, takes it past 8 × the dedup capacity.
+  const saturate = (l: Listener, quota: number) => {
+    for (let i = 0; i <= CAP; i++) {
+      const at = T0 + i * STEP_MS;
+      l.tick(at);
+      for (const as of signers) {
+        for (let j = 0; j < quota; j++) {
+          l.hear(
+            shortLived(quota * i + j + 1, at, `f${i}.${j}`, FINDING_REF, as),
+            at,
+          );
+        }
+      }
+    }
+    return l.hwm.size;
+  };
+  const three = granted(["finding-ref"], THREE_STATIONS);
+  const opts = { ephemeral: true, warmup: false } as const;
+  assert.equal(
+    saturate(
+      new Listener(three, { ...opts, dedupCapacity: 30, perKeyQuota: 20 }),
+      20,
+    ),
+    3 * 20 * 8, // not 8 × 30 = 240
+  );
+  assert.equal(
+    saturate(new Listener(three, { ...opts, dedupCapacity: 2 }), 1),
+    3 * 8, // quota floored at 1 each; not 8 × 2 = 16
+  );
+});
+
+test("a full mark limit refuses a new incident's open, never a marked incident's close (#67, binary-canticle#115)", () => {
+  // advisory (unkeyed, state_key optional) + finding-ref: the keyed advisories make the marks and
+  // count against the key's limit. A resolve for an incident already marked needs no new mark.
+  const l = new Listener(granted(["advisory", "finding-ref"]), {
+    ephemeral: true,
+    warmup: false,
+    perKeyQuota: 1,
+  });
+  const adv = (seq: number, at: number, inc: string, text: string) =>
+    l.hear(shortLived(seq, at, inc, ADVISORY, TEST1, text), at);
+  for (let i = 0; i < 8; i++) {
+    const at = T0 + i * STEP_MS;
+    l.tick(at);
+    assert.deepEqual(kinds(adv(i + 1, at, `inc-${i}`, "open")), ["item"]);
+  }
+  assert.equal(l.hwmPerKey.get(kid.toString("hex")), 8);
+  assert.deepEqual(
+    new Set([...l.hwm.values()].map((v) => v.cls)),
+    new Set([ADVISORY]),
+  );
+  let at = T0 + 8 * STEP_MS;
+  l.tick(at);
+  assert.deepEqual(kinds(adv(9, at, "inc-8", "open")), ["evidence:over-quota"]); // main: admitted (limit 98)
+  at += STEP_MS;
+  l.tick(at);
+  assert.deepEqual(kinds(adv(10, at, "inc-3", "resolved")), ["item"]);
+  assert.equal(
+    l.hwm.get(`${kid.toString("hex")}:${CHATTER}:inc-3`)!.order[2],
+    10n,
+    "the mark moved",
+  );
+  assert.equal(l.hwm.size, 8, "and none was added");
+});
+
+test("marks round-trip a restart at the cap, and state saved over it loads whole (#67)", () => {
+  const m = granted(["finding-ref"]);
+  const k = kid.toString("hex");
+  const restore = (state: SafetyState) =>
+    new Listener(m, {
+      warmup: false,
+      perKeyQuota: 1,
+      restore: JSON.parse(JSON.stringify(state)),
+    });
+  const l = new Listener(m, { warmup: false, perKeyQuota: 1, restore: null });
+  for (let i = 0; i < 10; i++) {
+    const at = T0 + i * STEP_MS;
+    l.tick(at);
+    l.hear(shortLived(i + 1, at, `f${i}`), at);
+  }
+  assert.equal(l.hwmPerKey.get(k), 8); // main: 10
+  const at = T0 + 10 * STEP_MS;
+  const fresh = restore(l.snapshot());
+  assert.deepEqual(fresh.hwm, l.hwm);
+  assert.deepEqual(fresh.hwmPerKey, new Map([[k, 8]]));
+  assert.deepEqual(kinds(fresh.hear(shortLived(20, at, "new"), at)), [
+    "evidence:over-quota",
+  ]);
+  // State saved under the old, looser limit may hold more marks than the cap. Marks are never
+  // evicted early (§7.4): all of them load, and new ones wait until the key is under its limit.
+  const state = l.snapshot();
+  const row = state.hwm[0]!;
+  const prefix = row[0].slice(0, row[0].lastIndexOf(":") + 1);
+  for (let i = 0; i < 20; i++) {
+    state.hwm.push([
+      `${prefix}old${i}`,
+      row[1],
+      row[2],
+      row[3],
+      row[4],
+      row[5] ?? null,
+    ]);
+  }
+  const old = restore(state);
+  assert.deepEqual(old.hwmPerKey, new Map([[k, 28]]));
+  assert.deepEqual(kinds(old.hear(shortLived(21, at, "new"), at)), [
+    "evidence:over-quota",
+  ]);
+  assert.equal(old.hwm.size, 28);
+  assert.deepEqual(
+    kinds(old.hear(shortLived(22, at, "f3"), at)),
+    ["item"],
+    "a marked state_key still updates",
+  );
 });
 
 test("a mark's horizon never shrinks when a shorter-lived newer value arrives", () => {
@@ -574,7 +870,7 @@ test("q21: state v3 keeps a mark's class; a v2 mark learns it when its own item 
     T0,
   );
   const snap = l.snapshot();
-  assert.equal(snap.version, 3);
+  assert.equal(snap.version, 4);
   assert.equal(snap.hwm[0]![5], 3);
   // Downgrade the snapshot to v2 (marks without a class).
   const v2 = {
@@ -676,7 +972,7 @@ test("q21 + journal: a mark's journal record carries its class and replay keeps 
   const hkey = `${kid.toString("hex")}:${THREAT}:s`;
   l.hear(item({ seq: 1, cls: 3, stateKey: "s", stream: THREAT }), T0);
   const rec = l.takeJournal()!;
-  assert.equal(rec.version, 3);
+  assert.equal(rec.version, 4);
   assert.equal(rec.hwm.length, 1);
   assert.equal(rec.hwm[0]![5], 3, "the journaled mark carries its class");
   const r = new Listener(manifest, { restore: null, journal: [rec, rec] });
@@ -766,4 +1062,228 @@ test("q21 + journal: a class change is still dropped after a crash and journal r
   );
   assert.equal(r.hwm.get(hkey)!.order[2], 1n, "the mark did not move");
   assert.equal(r.hwm.get(hkey)!.cls, 3);
+});
+
+// ---- binary-canticle#175 / frond-ear#122: what a restart keeps so a captured old stream can't
+// land as fresh, and why a rise in δ̂ can't re-admit an item already heard.
+
+const HOUR = 3_600_000;
+const ENTRY = [[CHATTER, 1, 1, 1, 10_000, 10_000, 60, 300, 4_000]];
+const offsetOf = (l: Listener) =>
+  Math.min(...(l.stations.get(kid.toString("hex"))?.offsets ?? [0]));
+
+/** Heard at T0, then two quiet minutes; returns the listener to restart from. */
+function heardThenQuiet(frames: Uint8Array[], at = T0): Listener {
+  const l = new Listener(manifest, { warmup: false, restore: null });
+  for (const f of frames) l.hear(f, at);
+  for (let t = at; t < at + 120_000; t += 1_000) l.tick(t);
+  return l;
+}
+
+test("#175: a captured beacon and item do not land fresh after a restart", () => {
+  const captured = [beacon(1, 1, ENTRY, T0), item({ seq: 1, ttlMs: 60_000 })];
+  const l = heardThenQuiet(captured);
+  const before = offsetOf(l);
+  const r = restarted(l);
+  const evs = captured.flatMap((f) => kinds(r.hear(f, T0 + HOUR)));
+  assert.ok(!evs.includes("item"), `admitted: ${evs.join(",")}`);
+  assert.equal(offsetOf(r), before, "the replay did not move δ̂");
+});
+
+test("#175: a restart keeps the beacon mark, and a replayed beacon doesn't make the station present", () => {
+  const l = heardThenQuiet([beacon(1, 3, ENTRY, T0)]);
+  const r = restarted(l);
+  const st = r.stations.get(kid.toString("hex"))!;
+  assert.equal(st.bseq, 3n);
+  r.hear(beacon(1, 3, ENTRY, T0), T0 + HOUR);
+  assert.equal(st.lastBeacon, undefined);
+});
+
+test("#175: a beacon of an epoch it missed cannot raise δ̂", () => {
+  const l = heardThenQuiet([beacon(1, 1, ENTRY, T0)]);
+  const r = restarted(l);
+  const t = T0 + 200_000; // the station restarted while the receiver was down
+  const evs = [
+    beacon(2, 1, ENTRY, t),
+    item({ epoch: 2, seq: 1, issued: t, ttlMs: 60_000 }),
+  ].flatMap((f) => kinds(r.hear(f, T0 + HOUR)));
+  assert.ok(!evs.includes("item"), `admitted: ${evs.join(",")}`);
+  assert.equal(offsetOf(r), 0);
+});
+
+test("#175: the δ̂ floor is journaled at once, so a crash before the checkpoint keeps it", () => {
+  const l = new Listener(manifest, { warmup: false, restore: null });
+  const base = JSON.parse(JSON.stringify(l.snapshot()));
+  l.hear(beacon(1, 1, ENTRY, T0), T0);
+  assert.equal(l.urgent, true);
+  const record = l.takeJournal()!;
+  const r = new Listener(manifest, {
+    warmup: false,
+    restore: base,
+    journal: [JSON.parse(JSON.stringify(record))],
+  });
+  const evs = [beacon(1, 1, ENTRY, T0), item({ seq: 1 })].flatMap((f) =>
+    kinds(r.hear(f, T0 + HOUR)),
+  );
+  assert.ok(!evs.includes("item"), `admitted: ${evs.join(",")}`);
+});
+
+test("#175: journal records merge monotone: twice changes nothing, the floor only goes down", () => {
+  const l = new Listener(manifest, { warmup: false, restore: null });
+  l.hear(beacon(1, 1, ENTRY, T0 - 2_000), T0); // a sample of 2 s
+  const a = JSON.parse(JSON.stringify(l.takeJournal()!));
+  l.hear(beacon(1, 2, ENTRY, T0 + 1_000), T0 + 1_500); // 500 ms: the floor moves down
+  const b = JSON.parse(JSON.stringify(l.takeJournal()!));
+  const r = new Listener(manifest, {
+    warmup: false,
+    restore: null,
+    journal: [a, b, a, b],
+  });
+  const st = r.stations.get(kid.toString("hex"))!;
+  assert.equal(Math.min(...st.offsets), 500);
+  assert.equal(st.offsets.length, 2);
+});
+
+test("#175: a crash loses at most the last MARK_SAVE_MS of the beacon mark", () => {
+  const l = new Listener(manifest, { warmup: false, restore: null });
+  let saved: SafetyState | undefined;
+  for (let n = 1, t = T0; t < T0 + 30_000; n++, t += 1_000) {
+    l.hear(beacon(1, n, ENTRY, t), t);
+    l.takeJournal();
+    l.tick(t);
+    if (l.dirty) {
+      saved = JSON.parse(JSON.stringify(l.snapshot()));
+      l.markSaved();
+    }
+  }
+  const r = new Listener(manifest, { warmup: false, restore: saved! });
+  assert.ok(r.stations.get(kid.toString("hex"))!.bseq >= 19n);
+});
+
+test("#175: state without beacon marks still loads, and says so", () => {
+  const l = heardThenQuiet([beacon(1, 1, ENTRY, T0)]);
+  const state = JSON.parse(JSON.stringify(l.snapshot())) as SafetyState;
+  state.version = 3;
+  delete state.beacons;
+  const r = new Listener(manifest, { warmup: false, restore: state });
+  assert.equal(r.loadedWithoutMarks, true);
+  assert.equal(r.stations.get(kid.toString("hex"))!.bseq, 0n);
+});
+
+test("#175 residual: a full run of a missed epoch rolls the floor out (🪨)", () => {
+  // δ̂ is the minimum of the last 16 samples: 16 captured beacons of an epoch never heard push the
+  // honest floor out, and with no skew bound an old item lands, as on a first join. If this ever
+  // fails, the residual is closed: say so on binary-canticle#175.
+  const l = heardThenQuiet([beacon(1, 1, ENTRY, T0)]);
+  const r = restarted(l);
+  const t = T0 + 200_000;
+  const frames = [
+    ...Array.from({ length: 17 }, (_, n) =>
+      beacon(2, n + 1, ENTRY, t + n * 1_000),
+    ),
+    item({ epoch: 2, seq: 1, issued: t + 16_000, ttlMs: 60_000 }),
+  ];
+  const evs = frames.flatMap((f, n) =>
+    kinds(r.hear(f, T0 + HOUR + Math.min(n, 16) * 1_000)),
+  );
+  assert.ok(evs.includes("item"));
+  assert.ok(offsetOf(r) > HOUR - 300_000);
+});
+
+test("#175: a rise in δ̂ does not re-admit an item it heard (🌿's 20 s case)", () => {
+  const behind = 20_000;
+  const l = listener();
+  const it = item({ seq: 1, ttlMs: 60_000 });
+  assert.deepEqual(kinds(l.hear(it, T0 + behind)), ["item"]); // δ̂ 0: expires 20 s early here
+  l.hear(beacon(1, 1, ENTRY, T0 + 1_000), T0 + behind + 1_000); // δ̂ rises to 20 s
+  assert.ok(offsetOf(l) >= behind);
+  const evs: string[] = [];
+  for (let t = T0 + behind + 1_000; t < T0 + behind + 55_000; t += 1_000)
+    evs.push(...kinds(l.tick(t)));
+  assert.ok(evs.includes("expired"));
+  assert.ok(!kinds(l.hear(it, T0 + behind + 50_000)).includes("item"));
+});
+
+test("#175: maxSkewMs is off by default, so a clock an hour wrong still delivers", () => {
+  const l = listener();
+  const evs = [beacon(1, 1, ENTRY, T0), item({ seq: 1 })].flatMap((f) =>
+    kinds(l.hear(f, T0 + HOUR)),
+  );
+  assert.ok(evs.includes("item"));
+});
+
+test("#175: maxSkewMs refuses an older stream on a first join, before any state moves", () => {
+  const l = new Listener(manifest, {
+    ephemeral: true,
+    warmup: false,
+    maxSkewMs: 300_000,
+  });
+  const evs = [beacon(1, 1, ENTRY, T0), item({ seq: 1 })].flatMap((f) =>
+    kinds(l.hear(f, T0 + HOUR)),
+  );
+  assert.ok(!evs.includes("item"));
+  assert.ok(evs.includes("evidence:clock-skew"));
+  const st = l.stations.get(kid.toString("hex"));
+  assert.ok(
+    st === undefined ||
+      (st.epochHwm === 0 &&
+        st.bseq === 0n &&
+        st.offsets.length === 0 &&
+        st.lastBeacon === undefined),
+  );
+  const inside = new Listener(manifest, {
+    ephemeral: true,
+    warmup: false,
+    maxSkewMs: 300_000,
+  });
+  const ok = [beacon(1, 1, ENTRY, T0), item({ seq: 1 })].flatMap((f) =>
+    kinds(inside.hear(f, T0 + 120_000)),
+  );
+  assert.ok(ok.includes("item"));
+  assert.throws(
+    () => new Listener(manifest, { ephemeral: true, maxSkewMs: -1 }),
+    /maxSkewMs/,
+  );
+});
+
+test("#175 (🌿 F-B1): a journal record that raises the epoch resets the kept bseq", () => {
+  // Snapshot at epoch 1, bseq 500; a later journal record at epoch 2, bseq 1. The live #epochOk
+  // resets bseq on an epoch advance, so #load must too, or epoch 2's honest beacons 2..500 drop.
+  const l = new Listener(manifest, { warmup: false, restore: null });
+  for (let n = 1; n <= 500; n += 1) l.hear(beacon(1, n, ENTRY, T0 + n), T0 + n);
+  const snap = JSON.parse(JSON.stringify(l.snapshot()));
+  l.markSaved();
+  l.hear(beacon(2, 1, ENTRY, T0 + 600), T0 + 600);
+  const record = JSON.parse(JSON.stringify(l.takeJournal()!));
+  const r = new Listener(manifest, {
+    warmup: false,
+    restore: snap,
+    journal: [record],
+  });
+  const st = r.stations.get(kid.toString("hex"))!;
+  assert.equal(st.epochHwm, 2);
+  assert.equal(st.bseq, 1n);
+  r.hear(beacon(2, 2, ENTRY, T0 + 700), T0 + 700);
+  assert.equal(st.bseq, 2n, "epoch 2's next beacon is new, not a duplicate");
+});
+
+test("#191 intake check: a copy past the item's local expiry is refused expired, not a repeat", () => {
+  // bc#191 found its intake's repeat memory ran to the dedup cap, so a copy after the item's local
+  // expiry was dropped as a repeat and refreshed presence. Here every copy is parsed first, and the
+  // expiry check (wire.ts parse) runs before the dedup lookup, so the kept entry never makes one a
+  // repeat. Heard late in its life: the cap is ≫ its local expiry.
+  const l = listener();
+  const it = item({ seq: 1, issued: T0 - 30_000, ttlMs: 30_400 });
+  assert.deepEqual(kinds(l.hear(it, T0)), ["item"]);
+  const [entry] = [...l.dedup.values()];
+  assert.ok(entry!.retain > T0 + 20_000, "the entry is kept to the cap");
+  const st = l.stations.get(kid.toString("hex"))!;
+  const heard = st.lastStreamItem.get(CHATTER);
+  assert.deepEqual(kinds(l.hear(it, T0 + 450)), ["evidence:expired"]);
+  assert.equal(st.lastStreamItem.get(CHATTER), heard, "presence not refreshed");
+  // Control: inside its local expiry, a copy is still a benign repeat (§7.4).
+  const l2 = listener();
+  const live = item({ seq: 1, issued: T0 - 30_000, ttlMs: 60_000 });
+  assert.deepEqual(kinds(l2.hear(live, T0)), ["item"]);
+  assert.deepEqual(kinds(l2.hear(live, T0 + 450)), []);
 });
