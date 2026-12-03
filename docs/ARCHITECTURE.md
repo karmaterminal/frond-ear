@@ -151,6 +151,10 @@ A session can ask for its own compaction with `request_compaction`, and direct i
   Claude process (its `pane_pid` is among the shim's ancestor pids) and `paneIdle` finds an empty
   prompt and no busy marker. The idle check fails closed: a pane that isn't idle stays armed.
   Discord batches for the ear wait while it types.
+- **Revocable until the first key.** While the pane is read, the request is still armed. A
+  takeover, a hold, a compaction or a cancel settles it, and every condition is checked again just
+  before the text. A proof that lands while `Enter` is still returning is kept. Owed outcomes are
+  kept per session (#178).
 - **One pane, by id.** The target is resolved once per seam to its `%pane_id` and `pane_pid`, and
   every later tmux command names only that id. The id and the pid are checked again right before
   the text and before `Enter` (#178). A change before the text sends nothing. A change after it

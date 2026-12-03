@@ -344,6 +344,9 @@ export const HOLD_LIMITS = {
   maxCeiling: 10_000_000,
 } as const;
 
+/** Sessions per ear an elective outcome can be owed to at once (#176). */
+const ELECTIVE_OWED_PER_EAR = 8;
+
 /** Discord's enforce_nonce window is "a few minutes"; stay inside it. */
 const SEND_DEDUPE_WINDOW_MS = 5 * 60 * 1_000;
 /**
@@ -719,10 +722,14 @@ export class Daemon {
   private readonly elective: ElectiveCompaction;
   /** Ears whose pane the daemon is typing into: their Discord batches wait (#176). */
   private readonly typing = new Set<string>();
-  /** An elective outcome the session wasn't attached to hear, owed at its next attach. */
+  /**
+   * Elective outcomes owed to sessions that weren't attached to hear them, per ear and
+   * per session (🌫 on #178: one slot per ear let one session's outcome overwrite
+   * another's), at most ELECTIVE_OWED_PER_EAR sessions each, the oldest dropped first.
+   */
   private readonly electiveNotices = new Map<
     string,
-    { sessionId: string; state: string; text: string }
+    Map<string, { state: string; text: string }>
   >();
   private readonly holdNotices = new Map<
     string,
@@ -2052,9 +2059,10 @@ export class Daemon {
       const canary = renderCanary(ear, record.generation, nonce);
       client.connection.send({ type: "event", batchId: null, ...canary });
     }
-    const owed = this.electiveNotices.get(ear);
-    if (owed && owed.sessionId === client.sessionId) {
-      this.electiveNotices.delete(ear);
+    const owedTo = this.electiveNotices.get(ear);
+    const owed = client.sessionId ? owedTo?.get(client.sessionId) : undefined;
+    if (owedTo && owed && client.sessionId) {
+      owedTo.delete(client.sessionId);
       this.sendElective(client, owed.state, owed.text);
     }
     // Every wake owed to this session comes back, one event per schedule; another
@@ -2800,10 +2808,21 @@ export class Daemon {
       client.sessionId === sessionId &&
       this.sendElective(client, state, text)
     ) {
-      this.electiveNotices.delete(ear);
+      this.electiveNotices.get(ear)?.delete(sessionId);
       return;
     }
-    this.electiveNotices.set(ear, { sessionId, state, text });
+    const owed = this.electiveNotices.get(ear) ?? new Map();
+    // The latest outcome for that session replaces its older one, and moves to the end.
+    owed.delete(sessionId);
+    owed.set(sessionId, { state, text });
+    while (owed.size > ELECTIVE_OWED_PER_EAR) {
+      const oldest = owed.keys().next().value;
+      if (oldest === undefined) {
+        break;
+      }
+      owed.delete(oldest);
+    }
+    this.electiveNotices.set(ear, owed);
   }
 
   /** To the session only, never to taps, like a letter. */

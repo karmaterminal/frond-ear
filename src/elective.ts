@@ -167,6 +167,12 @@ const RULE = /^\s*─+$/u;
 const RULED_PROMPT = /^\s*[>❯]$/u;
 /** A border or rule this short is no input box's (a draft can be all glyphs too). */
 const MIN_BORDER = 20;
+/**
+ * Lines Claude Code draws under the input (the shortcuts hint, the permission mode, a
+ * status line). More than this under an empty box means the box is an old screen's, with
+ * output printed since (🌫 on #178).
+ */
+const MAX_FOOTER = 4;
 /** Shown only while a turn runs (Claude Code's spinner line, a running hook). */
 const BUSY = [/esc to interrupt/iu, /running \w+ hooks?/iu];
 /** How far above the prompt line the spinner can sit (it, a blank line, the border). */
@@ -190,7 +196,8 @@ function width(line: string): number {
  *   directly below.
  *
  * Borders shorter than MIN_BORDER don't count. An empty input is one line tall, so any
- * line between the prompt and the bottom border is a draft. A draft, a dialog's
+ * line between the prompt and the bottom border is a draft. Under the box, at most
+ * MAX_FOOTER lines, none a prompt or a border: more is an old screen's box. A draft, a dialog's
  * `❯ 1. Yes`, a placeholder hint, or any layout it doesn't recognize is not idle: a TUI
  * change that breaks the match makes it type nothing, never type blind.
  */
@@ -241,6 +248,18 @@ export function paneIdle(capture: string): PaneVerdict {
     below === above &&
     width(above.trim()) >= MIN_BORDER;
   if (box || ruled) {
+    const footer = lines.slice(at + 2).filter((line) => line.trim() !== "");
+    if (
+      footer.length > MAX_FOOTER ||
+      footer.some(
+        (line) => PROMPT.test(line) || BOX_TOP.test(line) || RULE.test(line),
+      )
+    ) {
+      return {
+        idle: false,
+        why: "the empty input box is not the last thing on the screen (an old screen's box, with output under it)",
+      };
+    }
     return { idle: true };
   }
   return {
@@ -297,6 +316,19 @@ interface Request {
   lastSkip: string | null;
   firedAt: number | null;
   precompactAt: number | null;
+  /**
+   * The pane is being read (still armed, still revocable: #178, 🌫). Only the first
+   * keystroke makes a request "firing", and from there it can't be withdrawn.
+   */
+  reading: boolean;
+  /** The daemon holds the ear's Discord batches for this request now. */
+  holding: boolean;
+  /** Enter has been handed to tmux; a same-session compact from here on is its proof. */
+  enterIssued: boolean;
+  /** A same-session SessionStart compact that came while Enter's call was returning. */
+  proofAt: number | null;
+  /** Any other SessionStart that came after the text: not these keys' proof. */
+  intervened: string | null;
   /** The pending seam read, the arm expiry, or the proof timeout. */
   seamTimer: unknown;
   timer: unknown;
@@ -436,6 +468,11 @@ export class ElectiveCompaction {
       lastSkip: null,
       firedAt: null,
       precompactAt: null,
+      reading: false,
+      holding: false,
+      enterIssued: false,
+      proofAt: null,
+      intervened: null,
       seamTimer: undefined,
       timer: undefined,
     };
@@ -461,9 +498,10 @@ export class ElectiveCompaction {
     }
     if (request.state !== "armed") {
       throw new Error(
-        `the elective compaction is already ${request.state}: the keys are typed, so it can't be withdrawn; its outcome comes as an event`,
+        `the elective compaction is already ${request.state}: the /compact keys have been sent, so it can't be withdrawn; its outcome comes as an event`,
       );
     }
+    // Still armed, the pane read included: nothing has been typed yet.
     this.settle(request, "cancelled", "withdrawn by the session", false);
     return "elective compaction cancelled; nothing was typed";
   }
@@ -478,8 +516,8 @@ export class ElectiveCompaction {
     if (request.state !== "armed") {
       return `the elective compaction is already ${request.state}`;
     }
-    if (request.seamTimer !== undefined) {
-      return "seam already noted; the pane is read shortly";
+    if (request.seamTimer !== undefined || request.reading) {
+      return "seam already noted; the pane is being read";
     }
     request.seamTimer = this.deps.timers.setTimeout(() => {
       request.seamTimer = undefined;
@@ -492,10 +530,8 @@ export class ElectiveCompaction {
     if (this.requests.get(request.ear) !== request) {
       return;
     }
-    if (request.state === "firing") {
-      request.state = "armed";
-      this.deps.typing(request.ear, false);
-    }
+    request.reading = false;
+    this.release(request);
     request.skips += 1;
     request.lastSkip = why;
     this.deps.log("info", "compaction.elective_skipped", {
@@ -516,6 +552,60 @@ export class ElectiveCompaction {
       "failed",
       `no idle seam within ${ELECTIVE_LIMITS.armMs / 60_000} minutes (${request.stopsSeen} Stop${request.stopsSeen === 1 ? "" : "s"} seen${request.lastSkip ? `; last skip: ${request.lastSkip}` : ""})`,
     );
+  }
+
+  /** Lets the ear's Discord batches flow again, once. */
+  private release(request: Request): void {
+    if (request.holding) {
+      request.holding = false;
+      this.deps.typing(request.ear, false);
+    }
+  }
+
+  /**
+   * Every revocation condition, again, just before the first key (#178, 🌫): the config
+   * still enables this ear with the same pane, no hold, the shim holding the ear for this
+   * session still descends from the pane's process. Null to go on; otherwise the request
+   * has been settled or skipped and nothing is typed.
+   */
+  private revoked(
+    request: Request,
+    target: string,
+    panePid: number,
+  ): string | null {
+    const { ear, sessionId } = request;
+    const config = this.deps.config(ear);
+    if (
+      !config ||
+      config.target !== "claude-channel" ||
+      !config.compaction.enabled ||
+      config.compaction.tmuxTarget !== target
+    ) {
+      this.settle(
+        request,
+        "cancelled",
+        "the ear's compaction config changed while the pane was read; nothing was typed",
+      );
+      return "config";
+    }
+    if (this.deps.holdActive(ear, sessionId)) {
+      this.settle(request, "cancelled", "a hold_compaction hold stands");
+      return "hold";
+    }
+    const pids = this.deps.hostPids(ear, sessionId);
+    if (pids === undefined) {
+      this.skip(request, "no shim holds the ear for this session right now");
+      return "detached";
+    }
+    if (!pids.includes(panePid)) {
+      this.settle(
+        request,
+        "failed",
+        "the pane no longer runs the Claude Code holding the ear for this session; nothing was typed",
+      );
+      return "pane";
+    }
+    return null;
   }
 
   private live(request: Request, state: State): boolean {
@@ -558,8 +648,10 @@ export class ElectiveCompaction {
   }
 
   /**
-   * Null when `paneId` still exists, still runs `panePid`, and that pid is still among the
-   * ancestors of the shim holding the ear for this session; otherwise what changed.
+   * Null when `paneId` still exists, still runs `panePid`, and (unless `holder` is
+   * "checked-after", where revoked() checks it and a detach only waits) that pid is still
+   * among the ancestors of the shim holding the ear for this session; otherwise what
+   * changed.
    */
   private async samePane(
     argv: (...rest: string[]) => string[],
@@ -567,6 +659,7 @@ export class ElectiveCompaction {
     sessionId: string,
     paneId: string,
     panePid: number,
+    holder: "required" | "checked-after" = "required",
   ): Promise<string | null> {
     const now = await this.paneIdentity(argv, paneId);
     if (now.kind === "unreadable") {
@@ -578,7 +671,10 @@ export class ElectiveCompaction {
     if (now.panePid !== panePid) {
       return "its process changed (respawned)";
     }
-    if (!(this.deps.hostPids(ear, sessionId) ?? []).includes(panePid)) {
+    if (
+      holder === "required" &&
+      !(this.deps.hostPids(ear, sessionId) ?? []).includes(panePid)
+    ) {
       return "it no longer runs the Claude Code holding the ear for this session";
     }
     return null;
@@ -625,7 +721,10 @@ export class ElectiveCompaction {
     const socket = config.compaction.tmuxSocket;
     const argv = (...rest: string[]) =>
       socket === null ? rest : ["-S", socket, ...rest];
-    request.state = "firing";
+    // The pane read is still armed, and revocable: a takeover, a hold, a compaction or a
+    // cancel settles the request, and every await below checks it is still the same one.
+    request.reading = true;
+    request.holding = true;
     this.deps.typing(ear, true);
     let typed = false;
     try {
@@ -634,7 +733,7 @@ export class ElectiveCompaction {
       // switch after the check would send the keys somewhere else. Every later command
       // names only this %pane_id; tmux never reuses one while its server runs.
       const resolved = await this.paneIdentity(argv, target);
-      if (!this.live(request, "firing")) {
+      if (!this.live(request, "armed")) {
         return;
       }
       if (resolved.kind === "unreadable") {
@@ -653,7 +752,7 @@ export class ElectiveCompaction {
       const capture = await this.deps.tmux(
         argv("capture-pane", "-p", "-t", paneId),
       );
-      if (!this.live(request, "firing")) {
+      if (!this.live(request, "armed")) {
         return;
       }
       if (capture.code !== 0) {
@@ -670,8 +769,17 @@ export class ElectiveCompaction {
       }
       // Re-checked right before the keys: the same pane, the same process, still this
       // session's. A pane gone or respawned since the read gets nothing.
-      const before = await this.samePane(argv, ear, sessionId, paneId, panePid);
-      if (!this.live(request, "firing")) {
+      // The holder is checked in revoked() just below, where a detach waits (skip)
+      // instead of failing.
+      const before = await this.samePane(
+        argv,
+        ear,
+        sessionId,
+        paneId,
+        panePid,
+        "checked-after",
+      );
+      if (!this.live(request, "armed")) {
         return;
       }
       if (before !== null) {
@@ -682,10 +790,19 @@ export class ElectiveCompaction {
         );
         return;
       }
+      if (this.revoked(request, target, panePid) !== null) {
+        return;
+      }
+      // The first keystroke: from here the request is firing and can't be withdrawn.
+      request.reading = false;
+      request.state = "firing";
       typed = true;
       const text = await this.deps.tmux(
         argv("send-keys", "-t", paneId, "-l", compactCommand(request.focus)),
       );
+      if (this.requests.get(ear) !== request) {
+        return;
+      }
       if (text.code !== 0) {
         this.settle(
           request,
@@ -695,11 +812,12 @@ export class ElectiveCompaction {
         return;
       }
       await this.delay(ELECTIVE_LIMITS.enterDelayMs);
-      // Enter only into the pane the text went to, still the same process. If that pane
-      // changed identity meanwhile, an Enter there would submit into something that is
-      // not this session; none is sent, and the typed text may sit stranded as a draft
-      // in that pane (it blocks channel injection there). Said, never hidden.
-      const between = await this.samePane(
+      // Enter only into the pane the text went to, still the same process, and only if
+      // nothing compacted or restarted the session meanwhile. Otherwise an Enter there
+      // would submit into something that is not this request's: none is sent, to that
+      // pane or any other, and the typed text may sit stranded as a draft (it blocks
+      // channel injection there). Said, never hidden.
+      const changed = await this.samePane(
         argv,
         ear,
         sessionId,
@@ -709,18 +827,36 @@ export class ElectiveCompaction {
       if (this.requests.get(ear) !== request) {
         return;
       }
-      if (between !== null) {
+      const why = changed ?? request.intervened;
+      if (why !== null) {
         this.settle(
           request,
           "failed",
-          `possible-stranded-draft: the /compact text was typed into pane ${paneId}, which then changed before Enter (${between}). No Enter was sent, to that pane or any other, so /compact ${request.focus === "" ? "" : "(with your focus) "}may be sitting unsubmitted in pane ${paneId}; if that pane still exists, its draft blocks channel injection there until someone clears it by hand`,
+          `possible-stranded-draft: the /compact text was typed into pane ${paneId}, then before Enter ${changed !== null ? `the pane changed (${changed})` : why}. No Enter was sent, to that pane or any other, so /compact ${request.focus === "" ? "" : "(with your focus) "}may be sitting unsubmitted in pane ${paneId}; if that pane still exists, its draft blocks channel injection there until someone clears it by hand`,
         );
         return;
       }
+      // From here a same-session compact is this Enter's proof, even one that lands
+      // before tmux's answer does (🌫 on #178): it is kept and reconciled below.
+      request.enterIssued = true;
+      request.firedAt = this.deps.clock.now();
       const enter = await this.deps.tmux(
         argv("send-keys", "-t", paneId, "Enter"),
       );
       if (this.requests.get(ear) !== request) {
+        return;
+      }
+      this.release(request);
+      if (request.proofAt !== null) {
+        this.settle(
+          request,
+          "done",
+          `Claude Code reported this session's compact ${Math.round((request.proofAt - request.firedAt) / 1_000)} s after Enter was sent${enter.code === 0 ? "" : ` (tmux's own answer to that Enter was exit ${enter.code})`}`,
+        );
+        return;
+      }
+      if (request.intervened !== null) {
+        this.settle(request, "failed", request.intervened);
         return;
       }
       if (enter.code !== 0) {
@@ -732,8 +868,6 @@ export class ElectiveCompaction {
         return;
       }
       request.state = "fired";
-      request.firedAt = this.deps.clock.now();
-      this.deps.typing(ear, false);
       this.deps.timers.clearTimeout(request.timer);
       request.timer = this.deps.timers.setTimeout(() => {
         if (this.requests.get(ear) === request && request.state === "fired") {
@@ -769,6 +903,23 @@ export class ElectiveCompaction {
   ): void {
     const request = this.requests.get(ear);
     if (!request) {
+      return;
+    }
+    if (request.state === "firing") {
+      // After the text: a same-session compact is proof only once Enter has been
+      // handed to tmux; anything else (or a compact before Enter) is not these keys'.
+      if (
+        request.enterIssued &&
+        source === "compact" &&
+        sessionId === request.sessionId
+      ) {
+        request.proofAt ??= this.deps.clock.now();
+        return;
+      }
+      request.intervened ??=
+        sessionId === request.sessionId
+          ? `a SessionStart ${source ?? "(no source)"} for this session came${request.enterIssued ? " instead of a compact" : ", not from these keys"}`
+          : `a SessionStart ${source ?? "(no source)"} came for another session (${short(sessionId)}), not this one`;
       return;
     }
     if (request.state === "fired") {
@@ -810,7 +961,8 @@ export class ElectiveCompaction {
   public precompact(ear: string, sessionId: string, trigger: unknown): void {
     const request = this.requests.get(ear);
     if (
-      request?.state === "fired" &&
+      (request?.state === "fired" ||
+        (request?.state === "firing" && request.enterIssued)) &&
       request.sessionId === sessionId &&
       trigger === "manual" &&
       request.precompactAt === null
@@ -867,6 +1019,7 @@ export class ElectiveCompaction {
             stopsSeen: request.stopsSeen,
             skips: request.skips,
             lastSkip: request.lastSkip,
+            reading: request.reading,
             firedAt: request.firedAt,
             precompactAt: request.precompactAt,
           }
@@ -900,7 +1053,6 @@ export class ElectiveCompaction {
     if (request.seamTimer !== undefined) {
       this.deps.timers.clearTimeout(request.seamTimer);
     }
-    const wasTyping = request.state === "firing";
     const now = this.deps.clock.now();
     this.last.set(ear, {
       state,
@@ -911,9 +1063,7 @@ export class ElectiveCompaction {
       requestedAt: request.requestedAt,
     });
     this.cooldownUntil.set(ear, now + ELECTIVE_LIMITS.cooldownMs);
-    if (wasTyping) {
-      this.deps.typing(ear, false);
-    }
+    this.release(request);
     this.deps.log(
       state === "done" ? "info" : "warn",
       "compaction.elective_settled",

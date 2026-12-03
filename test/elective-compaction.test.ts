@@ -113,6 +113,18 @@ const UNKNOWN_LAYOUT = [
   "╰──────────────────────────╯",
 ].join("\n");
 
+// An empty box from an earlier screen, with output printed under it since.
+const STALE_PROMPT = [
+  "╭──────────────────────────────────────────╮",
+  "│ >                                        │",
+  "╰──────────────────────────────────────────╯",
+  "  ? for shortcuts",
+  "⏺ Bash(ls)",
+  "  ⎿  a.txt",
+  "     b.txt",
+  "⏺ Two files.",
+].join("\n");
+
 const DIALOG = [
   "Do you want to proceed?",
   "❯ 1. Yes",
@@ -148,6 +160,8 @@ interface FakeTmux {
   onCall?: (argv: string[], index: number) => void;
   /** A deferred answer for the next `send-keys -l`, to hold the typing window open. */
   holdLiteral?: { resolve: () => void; promise: Promise<void> };
+  /** Holds the answer to any call it returns a promise for (after the call is recorded). */
+  gate?: (argv: string[]) => Promise<void> | undefined;
 }
 
 function fakeTmux(pane = IDLE_BOX): FakeTmux {
@@ -162,6 +176,10 @@ function fakeTmux(pane = IDLE_BOX): FakeTmux {
     run: async (argv) => {
       fake.calls.push([...argv]);
       fake.onCall?.(argv, fake.calls.length - 1);
+      const gated = fake.gate?.(argv);
+      if (gated) {
+        await gated;
+      }
       const target = argv[argv.indexOf("-t") + 1] ?? "";
       const id = target.startsWith("%") ? target : fake.active;
       const found = fake.panes.get(id);
@@ -185,6 +203,29 @@ function fakeTmux(pane = IDLE_BOX): FakeTmux {
     },
   };
   return fake;
+}
+
+function deferred(): { promise: Promise<void>; release: () => void } {
+  let release = () => {};
+  const promise = new Promise<void>((resolve) => (release = resolve));
+  return { promise, release };
+}
+
+/** Holds the next answer to a call matching `match`, once. */
+function holdNext(
+  fake: FakeTmux,
+  match: (argv: string[]) => boolean,
+): () => void {
+  const gate = deferred();
+  let used = false;
+  fake.gate = (argv) => {
+    if (!used && match(argv)) {
+      used = true;
+      return gate.promise;
+    }
+    return undefined;
+  };
+  return gate.release;
 }
 
 function sendKeys(fake: FakeTmux): string[][] {
@@ -363,6 +404,7 @@ test("paneIdle: an empty prompt directly over the box's border, with no busy mar
     [GLYPH_DRAFT, /draft/u],
     [GLYPH_DRAFT_SHORT_BOX, /not recognized|draft/u],
     [UNKNOWN_LAYOUT, /not recognized/u],
+    [STALE_PROMPT, /not the last thing|not recognized/u],
     ["", /no input prompt/u],
     ["just some output\nwith no box", /no input prompt/u],
   ] as const) {
@@ -922,6 +964,195 @@ test("the pane changes between the text and Enter: no Enter anywhere, failed as 
       told[0]?.content ?? "",
       /\/compact .* may be sitting unsubmitted in pane %7/u,
     );
+  } finally {
+    h.dispose();
+  }
+});
+
+// ---- the pane read stays revocable until the first key (🌫 on #178) --------------------
+
+/** Arms, reports the Stop, and holds the pane capture open; returns its release. */
+async function midRead(h: H, tmux: FakeTmux): Promise<() => void> {
+  const release = holdNext(tmux, (argv) => argv.includes("capture-pane"));
+  await seam(h);
+  assert.ok(
+    tmux.calls.some((call) => call.includes("capture-pane")),
+    "the capture is in flight",
+  );
+  assert.equal(sendKeys(tmux).length, 0);
+  return release;
+}
+
+async function finishRead(h: H, release: () => void): Promise<void> {
+  release();
+  await settle();
+  h.timers.advance(ELECTIVE_LIMITS.enterDelayMs);
+  await settle();
+}
+
+test("a takeover while the pane is being read revokes the request: no keys", async () => {
+  const { h, tmux } = setup();
+  try {
+    const shim = attach(h);
+    await armed(h, shim);
+    const release = await midRead(h, tmux);
+    const other = attach(h, OTHER);
+    await finishRead(h, release);
+    assert.equal(sendKeys(tmux).length, 0, "no keys for a revoked request");
+    const state = await view(h, other);
+    assert.equal(state.last?.state, "cancelled");
+    assert.match(state.last?.why ?? "", /another session/u);
+    void shim;
+  } finally {
+    h.dispose();
+  }
+});
+
+test("a hold set while the pane is being read revokes the request: no keys", async () => {
+  const { h, tmux } = setup();
+  try {
+    const shim = attach(h);
+    await armed(h, shim);
+    const release = await midRead(h, tmux);
+    const hold = await h.call(shim, "hold_compaction", { reason: "wait" });
+    assert.match(hold.text, /elective compaction .*cancelled/u);
+    await finishRead(h, release);
+    assert.equal(sendKeys(tmux).length, 0);
+    const state = await view(h, shim);
+    assert.equal(state.last?.state, "cancelled");
+    assert.match(state.last?.why ?? "", /hold/u);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("a compaction landing while the pane is being read revokes the request: no keys", async () => {
+  const { h, tmux } = setup();
+  try {
+    const shim = attach(h);
+    await armed(h, shim);
+    const release = await midRead(h, tmux);
+    await sessionStart(h, "compact");
+    await finishRead(h, release);
+    assert.equal(sendKeys(tmux).length, 0);
+    const state = await view(h, shim);
+    assert.equal(state.last?.state, "cancelled");
+    assert.match(state.last?.why ?? "", /compaction ran/u);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("cancel: true while the pane is being read withdraws it, and doesn't say the keys are typed", async () => {
+  const { h, tmux } = setup();
+  try {
+    const shim = attach(h);
+    await armed(h, shim);
+    const release = await midRead(h, tmux);
+    const cancel = await h.call(shim, "request_compaction", { cancel: true });
+    assert.equal(cancel.ok, true, cancel.text);
+    assert.doesNotMatch(cancel.text, /typed, so/u);
+    await finishRead(h, release);
+    assert.equal(sendKeys(tmux).length, 0);
+    assert.equal((await view(h, shim)).last?.state, "cancelled");
+  } finally {
+    h.dispose();
+  }
+});
+
+test("the shim detaching while the pane is being read: no keys, and the request waits for the next seam", async () => {
+  const { h, tmux } = setup();
+  try {
+    const shim = attach(h);
+    await armed(h, shim);
+    const release = await midRead(h, tmux);
+    shim.close();
+    await finishRead(h, release);
+    assert.equal(sendKeys(tmux).length, 0);
+    const back = attach(h);
+    const state = await view(h, back);
+    assert.equal(state.state, "armed");
+    assert.match(String(state.request?.lastSkip), /no shim/u);
+  } finally {
+    h.dispose();
+  }
+});
+
+// ---- a proof that lands while Enter is still returning (🌫 on #178) -------------------
+
+test("a same-session compact arriving while Enter's runner is still pending is kept: done, not a timeout", async () => {
+  const { h, tmux } = setup();
+  try {
+    const shim = attach(h);
+    await armed(h, shim);
+    const release = holdNext(tmux, (argv) => argv.includes("Enter"));
+    await fire(h);
+    assert.deepEqual(tmux.calls.at(-1)?.slice(-1), ["Enter"], "Enter issued");
+    await sessionStart(h, "compact");
+    release();
+    await settle();
+    let state = await view(h, shim);
+    assert.equal(state.state, "idle");
+    assert.equal(state.last?.state, "done");
+    h.timers.advance(ELECTIVE_LIMITS.proofMs);
+    await settle();
+    state = await view(h, shim);
+    assert.equal(state.last?.state, "done", "no later timeout overwrites it");
+  } finally {
+    h.dispose();
+  }
+});
+
+test("a compact between the text and Enter is not these keys' proof: no Enter, possible-stranded-draft", async () => {
+  const { h, tmux } = setup();
+  try {
+    const shim = attach(h);
+    await armed(h, shim);
+    await seam(h);
+    assert.equal(sendKeys(tmux).length, 1, "the text is in");
+    await sessionStart(h, "compact");
+    h.timers.advance(ELECTIVE_LIMITS.enterDelayMs);
+    await settle();
+    assert.ok(!tmux.calls.some((call) => call.includes("Enter")), "no Enter");
+    const state = await view(h, shim);
+    assert.equal(state.last?.state, "failed");
+    assert.match(state.last?.why ?? "", /^possible-stranded-draft: /u);
+  } finally {
+    h.dispose();
+  }
+});
+
+// ---- outcomes owed to more than one session (🌫 on #178) ------------------------------
+
+test("an outcome owed to one session isn't overwritten by another session's", async () => {
+  const { h } = setup();
+  try {
+    const a = attach(h);
+    await armed(h, a);
+    a.close();
+    // B takes the ear: A's request is cancelled while A is away, owed to A.
+    const b = attach(h, OTHER);
+    h.timers.advance(ELECTIVE_LIMITS.cooldownMs);
+    await h.call(b, "leave_letter", { reason: "r", body: "b's threads" });
+    const armedB = await h.call(b, "request_compaction", { reason: "b" });
+    assert.equal(armedB.ok, true, armedB.text);
+    b.close();
+    // B's request expires while B is away: owed to B.
+    h.timers.advance(ELECTIVE_LIMITS.armMs);
+    await settle();
+    const backA = attach(h);
+    const toldA = backA.connection
+      .events()
+      .filter((event) => event.meta.kind === "elective_compaction");
+    assert.equal(toldA.length, 1, "A still hears its own outcome");
+    assert.match(toldA[0]?.content ?? "", /cancelled/u);
+    assert.match(toldA[0]?.content ?? "", /another session/u);
+    const backB = attach(h, OTHER);
+    const toldB = backB.connection
+      .events()
+      .filter((event) => event.meta.kind === "elective_compaction");
+    assert.equal(toldB.length, 1, "and B its own");
+    assert.match(toldB[0]?.content ?? "", /no idle seam/u);
   } finally {
     h.dispose();
   }

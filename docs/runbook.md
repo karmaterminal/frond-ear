@@ -542,10 +542,21 @@ command into the seat's own tmux pane, only after the turn has ended.
 
      A border shorter than 20 cells doesn't count. An empty input is one line tall, so a line
      between the prompt and the bottom border is a draft, even one that starts with `──` or is
-     made only of box glyphs. A draft, a multi-line draft, a
-     dialog (`❯ 1. Yes`), a placeholder hint or an unrecognized screen is not idle: nothing is
-     typed, `skips` and `lastSkip` say why, and the request waits for the next `Stop`. An armed
-     request that finds no idle seam within 30 minutes fails.
+     made only of box glyphs. Under the box there may be at most 4 lines (the shortcuts hint,
+     the permission mode, a status line), none of them a prompt or a border. More than that means
+     the box is left over from an earlier screen, with output printed under it. A draft, a
+     multi-line draft, a dialog (`❯ 1. Yes`), a placeholder hint, a stale screen or an
+     unrecognized layout is not idle: nothing is typed, `skips` and `lastSkip` say why, and the
+     request waits for the next `Stop`. An armed request that finds no idle seam within 30 minutes
+     fails.
+
+   - **The read is revocable** (🌫 on #178). While the pane is being read, the request is still
+     `armed` (`request.reading` is true). A takeover by another session, a new hold, a compaction
+     of this session or `cancel: true` settles it then, and nothing is typed. Right before the
+     first key, every condition is checked again: the ear's config still enables it with the same
+     target, no hold stands, and the shim holding the ear for this session still descends from
+     the pane's process. A detached shim makes it wait for the next `Stop`. Only the first
+     keystroke makes the request `firing`, and only from then can it no longer be withdrawn.
 
 3. **The relay.** Right before the text, the pane is checked again: the same `%pane_id`, still
    there, with the same `pane_pid`, still among this session's shim ancestors. If any of that
@@ -566,10 +577,15 @@ command into the seat's own tmux pane, only after the turn has ended.
      moved to another pane, though, so the keys can never reach a different pane.
 4. **The proof.** The request is **done** only when the seat's `SessionStart` hook
    (`release --hook`, already installed for letters) reports `source=compact` for the **same
-   session id** within 10 minutes. Any other `SessionStart` meanwhile (another session's compact,
+   session id** within 10 minutes. That counts from the moment `Enter` is handed to tmux, even
+   when the proof lands before tmux's own answer to the `Enter` comes back: it is kept and
+   reconciled then (🌫 on #178). A `SessionStart` that comes after the text but before `Enter`
+   is not these keys' proof. `Enter` is withheld then, as for a changed pane
+   (`possible-stranded-draft`). Any other `SessionStart` meanwhile (another session's compact,
    a `startup`, a `clear`), or the timeout, makes it **failed**. Nothing is retried. The session
    gets a `kind="elective_compaction"` event with the outcome: at once if it holds the ear, or at
-   its next attach. A `PreCompact` with `trigger=manual` for that session after the keys is kept as
+   its next attach. Owed outcomes are kept per session (at most 8 sessions per ear, the oldest
+   dropped first), so one session's outcome never overwrites another's. A `PreCompact` with `trigger=manual` for that session after the keys is kept as
    `precompactAt`. It corroborates the proof but doesn't replace it.
 
 **How it meets letters and holds.** The typed `/compact <focus>` runs `PreCompact` with
@@ -642,7 +658,7 @@ hook's once-per-band nudge continues the turn, the pane reads busy and the seam 
 
 - `enabled` and `state` (`off`, `idle`, `armed`, `firing` or `fired`);
 - `request`: the session, `reason`, `focusChars`, `requestedAt`, `armExpiresAt`, `stopsSeen`,
-  `skips`, `lastSkip`, `firedAt` and `precompactAt`;
+  `skips`, `lastSkip`, `reading`, `firedAt` and `precompactAt`;
 - `last`: `done`, `failed` or `cancelled`, with when and why;
 - `cooldownUntil`.
 
@@ -652,7 +668,8 @@ only: a daemon restart drops it, and the session isn't told.
 
 **Before turning it on**, capture the seat's own pane while idle, mid-turn, with a one-line draft,
 and with a **border-looking multi-line draft** (an empty first line, then a line such as
-`── keep this`, or one made only of `─`). Check that `paneIdle` reads the idle capture as idle and
+`── keep this`, or one made only of `─`). Also capture a **stale screen**: an empty box with
+output printed under it. Check that `paneIdle` reads the idle capture as idle and
 every other one as not idle. Run one trial on a throwaway pane, never the seat, to see
 that `Enter` submits `/compact …` while the slash-command menu is drawn. The recognizer matches
 Claude Code 2.1's input box. A TUI change that breaks the match makes it type nothing, never type
