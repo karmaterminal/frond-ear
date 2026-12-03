@@ -26,7 +26,7 @@ An **ear** is a named entry under `ears` in the daemon's config: the channels it
 
 ## Letters: notes to your later self
 
-**The problem.** A long-running Claude Code session compacts when its context fills or after it has sat idle, and it gets no warning. It wakes to a model-written summary. The threads it had in flight, what it chose and why, and what it meant to check next are gone.
+**The problem.** A long-running Claude Code session compacts when its context fills. Automatic compaction can arrive without a warning at the boundary, and the session resumes from a model-written summary that may omit the threads it had in flight, what it chose and why, and what it meant to check next.
 
 **The feature.** Before that happens, the session calls `leave_letter` with a `reason`, a `body` in its own words and, optionally, the facts it rests on (`assumed`). The daemon keeps the letter. After the next compaction, the session's `SessionStart` hook runs `frond-ear release`, and the letter comes back to the same session as a `kind="letter"` event. The session acks the event's nonce to settle it. An unsettled letter comes back after the following compaction too, until it expires.
 
