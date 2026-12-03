@@ -69,6 +69,18 @@ export type ClientMessage =
       ceiling?: number;
     }
   /**
+   * A seat's Stop hook (`frond-ear compact-seam --hook`, #176): this session's turn
+   * ended, the seam an armed elective compaction waits for. `event` is the hook's own
+   * hook_event_name; only "Stop" is a seam.
+   */
+  | {
+      type: "compact_seam";
+      id: number;
+      ear: string;
+      sessionId?: string;
+      event?: string;
+    }
+  /**
    * A seat's pressure hook: its latest context reading, for ear_status (#98).
    * `tokens` is null right after a compaction with no usage since; `band` the
    * highest band reached (null under the first); `boundary` the latest compaction

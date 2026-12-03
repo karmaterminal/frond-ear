@@ -205,6 +205,7 @@ claude --resume <session id> --dangerously-load-development-channels server:fron
 | Post from a script           | `node src/cli.ts send --chat <id> "<text>"`, below                                                                               |
 | Letters across a compaction  | `leave_letter`, then a `SessionStart` hook running `release --hook` (and a `PreCompact` hook running `precompact --hook`), below |
 | Wakes that outlive a session | `schedule`, `wake_on`, `schedules`; the same `SessionStart` hook with `clear` in its matcher, below                              |
+| Choose a compaction          | `request_compaction`, a `Stop` hook running `compact-seam --hook`, and `ears.<ear>.compaction` (off by default), below           |
 
 **One ear's status.** `frond-ear status --ear <name>` (#151) prints only what a reader asking
 about that ear needs, for a watcher that reads one ear: `ear` (the scope), that ear's row in
@@ -498,6 +499,135 @@ apart. The ceiling and the pending-bytes reading keep a hold far from the limit,
 proof. Until a seat's own trial shows what happens, treat a hold as an opt-in experiment, and keep
 it short. It costs tokens too: idle compaction exists because the one-hour cache has expired, so
 the next turn after a blocked one re-reads the whole context uncached.
+
+### Elective compaction: a session takes its compaction at a seam it chooses (#176)
+
+Letters carry threads across a compaction, and a hold puts one off. Neither lets a session
+**choose** one. Claude Code compacts on demand with `/compact [instructions]`, and the
+instructions steer the summary. But `/compact` goes into the TUI's input box, and a channel
+notification can't run a slash command. So the session asks with a tool, and the daemon types the
+command into the seat's own tmux pane, only after the turn has ended.
+
+1. **`request_compaction {reason, focus?}`** arms a request (`{cancel: true}` withdraws an armed
+   one). Nothing is typed then. It is refused:
+   - on a `copilot-extension` ear. Copilot CLI has `/compact` too, but no post-compaction hook
+     (its `sessionStart` doesn't fire on a compaction, and `preCompact` only notifies), so step 4
+     could prove nothing (#177). The Copilot installer leaves the tool out;
+   - when the ear's `compaction` is not enabled (the default);
+   - for anything but the session holding the ear, by a known session id that isn't in doubt;
+   - **without a letter**: the session must have left an unsettled, unexpired letter since its
+     last compaction or start. Write the phylactery first; the error says to call `leave_letter`;
+   - while this session's `hold_compaction` stands (a hold says not now; a request says now);
+   - while another request is armed, firing or fired, and within 10 minutes after one settles
+     (`ELECTIVE_LIMITS.cooldownMs`);
+   - for a bad `focus`. It must be one line, with no control or format characters (escapes, tabs,
+     bidi marks), must not start with `/`, and may be at most 500 characters. It is normalized
+     (NFC, runs of spaces collapsed, trimmed) and may be empty, which types a plain `/compact`.
+     `reason` is one line of 1 to 200 characters.
+2. **The seam.** The seat's `Stop` hook runs `frond-ear compact-seam --ear <ear> --hook`. When it
+   names the session that armed the request, the daemon waits 1.5 s and then:
+   - asks tmux for the configured pane's pid (`display-message -p -t <target> '#{pane_pid}'`).
+     That pid must be among the ancestor pids the shim reported (#111), so the pane runs this
+     session's Claude Code. Otherwise the request **fails** (wrong target), and nothing is typed;
+   - reads the pane (`capture-pane -p -t <target>`). It is **idle** only when the last prompt line
+     (`>` or `❯`) is empty, the box's bottom border is directly under it, and no busy marker
+     (`esc to interrupt`, a running hook) shows just above the box. A draft, a multi-line draft, a
+     dialog (`❯ 1. Yes`), a placeholder hint or an unrecognized screen is not idle: nothing is
+     typed, `skips` and `lastSkip` say why, and the request waits for the next `Stop`. An armed
+     request that finds no idle seam within 30 minutes fails.
+3. **The relay.** `tmux send-keys -t <target> -l "/compact <focus>"`, then 300 ms later a separate
+   `tmux send-keys -t <target> Enter`, run as argv (`execFile`), never through a shell. The ear's
+   Discord batches wait from the pane read until Enter, so a push can't start a turn under the
+   keys; they flow once Enter is sent. Canticle pushes, wakes and Claude Code's own background
+   notifications are not held. Once the text is typed, Enter always follows, since a `/compact`
+   left in the box would block channel injection.
+4. **The proof.** The request is **done** only when the seat's `SessionStart` hook
+   (`release --hook`, already installed for letters) reports `source=compact` for the **same
+   session id** within 10 minutes. Any other `SessionStart` meanwhile (another session's compact,
+   a `startup`, a `clear`), or the timeout, makes it **failed**. Nothing is retried. The session
+   gets a `kind="elective_compaction"` event with the outcome: at once if it holds the ear, or at
+   its next attach. A `PreCompact` with `trigger=manual` for that session after the keys is kept as
+   `precompactAt`. It corroborates the proof but doesn't replace it.
+
+**How it meets letters and holds.** The typed `/compact <focus>` runs `PreCompact` with
+`trigger=manual`, so `precompact --hook` prints the session's letters as summary instructions, and
+Claude Code adds them to the focus. The letter that the precondition asked for therefore rides
+into the summary, and the `SessionStart` release hands it back afterwards. A hold never blocks a
+manual `/compact`, so frond-ear doesn't let both stand: a request is refused while a hold stands,
+setting a hold cancels an armed request (the hold's result says so), and a hold found at the seam
+cancels it too. A compaction of this session that lands while the request is still armed (an idle
+auto compaction, say) cancels it, and so does another session taking the ear.
+
+**Config** (per ear, off by default; it reloads live):
+
+```json
+"ears": {
+  "gloss": {
+    "compaction": { "enabled": true, "tmuxTarget": "frond-gloss" }
+  }
+}
+```
+
+`tmuxTarget` is what `tmux -t` takes: a session name, `session:window.pane` or a `%pane` id, never
+starting with `-`. `enabled: true` without one refuses to load, because frond-ear never guesses a
+pane. `tmuxSocket` (an absolute path, passed as `-S`) is for a seat whose tmux isn't on the default
+socket. The daemon runs `tmux` as its own user, so the pane must be on a tmux server that user can
+reach, on the daemon's host.
+
+**Hooks**, beside the `SessionStart` release above:
+
+```json
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node /path/to/frond-ear/src/cli.ts compact-seam --ear <ear> --hook",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "startup|compact|clear|resume",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node /path/to/frond-ear/src/cli.ts release --ear <ear> --hook",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+`compact-seam --hook` reads `session_id` and `hook_event_name` on stdin, prints nothing on stdout
+(a `Stop` hook's stdout can be read as a decision), says any problem on stderr and always exits 0,
+so it can never hold a turn open. It can sit beside `pressure --hook` on `Stop`. If the pressure
+hook's once-per-band nudge continues the turn, the pane reads busy and the seam is skipped.
+
+**What `ear_status` shows**, under `compaction`:
+
+- `enabled` and `state` (`off`, `idle`, `armed`, `firing` or `fired`);
+- `request`: the session, `reason`, `focusChars`, `requestedAt`, `armExpiresAt`, `stopsSeen`,
+  `skips`, `lastSkip`, `firedAt` and `precompactAt`;
+- `last`: `done`, `failed` or `cancelled`, with when and why;
+- `cooldownUntil`.
+
+**Never the focus text.** The focus lives in daemon memory only, and the logs carry its length
+(`compaction.elective_armed`, `_skipped`, `_fired`, `_settled`). Like a hold, a request is memory
+only: a daemon restart drops it, and the session isn't told.
+
+**Before turning it on**, capture the seat's own pane while idle, mid-turn and with a draft, and
+check `paneIdle` reads each one right. Run one trial on a throwaway pane, never the seat, to see
+that `Enter` submits `/compact …` while the slash-command menu is drawn. The recognizer matches
+Claude Code 2.1's input box. A TUI change that breaks the match makes it type nothing, never type
+blind.
 
 ### Schedules and wakes: what the daemon keeps for a session (#111)
 

@@ -1,0 +1,822 @@
+/**
+ * Elective compaction (#176): a session chooses its own compaction at a seam and directs
+ * the summary, instead of meeting an automatic one mid-task.
+ *
+ * Claude Code compacts on demand with `/compact [instructions]`, typed into its input box.
+ * A channel notification can't run a slash command, so the session asks with a tool
+ * (`request_compaction`), and the daemon types the command into the seat's own tmux pane.
+ * It never types mid-turn:
+ *
+ * 1. **armed**: the tool's call, after its preconditions (a claude-channel ear with
+ *    `compaction.enabled`, the holder's own known session, a letter left since the last
+ *    release, no hold standing, one in flight per ear, a cooldown);
+ * 2. **firing**: that same session's Stop hook (`compact-seam --hook`) said its turn
+ *    ended; after a settle wait the daemon checks the pane runs this session's Claude
+ *    (its pid among the shim's ancestors) and reads idle (an empty prompt, no busy
+ *    marker), then types `/compact <focus>` with `send-keys -l` and, after a short delay,
+ *    a separate Enter. A pane that doesn't read idle types nothing and stays armed;
+ * 3. **fired**: done only when the seat's SessionStart hook reports `source=compact` for
+ *    the same session; anything else, or the proof timeout, is failed. Never retried.
+ *
+ * Kept in memory only, like a hold: a daemon restart drops a request. The focus text
+ * never leaves memory: ear_status and the logs carry its length, never its words.
+ */
+import { execFile } from "node:child_process";
+
+import type { EarTarget } from "./config.ts";
+import type { Clock, Timers } from "./types.ts";
+
+export const ELECTIVE_LIMITS = {
+  /** Characters (code points) of focus, after normalization. */
+  maxFocusChars: 500,
+  maxReasonChars: 200,
+  /** After a request settles (done, failed or cancelled), before the ear takes another. */
+  cooldownMs: 10 * 60_000,
+  /** How long an armed request waits for an idle seam before it fails. */
+  armMs: 30 * 60_000,
+  /** After a Stop report, before the pane is read: the hook exits and the TUI redraws. */
+  settleMs: 1_500,
+  /** Between the typed text and its Enter. */
+  enterDelayMs: 300,
+  /** After Enter, how long the SessionStart proof may take. */
+  proofMs: 10 * 60_000,
+  /** One tmux command. */
+  tmuxTimeoutMs: 3_000,
+} as const;
+
+/** An ear's `compaction` config: off unless an operator turns it on and names the pane. */
+export interface CompactionConfig {
+  enabled: boolean;
+  /** The ear's own pane, as tmux's -t takes it (`session`, `session:window.pane`, `%id`). */
+  tmuxTarget: string | null;
+  /** An absolute tmux socket path (-S), for a seat not on tmux's default socket. */
+  tmuxSocket: string | null;
+}
+
+export const COMPACTION_OFF: CompactionConfig = {
+  enabled: false,
+  tmuxTarget: null,
+  tmuxSocket: null,
+};
+
+/** Never starts with `-` (no option injection); no spaces, quotes or shell characters. */
+const TMUX_TARGET = /^[A-Za-z0-9_%$@][A-Za-z0-9_.:%$@+-]{0,99}$/u;
+
+export function parseCompaction(
+  value: unknown,
+  name: string,
+): CompactionConfig {
+  if (value === undefined) {
+    return { ...COMPACTION_OFF };
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error(`ears.${name}.compaction must be an object`);
+  }
+  const fields = value as Record<string, unknown>;
+  const enabled = fields.enabled ?? false;
+  if (typeof enabled !== "boolean") {
+    throw new Error(`ears.${name}.compaction.enabled must be true or false`);
+  }
+  const target = fields.tmuxTarget ?? null;
+  if (
+    target !== null &&
+    (typeof target !== "string" || !TMUX_TARGET.test(target))
+  ) {
+    throw new Error(
+      `ears.${name}.compaction.tmuxTarget must be a tmux target (a session name, session:window.pane or %pane id; letters, digits and _ . : % $ @ + -, not starting with -)`,
+    );
+  }
+  if (enabled && target === null) {
+    throw new Error(
+      `ears.${name}.compaction.tmuxTarget is required when compaction is enabled: frond-ear never guesses a pane`,
+    );
+  }
+  const socket = fields.tmuxSocket ?? null;
+  if (
+    socket !== null &&
+    (typeof socket !== "string" ||
+      !socket.startsWith("/") ||
+      socket.split("/").includes("..") ||
+      /[\u0000-\u001f\u007f]/u.test(socket))
+  ) {
+    throw new Error(
+      `ears.${name}.compaction.tmuxSocket must be an absolute path (no ..)`,
+    );
+  }
+  return {
+    enabled,
+    tmuxTarget: target as string | null,
+    tmuxSocket: socket as string | null,
+  };
+}
+
+/**
+ * The summary direction, as it will be typed after `/compact `: one line, NFC, runs of
+ * spaces collapsed, trimmed. Refused, never repaired: a line break (it would submit
+ * early), any other control or format character (escape sequences, bidi overrides), a
+ * leading `/` (a second command), or more than maxFocusChars characters.
+ */
+export function normalizeFocus(raw: unknown): string {
+  if (raw === undefined || raw === null) {
+    return "";
+  }
+  if (typeof raw !== "string") {
+    throw new Error("focus must be a string");
+  }
+  if (/[\n\r\u2028\u2029\u0085]/u.test(raw)) {
+    throw new Error("focus must be one line: no line breaks");
+  }
+  if (/[\p{Cc}\p{Cf}]/u.test(raw)) {
+    throw new Error(
+      "focus must have no control or format characters (tabs, escapes, bidi marks)",
+    );
+  }
+  const focus = raw.normalize("NFC").replace(/\s+/gu, " ").trim();
+  if (focus.startsWith("/")) {
+    throw new Error(
+      "focus must not start with /: it follows /compact as text, never as a second command",
+    );
+  }
+  if ([...focus].length > ELECTIVE_LIMITS.maxFocusChars) {
+    throw new Error(
+      `focus must be at most ${ELECTIVE_LIMITS.maxFocusChars} characters`,
+    );
+  }
+  return focus;
+}
+
+/** What is typed: `/compact`, or `/compact <focus>`. */
+export function compactCommand(focus: string): string {
+  return focus === "" ? "/compact" : `/compact ${focus}`;
+}
+
+export type PaneVerdict = { idle: true } | { idle: false; why: string };
+
+/** Claude Code's input prompt line: an optional box side, then `>` or `❯`. */
+const PROMPT = /^\s*(?:[│┃|]\s*)?[>❯](?:\s|$)(.*)$/u;
+/** The line under the input: a box's bottom border or a horizontal rule. */
+const BORDER = /^\s*[╰└─━═]/u;
+/** Shown only while a turn runs (Claude Code's spinner line, a running hook). */
+const BUSY = [/esc to interrupt/iu, /running \w+ hooks?/iu];
+/** How far above the prompt line the spinner can sit (it, a blank line, the border). */
+const BUSY_REACH = 4;
+
+/**
+ * Whether a pane capture (`tmux capture-pane -p`) shows Claude Code idle with an empty
+ * input box. Fails closed: idle only when no busy marker shows and the last prompt line
+ * is empty with the box's bottom border directly under it. A draft (one line or more), a
+ * dialog's `❯ 1. Yes`, a placeholder hint, or a capture with no prompt it recognizes is
+ * not idle. Calibrated on Claude Code 2.1's two input styles (a bordered box and a ruled
+ * one); a TUI change that breaks the match makes it type nothing, never type blind.
+ */
+export function paneIdle(capture: string): PaneVerdict {
+  const lines = capture.split("\n").map((line) => line.replace(/\s+$/u, ""));
+  let at = -1;
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    if (PROMPT.test(lines[index] ?? "")) {
+      at = index;
+      break;
+    }
+  }
+  if (at === -1) {
+    return { idle: false, why: "no input prompt recognized in the pane" };
+  }
+  // Only the spinner's place (just above the box) and below: the conversation above it
+  // can quote these words without anything running.
+  if (
+    lines
+      .slice(Math.max(0, at - BUSY_REACH))
+      .some((line) => BUSY.some((marker) => marker.test(line)))
+  ) {
+    return { idle: false, why: "the pane is busy (a turn or hook is running)" };
+  }
+  const content = (PROMPT.exec(lines[at] ?? "")?.[1] ?? "")
+    .replace(/[│┃|]\s*$/u, "")
+    .trim();
+  if (content !== "") {
+    return {
+      idle: false,
+      why: "an unsent draft (or a dialog) is in the input box",
+    };
+  }
+  const below = lines.slice(at + 1).find((line) => line.trim() !== "");
+  if (below === undefined || !BORDER.test(below)) {
+    return {
+      idle: false,
+      why: "an unsent draft runs past the prompt line, or the box's border is missing",
+    };
+  }
+  return { idle: true };
+}
+
+/** One tmux command: argv only, never a shell. */
+export type TmuxRunner = (
+  argv: string[],
+) => Promise<{ code: number; stdout: string }>;
+
+/** The real tmux, bounded by ELECTIVE_LIMITS.tmuxTimeoutMs. */
+export const systemTmux: TmuxRunner = (argv) =>
+  new Promise((resolve) => {
+    execFile(
+      "tmux",
+      argv,
+      {
+        timeout: ELECTIVE_LIMITS.tmuxTimeoutMs,
+        maxBuffer: 1024 * 1024,
+        encoding: "utf8",
+      },
+      (error, stdout) => {
+        const code =
+          error === null
+            ? 0
+            : typeof (error as { code?: unknown }).code === "number"
+              ? ((error as { code: number }).code ?? 1)
+              : 1;
+        resolve({ code, stdout: typeof stdout === "string" ? stdout : "" });
+      },
+    );
+  });
+
+type State = "armed" | "firing" | "fired";
+type Outcome = "done" | "failed" | "cancelled";
+
+interface Request {
+  ear: string;
+  sessionId: string;
+  reason: string;
+  /** In memory only: never logged, never in ear_status. */
+  focus: string;
+  state: State;
+  requestedAt: number;
+  armExpiresAt: number;
+  stopsSeen: number;
+  skips: number;
+  lastSkip: string | null;
+  firedAt: number | null;
+  precompactAt: number | null;
+  /** The pending seam read, the arm expiry, or the proof timeout. */
+  seamTimer: unknown;
+  timer: unknown;
+}
+
+interface Last {
+  state: Outcome;
+  at: number;
+  why: string;
+  sessionId: string;
+  reason: string;
+  requestedAt: number;
+}
+
+export interface ElectiveDeps {
+  clock: Clock;
+  timers: Timers;
+  tmux: TmuxRunner;
+  log(
+    level: "info" | "warn",
+    event: string,
+    fields: Record<string, unknown>,
+  ): void;
+  /** The ear's target and compaction config now, or undefined for no such ear. */
+  config(
+    ear: string,
+  ): { target: EarTarget; compaction: CompactionConfig } | undefined;
+  /** Whether that session's own hold_compaction stands. */
+  holdActive(ear: string, sessionId: string): boolean;
+  /**
+   * The ancestor pids of the shim holding the ear for that session, or undefined when no
+   * shim holds it for that session right now.
+   */
+  hostPids(ear: string, sessionId: string): number[] | undefined;
+  /** Tell that session an outcome: now if it holds the ear, else at its next attach. */
+  tell(ear: string, sessionId: string, state: Outcome, text: string): void;
+  /** The daemon holds the ear's Discord batches while typing is under way. */
+  typing(ear: string, on: boolean): void;
+}
+
+function short(sessionId: string): string {
+  return sessionId.slice(0, 8);
+}
+
+function iso(ms: number): string {
+  return new Date(ms).toISOString();
+}
+
+export class ElectiveCompaction {
+  private readonly deps: ElectiveDeps;
+  private readonly requests = new Map<string, Request>();
+  private readonly last = new Map<string, Last>();
+  private readonly cooldownUntil = new Map<string, number>();
+  private stopped = false;
+
+  public constructor(deps: ElectiveDeps) {
+    this.deps = deps;
+  }
+
+  /**
+   * The tool's arm. The daemon has already checked that `sessionId` is the holder's own;
+   * `letterReady` says whether that session left a letter since the last release.
+   */
+  public request(input: {
+    ear: string;
+    sessionId: string;
+    args: Record<string, unknown>;
+    letterReady: boolean;
+  }): string {
+    const { ear, sessionId, args } = input;
+    if (args.cancel === true) {
+      return this.cancel(ear, sessionId);
+    }
+    if (args.cancel !== undefined && args.cancel !== false) {
+      throw new Error("cancel must be true");
+    }
+    const config = this.deps.config(ear);
+    if (!config) {
+      throw new Error(`unknown ear ${ear}`);
+    }
+    if (config.target !== "claude-channel") {
+      throw new Error(
+        `request_compaction needs a claude-channel ear; ear ${ear} is ${config.target}. Copilot CLI has /compact too, but no post-compaction hook (its sessionStart doesn't fire on a compaction, and preCompact only notifies), so nothing could prove the compaction happened (#177). Nothing was armed`,
+      );
+    }
+    if (!config.compaction.enabled || !config.compaction.tmuxTarget) {
+      throw new Error(
+        `elective compaction is off for ear ${ear} (ears.${ear}.compaction.enabled, with its tmuxTarget, in the daemon config); nothing was armed`,
+      );
+    }
+    const reason =
+      typeof args.reason === "string" ? args.reason.trim() : undefined;
+    if (
+      reason === undefined ||
+      reason === "" ||
+      /[\p{Cc}\p{Cf}]/u.test(reason) ||
+      [...reason].length > ELECTIVE_LIMITS.maxReasonChars
+    ) {
+      throw new Error(
+        `reason must be one line of 1 to ${ELECTIVE_LIMITS.maxReasonChars} characters`,
+      );
+    }
+    const focus = normalizeFocus(args.focus);
+    const now = this.deps.clock.now();
+    const current = this.requests.get(ear);
+    if (current) {
+      throw new Error(
+        `an elective compaction is already ${current.state} for ear ${ear} (requested ${iso(current.requestedAt)}); one at a time. cancel: true withdraws an armed one`,
+      );
+    }
+    const until = this.cooldownUntil.get(ear) ?? 0;
+    if (now < until) {
+      throw new Error(
+        `elective compaction cooldown: the last request settled less than ${ELECTIVE_LIMITS.cooldownMs / 60_000} minutes ago; ask again after ${iso(until)}`,
+      );
+    }
+    if (this.deps.holdActive(ear, sessionId)) {
+      throw new Error(
+        "this session's hold_compaction stands: a hold says not now, a request says now. Release the hold first (hold_compaction release: true); nothing was armed",
+      );
+    }
+    if (!input.letterReady) {
+      throw new Error(
+        "write the phylactery first: this session has no unsettled letter left since its last compaction or start. Call leave_letter first (what you are carrying, what to check first), then request_compaction; nothing was armed",
+      );
+    }
+    const request: Request = {
+      ear,
+      sessionId,
+      reason,
+      focus,
+      state: "armed",
+      requestedAt: now,
+      armExpiresAt: now + ELECTIVE_LIMITS.armMs,
+      stopsSeen: 0,
+      skips: 0,
+      lastSkip: null,
+      firedAt: null,
+      precompactAt: null,
+      seamTimer: undefined,
+      timer: undefined,
+    };
+    request.timer = this.deps.timers.setTimeout(() => {
+      if (this.requests.get(ear) === request && request.state === "armed") {
+        this.expire(request);
+      }
+    }, ELECTIVE_LIMITS.armMs);
+    this.requests.set(ear, request);
+    this.deps.log("info", "compaction.elective_armed", {
+      ear,
+      session: short(sessionId),
+      focusChars: [...focus].length,
+      armExpiresAt: request.armExpiresAt,
+    });
+    return `elective compaction armed until ${iso(request.armExpiresAt)}. Nothing is typed now: when this turn ends, the seat's Stop hook (frond-ear compact-seam --hook) reports the seam, and once the pane reads idle frond-ear types ${focus === "" ? "/compact" : "/compact with your focus"} into it. Your letters ride into the summary (PreCompact) and come back after it (SessionStart). You'll get a kind="elective_compaction" event when it is proven done, or failed. cancel: true withdraws it before it fires.`;
+  }
+
+  private cancel(ear: string, sessionId: string): string {
+    const request = this.requests.get(ear);
+    if (!request || request.sessionId !== sessionId) {
+      return "no elective compaction of this session to cancel";
+    }
+    if (request.state !== "armed") {
+      throw new Error(
+        `the elective compaction is already ${request.state}: the keys are typed, so it can't be withdrawn; its outcome comes as an event`,
+      );
+    }
+    this.settle(request, "cancelled", "withdrawn by the session", false);
+    return "elective compaction cancelled; nothing was typed";
+  }
+
+  /** A Stop hook of `sessionId` (the daemon checked it holds the ear): this turn ended. */
+  public stop(ear: string, sessionId: string): string {
+    const request = this.requests.get(ear);
+    if (!request || request.sessionId !== sessionId) {
+      return "no elective compaction armed for this session";
+    }
+    request.stopsSeen += 1;
+    if (request.state !== "armed") {
+      return `the elective compaction is already ${request.state}`;
+    }
+    if (request.seamTimer !== undefined) {
+      return "seam already noted; the pane is read shortly";
+    }
+    request.seamTimer = this.deps.timers.setTimeout(() => {
+      request.seamTimer = undefined;
+      void this.seam(request);
+    }, ELECTIVE_LIMITS.settleMs);
+    return `seam noted; the pane is read in ${ELECTIVE_LIMITS.settleMs} ms`;
+  }
+
+  private skip(request: Request, why: string): void {
+    if (this.requests.get(request.ear) !== request) {
+      return;
+    }
+    if (request.state === "firing") {
+      request.state = "armed";
+      this.deps.typing(request.ear, false);
+    }
+    request.skips += 1;
+    request.lastSkip = why;
+    this.deps.log("info", "compaction.elective_skipped", {
+      ear: request.ear,
+      session: short(request.sessionId),
+      why,
+      skips: request.skips,
+    });
+    // The arm's expiry skips a request mid-read; a read that ends past it expires here.
+    if (this.deps.clock.now() >= request.armExpiresAt) {
+      this.expire(request);
+    }
+  }
+
+  private expire(request: Request): void {
+    this.settle(
+      request,
+      "failed",
+      `no idle seam within ${ELECTIVE_LIMITS.armMs / 60_000} minutes (${request.stopsSeen} Stop${request.stopsSeen === 1 ? "" : "s"} seen${request.lastSkip ? `; last skip: ${request.lastSkip}` : ""})`,
+    );
+  }
+
+  private live(request: Request, state: State): boolean {
+    return (
+      !this.stopped &&
+      this.requests.get(request.ear) === request &&
+      request.state === state
+    );
+  }
+
+  private delay(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      this.deps.timers.setTimeout(resolve, ms);
+    });
+  }
+
+  /** The seam: check, then type. Never throws; every exit leaves a state. */
+  private async seam(request: Request): Promise<void> {
+    const { ear, sessionId } = request;
+    if (!this.live(request, "armed")) {
+      return;
+    }
+    const config = this.deps.config(ear);
+    const target = config?.compaction.tmuxTarget ?? null;
+    if (
+      !config ||
+      config.target !== "claude-channel" ||
+      !config.compaction.enabled ||
+      target === null
+    ) {
+      this.settle(
+        request,
+        "cancelled",
+        "compaction was turned off in the config",
+      );
+      return;
+    }
+    if (this.deps.holdActive(ear, sessionId)) {
+      this.settle(request, "cancelled", "a hold_compaction hold stands");
+      return;
+    }
+    const pids = this.deps.hostPids(ear, sessionId);
+    if (pids === undefined) {
+      this.skip(request, "no shim holds the ear for this session right now");
+      return;
+    }
+    if (pids.length === 0) {
+      this.settle(
+        request,
+        "failed",
+        "the shim gave no host pids, so frond-ear can't prove the pane runs this session",
+      );
+      return;
+    }
+    const socket = config.compaction.tmuxSocket;
+    const argv = (...rest: string[]) =>
+      socket === null ? rest : ["-S", socket, ...rest];
+    request.state = "firing";
+    this.deps.typing(ear, true);
+    let typed = false;
+    try {
+      const pane = await this.deps.tmux(
+        argv("display-message", "-p", "-t", target, "#{pane_pid}"),
+      );
+      if (!this.live(request, "firing")) {
+        return;
+      }
+      if (pane.code !== 0) {
+        this.skip(request, `tmux could not read the pane (exit ${pane.code})`);
+        return;
+      }
+      const panePid = Number(pane.stdout.trim());
+      if (!Number.isSafeInteger(panePid) || !pids.includes(panePid)) {
+        this.settle(
+          request,
+          "failed",
+          `the configured pane (${target}) does not run this session's Claude Code: its pid is not among the shim's ancestors. Check ears.${ear}.compaction.tmuxTarget`,
+        );
+        return;
+      }
+      const capture = await this.deps.tmux(
+        argv("capture-pane", "-p", "-t", target),
+      );
+      if (!this.live(request, "firing")) {
+        return;
+      }
+      if (capture.code !== 0) {
+        this.skip(
+          request,
+          `tmux could not capture the pane (exit ${capture.code})`,
+        );
+        return;
+      }
+      const verdict = paneIdle(capture.stdout);
+      if (!verdict.idle) {
+        this.skip(request, verdict.why);
+        return;
+      }
+      typed = true;
+      const text = await this.deps.tmux(
+        argv("send-keys", "-t", target, "-l", compactCommand(request.focus)),
+      );
+      if (text.code !== 0) {
+        this.settle(
+          request,
+          "failed",
+          `tmux refused the keys (exit ${text.code}); check the pane: part of the command may sit in the input box`,
+        );
+        return;
+      }
+      // From here the text is in the box: Enter goes whatever else happened, or it
+      // would sit there as a draft and block channel injection.
+      await this.delay(ELECTIVE_LIMITS.enterDelayMs);
+      const enter = await this.deps.tmux(
+        argv("send-keys", "-t", target, "Enter"),
+      );
+      if (this.requests.get(ear) !== request) {
+        return;
+      }
+      if (enter.code !== 0) {
+        this.settle(
+          request,
+          "failed",
+          `the /compact was typed but Enter failed (exit ${enter.code}): it may sit as a draft in the input box`,
+        );
+        return;
+      }
+      request.state = "fired";
+      request.firedAt = this.deps.clock.now();
+      this.deps.typing(ear, false);
+      this.deps.timers.clearTimeout(request.timer);
+      request.timer = this.deps.timers.setTimeout(() => {
+        if (this.requests.get(ear) === request && request.state === "fired") {
+          this.settle(
+            request,
+            "failed",
+            `no SessionStart compact for this session within ${ELECTIVE_LIMITS.proofMs / 60_000} minutes of the /compact`,
+          );
+        }
+      }, ELECTIVE_LIMITS.proofMs);
+      this.deps.log("info", "compaction.elective_fired", {
+        ear,
+        session: short(sessionId),
+        focusChars: [...request.focus].length,
+        stopsSeen: request.stopsSeen,
+        skips: request.skips,
+      });
+    } catch (error) {
+      const why = error instanceof Error ? error.constructor.name : "unknown";
+      if (typed) {
+        this.settle(request, "failed", `tmux failed while typing (${why})`);
+      } else {
+        this.skip(request, `tmux failed (${why})`);
+      }
+    }
+  }
+
+  /** The seat's SessionStart hook (`release --hook`) for this ear: the proof, or a cancel. */
+  public sessionStart(
+    ear: string,
+    sessionId: string,
+    source: string | undefined,
+  ): void {
+    const request = this.requests.get(ear);
+    if (!request) {
+      return;
+    }
+    if (request.state === "fired") {
+      if (source === "compact" && sessionId === request.sessionId) {
+        const after =
+          request.firedAt === null
+            ? 0
+            : this.deps.clock.now() - request.firedAt;
+        this.settle(
+          request,
+          "done",
+          `Claude Code reported this session's compact ${Math.round(after / 1_000)} s after the /compact was typed`,
+        );
+        return;
+      }
+      this.settle(
+        request,
+        "failed",
+        sessionId === request.sessionId
+          ? `a SessionStart ${source ?? "(no source)"} for this session came instead of a compact`
+          : `a SessionStart ${source ?? "(no source)"} came for another session (${short(sessionId)}), not this one`,
+      );
+      return;
+    }
+    if (
+      request.state === "armed" &&
+      source === "compact" &&
+      sessionId === request.sessionId
+    ) {
+      this.settle(
+        request,
+        "cancelled",
+        "a compaction ran before the seam came: the context it meant to compact is gone",
+      );
+    }
+  }
+
+  /** The PreCompact hook's ask: a manual one after the keys is corroboration, not proof. */
+  public precompact(ear: string, sessionId: string, trigger: unknown): void {
+    const request = this.requests.get(ear);
+    if (
+      request?.state === "fired" &&
+      request.sessionId === sessionId &&
+      trigger === "manual" &&
+      request.precompactAt === null
+    ) {
+      request.precompactAt = this.deps.clock.now();
+    }
+  }
+
+  /** Another session holds the ear now: an armed request is moot. */
+  public sessionChanged(ear: string, sessionId: string | undefined): void {
+    const request = this.requests.get(ear);
+    if (
+      request &&
+      request.sessionId !== sessionId &&
+      request.state === "armed"
+    ) {
+      this.settle(request, "cancelled", "another session holds the ear now");
+    }
+  }
+
+  /** The session set a hold: says not now. Returns whether a request was cancelled. */
+  public holdSet(ear: string, sessionId: string): boolean {
+    const request = this.requests.get(ear);
+    if (request?.sessionId === sessionId && request.state === "armed") {
+      this.settle(request, "cancelled", "a hold_compaction hold was set");
+      return true;
+    }
+    return false;
+  }
+
+  public firing(ear: string): boolean {
+    return this.requests.get(ear)?.state === "firing";
+  }
+
+  /** ear_status's view: the state, never the focus text. */
+  public view(ear: string): object {
+    const config = this.deps.config(ear);
+    const enabled =
+      config?.target === "claude-channel" &&
+      config.compaction.enabled &&
+      config.compaction.tmuxTarget !== null;
+    const request = this.requests.get(ear);
+    const last = this.last.get(ear);
+    return {
+      enabled,
+      state: request?.state ?? (enabled ? "idle" : "off"),
+      request: request
+        ? {
+            session: short(request.sessionId),
+            reason: request.reason,
+            focusChars: [...request.focus].length,
+            requestedAt: request.requestedAt,
+            armExpiresAt: request.armExpiresAt,
+            stopsSeen: request.stopsSeen,
+            skips: request.skips,
+            lastSkip: request.lastSkip,
+            firedAt: request.firedAt,
+            precompactAt: request.precompactAt,
+          }
+        : null,
+      last: last
+        ? {
+            state: last.state,
+            at: last.at,
+            why: last.why,
+            session: short(last.sessionId),
+            reason: last.reason,
+            requestedAt: last.requestedAt,
+          }
+        : null,
+      cooldownUntil: this.cooldownUntil.get(ear) ?? null,
+    };
+  }
+
+  private settle(
+    request: Request,
+    state: Outcome,
+    why: string,
+    tell = true,
+  ): void {
+    const { ear, sessionId } = request;
+    if (this.requests.get(ear) !== request) {
+      return;
+    }
+    this.requests.delete(ear);
+    this.deps.timers.clearTimeout(request.timer);
+    if (request.seamTimer !== undefined) {
+      this.deps.timers.clearTimeout(request.seamTimer);
+    }
+    const wasTyping = request.state === "firing";
+    const now = this.deps.clock.now();
+    this.last.set(ear, {
+      state,
+      at: now,
+      why,
+      sessionId,
+      reason: request.reason,
+      requestedAt: request.requestedAt,
+    });
+    this.cooldownUntil.set(ear, now + ELECTIVE_LIMITS.cooldownMs);
+    if (wasTyping) {
+      this.deps.typing(ear, false);
+    }
+    this.deps.log(
+      state === "done" ? "info" : "warn",
+      "compaction.elective_settled",
+      {
+        ear,
+        session: short(sessionId),
+        state,
+        why,
+        stopsSeen: request.stopsSeen,
+        skips: request.skips,
+      },
+    );
+    if (tell) {
+      const next =
+        state === "done"
+          ? "Your letters come back as their own events."
+          : "Nothing was retried; request_compaction again if you still want one.";
+      this.deps.tell(
+        ear,
+        sessionId,
+        state,
+        `frond-ear: your elective compaction (${request.reason}) is ${state}: ${why}. ${next}`,
+      );
+    }
+  }
+
+  /** Drops every timer (daemon shutdown). Requests are memory only and go with it. */
+  public shutdown(): void {
+    this.stopped = true;
+    for (const request of this.requests.values()) {
+      this.deps.timers.clearTimeout(request.timer);
+      if (request.seamTimer !== undefined) {
+        this.deps.timers.clearTimeout(request.seamTimer);
+      }
+    }
+  }
+}

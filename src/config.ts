@@ -4,6 +4,7 @@ import { join } from "node:path";
 
 import { CLASS_BY_NAME } from "./canticle/ids.ts";
 import { ROOM_POLICIES, type RoomPolicy } from "./egress.ts";
+import { parseCompaction, type CompactionConfig } from "./elective.ts";
 import type { Mode } from "./types.ts";
 
 export interface ChannelConfig {
@@ -34,6 +35,11 @@ export interface EarConfig {
    * default: this ear sends no files.
    */
   sendFileRoots: string[];
+  /**
+   * Elective compaction (#176): the pane frond-ear may type `/compact <focus>` into, at a
+   * turn's end, when the session asks. Off by default; never a guessed pane.
+   */
+  compaction: CompactionConfig;
 }
 
 export interface Config {
@@ -803,6 +809,7 @@ export function parseConfig(candidate: unknown): Config {
       attachCanary: value.attachCanary !== false,
       instructions: (value.instructions as string | undefined) ?? "",
       sendFileRoots: [...(sendFileRoots as string[])],
+      compaction: parseCompaction(value.compaction, name),
     };
   }
 

@@ -7,6 +7,7 @@ import { join } from "node:path";
 
 import { parseConfig, type Config } from "../src/config.ts";
 import { Daemon } from "../src/daemon.ts";
+import type { TmuxRunner } from "../src/elective.ts";
 import type { GatewaySocket } from "../src/gateway.ts";
 import { StructuredLogger } from "../src/logger.ts";
 import type {
@@ -237,6 +238,8 @@ export function harness(
     githubToken?: string;
     /** Where the fake clock starts (default FakeClock's), for a store opened on real times. */
     now?: number;
+    /** A fake tmux for elective compaction (#176); tests never reach a real pane. */
+    tmux?: TmuxRunner;
   } = {},
 ): Harness {
   const clock = new FakeClock(options.now);
@@ -280,6 +283,8 @@ export function harness(
     ...(options.derivedRoute ? { derivedRoute: options.derivedRoute } : {}),
     ...(options.githubFetch ? { githubFetch: options.githubFetch } : {}),
     ...(options.githubToken ? { githubToken: options.githubToken } : {}),
+    // Never the real tmux in a test: a harness without a fake gets one that refuses.
+    tmux: options.tmux ?? (async () => ({ code: 1, stdout: "" })),
   });
   let callId = 0;
   const flush = () => new Promise<void>((resolve) => setImmediate(resolve));

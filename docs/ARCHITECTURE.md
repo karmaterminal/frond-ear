@@ -132,6 +132,31 @@ hook's `release --hook` hands it back afterwards as `kind="letter"` events under
 - `precompact --hook` also prints the session's own letters into the compaction summary,
   read-only (runbook, "Letters into the compaction summary", #102).
 
+## Elective compaction
+
+A session can ask for its own compaction with `request_compaction`, and direct its summary with
+`focus` (#176; runbook, "Elective compaction"). The daemon arms the request and types
+`/compact <focus>` into the ear's configured tmux pane, but only after that session's `Stop` hook
+(`compact-seam --hook`) reports a seam and the pane reads idle (`ElectiveCompaction`,
+`src/elective.ts`).
+
+- **Off by default, per ear.** `ears.<ear>.compaction.enabled` with an explicit `tmuxTarget`
+  (`parseCompaction`). The tool works on `claude-channel` ears only. Copilot CLI has `/compact` but
+  no post-compaction hook to prove a compaction ran (#177).
+- **Preconditions**: the session holds the ear, has left an unsettled letter since the last
+  release (`freshLetter`, `src/letters.ts`), and has no hold standing. One request is in flight per
+  ear, with a cooldown after it settles (`ELECTIVE_LIMITS`). The focus is one line of at most 500
+  characters, with no control characters and no leading `/` (`normalizeFocus`).
+- **Never mid-turn.** Only after that session's `Stop`, and only when the pane runs the shim's own
+  Claude process (its `pane_pid` is among the shim's ancestor pids) and `paneIdle` finds an empty
+  prompt and no busy marker. The idle check fails closed: a pane that isn't idle stays armed.
+  Discord batches for the ear wait while it types.
+- **Literal keys, argv only**: `send-keys -l`, then a separate `Enter`.
+- **Proof**: done only on a `SessionStart` with `source=compact` for the same session (the
+  release hook); otherwise failed, with no retry. The outcome goes to the session as a
+  `kind="elective_compaction"` event, at once or at its next attach.
+- In memory only, like a hold. `ear_status` shows the state under `compaction`, never the focus.
+
 ## Schedules and wakes
 
 - `schedule` (a time, or every N minutes, 5 at least) and `wake_on` (one GitHub target, off by

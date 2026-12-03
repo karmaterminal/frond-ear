@@ -56,6 +56,7 @@ import {
   type RoomPermit,
   type SpeakerCustody,
 } from "./egress.ts";
+import { ElectiveCompaction, systemTmux, type TmuxRunner } from "./elective.ts";
 import type { StructuredLogger } from "./logger.ts";
 import {
   WakeLimiter,
@@ -100,6 +101,7 @@ import {
 import { CLASS_BY_NAME } from "./canticle/ids.ts";
 import {
   COPY_UNCHECKED,
+  freshLetter,
   LETTER_LIMITS,
   leaveLetter,
   listLetters,
@@ -231,6 +233,11 @@ export interface DaemonOptions {
   githubFetch?: (url: string, init: RequestInit) => Promise<Response>;
   /** The daemon's read-only GitHub token, from FROND_EAR_GITHUB_TOKEN_FILE. Never logged. */
   githubToken?: string;
+  /**
+   * How elective compaction (#176) runs tmux: the real tmux by default; tests pass a
+   * fake. Only ever called for an ear whose config enables it, with its own tmuxTarget.
+   */
+  tmux?: TmuxRunner;
 }
 
 interface Client {
@@ -708,6 +715,15 @@ export class Daemon {
    * ran), owed to that session once, on its next PostToolUse or UserPromptSubmit
    * pressure report (#107): its tool result still says "held".
    */
+  /** Elective compaction (#176): requests, their seams and proofs, in memory only. */
+  private readonly elective: ElectiveCompaction;
+  /** Ears whose pane the daemon is typing into: their Discord batches wait (#176). */
+  private readonly typing = new Set<string>();
+  /** An elective outcome the session wasn't attached to hear, owed at its next attach. */
+  private readonly electiveNotices = new Map<
+    string,
+    { sessionId: string; state: string; text: string }
+  >();
   private readonly holdNotices = new Map<
     string,
     { sessionId: string; text: string }
@@ -763,6 +779,38 @@ export class Daemon {
     this.clock = options.clock ?? systemClock;
     this.timers = options.timers ?? systemTimers;
     this.egress = new RoomEgress(rest, this.store, this.clock);
+    this.elective = new ElectiveCompaction({
+      clock: this.clock,
+      timers: this.timers,
+      tmux: options.tmux ?? systemTmux,
+      log: (level, event, fields) => this.logger.log(level, event, fields),
+      config: (ear) => this.config.ears[ear],
+      holdActive: (ear, sessionId) => {
+        const hold = this.holds.get(ear);
+        return (
+          hold !== undefined &&
+          hold.sessionId === sessionId &&
+          this.clock.now() < hold.expiresAt
+        );
+      },
+      hostPids: (ear, sessionId) => {
+        const client = this.attached.get(ear);
+        return client && client.sessionId === sessionId && !client.wakeDoubt
+          ? (client.hostPids ?? [])
+          : undefined;
+      },
+      tell: (ear, sessionId, state, text) =>
+        this.tellElective(ear, sessionId, state, text),
+      typing: (ear, on) => {
+        if (on) {
+          this.typing.add(ear);
+          return;
+        }
+        if (this.typing.delete(ear) && !this.stopped) {
+          this.tick();
+        }
+      },
+    });
     this.botLimiter = new WakeLimiter(options.config.botLoop);
     this.ambientLimiter = new WakeLimiter(options.config.ambientWake);
     this.batchesBefore = this.store.batchHighWater();
@@ -1432,6 +1480,11 @@ export class Daemon {
     if (!this.config.paused) {
       const now = this.clock.now();
       for (const [ear, client] of this.attached) {
+        if (this.typing.has(ear)) {
+          // The daemon is typing /compact into this ear's pane (#176): a push now could
+          // start a turn under the keys. Its end ticks again.
+          continue;
+        }
         for (const chatId of this.store.dueChats(ear, now)) {
           // Defence in depth: never flush a chat this ear no longer owns.
           if (this.earForChat(chatId) !== ear) {
@@ -1454,6 +1507,9 @@ export class Daemon {
     }
     let next: number | undefined;
     for (const ear of this.attached.keys()) {
+      if (this.typing.has(ear)) {
+        continue;
+      }
       const due = this.store.nextDue(ear);
       if (due !== undefined && (next === undefined || due < next)) {
         next = due;
@@ -1696,6 +1752,19 @@ export class Daemon {
               }),
         });
         return;
+      case "compact_seam":
+        // The Stop hook's seam (#176) comes as a CLI client, like a release.
+        client.connection.send({
+          type: "result",
+          id: message.id,
+          ...(client.role === "cli"
+            ? this.compactSeamRequest(message)
+            : {
+                ok: false,
+                text: `only a CLI client (frond-ear compact-seam --hook, from a Stop hook) can report a seam, not a ${client.role ?? "client"}`,
+              }),
+        });
+        return;
       case "session":
         if (client.ear && typeof message.sessionId === "string") {
           this.turnSession(client, client.ear, message.sessionId);
@@ -1930,6 +1999,7 @@ export class Daemon {
     if (this.holdNotices.get(ear)?.sessionId !== client.sessionId) {
       this.holdNotices.delete(ear);
     }
+    this.elective.sessionChanged(ear, client.sessionId);
     client.ear = ear;
     client.attachedAs = ear;
     client.attachGeneration = record.generation;
@@ -1982,6 +2052,11 @@ export class Daemon {
       const canary = renderCanary(ear, record.generation, nonce);
       client.connection.send({ type: "event", batchId: null, ...canary });
     }
+    const owed = this.electiveNotices.get(ear);
+    if (owed && owed.sessionId === client.sessionId) {
+      this.electiveNotices.delete(ear);
+      this.sendElective(client, owed.state, owed.text);
+    }
     // Every wake owed to this session comes back, one event per schedule; another
     // session's are only named (#111).
     this.touchHolder(ear, client);
@@ -2008,6 +2083,7 @@ export class Daemon {
       if (this.holdNotices.get(ear)?.sessionId !== sessionId) {
         this.holdNotices.delete(ear);
       }
+      this.elective.sessionChanged(ear, sessionId);
     }
     const changed = client.sessionId !== sessionId;
     // The session leaving held the ear until now, and the one arriving holds it from now.
@@ -2060,6 +2136,13 @@ export class Daemon {
         text: "the release named no session (a SessionStart hook passes session_id on stdin); nothing released",
       };
     }
+    // An elective compaction's proof (#176), or what cancels or fails it: read before
+    // the holder checks below, since a SessionStart naming another session fails it too.
+    this.elective.sessionStart(
+      ear,
+      sessionId,
+      typeof message.source === "string" ? message.source : undefined,
+    );
     const client = this.attached.get(ear);
     if (!client) {
       this.store.setRuntimeState(
@@ -2474,6 +2557,7 @@ export class Daemon {
       };
     }
     const now = this.clock.now();
+    this.elective.precompact(ear, sessionId, message.trigger);
     const block = this.holdBlocks(ear, sessionId, message, now);
     return {
       ok: true,
@@ -2629,13 +2713,107 @@ export class Daemon {
     };
     this.holds.set(ear, hold);
     this.holdNotices.delete(ear);
+    const cancelled = this.elective.holdSet(ear, client.sessionId);
     this.logger.log("info", "compaction.hold_set", {
       ear,
       session: client.sessionId.slice(0, 8),
       ttlS: ttl,
       expiresAt: hold.expiresAt,
     });
-    return `compaction held until ${new Date(hold.expiresAt).toISOString()}, then allowed again. Until then the PreCompact hook (frond-ear precompact --hook) blocks an auto compaction while the context is under the seat's FROND_EAR_HOLD_CEILING; with no ceiling set it blocks nothing. A manual /compact still runs, and the next compaction (any kind) ends the hold. Release it with release: true when the wait is over.`;
+    return `${cancelled ? "Your armed elective compaction (request_compaction) is cancelled: a hold says not now. " : ""}compaction held until ${new Date(hold.expiresAt).toISOString()}, then allowed again. Until then the PreCompact hook (frond-ear precompact --hook) blocks an auto compaction while the context is under the seat's FROND_EAR_HOLD_CEILING; with no ceiling set it blocks nothing. A manual /compact still runs, and the next compaction (any kind) ends the hold. Release it with release: true when the wait is over.`;
+  }
+
+  /**
+   * request_compaction (#176): this session asks for its own compaction at its next idle
+   * seam. Only the holder, for itself, with a known session id not in doubt; the rest
+   * (the ear's target and config, a fresh letter, no hold, one at a time, the cooldown,
+   * the focus) is ElectiveCompaction's.
+   */
+  private requestCompaction(
+    client: Client,
+    args: Record<string, unknown>,
+  ): string {
+    const ear = this.requireHolder(client, "request its compaction");
+    if (!client.sessionId) {
+      throw new Error(
+        "frond-ear does not know this session's id (its shim had no CLAUDE_CODE_SESSION_ID), so no hook could prove a compaction of it; nothing was armed",
+      );
+    }
+    const sessionId = this.requireWakeSession(client, "arm a compaction");
+    return this.elective.request({
+      ear,
+      sessionId,
+      args,
+      letterReady: freshLetter(this.store, ear, sessionId, this.clock.now()),
+    });
+  }
+
+  /**
+   * The Stop hook's seam (#176). Fails closed on the session: the hook must name the
+   * session that holds the ear now, by its own id, and the event must be a Stop.
+   */
+  private compactSeamRequest(message: {
+    ear: unknown;
+    sessionId?: unknown;
+    event?: unknown;
+  }): { ok: boolean; text: string } {
+    const ear = typeof message.ear === "string" ? message.ear : "";
+    if (!this.config.ears[ear]) {
+      return { ok: false, text: `unknown ear ${ear || "(none)"}` };
+    }
+    const sessionId =
+      typeof message.sessionId === "string" && message.sessionId
+        ? message.sessionId
+        : undefined;
+    if (!sessionId) {
+      return {
+        ok: false,
+        text: "the seam named no session (a Stop hook passes session_id on stdin)",
+      };
+    }
+    if (message.event !== "Stop") {
+      return {
+        ok: false,
+        text: `only a Stop hook reports a seam, not ${typeof message.event === "string" ? cleanName(message.event) : "an unnamed event"}`,
+      };
+    }
+    const client = this.attached.get(ear);
+    if (!client || client.sessionId !== sessionId || client.wakeDoubt) {
+      return {
+        ok: false,
+        text: `ear ${ear} is not held by session ${sessionId.slice(0, 8)}; no seam`,
+      };
+    }
+    return { ok: true, text: this.elective.stop(ear, sessionId) };
+  }
+
+  /** An elective outcome to its session: now if it holds the ear, else at its next attach. */
+  private tellElective(
+    ear: string,
+    sessionId: string,
+    state: string,
+    text: string,
+  ): void {
+    const client = this.attached.get(ear);
+    if (
+      client &&
+      client.sessionId === sessionId &&
+      this.sendElective(client, state, text)
+    ) {
+      this.electiveNotices.delete(ear);
+      return;
+    }
+    this.electiveNotices.set(ear, { sessionId, state, text });
+  }
+
+  /** To the session only, never to taps, like a letter. */
+  private sendElective(client: Client, state: string, text: string): boolean {
+    return client.connection.send({
+      type: "event",
+      batchId: null,
+      content: text,
+      meta: { kind: "elective_compaction", state },
+    });
   }
 
   /**
@@ -4078,6 +4256,8 @@ export class Daemon {
         return this.fetchAttachment(args);
       case "hold_compaction":
         return this.holdCompaction(client, args);
+      case "request_compaction":
+        return this.requestCompaction(client, args);
       case "leave_letter": {
         const ear = this.requireHolder(client, "leave a letter");
         if (!client.sessionId) {
@@ -5713,6 +5893,7 @@ export class Daemon {
           schedules: this.schedulesView(name),
           pressure: this.pressureView(name),
           hold: this.holdView(name),
+          compaction: this.elective.view(name),
           ...(canticleDelivery ? { canticleDelivery } : {}),
           ...(canticleCustody ? { canticleCustody } : {}),
           ...(canticleExposure ? { canticleExposure } : {}),
@@ -5848,6 +6029,7 @@ export class Daemon {
       this.wakeTimer = undefined;
     }
     this.canticle?.stop();
+    this.elective.shutdown();
     let drained = true;
     if (this.inFlight.size > 0) {
       let timeout: NodeJS.Timeout | undefined;

@@ -1,0 +1,906 @@
+// frond-ear#176: elective compaction. A session asks for its own compaction with
+// request_compaction; the daemon arms it, and only after that session's Stop hook says
+// the turn ended, and the seat's configured pane reads idle, types `/compact <focus>`
+// (literal text, then a separate Enter). It is done only when the seat's SessionStart
+// hook reports a compact of the same session. tmux here is always a fake: nothing in
+// these tests reaches a real pane.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+
+import { parseConfig } from "../src/config.ts";
+import {
+  compactCommand,
+  ELECTIVE_LIMITS,
+  normalizeFocus,
+  paneIdle,
+  type TmuxRunner,
+} from "../src/elective.ts";
+import { listenUnix } from "../src/server.ts";
+import { CLAUDE_ONLY_TOOLS, TOOLS } from "../src/shim.ts";
+import {
+  BOT,
+  CHANNEL,
+  harness,
+  message,
+  PRINCIPAL,
+  testConfig,
+} from "./helpers.ts";
+
+const SESSION = "aaaaaaaa-1111-2222-3333-444444444444";
+const OTHER = "bbbbbbbb-1111-2222-3333-444444444444";
+const TARGET = "seat-scribe";
+const PANE_PID = 4242;
+const CLI = join(import.meta.dirname, "..", "src", "cli.ts");
+
+// ---- pane captures -------------------------------------------------------------------
+
+const IDLE_BOX = [
+  "⏺ Done. The PR is open.",
+  "",
+  "╭──────────────────────────────────────────╮",
+  "│ >                                        │",
+  "╰──────────────────────────────────────────╯",
+  "  ? for shortcuts",
+].join("\n");
+
+const IDLE_RULED = [
+  "⏺ Done.",
+  "",
+  "────────────────────────────────────────────",
+  "❯\u00a0",
+  "────────────────────────────────────────────",
+  "  ⏵⏵ bypass permissions on (shift+tab to cycle)",
+].join("\n");
+
+const BUSY = [
+  "✻ Pondering… (12s · ↑ 1.2k tokens · esc to interrupt)",
+  "",
+  "╭──────────────╮",
+  "│ >            │",
+  "╰──────────────╯",
+].join("\n");
+
+const DRAFT = [
+  "⏺ Done.",
+  "",
+  "╭──────────────────────────────╮",
+  "│ > half a thought, not sent   │",
+  "╰──────────────────────────────╯",
+].join("\n");
+
+const MULTILINE_DRAFT = [
+  "╭──────────────────────────────╮",
+  "│ >                            │",
+  "│   a second line of a draft   │",
+  "╰──────────────────────────────╯",
+].join("\n");
+
+const DIALOG = [
+  "Do you want to proceed?",
+  "❯ 1. Yes",
+  "  2. No, and tell Claude what to do differently",
+].join("\n");
+
+const HISTORY_ONLY = ["> what was asked", "", "⏺ the answer"].join("\n");
+
+// ---- fakes ---------------------------------------------------------------------------
+
+interface FakeTmux {
+  run: TmuxRunner;
+  calls: string[][];
+  pane: string;
+  pid: number;
+  /** A deferred answer for the next `send-keys -l`, to hold the typing window open. */
+  holdLiteral?: { resolve: () => void; promise: Promise<void> };
+}
+
+function fakeTmux(pane = IDLE_BOX): FakeTmux {
+  const fake: FakeTmux = {
+    calls: [],
+    pane,
+    pid: PANE_PID,
+    run: async (argv) => {
+      fake.calls.push([...argv]);
+      if (argv.includes("display-message")) {
+        return { code: 0, stdout: `${fake.pid}\n` };
+      }
+      if (argv.includes("capture-pane")) {
+        return { code: 0, stdout: fake.pane };
+      }
+      if (argv.includes("-l") && fake.holdLiteral) {
+        await fake.holdLiteral.promise;
+      }
+      return { code: 0, stdout: "" };
+    },
+  };
+  return fake;
+}
+
+function sendKeys(fake: FakeTmux): string[][] {
+  return fake.calls.filter((call) => call.includes("send-keys"));
+}
+
+/** The test ear's config; `compaction` undefined leaves the key out (the default). */
+function config(compaction: unknown, target = "claude-channel") {
+  const base = testConfig();
+  return parseConfig({
+    botUserId: base.botUserId,
+    principals: base.principals,
+    peerAgents: base.peerAgents,
+    labels: base.labels,
+    mentionPatterns: base.mentionPatterns,
+    ears: {
+      scribe: {
+        target,
+        dms: true,
+        attachCanary: false,
+        channels: { [CHANNEL]: { mode: "mentions" } },
+        ...(compaction === undefined ? {} : { compaction }),
+      },
+    },
+    defaults: {
+      quietWindowMs: 4_000,
+      maxDelayMs: 20_000,
+      priorityQuietMs: 1_000,
+      historyLimit: 5,
+    },
+  });
+}
+
+type H = ReturnType<typeof harness>;
+type Shim = ReturnType<H["attach"]>;
+
+/** Lets the daemon's awaited (fake) tmux calls run. */
+async function settle(): Promise<void> {
+  for (let i = 0; i < 10; i += 1) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+async function cliMessage(
+  h: H,
+  fields: Record<string, unknown>,
+): Promise<{ ok: boolean; text: string }> {
+  const client = h.attach(undefined, { role: "cli" });
+  const id = 9_000 + Math.floor(Math.random() * 1_000);
+  await client.send({ id, ear: "scribe", ...fields } as never);
+  const result = client.connection.results().find((item) => item.id === id);
+  assert.ok(result, `${String(fields.type)} answered`);
+  return result;
+}
+
+const stop = (h: H, sessionId = SESSION) =>
+  cliMessage(h, { type: "compact_seam", sessionId, event: "Stop" });
+
+const sessionStart = (h: H, source: string, sessionId = SESSION) =>
+  cliMessage(h, { type: "release", sessionId, source });
+
+/** Stop, the settle wait, and the pane read; resolves once the daemon acted on it. */
+async function seam(h: H, sessionId = SESSION): Promise<void> {
+  const answer = await stop(h, sessionId);
+  assert.equal(answer.ok, true, answer.text);
+  h.timers.advance(ELECTIVE_LIMITS.settleMs);
+  await settle();
+}
+
+async function fire(h: H): Promise<void> {
+  await seam(h);
+  h.timers.advance(ELECTIVE_LIMITS.enterDelayMs);
+  await settle();
+}
+
+interface View {
+  enabled: boolean;
+  state: string;
+  request: Record<string, unknown> | null;
+  last: { state: string; why: string } | null;
+}
+
+async function view(h: H, shim: Shim): Promise<View> {
+  const status = await h.call(shim, "ear_status", {});
+  const parsed = JSON.parse(status.text) as {
+    ears: Array<{ name: string; compaction: View }>;
+  };
+  const ear = parsed.ears.find((item) => item.name === "scribe");
+  assert.ok(ear, "scribe in ear_status");
+  return ear.compaction;
+}
+
+function setup(
+  options: { compaction?: unknown; target?: string; pane?: string } = {},
+): { h: H; tmux: FakeTmux } {
+  const tmux = fakeTmux(options.pane);
+  const h = harness(
+    config(
+      "compaction" in options
+        ? options.compaction
+        : { enabled: true, tmuxTarget: TARGET },
+      options.target,
+    ),
+    { tmux: tmux.run },
+  );
+  return { h, tmux };
+}
+
+function attach(h: H, sessionId = SESSION): Shim {
+  return h.attach("scribe", { sessionId, hostPids: [PANE_PID + 1, PANE_PID] });
+}
+
+async function armed(
+  h: H,
+  shim: Shim,
+  focus = "keep the PR thread and the CI run id",
+): Promise<void> {
+  await h.call(shim, "leave_letter", { reason: "seam", body: "threads" });
+  const result = await h.call(shim, "request_compaction", {
+    reason: "PR merged, a clean seam",
+    focus,
+  });
+  assert.equal(result.ok, true, result.text);
+}
+
+// ---- pure parts ----------------------------------------------------------------------
+
+test("focus: one line, no control characters, no leading slash, at most 500 characters; normalized", () => {
+  assert.equal(normalizeFocus(undefined), "");
+  assert.equal(normalizeFocus(""), "");
+  assert.equal(
+    normalizeFocus("  keep   the PR   thread "),
+    "keep the PR thread",
+  );
+  assert.equal(normalizeFocus("café"), "café", "NFC");
+  for (const [bad, why] of [
+    ["first\nsecond", /one line/u],
+    ["first\rsecond", /one line/u],
+    ["tab\there", /control/u],
+    ["bell\u0007", /control/u],
+    ["escape \u001b[2J", /control/u],
+    ["c1 \u009b", /control/u],
+    ["bidi \u202e", /control/u],
+    ["line sep \u2028", /one line/u],
+    ["/clear", /must not start with \//u],
+    ["   /exit", /must not start with \//u],
+    ["x".repeat(ELECTIVE_LIMITS.maxFocusChars + 1), /500/u],
+  ] as const) {
+    assert.throws(() => normalizeFocus(bad), why, JSON.stringify(bad));
+  }
+  assert.throws(() => normalizeFocus(42), /string/u);
+  assert.equal(
+    normalizeFocus("x".repeat(ELECTIVE_LIMITS.maxFocusChars)).length,
+    ELECTIVE_LIMITS.maxFocusChars,
+  );
+  // Characters, not UTF-16 units: 500 leaves fit.
+  assert.equal(
+    [...normalizeFocus("🍃".repeat(ELECTIVE_LIMITS.maxFocusChars))].length,
+    ELECTIVE_LIMITS.maxFocusChars,
+  );
+  assert.equal(compactCommand(""), "/compact");
+  assert.equal(compactCommand("keep x"), "/compact keep x");
+});
+
+test("paneIdle: an empty prompt directly over the box's border, with no busy marker, and nothing else", () => {
+  assert.deepEqual(paneIdle(IDLE_BOX), { idle: true });
+  assert.deepEqual(paneIdle(IDLE_RULED), { idle: true });
+  for (const [pane, why] of [
+    [BUSY, /busy/u],
+    [DRAFT, /draft/u],
+    [MULTILINE_DRAFT, /draft/u],
+    [DIALOG, /draft|prompt/u],
+    [HISTORY_ONLY, /draft|prompt/u],
+    ["", /no input prompt/u],
+    ["just some output\nwith no box", /no input prompt/u],
+  ] as const) {
+    const verdict = paneIdle(pane);
+    assert.equal(verdict.idle, false, pane);
+    assert.match((verdict as { why: string }).why, why, pane);
+  }
+});
+
+test("config: compaction is off by default, needs a target when on, and takes only a safe target and an absolute socket", () => {
+  const off = config(undefined);
+  assert.deepEqual(off.ears.scribe?.compaction, {
+    enabled: false,
+    tmuxTarget: null,
+    tmuxSocket: null,
+  });
+  assert.equal(
+    config({ tmuxTarget: TARGET }).ears.scribe?.compaction.enabled,
+    false,
+    "a target alone does not turn it on",
+  );
+  assert.throws(() => config({ enabled: true }), /tmuxTarget/u);
+  for (const bad of ["-t evil", "a b", "x;rm", "", "a".repeat(101)]) {
+    assert.throws(
+      () => config({ enabled: true, tmuxTarget: bad }),
+      /tmuxTarget/u,
+      bad,
+    );
+  }
+  for (const good of ["frond-gloss", "frond-gloss:1.1", "%12", "$3"]) {
+    assert.equal(
+      config({ enabled: true, tmuxTarget: good }).ears.scribe?.compaction
+        .tmuxTarget,
+      good,
+    );
+  }
+  assert.throws(
+    () => config({ enabled: true, tmuxTarget: TARGET, tmuxSocket: "rel/sock" }),
+    /tmuxSocket/u,
+  );
+  assert.throws(
+    () => config({ enabled: "yes", tmuxTarget: TARGET }),
+    /enabled/u,
+  );
+});
+
+test("the tool is Claude-only: the Copilot extension is never offered it", () => {
+  const tool = TOOLS.find((item) => item.name === "request_compaction");
+  assert.ok(tool, "the shim offers request_compaction");
+  assert.ok(CLAUDE_ONLY_TOOLS.has("request_compaction"));
+  assert.match(tool.description, /leave_letter/u);
+  assert.match(tool.description, /Stop/u);
+});
+
+// ---- the tool's preconditions --------------------------------------------------------
+
+test("refused while compaction is off for the ear (the default)", async () => {
+  const { h, tmux } = setup({ compaction: undefined });
+  try {
+    const shim = attach(h);
+    await h.call(shim, "leave_letter", { reason: "r", body: "b" });
+    const result = await h.call(shim, "request_compaction", { reason: "r" });
+    assert.equal(result.ok, false);
+    assert.match(result.text, /off for ear scribe/u);
+    assert.equal((await view(h, shim)).state, "off");
+    assert.equal(tmux.calls.length, 0);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("refused for a Copilot ear", async () => {
+  const { h } = setup({ target: "copilot-extension" });
+  try {
+    const shim = attach(h);
+    await h.call(shim, "leave_letter", { reason: "r", body: "b" });
+    const result = await h.call(shim, "request_compaction", { reason: "r" });
+    assert.equal(result.ok, false);
+    assert.match(result.text, /claude-channel/u);
+    // The reason is the missing proof, not a missing /compact (#177).
+    assert.match(result.text, /no post-compaction hook/u);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("refused without a letter left since the last release; the error says to leave_letter first", async () => {
+  const { h } = setup();
+  try {
+    const shim = attach(h);
+    const bare = await h.call(shim, "request_compaction", { reason: "r" });
+    assert.equal(bare.ok, false);
+    assert.match(bare.text, /leave_letter first/u);
+
+    // A letter left, then a compaction (a release): it was the last phylactery, not this one.
+    await h.call(shim, "leave_letter", { reason: "r", body: "old threads" });
+    assert.equal((await sessionStart(h, "compact")).ok, true);
+    const stale = await h.call(shim, "request_compaction", { reason: "r" });
+    assert.equal(stale.ok, false, "a letter from before the last compaction");
+    assert.match(stale.text, /leave_letter first/u);
+
+    // Another session's fresh letter doesn't count either.
+    const other = attach(h, OTHER);
+    await h.call(other, "leave_letter", { reason: "r", body: "not yours" });
+    const back = attach(h);
+    const theirs = await h.call(back, "request_compaction", { reason: "r" });
+    assert.equal(theirs.ok, false);
+    assert.match(theirs.text, /leave_letter first/u);
+
+    await h.call(back, "leave_letter", { reason: "r", body: "fresh threads" });
+    const ok = await h.call(back, "request_compaction", { reason: "r" });
+    assert.equal(ok.ok, true, ok.text);
+    assert.match(ok.text, /armed/u);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("only the session holding the ear, and only with a known session id", async () => {
+  const { h } = setup();
+  try {
+    const anonymous = h.attach("scribe", { hostPids: [PANE_PID] });
+    const result = await h.call(anonymous, "request_compaction", {
+      reason: "r",
+    });
+    assert.equal(result.ok, false);
+    assert.match(result.text, /session's id/u);
+    const shim = attach(h);
+    const superseded = await h.call(anonymous, "request_compaction", {
+      reason: "r",
+    });
+    assert.equal(superseded.ok, false);
+    assert.match(superseded.text, /only the session attached/u);
+    await h.call(shim, "leave_letter", { reason: "r", body: "b" });
+    assert.equal(
+      (await h.call(shim, "request_compaction", { reason: "r" })).ok,
+      true,
+    );
+  } finally {
+    h.dispose();
+  }
+});
+
+test("focus and reason are validated at the tool, and nothing is armed on a refusal", async () => {
+  const { h } = setup();
+  try {
+    const shim = attach(h);
+    await h.call(shim, "leave_letter", { reason: "r", body: "b" });
+    for (const args of [
+      { reason: "r", focus: "a\nb" },
+      { reason: "r", focus: "/clear" },
+      { reason: "r", focus: "\u001b[2J" },
+      { reason: "r", focus: "x".repeat(501) },
+      { reason: "" },
+      { reason: "x".repeat(201) },
+      {},
+    ]) {
+      const result = await h.call(shim, "request_compaction", args);
+      assert.equal(result.ok, false, JSON.stringify(args));
+    }
+    assert.equal((await view(h, shim)).state, "idle");
+  } finally {
+    h.dispose();
+  }
+});
+
+test("single armed per ear, and a cooldown after one settles", async () => {
+  const { h } = setup();
+  try {
+    const shim = attach(h);
+    await armed(h, shim);
+    const second = await h.call(shim, "request_compaction", { reason: "r" });
+    assert.equal(second.ok, false);
+    assert.match(second.text, /already armed/u);
+
+    const cancel = await h.call(shim, "request_compaction", { cancel: true });
+    assert.equal(cancel.ok, true, cancel.text);
+    assert.equal((await view(h, shim)).last?.state, "cancelled");
+
+    const soon = await h.call(shim, "request_compaction", { reason: "r" });
+    assert.equal(soon.ok, false);
+    assert.match(soon.text, /cooldown/u);
+
+    h.timers.advance(ELECTIVE_LIMITS.cooldownMs);
+    const later = await h.call(shim, "request_compaction", { reason: "r" });
+    assert.equal(later.ok, true, later.text);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("hold interplay: refused while a hold stands; a hold set later cancels the armed request", async () => {
+  const { h, tmux } = setup();
+  try {
+    const shim = attach(h);
+    await h.call(shim, "leave_letter", { reason: "r", body: "b" });
+    await h.call(shim, "hold_compaction", { reason: "waiting on CI" });
+    const held = await h.call(shim, "request_compaction", { reason: "r" });
+    assert.equal(held.ok, false);
+    assert.match(held.text, /hold_compaction/u);
+    await h.call(shim, "hold_compaction", { release: true });
+
+    assert.equal(
+      (await h.call(shim, "request_compaction", { reason: "r" })).ok,
+      true,
+    );
+    const hold = await h.call(shim, "hold_compaction", { reason: "wait" });
+    assert.equal(hold.ok, true, hold.text);
+    assert.match(hold.text, /elective compaction .*cancelled/u);
+    const after = await view(h, shim);
+    assert.equal(after.state, "idle");
+    assert.equal(after.last?.state, "cancelled");
+    assert.match(after.last?.why ?? "", /hold/u);
+    await seam(h);
+    assert.equal(sendKeys(tmux).length, 0, "nothing typed");
+  } finally {
+    h.dispose();
+  }
+});
+
+// ---- arm, seam, relay ----------------------------------------------------------------
+
+test("no fire mid-turn: an armed request waits for its own session's Stop", async () => {
+  const { h, tmux } = setup();
+  try {
+    const shim = attach(h);
+    await armed(h, shim);
+    h.timers.advance(ELECTIVE_LIMITS.armMs - 10_000);
+    await settle();
+    assert.equal(tmux.calls.length, 0, "no Stop: the pane is not even read");
+
+    // Another session's Stop is not this session's seam.
+    const refused = await stop(h, OTHER);
+    assert.equal(refused.ok, false);
+    h.timers.advance(ELECTIVE_LIMITS.settleMs);
+    await settle();
+    assert.equal(tmux.calls.length, 0);
+    // A non-Stop event is no seam either.
+    const notStop = await cliMessage(h, {
+      type: "compact_seam",
+      sessionId: SESSION,
+      event: "PostToolUse",
+    });
+    assert.equal(notStop.ok, false);
+    assert.equal((await view(h, shim)).state, "armed");
+  } finally {
+    h.dispose();
+  }
+});
+
+test("no fire when the pane shows a draft (or is busy): stays armed, says why, fires at the next idle Stop", async () => {
+  const { h, tmux } = setup({ pane: DRAFT });
+  try {
+    const shim = attach(h);
+    await armed(h, shim);
+    await seam(h);
+    assert.equal(sendKeys(tmux).length, 0, "no keys over a draft");
+    let state = await view(h, shim);
+    assert.equal(state.state, "armed");
+    assert.equal(state.request?.skips, 1);
+    assert.match(String(state.request?.lastSkip), /draft/u);
+
+    tmux.pane = BUSY;
+    await seam(h);
+    assert.equal(sendKeys(tmux).length, 0, "no keys mid-turn");
+    state = await view(h, shim);
+    assert.equal(state.request?.skips, 2);
+    assert.match(String(state.request?.lastSkip), /busy/u);
+
+    tmux.pane = IDLE_RULED;
+    await fire(h);
+    assert.equal(sendKeys(tmux).length, 2);
+    assert.equal((await view(h, shim)).state, "fired");
+  } finally {
+    h.dispose();
+  }
+});
+
+test("fires after Stop with an idle pane: exact argv, literal text, then a separate Enter after a delay", async () => {
+  const { h, tmux } = setup();
+  try {
+    const shim = attach(h);
+    await armed(h, shim, "  keep the PR   thread ");
+    await seam(h);
+    assert.deepEqual(tmux.calls, [
+      ["display-message", "-p", "-t", TARGET, "#{pane_pid}"],
+      ["capture-pane", "-p", "-t", TARGET],
+      ["send-keys", "-t", TARGET, "-l", "/compact keep the PR thread"],
+    ]);
+    h.timers.advance(ELECTIVE_LIMITS.enterDelayMs - 1);
+    await settle();
+    assert.equal(sendKeys(tmux).length, 1, "Enter waits for its delay");
+    h.timers.advance(1);
+    await settle();
+    assert.deepEqual(tmux.calls.at(-1), ["send-keys", "-t", TARGET, "Enter"]);
+    const state = await view(h, shim);
+    assert.equal(state.state, "fired");
+    assert.equal(typeof state.request?.firedAt, "number");
+  } finally {
+    h.dispose();
+  }
+});
+
+test("a configured tmux socket goes first, as -S <path>", async () => {
+  const { h, tmux } = setup({
+    compaction: {
+      enabled: true,
+      tmuxTarget: TARGET,
+      tmuxSocket: "/run/user/1000/tmux-seat",
+    },
+  });
+  try {
+    const shim = attach(h);
+    await armed(h, shim, "");
+    await fire(h);
+    assert.deepEqual(tmux.calls.at(-2), [
+      "-S",
+      "/run/user/1000/tmux-seat",
+      "send-keys",
+      "-t",
+      TARGET,
+      "-l",
+      "/compact",
+    ]);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("a pane that doesn't run this session's Claude is never typed into: failed, not retried", async () => {
+  const { h, tmux } = setup();
+  try {
+    const shim = attach(h);
+    await armed(h, shim);
+    tmux.pid = 999;
+    await seam(h);
+    assert.equal(sendKeys(tmux).length, 0);
+    const state = await view(h, shim);
+    assert.equal(state.state, "idle");
+    assert.equal(state.last?.state, "failed");
+    assert.match(state.last?.why ?? "", /pane/u);
+    const told = shim.connection
+      .events()
+      .filter((event) => event.meta.kind === "elective_compaction");
+    assert.equal(told.length, 1);
+    assert.match(told[0]?.content ?? "", /failed/u);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("Discord batches wait while the daemon types, and flow once Enter is sent", async () => {
+  const { h, tmux } = setup();
+  try {
+    const shim = attach(h);
+    await armed(h, shim);
+    let release = () => {};
+    const promise = new Promise<void>((resolve) => (release = resolve));
+    tmux.holdLiteral = { resolve: release, promise };
+    await seam(h);
+    assert.equal(sendKeys(tmux).length, 1, "typing");
+    assert.equal(
+      h.daemon.ingest(
+        message({
+          author: { id: PRINCIPAL, username: "figs" },
+          mentions: [{ id: BOT }],
+        }),
+      ),
+      "inserted",
+    );
+    const before = shim.connection
+      .events()
+      .filter((event) => event.batchId !== null).length;
+    h.timers.advance(5_000);
+    await settle();
+    assert.equal(
+      shim.connection.events().filter((event) => event.batchId !== null).length,
+      before,
+      "no batch pushed while typing",
+    );
+    release();
+    await settle();
+    h.timers.advance(ELECTIVE_LIMITS.enterDelayMs);
+    await settle();
+    assert.deepEqual(tmux.calls.at(-1), ["send-keys", "-t", TARGET, "Enter"]);
+    assert.equal(
+      shim.connection.events().filter((event) => event.batchId !== null).length,
+      before + 1,
+      "the held batch goes out after Enter",
+    );
+  } finally {
+    h.dispose();
+  }
+});
+
+// ---- proof ---------------------------------------------------------------------------
+
+test("done only on a compact SessionStart of the same session; the session is told", async () => {
+  const { h } = setup();
+  try {
+    const shim = attach(h);
+    await armed(h, shim);
+    await fire(h);
+    // Corroboration, not proof: the PreCompact of the typed /compact.
+    await cliMessage(h, {
+      type: "precompact",
+      sessionId: SESSION,
+      trigger: "manual",
+    });
+    let state = await view(h, shim);
+    assert.equal(state.state, "fired");
+    assert.equal(typeof state.request?.precompactAt, "number");
+
+    assert.equal((await sessionStart(h, "compact")).ok, true);
+    state = await view(h, shim);
+    assert.equal(state.state, "idle");
+    assert.equal(state.last?.state, "done");
+    const told = shim.connection
+      .events()
+      .filter((event) => event.meta.kind === "elective_compaction");
+    assert.equal(told.length, 1);
+    assert.match(told[0]?.content ?? "", /done/u);
+    assert.equal(told[0]?.meta.state, "done");
+  } finally {
+    h.dispose();
+  }
+});
+
+test("failed on a compact reported for a different session", async () => {
+  const { h } = setup();
+  try {
+    const shim = attach(h);
+    await armed(h, shim);
+    await fire(h);
+    await sessionStart(h, "compact", OTHER);
+    const state = await view(h, shim);
+    assert.equal(state.last?.state, "failed");
+    assert.match(state.last?.why ?? "", /another session|bbbbbbbb/u);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("failed on a SessionStart that is not a compact (a restart or /clear) while fired", async () => {
+  const { h } = setup();
+  try {
+    const shim = attach(h);
+    await armed(h, shim);
+    await fire(h);
+    await sessionStart(h, "startup");
+    assert.equal((await view(h, shim)).last?.state, "failed");
+  } finally {
+    h.dispose();
+  }
+});
+
+test("failed on timeout with no proof; told at the next attach when the session isn't attached", async () => {
+  const { h } = setup();
+  try {
+    const shim = attach(h);
+    await armed(h, shim);
+    await fire(h);
+    shim.close();
+    h.timers.advance(ELECTIVE_LIMITS.proofMs);
+    await settle();
+    const again = attach(h);
+    const told = again.connection
+      .events()
+      .filter((event) => event.meta.kind === "elective_compaction");
+    assert.equal(told.length, 1, "owed to the session, at its attach");
+    assert.match(told[0]?.content ?? "", /failed/u);
+    assert.match(told[0]?.content ?? "", /no SessionStart/u);
+    const state = await view(h, again);
+    assert.equal(state.last?.state, "failed");
+    // Never retried: nothing is armed now.
+    assert.equal(state.state, "idle");
+  } finally {
+    h.dispose();
+  }
+});
+
+test("an armed request expires when no idle seam comes in time", async () => {
+  const { h, tmux } = setup({ pane: DRAFT });
+  try {
+    const shim = attach(h);
+    await armed(h, shim);
+    await seam(h);
+    h.timers.advance(ELECTIVE_LIMITS.armMs);
+    await settle();
+    const state = await view(h, shim);
+    assert.equal(state.last?.state, "failed");
+    assert.match(state.last?.why ?? "", /no idle seam/u);
+    assert.match(state.last?.why ?? "", /draft/u, "the last skip is named");
+    assert.equal(sendKeys(tmux).length, 0);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("an auto compaction landing before the seam cancels the armed request", async () => {
+  const { h, tmux } = setup();
+  try {
+    const shim = attach(h);
+    await armed(h, shim);
+    await sessionStart(h, "compact");
+    const state = await view(h, shim);
+    assert.equal(state.last?.state, "cancelled");
+    assert.match(state.last?.why ?? "", /compaction ran/u);
+    await seam(h);
+    assert.equal(sendKeys(tmux).length, 0);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("another session taking the ear cancels an armed request", async () => {
+  const { h } = setup();
+  try {
+    const shim = attach(h);
+    await armed(h, shim);
+    const other = attach(h, OTHER);
+    const state = await view(h, other);
+    assert.equal(state.state, "idle");
+    assert.equal(state.last?.state, "cancelled");
+    void shim;
+  } finally {
+    h.dispose();
+  }
+});
+
+test("ear_status shows the state and never the focus text", async () => {
+  const { h } = setup();
+  try {
+    const shim = attach(h);
+    assert.equal((await view(h, shim)).state, "idle");
+    const focus = "the secret plan for the ninth gate";
+    await armed(h, shim, focus);
+    const status = await h.call(shim, "ear_status", {});
+    assert.doesNotMatch(status.text, /secret plan/u);
+    const state = await view(h, shim);
+    assert.equal(state.enabled, true);
+    assert.equal(state.state, "armed");
+    assert.equal(state.request?.focusChars, focus.length);
+    assert.equal(state.request?.reason, "PR merged, a clean seam");
+    assert.doesNotMatch(h.logs.join("\n"), /secret plan/u, "nor in the logs");
+  } finally {
+    h.dispose();
+  }
+});
+
+// ---- the hook, through the real CLI --------------------------------------------------
+
+function run(
+  args: string[],
+  env: NodeJS.ProcessEnv,
+  stdin: string,
+): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [CLI, ...args], {
+      env,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk: Buffer) => (stdout += chunk.toString()));
+    child.stderr.on("data", (chunk: Buffer) => (stderr += chunk.toString()));
+    child.on("close", (code) => resolve({ code, stdout, stderr }));
+    child.stdin.end(stdin);
+  });
+}
+
+test("frond-ear compact-seam --hook: reports the Stop, prints nothing on stdout, always exits 0", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "frond-ear-seam-"));
+  const socketPath = join(directory, "d.sock");
+  const { h, tmux } = setup();
+  const server = await listenUnix(h.daemon, socketPath);
+  try {
+    const shim = attach(h);
+    await armed(h, shim);
+    const env = { ...process.env, FROND_EAR_SOCKET: socketPath };
+    const input = JSON.stringify({
+      session_id: SESSION,
+      hook_event_name: "Stop",
+      stop_hook_active: false,
+    });
+    const args = ["compact-seam", "--ear", "scribe", "--hook"];
+    const ok = await run(args, env, input);
+    assert.equal(ok.code, 0, ok.stderr);
+    assert.equal(ok.stdout, "", "a Stop hook's stdout stays empty");
+    h.timers.advance(ELECTIVE_LIMITS.settleMs);
+    await settle();
+    assert.equal(sendKeys(tmux).length, 1, "the seam reached the daemon");
+
+    for (const [label, runEnv, stdin, extra] of [
+      [
+        "no daemon",
+        { ...env, FROND_EAR_SOCKET: join(directory, "x") },
+        input,
+        [],
+      ],
+      ["bad stdin", env, "{not json", []],
+      ["bad flag", env, input, ["--nope"]],
+    ] as const) {
+      const result = await run([...args, ...extra], runEnv, stdin);
+      assert.equal(result.code, 0, `${label}: ${result.stderr}`);
+      assert.equal(result.stdout, "", label);
+    }
+  } finally {
+    server.close();
+    h.dispose();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
