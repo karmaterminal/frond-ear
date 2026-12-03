@@ -418,6 +418,17 @@ export interface DeliveryStatus {
   maxPushesPerHour: number;
   reports: number;
   counts: Record<string, number>;
+  /** autoTune (binary-canticle#119 slice 1): the ear's rules and its appeared notes. */
+  autoTune?: {
+    rules: Array<{ match: string; mode: string; wake?: object }>;
+    appeared: {
+      notes: number;
+      pending: number;
+      held: string | null;
+      notesLastHour: number;
+      maxPerHour: number;
+    };
+  };
   /** Withdrawn notes (#67): owed, when the next is due, why held, the hour's budget. */
   withdrawn: {
     owed: number;

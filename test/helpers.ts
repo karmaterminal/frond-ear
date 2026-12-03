@@ -200,9 +200,13 @@ export function harness(
   options: {
     nonce?: string;
     path?: string;
-    canticleHear?: (ear: string) => HearView;
+    /** `autoTune`: the patterns the ear's canticle.autoTune rules add (binary-canticle#119). */
+    canticleHear?: (ear: string, autoTune?: readonly string[]) => HearView;
     /** The metadata-only view `canticle_guide` reads (RFC-0002 §3.3). */
-    canticleGuide?: (ear: string) => GuideSourceView;
+    canticleGuide?: (
+      ear: string,
+      autoTune?: readonly string[],
+    ) => GuideSourceView;
     /**
      * A canticle source on the daemon's own store, read through `canticleViews` as cli.ts
      * wires it (#138), in place of `canticleHear` and `canticleGuide`.

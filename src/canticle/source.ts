@@ -26,9 +26,14 @@ export interface CanticleSource {
   start(): void;
   stop(): void;
   status(): object;
-  hearView(ear: string): HearView;
+  /**
+   * `extra`: the patterns the ear's `canticle.autoTune` rules add (binary-canticle#119),
+   * as the config has them now. The embedded receptor never gets any: the config refuses
+   * autoTune unless the source is the host daemon.
+   */
+  hearView(ear: string, extra?: readonly string[]): HearView;
   /** The metadata-only view `canticle_guide` reads: no payload is read for it. */
-  guideView(ear: string): GuideSourceView;
+  guideView(ear: string, extra?: readonly string[]): GuideSourceView;
   /**
    * Whether this source can vouch for its observation path (frond-ear#150): `host-daemon/1`
    * emits ordered coverage steps from inside its processing; `unproven` never opens one.
@@ -172,12 +177,12 @@ export class GuardedEmbedded implements CanticleSource {
  * payload in either source (binary-canticle RFC-0002 §3.3, #138).
  */
 export function canticleViews(source: CanticleSource): {
-  canticleHear: (ear: string) => HearView;
-  canticleGuide: (ear: string) => GuideSourceView;
+  canticleHear: (ear: string, autoTune?: readonly string[]) => HearView;
+  canticleGuide: (ear: string, autoTune?: readonly string[]) => GuideSourceView;
 } {
   return {
-    canticleHear: (ear) => source.hearView(ear),
-    canticleGuide: (ear) => source.guideView(ear),
+    canticleHear: (ear, autoTune) => source.hearView(ear, autoTune),
+    canticleGuide: (ear, autoTune) => source.guideView(ear, autoTune),
   };
 }
 

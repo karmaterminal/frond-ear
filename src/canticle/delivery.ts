@@ -82,6 +82,8 @@
 import { createHash } from "node:crypto";
 
 import {
+  type AutoTuneRule,
+  autoTuneRules,
   canticleDelivers,
   type CanticleConfig,
   type CanticleEarDelivery,
@@ -112,6 +114,7 @@ import { iso, joinedLate, onAir, renderItem, secs, token } from "./hear.ts";
 import { CLASS_BY_NAME } from "./ids.ts";
 import type { HearView, LiveItem } from "./receptor.ts";
 import type { LiveDrop, LiveOmission } from "./records.ts";
+import { globTunes } from "./tune.ts";
 
 /** How often each delivering ear's view is read. */
 export const POLL_MS = 1_000;
@@ -174,6 +177,29 @@ function aboutOf(
     epoch,
     seq: id.slice(last + 1),
   };
+}
+
+/** Appeared notes (binary-canticle#119 slice 1) an ear may get in an hour. */
+export const APPEARED_PER_HOUR = 12;
+/** A stream announced as appeared isn't announced again for this long. */
+const APPEARED_STREAM_QUIET_MS = 3_600_000;
+/** Appeared streams waiting for a note, per ear; past it, counted and let go. */
+const MAX_APPEARED_PENDING = 256;
+/** Streams an appeared note names; the rest are counted. */
+const APPEARED_NAMED = 10;
+
+/**
+ * The `canticle.autoTune` rule that decides a stream for an ear: the first, in config
+ * order, that matches it and pushes (an `off` rule only tunes, for `hear`).
+ */
+function ruleFor(
+  rules: readonly AutoTuneRule[],
+  station: string,
+  stream: string,
+): AutoTuneRule | undefined {
+  return rules.find(
+    (rule) => rule.mode !== "off" && globTunes(rule.match, station, stream),
+  );
 }
 
 /** The longest a `wake_grant` may last (binary-canticle#176 decision 1): a visit, not a habit. */
@@ -836,6 +862,40 @@ interface EarState {
   cursor: Cursor;
   /** `missed` (or what an unconfirmed push carried) changed since it was last saved. */
   dirty: boolean;
+  /**
+   * Per standing autoTune rule (by its match), when a push last carried a record only its
+   * wake let wake (#119 slice 1): the next waits out the rule's collapse window. Memory only.
+   */
+  standing: Map<string, number>;
+  /** The appeared notes' state (`#appeared`), in memory only. */
+  appear: {
+    /** Rules (by match) already read at a pass that saw the air: a stream new to one is news. */
+    rules: Set<string>;
+    /** Streams a rule takes in that were on air at the last such pass. */
+    known: Map<string, number>;
+    /** Stream → when it was last announced, for an hour. */
+    announced: Map<string, number>;
+    /** Streams found and not yet announced, oldest first. */
+    pending: Map<string, Appeared>;
+    /** When the oldest pending stream was found. */
+    since?: number;
+    held?: string;
+    /** When each note of the last hour went out. */
+    sent: number[];
+    notes: number;
+  };
+}
+
+/** A stream an appeared note names (#119 slice 1): metadata only. */
+interface Appeared {
+  station: string;
+  stream: string;
+  key: string;
+  rule: string;
+  mode: DeliveryMode;
+  classes: Set<string>;
+  items: number;
+  first: number;
 }
 
 /** One stream's missed records as `canticle.withheld.<ear>` saves them. */
@@ -990,7 +1050,10 @@ function loadMissed(saved: unknown): Map<string, Missed> {
  * (lowercase hex, which outlasts a manifest rename) or by name; one scope as config or
  * the tool spells it; or, undefined, the ear as a whole.
  */
-type Target = { key: string; station: string } | string | undefined;
+type Target =
+  | { key: string; station: string; stream?: string }
+  | string
+  | undefined;
 
 /** The scopes a target answers to. */
 const scopesOf = (target: Target): string[] =>
@@ -1004,21 +1067,26 @@ const scopesOf = (target: Target): string[] =>
 class Modes {
   readonly #delivery: CanticleEarDelivery;
   readonly #choices: readonly CanticleChoice[];
+  readonly #rules: readonly AutoTuneRule[];
   readonly muted: string | undefined;
 
   constructor(
     delivery: CanticleEarDelivery,
     choices: readonly CanticleChoice[],
     muted: string | undefined,
+    rules: readonly AutoTuneRule[] = [],
   ) {
     this.#delivery = delivery;
     this.#choices = choices;
     this.muted = muted;
+    this.#rules = rules;
   }
 
   /**
    * A station's ceiling: its entry in `stations`, by key id or by name (the narrower,
-   * when both have one), else the ear's `mode`.
+   * when both have one), else the ear's `mode`. A stream a `canticle.autoTune` rule
+   * decides takes the rule's mode in place of the ear's, never above a `stations` entry:
+   * a pattern never widens what the config says of a station by name or key.
    */
   ceiling(target: Target): CanticleMode {
     let ceiling: CanticleMode | undefined;
@@ -1026,6 +1094,15 @@ class Modes {
       if (!Object.hasOwn(this.#delivery.stations, scope)) continue;
       const mode = this.#delivery.stations[scope] ?? "off";
       if (ceiling === undefined || RANK[mode] < RANK[ceiling]) ceiling = mode;
+    }
+    const rule =
+      typeof target === "object" && target.stream !== undefined
+        ? ruleFor(this.#rules, target.station, target.stream)
+        : undefined;
+    if (rule !== undefined) {
+      return ceiling !== undefined && RANK[ceiling] < RANK[rule.mode]
+        ? ceiling
+        : rule.mode;
     }
     return ceiling ?? this.#delivery.mode;
   }
@@ -1068,6 +1145,7 @@ class Modes {
     return [
       this.#delivery.mode,
       ...Object.values(this.#delivery.stations),
+      ...this.#rules.map((rule) => rule.mode),
     ].some((mode) => RANK[mode] > 0);
   }
 
@@ -1092,15 +1170,45 @@ class Boundary {
   readonly #classes: ReadonlyMap<string, ReadonlySet<string>>;
   readonly #grants: readonly CanticleWakeGrant[];
   readonly #capability: HearView["capability"];
+  /** The ear's autoTune rules, read for their standing wakes only when the config allows. */
+  readonly #rules: readonly AutoTuneRule[];
 
   constructor(
     canticle: CanticleConfig,
     grants: readonly CanticleWakeGrant[] = [],
     capability?: HearView["capability"],
+    rules: readonly AutoTuneRule[] = [],
   ) {
     this.#classes = configuredClasses(canticle);
     this.#grants = grants;
     this.#capability = capability;
+    this.#rules = canticle.allowStandingWake ? rules : [];
+  }
+
+  /**
+   * The rule whose standing wake allowance (binary-canticle#119 slice 1) covers this
+   * record's station:stream and class: the rule that decides the stream, if it carries a
+   * wake naming the class. Like a grant, it only widens the class gate; every other gate
+   * still holds, `wakeKeys` first.
+   */
+  standing(
+    item: Pick<LiveItem, "station" | "stream" | "class">,
+  ): AutoTuneRule | undefined {
+    const rule = ruleFor(this.#rules, item.station, item.stream);
+    return rule?.wake?.classes.includes(item.class) ? rule : undefined;
+  }
+
+  /**
+   * The standing rule a record may wake by and nothing else (no `wakeKeys` class, no
+   * grant): its wakes collapse to one per the rule's `collapseMs`.
+   */
+  standingOnly(
+    item: Pick<LiveItem, "station" | "key" | "stream" | "class">,
+  ): AutoTuneRule | undefined {
+    if (this.configured(item.key, item.class) || this.granted(item)) {
+      return undefined;
+    }
+    return this.standing(item);
   }
 
   /** How many keys are on the allowlist. */
@@ -1136,7 +1244,11 @@ class Boundary {
   gate(
     item: Pick<LiveItem, "station" | "key" | "stream" | "class">,
   ): string | undefined {
-    return this.#verdict(item.key, item.class, () => this.granted(item));
+    return this.#verdict(
+      item.key,
+      item.class,
+      () => this.granted(item) || this.standing(item) !== undefined,
+    );
   }
 
   /**
@@ -1321,6 +1433,12 @@ export class CanticleDelivery {
       if (state.waiting.size > 0) {
         this.#count(state, "off", state.waiting.size);
       }
+      // Its rules come back read afresh: what is on air then is not news.
+      state.appear.rules.clear();
+      state.appear.known.clear();
+      state.appear.pending.clear();
+      delete state.appear.since;
+      delete state.appear.held;
       state.waiting.clear();
       state.perStream.clear();
       state.due = {};
@@ -1385,6 +1503,7 @@ export class CanticleDelivery {
       canticle,
       this.#grants(ear, state, now),
       view.capability,
+      autoTuneRules(canticle, ear),
     );
     // Before anything heard this pass is judged: a refresh of a record withdrawn in the
     // same pass is then news, not a collapse.
@@ -1531,24 +1650,45 @@ export class CanticleDelivery {
     state.held =
       state.waiting.size > 0 || note !== undefined ? hold : undefined;
     for (const cadence of CADENCES) {
-      const group = [...state.waiting.values()].filter(
+      const all = [...state.waiting.values()].filter(
         (waiting) =>
           (waiting.routed === true ? "digest" : modes.of(waiting.item)) ===
           cadence,
       );
-      if (group.length === 0 && note !== cadence) {
+      if (all.length === 0 && note !== cadence) {
         delete state.due[cadence];
         continue;
       }
+      // A record only a standing wake lets wake waits out its rule's collapse window.
+      const collapsedUntil = (waiting: Waiting) => {
+        const rule = keys.standingOnly(waiting.item);
+        if (rule?.wake === undefined) return undefined;
+        const until =
+          (state.standing.get(rule.match) ?? -Infinity) + rule.wake.collapseMs;
+        return until > now ? until : undefined;
+      };
+      const group = all.filter(
+        (waiting) => collapsedUntil(waiting) === undefined,
+      );
       const interval =
         cadence === "immediate" ? delivery.debounceMs : delivery.windowMs;
       const due = (state.due[cadence] ??= now + interval);
       if (now < due) continue;
+      if (group.length === 0 && note !== cadence) {
+        state.due[cadence] = Math.min(
+          ...all.map((waiting) => collapsedUntil(waiting) ?? now + interval),
+        );
+        continue;
+      }
       const held = this.#hold(ear, view, delivery, state, now);
       if (held !== undefined) {
         state.held = held;
         continue;
       }
+      const standing = group.flatMap((waiting) => {
+        const rule = keys.standingOnly(waiting.item);
+        return rule === undefined ? [] : [{ waiting, rule }];
+      });
       const left = this.#push(
         ear,
         cadence,
@@ -1559,15 +1699,183 @@ export class CanticleDelivery {
         state,
         now,
       );
-      if (left > 0) state.due[cadence] = now + interval;
-      else delete state.due[cadence];
+      // A standing wake spent: its rule's window starts now.
+      for (const { waiting, rule } of standing) {
+        if (!state.waiting.has(waiting.id)) state.standing.set(rule.match, now);
+      }
+      if (left > 0 || group.length < all.length) {
+        state.due[cadence] = now + interval;
+      } else delete state.due[cadence];
     }
     // A push this pass may have spent the hour's last, with records still waiting.
     if (state.held === undefined && state.waiting.size > 0) {
       state.held = this.#hold(ear, view, delivery, state, now);
     }
     this.#withdrawals(ear, view, delivery, config, modes, state, now);
+    this.#appeared(ear, view, delivery, config, modes, keys, state, now);
     if (state.dirty) this.#saveWithheld(ear, state);
+  }
+
+  /**
+   * The "station appeared" note (binary-canticle#119 slice 1): a stream one of this ear's
+   * `canticle.autoTune` rules takes in that wasn't on air comes on air. The rule already
+   * tunes it (hear and delivery read it at once); this tells the session so, once.
+   *
+   * Metadata only: station, stream, the rule, the stream's mode here, its classes, how
+   * many items, when first heard and the key. No payload, no batch_id, nothing to ack; a
+   * notice, as a withdrawn note is. It is a push, so it keeps the push boundary: the
+   * station's key on `wakeKeys`, a mode for the stream that pushes, no mute (a mute passes
+   * it over for good, as it does a record), and every hold (pause, no session, breaker).
+   *
+   * What counts as new: a stream on air now that wasn't at the last pass the source could
+   * see the whole air (listening, not blind, not joined late). A stream on air when its
+   * rule first came (at the daemon's start or the reload that added it) is not news. A
+   * stream is announced at most once an hour, and the ear gets at most
+   * `APPEARED_PER_HOUR` notes; streams found within `debounceMs` of each other, or while
+   * the budget holds, share one note. All of this is in memory: a restart announces nothing
+   * already on air.
+   */
+  #appeared(
+    ear: string,
+    view: HearView,
+    delivery: CanticleEarDelivery,
+    config: Config,
+    modes: Modes,
+    keys: Boundary,
+    state: EarState,
+    now: number,
+  ): void {
+    const a = state.appear;
+    const rules = autoTuneRules(config.canticle, ear).filter(
+      (rule) => rule.mode !== "off",
+    );
+    for (const [stream, at] of a.announced) {
+      if (at <= now - APPEARED_STREAM_QUIET_MS) a.announced.delete(stream);
+    }
+    if (rules.length === 0) {
+      a.rules.clear();
+      a.known.clear();
+      a.pending.clear();
+      delete a.since;
+      delete a.held;
+      return;
+    }
+    if (view.listening && !view.blind && view.joinedLate === undefined) {
+      const onAir = new Map<string, Appeared>();
+      for (const item of liveNow(view)) {
+        const rule = ruleFor(rules, item.station, item.stream);
+        if (rule === undefined) continue;
+        const stream = streamOf(item);
+        let entry = onAir.get(stream);
+        if (entry === undefined) {
+          entry = {
+            station: item.station,
+            stream: item.stream,
+            key: item.key.toLowerCase(),
+            rule: rule.match,
+            mode: modes.of(item),
+            classes: new Set(),
+            items: 0,
+            first: item.heardAt,
+          };
+          onAir.set(stream, entry);
+        }
+        entry.classes.add(classToken(item.class));
+        entry.items += 1;
+        entry.first = Math.min(entry.first, item.heardAt);
+      }
+      for (const [stream, entry] of onAir) {
+        const known = a.known.has(stream);
+        a.known.set(stream, now);
+        if (known || !a.rules.has(entry.rule)) continue; // not news
+        if (a.pending.has(stream)) continue;
+        if (a.announced.has(stream)) {
+          this.#count(state, "appeared_repeat");
+        } else if (!keys.has(entry.key)) {
+          this.#count(state, "appeared_not_allowlisted");
+        } else if (entry.mode === "off" || entry.mode === "mute") {
+          this.#count(
+            state,
+            `appeared_${entry.mode === "mute" ? "muted" : "off"}`,
+          );
+        } else if (a.pending.size >= MAX_APPEARED_PENDING) {
+          this.#count(state, "appeared_dropped");
+        } else {
+          a.pending.set(stream, entry);
+          a.since ??= now;
+        }
+      }
+      for (const stream of [...a.known.keys()]) {
+        if (!onAir.has(stream)) a.known.delete(stream);
+      }
+      for (const [stream, entry] of a.pending) {
+        const live = onAir.get(stream);
+        if (live !== undefined)
+          a.pending.set(stream, { ...live, first: entry.first });
+      }
+      a.rules = new Set(rules.map((rule) => rule.match));
+    }
+    // A mute, or a mode gone off, since it was found passes it over for good.
+    for (const [stream, entry] of a.pending) {
+      const mode = modes.of({
+        key: entry.key,
+        station: entry.station,
+        stream: entry.stream,
+      });
+      if (mode === "off" || mode === "mute") {
+        a.pending.delete(stream);
+        this.#count(state, `appeared_${mode === "mute" ? "muted" : "off"}`);
+      }
+    }
+    if (a.pending.size === 0) {
+      delete a.since;
+      delete a.held;
+      return;
+    }
+    if (now < (a.since ?? now) + delivery.debounceMs) return;
+    a.sent = a.sent.filter((at) => at > now - HOUR_MS);
+    const held =
+      this.#gate(ear, view) ??
+      (a.sent.length >= APPEARED_PER_HOUR ? "appeared_budget" : undefined);
+    if (held !== undefined) {
+      a.held = held;
+      return;
+    }
+    const entries = [...a.pending.values()];
+    const notification = renderAppeared(
+      entries,
+      config.limits.maxNotificationChars,
+    );
+    let taken: boolean;
+    try {
+      taken = this.#deps.notice(ear, notification);
+    } catch (error) {
+      taken = false;
+      this.#deps.logger.log("warn", "canticle.appeared_failed", {
+        ear,
+        reason: error instanceof Error ? error.message : String(error),
+      });
+    }
+    if (!taken) {
+      // No session's connection took it: it waits for the next pass, budget unspent.
+      a.held = "not_taken";
+      this.#count(state, "appeared_unsent");
+      return;
+    }
+    a.sent.push(now);
+    a.notes += 1;
+    for (const entry of entries) {
+      a.announced.set(`${entry.station}:${entry.stream}`, now);
+    }
+    a.pending.clear();
+    delete a.since;
+    delete a.held;
+    this.#count(state, "appeared_notes");
+    this.#count(state, "appeared_streams", entries.length);
+    this.#deps.logger.log("info", "canticle.appeared", {
+      ear,
+      streams: entries.length,
+    });
   }
 
   /**
@@ -1625,7 +1933,11 @@ export class CanticleDelivery {
     const interval = (cadence: Cadence) =>
       cadence === "immediate" ? delivery.debounceMs : delivery.windowMs;
     const cadenceOf = (note: Owed): Cadence | undefined => {
-      const mode = modes.of({ key: note.key, station: note.station });
+      const mode = modes.of({
+        key: note.key,
+        station: note.station,
+        stream: note.stream,
+      });
       return mode === "immediate" || mode === "digest" ? mode : undefined;
     };
     const silent = new Set<string>();
@@ -1638,7 +1950,13 @@ export class CanticleDelivery {
     }
     for (const note of owed.values()) {
       if (cadenceOf(note) === undefined) {
-        silent.add(modes.of({ key: note.key, station: note.station }));
+        silent.add(
+          modes.of({
+            key: note.key,
+            station: note.station,
+            stream: note.stream,
+          }),
+        );
       }
     }
     if (Object.keys(state.notes.due).length === 0) {
@@ -2057,8 +2375,12 @@ export class CanticleDelivery {
     let cadence: Cadence | undefined;
     for (const [stream, key] of owed) {
       if (!keys.has(key.toLowerCase())) continue;
-      const station = stream.slice(0, stream.indexOf(":"));
-      const mode = modes.of({ key, station });
+      const at = stream.indexOf(":");
+      const mode = modes.of({
+        key,
+        station: stream.slice(0, at),
+        stream: stream.slice(at + 1),
+      });
       if (mode === "immediate") return "immediate";
       if (mode === "digest") cadence = "digest";
     }
@@ -2488,6 +2810,15 @@ export class CanticleDelivery {
         counts: {},
         cursor,
         dirty: false,
+        standing: new Map(),
+        appear: {
+          rules: new Set(),
+          known: new Map(),
+          announced: new Map(),
+          pending: new Map(),
+          sent: [],
+          notes: 0,
+        },
       };
       this.#ears.set(ear, state);
       this.#loadWithheld(ear, state);
@@ -2619,6 +2950,7 @@ export class CanticleDelivery {
       canticle.delivery[ear]!,
       this.#deps.store.canticleAttention(ear, now),
       muted,
+      autoTuneRules(canticle, ear),
     );
   }
 
@@ -3133,11 +3465,20 @@ export class CanticleDelivery {
    * (binary-canticle#161) and the guide's rows; for the ear as a whole with no station.
    * `off` where the ear has no delivery.
    */
-  modeOf(ear: string, item?: Pick<LiveItem, "key" | "station">): DeliveryMode {
+  modeOf(
+    ear: string,
+    item?: Pick<LiveItem, "key" | "station"> & { stream?: string },
+  ): DeliveryMode {
     const config = this.#deps.config();
     if (config.canticle?.delivery[ear] === undefined) return "off";
     return this.#modes(ear, config, this.#deps.clock.now()).of(
-      item === undefined ? undefined : { key: item.key, station: item.station },
+      item === undefined
+        ? undefined
+        : {
+            key: item.key,
+            station: item.station,
+            ...(item.stream !== undefined ? { stream: item.stream } : {}),
+          },
     );
   }
 
@@ -3178,6 +3519,42 @@ export class CanticleDelivery {
         ...(style !== null ? { style } : {}),
         expiresAt,
       })),
+    };
+  }
+
+  /** For `ear_status`: the ear's autoTune rules and its appeared notes (#119 slice 1). */
+  #autoTuneView(
+    ear: string,
+    config: Config,
+    state: EarState,
+    now: number,
+  ): { autoTune?: object } {
+    const rules = autoTuneRules(config.canticle, ear);
+    if (rules.length === 0) return {};
+    const a = state.appear;
+    return {
+      autoTune: {
+        rules: rules.map((rule) => ({
+          match: rule.match,
+          mode: rule.mode,
+          ...(rule.wake !== undefined
+            ? {
+                wake: {
+                  classes: rule.wake.classes,
+                  collapseSeconds: rule.wake.collapseMs / 1_000,
+                },
+              }
+            : {}),
+        })),
+        allowStandingWake: config.canticle!.allowStandingWake,
+        appeared: {
+          notes: a.notes,
+          pending: a.pending.size,
+          held: a.held ?? null,
+          notesLastHour: a.sent.filter((at) => at > now - HOUR_MS).length,
+          maxPerHour: APPEARED_PER_HOUR,
+        },
+      },
     };
   }
 
@@ -3298,6 +3675,7 @@ export class CanticleDelivery {
         .length,
       maxPushesPerHour: delivery.maxPushesPerHour,
       reports: state.cursor.report,
+      ...this.#autoTuneView(ear, config, state, now),
       counts: { ...state.counts },
       withdrawn: {
         owed: this.#owed.get(ear)?.size ?? 0,
@@ -3367,6 +3745,39 @@ function renderWithdrawn(
   return {
     content: text(named),
     meta: { kind: "canticle", delivery: "withdrawn", count: String(n) },
+  };
+}
+
+/**
+ * An appeared note's text (#119 slice 1): the daemon's header, then one line per stream,
+ * naming up to `APPEARED_NAMED` (as few as fit `maxChars`) and counting the rest.
+ * Metadata only: never a payload.
+ */
+function renderAppeared(
+  entries: readonly Appeared[],
+  maxChars: number,
+): Notification {
+  const sorted = [...entries].sort((a, b) => {
+    const [x, y] = [`${a.station}:${a.stream}`, `${b.station}:${b.stream}`];
+    return x < y ? -1 : x > y ? 1 : 0;
+  });
+  const n = sorted.length;
+  const head = `canticle: ${plural(n, "stream")} matching this ear's canticle.autoTune rules came on air and ${n === 1 ? "is" : "are"} tuned now (a note frond-ear writes: metadata only, no payload, nothing to ack; hear reads the items).`;
+  const line = (e: Appeared) =>
+    `[canticle:appeared] ${token(e.station)}:${token(e.stream)} rule=${e.rule} mode=${e.mode} classes=${[...e.classes].sort().join(",")} items=${e.items} first=${iso(e.first)} key=${token(e.key)}`;
+  const text = (named: number) =>
+    [
+      head,
+      ...sorted.slice(0, named).map(line),
+      ...(named < n
+        ? [`(and ${n - named} more; canticle_guide lists them.)`]
+        : []),
+    ].join("\n");
+  let named = Math.min(n, APPEARED_NAMED);
+  while (named > 0 && text(named).length > maxChars) named -= 1;
+  return {
+    content: text(named),
+    meta: { kind: "canticle", delivery: "appeared", count: String(n) },
   };
 }
 
