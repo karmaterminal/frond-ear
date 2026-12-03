@@ -79,6 +79,40 @@ const MULTILINE_DRAFT = [
   "╰──────────────────────────────╯",
 ].join("\n");
 
+// 🌫 on #178: an empty first line, then a draft line that starts like a rule.
+const RULE_LIKE_DRAFT = [
+  "╭──────────────────────────────────────────╮",
+  "│ >                                        │",
+  "── keep this unsent note",
+  "╰──────────────────────────────────────────╯",
+].join("\n");
+
+const RULE_LIKE_DRAFT_RULED = [
+  "────────────────────────────────────────────",
+  "❯",
+  "── keep this unsent note",
+  "────────────────────────────────────────────",
+].join("\n");
+
+// A draft line made only of box glyphs, shorter than the box.
+const GLYPH_DRAFT = [
+  "────────────────────────────────────────────",
+  "❯",
+  "────────",
+  "────────────────────────────────────────────",
+].join("\n");
+
+const GLYPH_DRAFT_SHORT_BOX = ["╭───────╮", "│ >     │", "╰───────╯"].join(
+  "\n",
+);
+
+// A box whose sides don't line up: not the shape Claude Code draws.
+const UNKNOWN_LAYOUT = [
+  "╭──────────────────────────────────────────╮",
+  "│ >                                        │",
+  "╰──────────────────────────╯",
+].join("\n");
+
 const DIALOG = [
   "Do you want to proceed?",
   "❯ 1. Yes",
@@ -324,12 +358,32 @@ test("paneIdle: an empty prompt directly over the box's border, with no busy mar
     [MULTILINE_DRAFT, /draft/u],
     [DIALOG, /draft|prompt/u],
     [HISTORY_ONLY, /draft|prompt/u],
+    [RULE_LIKE_DRAFT, /draft/u],
+    [RULE_LIKE_DRAFT_RULED, /draft/u],
+    [GLYPH_DRAFT, /draft/u],
+    [GLYPH_DRAFT_SHORT_BOX, /not recognized|draft/u],
+    [UNKNOWN_LAYOUT, /not recognized/u],
     ["", /no input prompt/u],
     ["just some output\nwith no box", /no input prompt/u],
   ] as const) {
     const verdict = paneIdle(pane);
     assert.equal(verdict.idle, false, pane);
     assert.match((verdict as { why: string }).why, why, pane);
+  }
+});
+
+test("🌫's border-looking draft (an empty first line, then `── …`) is not idle, and the daemon types nothing over it", async () => {
+  const verdict = paneIdle(RULE_LIKE_DRAFT);
+  assert.equal(verdict.idle, false);
+  const { h, tmux } = setup({ pane: RULE_LIKE_DRAFT });
+  try {
+    const shim = attach(h);
+    await armed(h, shim);
+    await fire(h);
+    assert.equal(sendKeys(tmux).length, 0, "no /compact over the draft");
+    assert.equal((await view(h, shim)).state, "armed");
+  } finally {
+    h.dispose();
   }
 });
 

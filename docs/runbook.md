@@ -532,12 +532,21 @@ command into the seat's own tmux pane, only after the turn has ended.
      only that `%pane_id` (#178; tmux never reuses a pane id while its server runs). The pid must
      be among the ancestor pids the shim reported (#111), so the pane runs this session's Claude
      Code. Otherwise the request **fails** (wrong target), and nothing is typed;
-   - reads the pane (`capture-pane -p -t <%pane_id>`). It is **idle** only when the last prompt line
-     (`>` or `❯`) is empty, the box's bottom border is directly under it, and no busy marker
-     (`esc to interrupt`, a running hook) shows just above the box. A draft, a multi-line draft, a
+   - reads the pane (`capture-pane -p -t <%pane_id>`). It is **idle** only when no busy marker
+     (`esc to interrupt`, a running hook) shows just above the box and the last prompt line is
+     the empty prompt of one of Claude Code 2.1's two input shapes, matched whole (#178):
+     - a bordered box: `╭───╮` directly above, `│ > │` with nothing else inside, and `╰───╯`
+       directly below, all three the same width;
+     - a ruled input: a rule of `─` directly above, a bare `>` or `❯`, and the same rule directly
+       below.
+
+     A border shorter than 20 cells doesn't count. An empty input is one line tall, so a line
+     between the prompt and the bottom border is a draft, even one that starts with `──` or is
+     made only of box glyphs. A draft, a multi-line draft, a
      dialog (`❯ 1. Yes`), a placeholder hint or an unrecognized screen is not idle: nothing is
      typed, `skips` and `lastSkip` say why, and the request waits for the next `Stop`. An armed
      request that finds no idle seam within 30 minutes fails.
+
 3. **The relay.** Right before the text, the pane is checked again: the same `%pane_id`, still
    there, with the same `pane_pid`, still among this session's shim ancestors. If any of that
    changed (the pane was killed or respawned), the request **fails** and no key is sent. Then
@@ -641,8 +650,10 @@ hook's once-per-band nudge continues the turn, the pane reads busy and the seam 
 (`compaction.elective_armed`, `_skipped`, `_fired`, `_settled`). Like a hold, a request is memory
 only: a daemon restart drops it, and the session isn't told.
 
-**Before turning it on**, capture the seat's own pane while idle, mid-turn and with a draft, and
-check `paneIdle` reads each one right. Run one trial on a throwaway pane, never the seat, to see
+**Before turning it on**, capture the seat's own pane while idle, mid-turn, with a one-line draft,
+and with a **border-looking multi-line draft** (an empty first line, then a line such as
+`── keep this`, or one made only of `─`). Check that `paneIdle` reads the idle capture as idle and
+every other one as not idle. Run one trial on a throwaway pane, never the seat, to see
 that `Enter` submits `/compact …` while the slash-command menu is drawn. The recognizer matches
 Claude Code 2.1's input box. A TUI change that breaks the match makes it type nothing, never type
 blind.

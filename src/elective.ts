@@ -156,22 +156,43 @@ export function compactCommand(focus: string): string {
 
 export type PaneVerdict = { idle: true } | { idle: false; why: string };
 
-/** Claude Code's input prompt line: an optional box side, then `>` or `❯`. */
+/** A prompt-looking line (the input box's, a dialog's `❯ 1. Yes`, a quoted turn's `> …`). */
 const PROMPT = /^\s*(?:[│┃|]\s*)?[>❯](?:\s|$)(.*)$/u;
-/** The line under the input: a box's bottom border or a horizontal rule. */
-const BORDER = /^\s*[╰└─━═]/u;
+/** Claude Code 2.1's bordered box: top, the empty prompt line, bottom, all one width. */
+const BOX_TOP = /^\s*╭─+╮$/u;
+const BOX_PROMPT = /^\s*│\s*[>❯]\s*│$/u;
+const BOX_BOTTOM = /^\s*╰─+╯$/u;
+/** Its ruled input: a rule, the bare empty prompt, the same rule again. */
+const RULE = /^\s*─+$/u;
+const RULED_PROMPT = /^\s*[>❯]$/u;
+/** A border or rule this short is no input box's (a draft can be all glyphs too). */
+const MIN_BORDER = 20;
 /** Shown only while a turn runs (Claude Code's spinner line, a running hook). */
 const BUSY = [/esc to interrupt/iu, /running \w+ hooks?/iu];
 /** How far above the prompt line the spinner can sit (it, a blank line, the border). */
 const BUSY_REACH = 4;
 
+/** Display width proxy: code points (the box glyphs are one cell each). */
+function width(line: string): number {
+  return [...line].length;
+}
+
 /**
  * Whether a pane capture (`tmux capture-pane -p`) shows Claude Code idle with an empty
- * input box. Fails closed: idle only when no busy marker shows and the last prompt line
- * is empty with the box's bottom border directly under it. A draft (one line or more), a
- * dialog's `❯ 1. Yes`, a placeholder hint, or a capture with no prompt it recognizes is
- * not idle. Calibrated on Claude Code 2.1's two input styles (a bordered box and a ruled
- * one); a TUI change that breaks the match makes it type nothing, never type blind.
+ * input box. Fails closed, and matches whole shapes, never a first character (🌫 on
+ * #178: a draft line starting `──` once read as the border). Idle only when no busy
+ * marker shows just above the box and the last prompt-looking line is the empty prompt
+ * of one of Claude Code 2.1's two input shapes, exactly:
+ *
+ * - a bordered box: `╭───╮` directly above, `│ > │` (nothing else inside), `╰───╯`
+ *   directly below, all three the same width;
+ * - a ruled input: a rule of `─` directly above, a bare `>` or `❯`, and the same rule
+ *   directly below.
+ *
+ * Borders shorter than MIN_BORDER don't count. An empty input is one line tall, so any
+ * line between the prompt and the bottom border is a draft. A draft, a dialog's
+ * `❯ 1. Yes`, a placeholder hint, or any layout it doesn't recognize is not idle: a TUI
+ * change that breaks the match makes it type nothing, never type blind.
  */
 export function paneIdle(capture: string): PaneVerdict {
   const lines = capture.split("\n").map((line) => line.replace(/\s+$/u, ""));
@@ -194,7 +215,8 @@ export function paneIdle(capture: string): PaneVerdict {
   ) {
     return { idle: false, why: "the pane is busy (a turn or hook is running)" };
   }
-  const content = (PROMPT.exec(lines[at] ?? "")?.[1] ?? "")
+  const prompt = lines[at] ?? "";
+  const content = (PROMPT.exec(prompt)?.[1] ?? "")
     .replace(/[│┃|]\s*$/u, "")
     .trim();
   if (content !== "") {
@@ -203,14 +225,28 @@ export function paneIdle(capture: string): PaneVerdict {
       why: "an unsent draft (or a dialog) is in the input box",
     };
   }
-  const below = lines.slice(at + 1).find((line) => line.trim() !== "");
-  if (below === undefined || !BORDER.test(below)) {
-    return {
-      idle: false,
-      why: "an unsent draft runs past the prompt line, or the box's border is missing",
-    };
+  const above = lines[at - 1] ?? "";
+  const below = lines[at + 1] ?? "";
+  const box =
+    BOX_TOP.test(above) &&
+    BOX_PROMPT.test(prompt) &&
+    BOX_BOTTOM.test(below) &&
+    width(above) >= MIN_BORDER &&
+    width(above) === width(prompt) &&
+    width(above) === width(below) &&
+    above.indexOf("╭") === below.indexOf("╰");
+  const ruled =
+    RULE.test(above) &&
+    RULED_PROMPT.test(prompt) &&
+    below === above &&
+    width(above.trim()) >= MIN_BORDER;
+  if (box || ruled) {
+    return { idle: true };
   }
-  return { idle: true };
+  return {
+    idle: false,
+    why: "the input box's shape isn't the empty one-line box (an unsent draft below the prompt line, or a layout not recognized)",
+  };
 }
 
 /** One display-message answers both: the pane's stable id and its process. */
