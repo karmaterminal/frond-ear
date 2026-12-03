@@ -173,6 +173,32 @@ const MIN_BORDER = 20;
  * output printed since (🌫 on #178).
  */
 const MAX_FOOTER = 4;
+/**
+ * What Claude Code 2.1 draws under an idle input box, one segment at a time (🩸 on
+ * #178: any other line there reads as output after an old screen's box). A footer line
+ * is one or more of these, separated by two or more spaces, and nothing else. Kept small
+ * on purpose and uncalibrated against a live seat: capture the seat's own idle footer
+ * before enabling, and add its exact shape here if it differs. A seat with a custom
+ * statusLine under the box reads as not idle (fail closed) until its shape is added.
+ */
+const FOOTER_SEGMENTS: readonly RegExp[] = [
+  /** The shortcuts hint. */
+  /^\? for shortcuts$/u,
+  /** The permission mode: ⏵⏵ bypass permissions / accept edits, ⏸ plan mode. */
+  /^(?:⏵⏵|⏸) [a-z ]{3,40} on \(shift\+tab to cycle\)$/u,
+  /** The context indicator near the limit. */
+  /^Context left until auto-compact: \d{1,3}%$/u,
+];
+
+/** A non-blank footer line made only of known footer segments. */
+function footerLine(line: string): boolean {
+  return line
+    .trim()
+    .split(/\s{2,}/u)
+    .every((segment) =>
+      FOOTER_SEGMENTS.some((pattern) => pattern.test(segment)),
+    );
+}
 /** Shown only while a turn runs (Claude Code's spinner line, a running hook). */
 const BUSY = [/esc to interrupt/iu, /running \w+ hooks?/iu];
 /** How far above the prompt line the spinner can sit (it, a blank line, the border). */
@@ -197,7 +223,8 @@ function width(line: string): number {
  *
  * Borders shorter than MIN_BORDER don't count. An empty input is one line tall, so any
  * line between the prompt and the bottom border is a draft. Under the box, at most
- * MAX_FOOTER lines, none a prompt or a border: more is an old screen's box. A draft, a dialog's
+ * MAX_FOOTER lines, each made only of known footer segments (FOOTER_SEGMENTS) or
+ * blank: anything else under the box is output after an old screen's box. A draft, a dialog's
  * `❯ 1. Yes`, a placeholder hint, or any layout it doesn't recognize is not idle: a TUI
  * change that breaks the match makes it type nothing, never type blind.
  */
@@ -258,6 +285,12 @@ export function paneIdle(capture: string): PaneVerdict {
       return {
         idle: false,
         why: "the empty input box is not the last thing on the screen (an old screen's box, with output under it)",
+      };
+    }
+    if (!footer.every(footerLine)) {
+      return {
+        idle: false,
+        why: "a line under the input box is not a known footer (output after an old screen's box, or a footer shape not calibrated)",
       };
     }
     return { idle: true };

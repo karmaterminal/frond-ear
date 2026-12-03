@@ -414,6 +414,71 @@ test("paneIdle: an empty prompt directly over the box's border, with no busy mar
   }
 });
 
+// ---- the footer under the box is an allowlist (🩸 on #178) ---------------------------
+
+const EMPTY_BOX = [
+  "╭──────────────────────────────────────────╮",
+  "│ >                                        │",
+  "╰──────────────────────────────────────────╯",
+];
+
+test("footer: only known Claude Code 2.1 footer shapes (or blank lines) under the box read idle", () => {
+  const idle = (footer: string[]) =>
+    paneIdle([...EMPTY_BOX, ...footer].join("\n"));
+  for (const footer of [
+    [],
+    [""],
+    ["  ? for shortcuts"],
+    ["  ⏵⏵ bypass permissions on (shift+tab to cycle)"],
+    ["  ⏵⏵ accept edits on (shift+tab to cycle)"],
+    ["  ⏸ plan mode on (shift+tab to cycle)"],
+    ["  Context left until auto-compact: 12%"],
+    [
+      "  ⏵⏵ bypass permissions on (shift+tab to cycle)        Context left until auto-compact: 8%",
+    ],
+    ["  ? for shortcuts", "", "  ⏵⏵ accept edits on (shift+tab to cycle)"],
+  ]) {
+    assert.deepEqual(idle(footer), { idle: true }, JSON.stringify(footer));
+  }
+  for (const footer of [
+    // 🩸's case: one arbitrary line under a valid empty box.
+    ["npm test passed"],
+    ["⏺ New output after the old box."],
+    // An allowed shape with extra text, joined or spaced apart.
+    ["  ? for shortcuts npm test passed"],
+    ["  ? for shortcuts        npm test passed"],
+    ["  ⏵⏵ bypass permissions on (shift+tab to cycle) and more"],
+    ["  Context left until auto-compact: 12% (approx)"],
+    ["  ? for shortcuts", "npm test passed"],
+  ]) {
+    const verdict = idle(footer);
+    assert.equal(verdict.idle, false, JSON.stringify(footer));
+    assert.match(
+      (verdict as { why: string }).why,
+      /not the last thing|footer/u,
+      JSON.stringify(footer),
+    );
+  }
+});
+
+test("🩸's case through the daemon: an empty box over one arbitrary line types nothing", async () => {
+  const { h, tmux } = setup({
+    pane: [...EMPTY_BOX, "npm test passed"].join("\n"),
+  });
+  try {
+    const shim = attach(h);
+    await armed(h, shim);
+    await fire(h);
+    assert.equal(sendKeys(tmux).length, 0);
+    assert.match(
+      String((await view(h, shim)).request?.lastSkip),
+      /footer|not the last thing/u,
+    );
+  } finally {
+    h.dispose();
+  }
+});
+
 test("🌫's border-looking draft (an empty first line, then `── …`) is not idle, and the daemon types nothing over it", async () => {
   const verdict = paneIdle(RULE_LIKE_DRAFT);
   assert.equal(verdict.idle, false);

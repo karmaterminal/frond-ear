@@ -542,9 +542,17 @@ command into the seat's own tmux pane, only after the turn has ended.
 
      A border shorter than 20 cells doesn't count. An empty input is one line tall, so a line
      between the prompt and the bottom border is a draft, even one that starts with `──` or is
-     made only of box glyphs. Under the box there may be at most 4 lines (the shortcuts hint,
-     the permission mode, a status line), none of them a prompt or a border. More than that means
-     the box is left over from an earlier screen, with output printed under it. A draft, a
+     made only of box glyphs. Under the box there may be at most 4 lines, and each must be blank or
+     made only of known Claude Code 2.1 footer segments (`FOOTER_SEGMENTS`), separated by two or
+     more spaces:
+     - the shortcuts hint, `? for shortcuts`;
+     - the permission mode, such as `⏵⏵ bypass permissions on (shift+tab to cycle)` or
+       `⏸ plan mode on (shift+tab to cycle)`;
+     - the context indicator, `Context left until auto-compact: N%`.
+
+     Any other line there, or an allowed one with extra text, reads as output under an old
+     screen's box (🩸 on #178), so the pane is not idle. A seat with a custom status line under the
+     box reads as not idle until its shape is added. A draft, a
      multi-line draft, a dialog (`❯ 1. Yes`), a placeholder hint, a stale screen or an
      unrecognized layout is not idle: nothing is typed, `skips` and `lastSkip` say why, and the
      request waits for the next `Stop`. An armed request that finds no idle seam within 30 minutes
@@ -669,7 +677,10 @@ only: a daemon restart drops it, and the session isn't told.
 **Before turning it on**, capture the seat's own pane while idle, mid-turn, with a one-line draft,
 and with a **border-looking multi-line draft** (an empty first line, then a line such as
 `── keep this`, or one made only of `─`). Also capture a **stale screen**: an empty box with
-output printed under it. Check that `paneIdle` reads the idle capture as idle and
+output printed under it. Capture the seat's **idle footer** too, and confirm that every line under
+its box matches `FOOTER_SEGMENTS`: the allowlist comes from Claude Code 2.1's known shapes, not
+from that seat's screen. A custom status line needs its own shape added before the seat can
+read as idle. Check that `paneIdle` reads the idle capture as idle and
 every other one as not idle. Run one trial on a throwaway pane, never the seat, to see
 that `Enter` submits `/compact …` while the slash-command menu is drawn. The recognizer matches
 Claude Code 2.1's input box. A TUI change that breaks the match makes it type nothing, never type
