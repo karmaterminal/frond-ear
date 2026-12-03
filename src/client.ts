@@ -52,6 +52,7 @@ export type CliRequest =
       tokens?: number;
       ceiling?: number;
     }
+  | { type: "compact_seam"; ear: string; sessionId?: string; event?: string }
   | {
       type: "pressure";
       ear: string;

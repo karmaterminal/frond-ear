@@ -581,6 +581,29 @@ function unsettled(letter: Letter): boolean {
   return letter.ackedAt === null;
 }
 
+/**
+ * Whether `sessionId` left an unsettled, unexpired letter since the ear's last release
+ * (compaction or start): the phylactery an elective compaction asks for first (#176).
+ * A letter from before the last release was the last compaction's, not this one's.
+ */
+export function freshLetter(
+  store: EventStore,
+  ear: string,
+  sessionId: string,
+  now: number,
+): boolean {
+  const releases = releaseCount(store, ear);
+  return store
+    .letters(ear)
+    .some(
+      (letter) =>
+        unsettled(letter) &&
+        letter.expiresAt > now &&
+        letter.sessionId === sessionId &&
+        letter.releasesAtLeave >= releases,
+    );
+}
+
 /** Drops settled letters past their listing window and long-expired unsettled ones. */
 export function pruneLetters(
   store: EventStore,
