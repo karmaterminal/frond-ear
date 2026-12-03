@@ -985,8 +985,12 @@ path and endpoint): a daemon finding another's file, or one with rows and no own
 (`canticle.coverage_refused` in the log; `coverage-export` says why) rather than take its intervals as its own.
 The file's place and its owner both come from the database path as configured (`FROND_EAR_DATABASE`, made absolute,
 symlinks not followed), not the real path the lock and store resolve (#171). So with a symlinked database,
-`coverage.db` sits beside the link, not the real ledger, and a restart under another spelling of the same database
-finds its own file owned by "another daemon" and runs without coverage. `coverage-validate` uses the same path and
+`coverage.db` sits beside the link, not the real ledger, and a restart under another spelling of the same database can
+split coverage history silently. The owner stays the same only when the two spellings resolve to the same absolute path
+(`./`, `..`). Otherwise the start depends on the `coverage.db` beside the new spelling. Absent (say, a link to the
+ledger from another directory), it is made fresh and recording goes on there with no refusal; the old history stays in
+the old file, read only under the old spelling. Present with another owner (say, a link beside the ledger, or a linked
+directory, reaching the old file), coverage is refused for that start. `coverage-validate` uses the same path and
 owner. Keep the daemon's database spelling fixed.
 `through` is this ear's local read time: the wall-time window it ends can include the send time of a record that was
 later found lost, so `through_rec_seq` is the exact bound.
@@ -1165,7 +1169,7 @@ and `source` still need a restart.
 | `derivedPublication`    | `false`              | Whether derived publication may open at all ([Derived publication](#derived-publication-binary-canticle161-item-4)). Off: no station call, `derivedQuery` and the capability probe included.                                                                                                                                                                                                                                        |
 | `roomPolicy`            | `observe`            | What the egress gate does at every room output ([Room output](#room-output-and-source-use-frond-ear-scope)): `observe` records and refuses nothing; `strict-fresh` refuses unless the speaker's canticle history is complete. It is a freshness-of-attention gate, not an output-content check; no seat should select it until the frond's source-use rule is settled. Anything else fails config load. It reloads with the config. |
 | `exposure`              | `{"enabled": false}` | The exposure ledger ([Exposure ledger](#exposure-ledger-frond-ear117)): `enabled` (default `false`; off, no rows are written, though its empty table and index are in the schema), `maxAgeMs` (default 7 days) and `maxRecords` (per ear, default 10000) bound the offered and echoed records it keeps.                                                                                                                             |
-| `coverage`              | absent (off)         | Receiver coverage intervals ([Coverage export](#the-coverage-export-frond-ear-coverage-export)): `{"enabled": true}` records them in `coverage.db` beside the configured database path (symlinks not followed); `"signals": true` adds signal accounting, the admission cursor (needs `enabled`). Read at the daemon's start only. Off, nothing is recorded or written.                                                             |
+| `coverage`              | absent (off)         | Receiver coverage intervals ([Coverage export](#the-coverage-export-frond-ear-coverage-export)): `{"enabled": true}` records them in `coverage.db` beside the configured database path (symlinks not followed: another spelling can split its history, or be refused); `"signals": true` adds signal accounting, the admission cursor (needs `enabled`). Read at the daemon's start only. Off, nothing is recorded or written.      |
 
 ### Which classes wake (binary-canticle#176 decision 1)
 
