@@ -590,7 +590,10 @@ command into the seat's own tmux pane, only after the turn has ended.
    reconciled then (🌫 on #178). A `SessionStart` that comes after the text but before `Enter`
    is not these keys' proof. `Enter` is withheld then, as for a changed pane
    (`possible-stranded-draft`). Any other `SessionStart` meanwhile (another session's compact,
-   a `startup`, a `clear`), or the timeout, makes it **failed**. Nothing is retried. The session
+   a `startup`, a `clear`), or the timeout, makes it **failed**. **The first decisive
+   `SessionStart` wins**, and later ones never overturn it: an invalidation first stays
+   failed, and a proof first stays done. That holds the same whether it lands while tmux's
+   answer to the `Enter` is still pending or after it returned. Nothing is retried. The session
    gets a `kind="elective_compaction"` event with the outcome: at once if it holds the ear, or at
    its next attach. Owed outcomes are kept per session (at most 8 sessions per ear, the oldest
    dropped first), so one session's outcome never overwrites another's. A `PreCompact` with `trigger=manual` for that session after the keys is kept as

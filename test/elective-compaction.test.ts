@@ -1168,6 +1168,78 @@ test("a same-session compact arriving while Enter's runner is still pending is k
   }
 });
 
+// The first decisive SessionStart wins, whether Enter's answer is still pending or has
+// returned (🌫 on #178): an invalidation first stays failed, a proof first stays done.
+const ORDERS: Array<{
+  name: string;
+  hooks: Array<[string, string]>;
+  outcome: "done" | "failed";
+}> = [
+  {
+    name: "another session's compact, then this session's",
+    hooks: [
+      ["compact", OTHER],
+      ["compact", SESSION],
+    ],
+    outcome: "failed",
+  },
+  {
+    name: "this session's own startup, then its compact",
+    hooks: [
+      ["startup", SESSION],
+      ["compact", SESSION],
+    ],
+    outcome: "failed",
+  },
+  {
+    name: "this session's compact, then another session's",
+    hooks: [
+      ["compact", SESSION],
+      ["compact", OTHER],
+    ],
+    outcome: "done",
+  },
+  {
+    name: "this session's compact, then its startup",
+    hooks: [
+      ["compact", SESSION],
+      ["startup", SESSION],
+    ],
+    outcome: "done",
+  },
+];
+
+for (const order of ORDERS) {
+  for (const pending of [true, false]) {
+    test(`first decisive SessionStart wins (${order.name}; Enter ${pending ? "still pending" : "returned"}): ${order.outcome}`, async () => {
+      const { h, tmux } = setup();
+      try {
+        const shim = attach(h);
+        await armed(h, shim);
+        const release = pending
+          ? holdNext(tmux, (argv) => argv.includes("Enter"))
+          : () => {};
+        await fire(h);
+        assert.deepEqual(tmux.calls.at(-1)?.slice(-1), ["Enter"]);
+        for (const [source, session] of order.hooks) {
+          await sessionStart(h, source, session);
+        }
+        release();
+        await settle();
+        h.timers.advance(ELECTIVE_LIMITS.proofMs);
+        await settle();
+        const state = await view(
+          h,
+          h.attach("scribe", { sessionId: SESSION, hostPids: [PANE_PID] }),
+        );
+        assert.equal(state.last?.state, order.outcome);
+      } finally {
+        h.dispose();
+      }
+    });
+  }
+}
+
 test("a compact between the text and Enter is not these keys' proof: no Enter, possible-stranded-draft", async () => {
   const { h, tmux } = setup();
   try {

@@ -358,10 +358,18 @@ interface Request {
   holding: boolean;
   /** Enter has been handed to tmux; a same-session compact from here on is its proof. */
   enterIssued: boolean;
-  /** A same-session SessionStart compact that came while Enter's call was returning. */
-  proofAt: number | null;
-  /** Any other SessionStart that came after the text: not these keys' proof. */
-  intervened: string | null;
+  /**
+   * The first decisive SessionStart after the text, while the request is still firing
+   * (🌫 on #178). The first one wins and later ones never overturn it, so the outcome
+   * is the same whether it lands before or after Enter's tmux call returns:
+   * - a proof: this session's compact, after Enter was handed to tmux;
+   * - an invalidation: anything else (another session's start, this session's
+   *   startup/clear/resume, or a compact before Enter, which isn't these keys').
+   */
+  decision:
+    | { kind: "proof"; at: number }
+    | { kind: "invalid"; why: string }
+    | null;
   /** The pending seam read, the arm expiry, or the proof timeout. */
   seamTimer: unknown;
   timer: unknown;
@@ -504,8 +512,7 @@ export class ElectiveCompaction {
       reading: false,
       holding: false,
       enterIssued: false,
-      proofAt: null,
-      intervened: null,
+      decision: null,
       seamTimer: undefined,
       timer: undefined,
     };
@@ -860,7 +867,9 @@ export class ElectiveCompaction {
       if (this.requests.get(ear) !== request) {
         return;
       }
-      const why = changed ?? request.intervened;
+      const why =
+        changed ??
+        (request.decision?.kind === "invalid" ? request.decision.why : null);
       if (why !== null) {
         this.settle(
           request,
@@ -880,16 +889,19 @@ export class ElectiveCompaction {
         return;
       }
       this.release(request);
-      if (request.proofAt !== null) {
+      // The first decisive hook that came while Enter's call was returning decides,
+      // exactly as it would have once the request was fired.
+      const decision = request.decision;
+      if (decision?.kind === "proof") {
         this.settle(
           request,
           "done",
-          `Claude Code reported this session's compact ${Math.round((request.proofAt - request.firedAt) / 1_000)} s after Enter was sent${enter.code === 0 ? "" : ` (tmux's own answer to that Enter was exit ${enter.code})`}`,
+          `Claude Code reported this session's compact ${Math.round((decision.at - request.firedAt) / 1_000)} s after Enter was sent${enter.code === 0 ? "" : ` (tmux's own answer to that Enter was exit ${enter.code})`}`,
         );
         return;
       }
-      if (request.intervened !== null) {
-        this.settle(request, "failed", request.intervened);
+      if (decision?.kind === "invalid") {
+        this.settle(request, "failed", decision.why);
         return;
       }
       if (enter.code !== 0) {
@@ -941,18 +953,22 @@ export class ElectiveCompaction {
     if (request.state === "firing") {
       // After the text: a same-session compact is proof only once Enter has been
       // handed to tmux; anything else (or a compact before Enter) is not these keys'.
-      if (
+      // The first decisive hook is kept; a later one never overturns it.
+      if (request.decision !== null) {
+        return;
+      }
+      request.decision =
         request.enterIssued &&
         source === "compact" &&
         sessionId === request.sessionId
-      ) {
-        request.proofAt ??= this.deps.clock.now();
-        return;
-      }
-      request.intervened ??=
-        sessionId === request.sessionId
-          ? `a SessionStart ${source ?? "(no source)"} for this session came${request.enterIssued ? " instead of a compact" : ", not from these keys"}`
-          : `a SessionStart ${source ?? "(no source)"} came for another session (${short(sessionId)}), not this one`;
+          ? { kind: "proof", at: this.deps.clock.now() }
+          : {
+              kind: "invalid",
+              why:
+                sessionId === request.sessionId
+                  ? `a SessionStart ${source ?? "(no source)"} for this session came${request.enterIssued ? " instead of a compact" : ", not from these keys"}`
+                  : `a SessionStart ${source ?? "(no source)"} came for another session (${short(sessionId)}), not this one`,
+            };
       return;
     }
     if (request.state === "fired") {
