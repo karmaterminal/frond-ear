@@ -58,8 +58,9 @@ import {
 } from "./egress.ts";
 import { ElectiveCompaction, systemTmux, type TmuxRunner } from "./elective.ts";
 import type { StructuredLogger } from "./logger.ts";
+import { AccountFlip } from "./account-flip.ts";
 import { QuotaAlert } from "./quota-alert.ts";
-import { readQuota, type QuotaFetch } from "./quota.ts";
+import { readAccountQuota, readQuota, type QuotaFetch } from "./quota.ts";
 import {
   WakeLimiter,
   classify,
@@ -729,6 +730,8 @@ export class Daemon {
   private readonly elective: ElectiveCompaction;
   /** Quota alerts to the room (`ears.<ear>.quotaAlert`), off unless an ear enables them. */
   private readonly quotaAlert: QuotaAlert;
+  /** Account flip (#181), dry run: rides on the quota alert's reads, says what it would do. */
+  private readonly accountFlip: AccountFlip;
   /** Ears whose pane the daemon is typing into: their Discord batches wait (#176). */
   private readonly typing = new Set<string>();
   /**
@@ -827,6 +830,32 @@ export class Daemon {
         }
       },
     });
+    this.accountFlip = new AccountFlip({
+      clock: this.clock,
+      config: (ear) => {
+        const config = this.config.ears[ear];
+        return config === undefined
+          ? undefined
+          : {
+              target: config.target,
+              accounts: config.accounts,
+              accountFlip: config.accountFlip,
+              chatId: config.quotaAlert.enabled
+                ? config.quotaAlert.chatId
+                : null,
+            };
+      },
+      // A stored account's own file; readAccountQuota sends its token to the usage endpoint only.
+      read: (credentialsFile, now) =>
+        readAccountQuota(credentialsFile, now, options.quotaFetch),
+      // The quota alert's own path: the same gate, ledger and route check.
+      post: (ear, chatId, text) =>
+        this.postQuotaAlert(ear, chatId, text, "account_flip_posted"),
+      load: (ear) => this.store.runtimeState(`account_flip.${ear}`),
+      save: (ear, value) =>
+        this.store.setRuntimeState(`account_flip.${ear}`, value),
+      log: (level, event, fields) => this.logger.log(level, event, fields),
+    });
     this.quotaAlert = new QuotaAlert({
       clock: this.clock,
       timers: this.timers,
@@ -844,6 +873,8 @@ export class Daemon {
       save: (ear, value) =>
         this.store.setRuntimeState(`quota_alert.${ear}`, value),
       log: (level, event, fields) => this.logger.log(level, event, fields),
+      afterRead: (ear, reading, at) =>
+        this.accountFlip.afterRead(ear, reading, at),
     });
     this.botLimiter = new WakeLimiter(options.config.botLoop);
     this.ambientLimiter = new WakeLimiter(options.config.ambientWake);
@@ -5575,11 +5606,13 @@ export class Daemon {
    * a reply takes, the egress gate (as a speaker with no session, like `frond-ear send`),
    * the write-ahead send ledger and the bot's REST client. Only to a chat that routes to
    * this ear now (`earForChat`, the rule `reply` keeps). Throws when nothing was posted.
+   * The account flip's dry-run line (#181) goes the same way, counted on its own.
    */
   private async postQuotaAlert(
     ear: string,
     chatId: string,
     text: string,
+    counter = "quota_alerts_posted",
   ): Promise<void> {
     if (this.closing || this.stopped) {
       throw new Error("the daemon is shutting down");
@@ -5598,7 +5631,7 @@ export class Daemon {
       },
       (permit) => this.sendReply(permit, chatId, text, undefined, null),
     );
-    this.store.increment(`quota_alerts_posted.${ear}`);
+    this.store.increment(`${counter}.${ear}`);
   }
 
   /**
@@ -5977,6 +6010,7 @@ export class Daemon {
           hold: this.holdView(name),
           compaction: this.elective.view(name),
           quotaAlert: this.quotaAlert.view(name),
+          accountFlip: this.accountFlip.view(name),
           ...(canticleDelivery ? { canticleDelivery } : {}),
           ...(canticleCustody ? { canticleCustody } : {}),
           ...(canticleExposure ? { canticleExposure } : {}),
@@ -6114,6 +6148,7 @@ export class Daemon {
     this.canticle?.stop();
     this.elective.shutdown();
     this.quotaAlert.shutdown();
+    this.accountFlip.shutdown();
     let drained = true;
     // Quota alerts run outside any tool call (🌫 on #180): a post in flight is drained with
     // the calls, under the same bound, so its receipt and state are written before the store
@@ -6136,6 +6171,7 @@ export class Daemon {
       }
     }
     this.quotaAlert.close();
+    this.accountFlip.close();
     // Return unconfirmed batches to the queue while the store is still open,
     // then stop all further ledger writes before closing connections (their
     // close events arrive asynchronously, after the store may be closed).

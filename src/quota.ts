@@ -342,6 +342,62 @@ export async function readQuota(
   } catch {
     return { level: "unknown", problem: "no readable .credentials.json" };
   }
+  return readUsage(token, now, fetchImpl);
+}
+
+/**
+ * One usage read for a stored account (#181): a credentials file a seat may move to, not the
+ * one it runs on. The same rules as `readQuota`, stricter: the file must be the reader's own and
+ * not readable by group or others (0600), and an access token past its `expiresAt` is not sent
+ * at all. Nothing is ever refreshed: an expired or revoked account reads `unknown` until a person
+ * logs it in again. Never throws, and no reason names the file.
+ */
+export async function readAccountQuota(
+  credentialsFile: string,
+  now: number,
+  fetchImpl: QuotaFetch = fetch,
+): Promise<QuotaReading> {
+  let token: string;
+  try {
+    const stat = statSync(credentialsFile);
+    if (!stat.isFile()) {
+      return { level: "unknown", problem: "no readable credentials file" };
+    }
+    if ((stat.mode & 0o077) !== 0) {
+      return {
+        level: "unknown",
+        problem: "credentials file is readable by group or others (not 0600)",
+      };
+    }
+    const credentials = JSON.parse(readFileSync(credentialsFile, "utf8")) as {
+      claudeAiOauth?: { accessToken?: unknown; expiresAt?: unknown };
+    };
+    const value = credentials.claudeAiOauth?.accessToken;
+    if (typeof value !== "string" || value === "") {
+      return { level: "unknown", problem: "no OAuth access token" };
+    }
+    const expiresAt = credentials.claudeAiOauth?.expiresAt;
+    if (typeof expiresAt === "number" && expiresAt <= now) {
+      return {
+        level: "unknown",
+        problem: "stored access token expired; frond-ear never refreshes it",
+      };
+    }
+    token = value;
+  } catch {
+    return { level: "unknown", problem: "no readable credentials file" };
+  }
+  // No Claude Code runs on a stored account to renew it: say so, not that it will be renewed.
+  return readUsage(token, now, fetchImpl, "stored");
+}
+
+/** The request itself: the token goes only to QUOTA_URL, and never into a reason. */
+async function readUsage(
+  token: string,
+  now: number,
+  fetchImpl: QuotaFetch,
+  source: "live" | "stored" = "live",
+): Promise<QuotaReading> {
   try {
     const response = await fetchImpl(QUOTA_URL, {
       headers: {
@@ -355,7 +411,9 @@ export async function readQuota(
       return {
         level: "unknown",
         problem:
-          "access token expired; Claude Code renews it on its next request",
+          source === "live"
+            ? "access token expired; Claude Code renews it on its next request"
+            : "stored access token refused (HTTP 401); frond-ear never refreshes it",
       };
     }
     if (!response.ok) {

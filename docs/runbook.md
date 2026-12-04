@@ -59,6 +59,8 @@ filename is git-ignored) and fill in the fields below.
 | `ears.<name>.instructions`  | Extra text you write, placed after frond-ear's trust rules and before its tool guidance. Claude Code cuts the instructions past 4,096 characters: keep it within about 600, and check with `doctor`. |
 | `ears.<name>.sendFileRoots` | Absolute directories a `reply`'s `files` may come from. Empty (the default): this ear sends no files. See **Sending files** below.                                                                   |
 | `ears.<name>.quotaAlert`    | `{ enabled, chatId, claudeConfigDir }`: the daemon posts the seat's quota level to `chatId` (one of this ear's channels) when it changes. Off by default. See **Quota alerts to the room** below.    |
+| `ears.<name>.accounts`      | `[{ label, credentialsFile }]`: the seat's stored logins, in order, the first being the one it is on now. Only labels are ever shown. See **Account flip, dry run** below.                           |
+| `ears.<name>.accountFlip`   | `{ enabled, dryRun, on }`: says in the quota alert's chat which account an exhausted seat would move to. Dry run only. Off by default. See **Account flip, dry run** below.                          |
 
 **Modes**
 
@@ -973,6 +975,46 @@ the room hears both. It is **off by default**, per ear:
   nothing yet, so its first `near` or `exhausted` is posted there.
 - A daemon stop waits for an alert being sent, within the same bound as tool calls, so its
   receipt and state are written before the store closes.
+
+### Account flip, dry run
+
+The quota alert can also say which account an exhausted seat would move to (#181). This version
+only says it: it stops no process, writes no credentials file and resumes no session. It is **off
+by default**, per ear, needs `quotaAlert` enabled, and is refused for an ear that isn't
+`claude-channel`:
+
+```json
+"accounts": [
+  { "label": "main", "credentialsFile": "/path/to/stored-accounts/main.credentials.json" },
+  { "label": "spare", "credentialsFile": "/path/to/stored-accounts/spare.credentials.json" }
+],
+"accountFlip": { "enabled": true, "dryRun": true, "on": "exhausted" }
+```
+
+- `accounts` are in order; the first is the account the seat is on now, read through
+  `quotaAlert.claudeConfigDir` as usual. Each other account is a copy of that account's
+  `.credentials.json`: `0600`, outside every git checkout, never the seat's live file (refused at
+  load). Labels are 1-32 letters, digits, `_ . -`, and are all that a post, log, `ear_status` or
+  stored state ever shows; a file's path stays in the config. `dryRun: false` is refused.
+- When the account in use reads `exhausted` (or `near` too, with `"on": "near"`), the other
+  accounts are read in order with their own token, under the quota alert's rules: the usage
+  endpoint only, the token never stored and never refreshed, each account at most once per 10
+  minutes. A missing file, one readable by group or others, an expired token or a `401` reads
+  `unknown`, and that account is skipped for the next.
+- The first that reads anything but `exhausted` or `unknown` is posted, once, through the quota
+  alert's path (same chat, send ledger, room-output gate, written before the send and retried with
+  the same text):
+
+  ```text
+  would flip frond-scribe to account spare; main resets 2026-12-08T03:00Z (read 03:08Z)
+  ```
+
+- If every other account reads `exhausted`, that is posted once, with each reset, and nothing
+  else. If the others are only `exhausted` or `unknown`, nothing is posted.
+- Once the account in use reads below the trigger, the next exhaustion is said again. A restart
+  doesn't repeat a line. `ear_status` shows
+  `accountFlip: { enabled, dryRun, on, accounts, inUse, level, lastReadAt, wouldFlipTo, allExhausted, reason, readings, lastPosted }`
+  (labels only), and the counter `account_flip_posted.<ear>` counts the posts.
 
 ## 7. Survive a reboot
 

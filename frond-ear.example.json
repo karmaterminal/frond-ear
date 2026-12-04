@@ -24,7 +24,18 @@
         },
         "700000000000000009": "silent"
       },
-      "instructions": "Keep Discord replies short; long work goes in files."
+      "instructions": "Keep Discord replies short; long work goes in files.",
+      "accounts": [
+        {
+          "label": "main",
+          "credentialsFile": "/path/to/stored-accounts/main.credentials.json"
+        },
+        {
+          "label": "spare",
+          "credentialsFile": "/path/to/stored-accounts/spare.credentials.json"
+        }
+      ],
+      "accountFlip": { "enabled": false, "dryRun": true, "on": "exhausted" }
     }
   },
   "defaults": {

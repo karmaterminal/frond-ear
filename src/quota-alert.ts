@@ -304,6 +304,11 @@ export interface QuotaAlertDeps {
   load: (ear: string) => string | undefined;
   save: (ear: string, value: string) => void;
   log: (level: "info" | "warn", event: string, fields: object) => void;
+  /**
+   * Runs after each reading is settled and stored, inside the same read (#181's account flip,
+   * dry run): one at a time per ear, and drained with it at shutdown. Not for a discarded read.
+   */
+  afterRead?: (ear: string, reading: QuotaReading, at: number) => Promise<void>;
 }
 
 export class QuotaAlert {
@@ -570,6 +575,9 @@ export class QuotaAlert {
       }
     }
     this.save(ear, state);
+    if (this.deps.afterRead && !this.stopping && this.enabled(ear)) {
+      await this.deps.afterRead(ear, reading, at);
+    }
   }
 
   /** Writes an ear's state; false (logged) when it could not be written. */
