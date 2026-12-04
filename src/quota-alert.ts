@@ -485,14 +485,15 @@ export class QuotaAlert {
     }
     const state = this.state(ear);
     if (state.claudeConfigDir !== null && state.claudeConfigDir !== dir) {
-      // Another seat's quota: its readings start again. What the room was told stays.
+      // Another seat's quota: its readings start again. What the room was told stays, and
+      // so does an unconfirmed alert, which it may have been told too (🩸 on #180): a new
+      // seat with room to spare then says back, not nothing.
       Object.assign(state, {
         level: null,
         lastReadAt: null,
         problem: null,
         lastKnown: null,
         unknownReads: 0,
-        pending: null,
       });
       this.deps.log("info", "quota_alert.source_changed", { ear });
     }

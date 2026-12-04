@@ -876,3 +876,44 @@ test("🌫 #180: pointed at another seat between reads, the new seat is read at 
     h.dispose();
   }
 });
+
+// 🩸 on #180: seat A's exhausted alert may have reached the room with its acknowledgement
+// lost; the ear is then pointed at seat B, which has room. The room must hear back.
+test("an unconfirmed alert survives a switch to another seat, and the new seat's ok says back", async () => {
+  const clock = new FakeClock(NOW);
+  const timers = new FakeTimers(clock);
+  const attempts: string[] = [];
+  const saved = new Map<string, string>();
+  let dir = "/seat-a";
+  let lose = true;
+  const component = new QuotaAlert({
+    clock,
+    timers,
+    ears: () => ["seat"],
+    config: () => ({ enabled: true, chatId: CHANNEL, claudeConfigDir: dir }),
+    read: async (d) =>
+      d === "/seat-a"
+        ? { level: "exhausted", weeklyPercent: 100 }
+        : { level: "ok", weeklyPercent: 3 },
+    post: async (_ear, _chat, text) => {
+      attempts.push(text);
+      if (lose) throw new Error("acknowledgement lost");
+    },
+    load: (ear) => saved.get(ear),
+    save: (ear, value) => saved.set(ear, value),
+    log: () => {},
+  });
+  component.start();
+  timers.advance(0);
+  await component.settled();
+  assert.equal(attempts.length, 1);
+  assert.match(attempts[0]!, /^seat quota exhausted/u);
+  lose = false;
+  dir = "/seat-b";
+  component.reconfigured();
+  timers.advance(0);
+  await component.settled();
+  assert.equal(attempts.length, 2, "the new seat's reading is said");
+  assert.match(attempts[1]!, /^seat quota back: weekly 3%/u);
+  component.shutdown();
+});
