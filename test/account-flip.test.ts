@@ -40,6 +40,7 @@ import {
   BOT,
   CHANNEL,
   FakeClock,
+  FakeTimers,
   harness,
   PRINCIPAL,
   ROOM,
@@ -57,6 +58,8 @@ const FAST = QUOTA_ALERT_FAST_POLL_MS;
 // Fake tokens, one per account; each says which account a request was for.
 const TOKENS = {
   live: "sk-ant-oat01-FLIP-LIVE-NEVER-PRINT-ME",
+  /** A second seat's live token: another seat directory (🌫 on #182). */
+  liveB: "sk-ant-oat01-FLIP-LIVEB-NEVER-PRINT-ME",
   main: "sk-ant-oat01-FLIP-MAIN-NEVER-PRINT-ME",
   spare: "sk-ant-oat01-FLIP-SPARE-NEVER-PRINT-ME",
   third: "sk-ant-oat01-FLIP-THIRD-NEVER-PRINT-ME",
@@ -143,10 +146,13 @@ class FakeUsage {
   public readonly asked: Who[] = [];
   public readonly next: Record<Who, object | number> = {
     live: usage(10, 5),
+    liveB: usage(10, 5),
     main: usage(10, 5),
     spare: usage(20, 5, SPARE_RESET),
     third: usage(30, 5),
   };
+  /** A request for this account waits here until the test lets it go. */
+  public readonly holds: Partial<Record<Who, Promise<void>>> = {};
   public readonly impl: QuotaFetch = async (url, init) => {
     this.urls.push(url);
     const auth = (init.headers as Record<string, string>).Authorization;
@@ -155,6 +161,7 @@ class FakeUsage {
     );
     assert.ok(who, "a request with a token no fixture holds");
     this.asked.push(who);
+    await this.holds[who];
     const next = this.next[who];
     return typeof next === "number"
       ? new Response("{}", { status: next })
@@ -984,6 +991,116 @@ test("an exhaustion of the five-hour window says the five-hour reset; a weekly o
   }
 });
 
+// ---- the reading's source, bound through the decision (🌫 on #182) ----------------------
+
+/** A gate a test opens by hand. */
+function gate(): { wait: Promise<void>; open: () => void } {
+  let open = () => {};
+  const wait = new Promise<void>((resolve) => (open = resolve));
+  return { wait, open };
+}
+
+/** Lets promises run until `done` holds (bounded). */
+async function until(done: () => boolean): Promise<void> {
+  for (let n = 0; n < 200 && !done(); n += 1) await flush();
+  assert.ok(done(), "never got there");
+}
+
+/** Seat B: another seat directory, on the same account, with its own live token. */
+function seatB(store: string): { dir: string; store: string } {
+  const dir = mkdtempSync(join(tmpdir(), "account-flip-seat-b-"));
+  credentials(join(dir, ".credentials.json"), TOKENS.liveB);
+  login(dir, UUIDS.main);
+  return { dir, store };
+}
+
+test("🌫 #182 (a): a reload onto another seat while a stored account is read posts nothing, and the new seat is read at once", async () => {
+  const s = seat();
+  const api = new FakeUsage();
+  api.next.live = usage(100, 100);
+  const held = gate();
+  api.holds.spare = held.wait;
+  const h = harness(flipConfig(s), { now: NOW, quotaFetch: api.impl });
+  try {
+    h.timers.advance(0);
+    await until(() => api.count("spare") === 1);
+    h.daemon.reloadConfig(flipConfig(seatB(s.store)));
+    held.open();
+    await quotaAlertOf(h).settled();
+    await flush();
+    assert.deepEqual(flips(h), [], "seat A's recommendation is never said");
+    assert.ok(
+      h.logs.some((line) => line.includes("account_flip.read_discarded")),
+    );
+    // Read again at once on the current source, not at the next poll.
+    h.timers.advance(0);
+    await quotaAlertOf(h).settled();
+    assert.equal(api.count("liveB"), 1, "seat B was read at once");
+    assert.deepEqual(flips(h), [], "seat B has room: nothing to say");
+  } finally {
+    h.dispose();
+  }
+});
+
+test("🌫 #182 (b): a reload onto another seat while the quota alert's own post is out posts no flip", async () => {
+  const s = seat();
+  const api = new FakeUsage();
+  api.next.live = usage(100, 100);
+  const h = harness(flipConfig(s), { now: NOW, quotaFetch: api.impl });
+  const held = gate();
+  const send = h.rest.sendMessage.bind(h.rest);
+  let first = true;
+  h.rest.sendMessage = async (...args: Parameters<typeof send>) => {
+    if (first) {
+      first = false;
+      await held.wait;
+    }
+    return send(...args);
+  };
+  try {
+    h.timers.advance(0);
+    await until(() => !first);
+    h.daemon.reloadConfig(flipConfig(seatB(s.store)));
+    held.open();
+    await quotaAlertOf(h).settled();
+    await flush();
+    assert.match(posts(h)[0] ?? "", /^scribe quota exhausted: /u);
+    assert.deepEqual(
+      flips(h),
+      [],
+      "seat A's reading never reaches a flip line",
+    );
+    assert.equal(api.count("spare"), 0, "nothing read for seat A's reading");
+    h.timers.advance(0);
+    await quotaAlertOf(h).settled();
+    assert.equal(api.count("liveB"), 1, "seat B was read at once");
+  } finally {
+    h.dispose();
+  }
+});
+
+test("🌫 #182 (c) control: a reload that leaves the source as it was keeps the decision, and it posts", async () => {
+  const s = seat();
+  const api = new FakeUsage();
+  api.next.live = usage(100, 100);
+  const held = gate();
+  api.holds.spare = held.wait;
+  const h = harness(flipConfig(s), { now: NOW, quotaFetch: api.impl });
+  try {
+    h.timers.advance(0);
+    await until(() => api.count("spare") === 1);
+    h.daemon.reloadConfig(flipConfig(s));
+    held.open();
+    await quotaAlertOf(h).settled();
+    await flush();
+    assert.deepEqual(flips(h), [
+      "would flip scribe to account spare; main resets 2026-12-08T03:00Z (read 02:58Z)",
+    ]);
+  } finally {
+    h.dispose();
+  }
+});
+
 test("back below the trigger re-arms it: the next exhaustion is said again", async () => {
   const s = seat();
   const api = new FakeUsage();
@@ -1352,4 +1469,98 @@ test("an alias of the live file configured as an account is never read through t
   } finally {
     h.dispose();
   }
+});
+
+test("🌫 #182: a reload seen after the live .claude.json read drops the reading, and asks for a re-read", async () => {
+  const ear = (dir: string): AccountFlipEar => ({
+    target: "claude-channel",
+    accounts: [
+      {
+        label: "main",
+        credentialsFile: "/stored/main.json",
+        accountUuid: UUIDS.main,
+      },
+      {
+        label: "spare",
+        credentialsFile: "/stored/spare.json",
+        accountUuid: UUIDS.spare,
+      },
+    ],
+    accountFlip: { enabled: true, dryRun: true, on: "exhausted" },
+    chatId: CHANNEL,
+    claudeConfigDir: dir,
+  });
+  let now = ear("/seat-a/.claude");
+  const posted: string[] = [];
+  const rereads: string[] = [];
+  const reads: string[] = [];
+  const flip = new AccountFlip({
+    clock: new FakeClock(NOW),
+    config: () => now,
+    read: async (file) => {
+      reads.push(file);
+      return { level: "ok" };
+    },
+    liveAccount: () => {
+      // The config moves to seat B while the seat's login is being read.
+      now = ear("/seat-b/.claude");
+      return { uuid: UUIDS.main };
+    },
+    post: async (_ear, _chat, text) => {
+      posted.push(text);
+    },
+    load: () => undefined,
+    save: () => {},
+    log: () => {},
+    reread: (which) => rereads.push(which),
+  });
+  const origin = flip.origin("seat");
+  await flip.afterRead("seat", { level: "exhausted" }, NOW, origin);
+  assert.deepEqual(posted, []);
+  assert.deepEqual(reads, [], "nothing read for a reading of seat A");
+  assert.deepEqual(rereads, ["seat"]);
+  // Control: the same reading, taken for seat B as it is now, decides and posts.
+  await flip.afterRead(
+    "seat",
+    { level: "exhausted" },
+    NOW,
+    flip.origin("seat"),
+  );
+  assert.equal(posted.length, 1);
+});
+
+test("rereadSoon moves the next read up to now; it never sets a second timer", async () => {
+  const clock = new FakeClock(NOW);
+  const timers = new FakeTimers(clock);
+  let reads = 0;
+  const alert = new QuotaAlert({
+    clock,
+    timers,
+    ears: () => ["seat"],
+    config: () => ({
+      enabled: true,
+      chatId: CHANNEL,
+      claudeConfigDir: "/seat",
+    }),
+    read: async () => {
+      reads += 1;
+      return { level: "ok", weeklyPercent: 1 };
+    },
+    post: async () => {},
+    load: () => undefined,
+    save: () => {},
+    log: () => {},
+  });
+  alert.start();
+  timers.advance(0);
+  await alert.settled();
+  await flush();
+  assert.equal(reads, 1);
+  assert.equal(timers.count, 1, "the next poll");
+  alert.rereadSoon("seat");
+  assert.equal(timers.count, 1, "moved, not added");
+  timers.advance(0);
+  await alert.settled();
+  assert.equal(reads, 2, "read at once");
+  alert.shutdown();
 });

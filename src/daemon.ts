@@ -864,6 +864,8 @@ export class Daemon {
         ),
       // Only oauthAccount.accountUuid is taken from the seat's .claude.json.
       liveAccount: (claudeConfigDir) => readLiveAccount(claudeConfigDir),
+      // A reading dropped because its source changed: the quota alert reads again at once.
+      reread: (ear) => this.quotaAlert.rereadSoon(ear),
       // The quota alert's own path: the same gate, ledger and route check.
       post: (ear, chatId, text) =>
         this.postQuotaAlert(ear, chatId, text, "account_flip_posted"),
@@ -889,8 +891,10 @@ export class Daemon {
       save: (ear, value) =>
         this.store.setRuntimeState(`quota_alert.${ear}`, value),
       log: (level, event, fields) => this.logger.log(level, event, fields),
-      afterRead: (ear, reading, at) =>
-        this.accountFlip.afterRead(ear, reading, at),
+      // Captured as each reading is taken, and handed back with it.
+      origin: (ear) => this.accountFlip.origin(ear),
+      afterRead: (ear, reading, at, origin) =>
+        this.accountFlip.afterRead(ear, reading, at, origin),
     });
     this.botLimiter = new WakeLimiter(options.config.botLoop);
     this.ambientLimiter = new WakeLimiter(options.config.ambientWake);

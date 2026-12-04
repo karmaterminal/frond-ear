@@ -87,6 +87,9 @@ leave the host, and refuses the whole reply, posting nothing, unless every file:
 - resolves, symlinks followed, under one of the ear's `sendFileRoots`;
 - has no dot-named file or directory between that root and itself (`.ssh`, `.env`, `.config`);
 - is not the daemon's own config, database (with its `-wal`, `-shm` and `.lock`) or token file;
+- is not a seat credential the config names: any ear's `accounts[].credentialsFile`, or a
+  `quotaAlert.claudeConfigDir`'s `.credentials.json` and `.claude.json`, whether or not the quota
+  alert or the flip is on, nor a symlink or hard link to one;
 - is a regular file, and together they fit `limits.maxSendFileBytes`.
 
 The files ride on the last message of the reply, after the text, which may be empty. Their
@@ -1041,6 +1044,10 @@ by default**, per ear, needs `quotaAlert` enabled, and is refused for an ear tha
   doesn't repeat a line. `ear_status` shows
   `accountFlip: { enabled, dryRun, on, accounts, inUse, level, lastReadAt, wouldFlipTo, allExhausted, reason, readings, lastPosted }`
   (labels only), and the counter `account_flip_posted.<ear>` counts the posts.
+- A reading is decided against the source it was taken for: the seat directory, chat, accounts
+  and trigger in force when the quota was read. A reload that changes any of them while the
+  quota alert posts, the seat's login is read or another account is read drops that reading,
+  posts nothing, and reads the ear again at once on its new source.
 
 ## 7. Survive a reboot
 

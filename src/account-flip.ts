@@ -555,6 +555,11 @@ export interface AccountFlipDeps {
   ) => Promise<QuotaReading>;
   /** The seat's account now (`readLiveAccount`). Never throws by contract. */
   liveAccount: (claudeConfigDir: string) => LiveAccount;
+  /**
+   * Asks the quota alert to read the ear again at once, on its source now (`rereadSoon`):
+   * after a reading was dropped because its source changed under it.
+   */
+  reread?: (ear: string) => void;
   /** Posts one line through the daemon's own outbound path. Throws when nothing was posted. */
   post: (ear: string, chatId: string, text: string) => Promise<void>;
   load: (ear: string) => string | undefined;
@@ -651,14 +656,39 @@ export class AccountFlip {
     ]);
   }
 
-  /** One reading of the account in use, from the quota alert. Never throws. */
+  /**
+   * What a reading's decision depends on, now: the quota alert captures it as the reading is
+   * taken and hands it back with the reading (`afterRead`'s `origin`).
+   */
+  public origin(ear: string): string {
+    const config = this.deps.config(ear);
+    return config === undefined ? "" : this.source(config);
+  }
+
+  /**
+   * Whether the source changed since the reading was taken (🌫 on #182): then the reading,
+   * and anything read for it, is dropped, nothing is said, and the ear is read again at once
+   * on its source now.
+   */
+  private stale(ear: string, origin: string): boolean {
+    if (this.origin(ear) === origin) return false;
+    this.deps.log("info", "account_flip.read_discarded", { ear });
+    if (this.enabled(this.deps.config(ear))) this.deps.reread?.(ear);
+    return true;
+  }
+
+  /**
+   * One reading of the account in use, from the quota alert, with the `origin` captured when
+   * it was taken (absent: the source now). Never throws.
+   */
   public async afterRead(
     ear: string,
     reading: QuotaReading,
     at: number,
+    origin: string = this.origin(ear),
   ): Promise<void> {
     try {
-      await this.step(ear, reading, at);
+      await this.step(ear, reading, at, origin);
     } catch (error) {
       this.deps.log("warn", "account_flip.failed", {
         ear,
@@ -671,13 +701,15 @@ export class AccountFlip {
     ear: string,
     reading: QuotaReading,
     at: number,
+    origin: string,
   ): Promise<void> {
     if (this.stopping) return;
+    // The quota alert's own post was awaited before this: checked first, before anything.
+    if (this.stale(ear, origin)) return;
     const config = this.deps.config(ear);
     if (!this.enabled(config) || config === undefined) return;
     const chatId = config.chatId as string;
     const dir = config.claudeConfigDir as string;
-    const source = this.source(config);
     const state = this.state(ear);
     if (state.chatId !== null && state.chatId !== chatId) {
       // Another chat has heard nothing of this yet.
@@ -695,6 +727,7 @@ export class AccountFlip {
     } catch {
       live = { problem: "no readable .claude.json in the seat's config dir" };
     }
+    if (this.stale(ear, origin)) return;
     const index =
       "uuid" in live
         ? config.accounts.findIndex((a) => a.accountUuid === live.uuid)
@@ -721,7 +754,6 @@ export class AccountFlip {
       ...config.accounts.slice(index + 1),
       ...config.accounts.slice(0, index),
     ];
-    state.inUse = current.label;
     const inUse = { label: current.label, reading };
 
     const others: LabelledReading[] = [];
@@ -732,18 +764,15 @@ export class AccountFlip {
           label: account.label,
           reading: await this.readAccount(ear, account, dir),
         };
+        if (this.stopping) return;
+        // Reloaded while it was read: these readings may be for another seat, accounts no
+        // longer configured, or another chat. Dropped, and read again on the source now.
+        if (this.stale(ear, origin)) return;
         others.push(other);
         if (flipViable(config.accountFlip.on, other.reading.level)) break;
       }
-      if (this.stopping) return;
-      // Reloaded while the accounts were read: these readings may be of accounts no longer
-      // configured, or for another chat. Dropped; the next reading of the seat decides.
-      const now = this.deps.config(ear);
-      if (now === undefined || this.source(now) !== source) {
-        this.deps.log("info", "account_flip.read_discarded", { ear });
-        return;
-      }
     }
+    state.inUse = current.label;
     const decision = accountFlipDecide(
       config.accountFlip.on,
       reading.level,
@@ -820,6 +849,8 @@ export class AccountFlip {
             chatId,
             text: accountFlipLine(ear, decision, inUse, others, at),
           };
+    // Last look before anything is written ahead or sent.
+    if (this.stale(ear, origin)) return;
     state.pending = pending;
     if (!this.save(ear, state)) return;
     try {
