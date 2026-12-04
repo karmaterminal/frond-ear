@@ -773,7 +773,7 @@ test("fires after Stop with an idle pane: exact argv, literal text, then a separ
     // pane is re-checked right before each send.
     assert.deepEqual(tmux.calls, [
       ["display-message", "-p", "-t", TARGET, "#{pane_id} #{pane_pid}"],
-      ["capture-pane", "-p", "-t", PANE],
+      ["capture-pane", "-p", "-e", "-t", PANE],
       ["display-message", "-p", "-t", PANE, "#{pane_id} #{pane_pid}"],
       ["send-keys", "-t", PANE, "-l", "/compact keep the PR thread"],
     ]);
@@ -1511,5 +1511,117 @@ test("frond-ear compact-seam --hook: reports the Stop, prints nothing on stdout,
     server.close();
     h.dispose();
     rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+// ---- calibrated on 🍃's seat: Claude Code 2.1.316, 80 columns, `capture-pane -p -e` ----
+
+const ESC = "\u001b";
+const GREY_RULE = (body: string) => `${ESC}[38;5;244m${body}`;
+const FOOTER_316 = `${ESC}[39m  ${ESC}[38;5;211m⏵⏵ bypass permissions on${ESC}[38;5;246m · ${ESC}[38;5;44m3 shells${ESC}[38;5;246m · ↓ to manage${ESC}[39m`;
+const TOP_316 = GREY_RULE(`${"─".repeat(66)} frond-gloss ─`);
+const BOTTOM_316 = GREY_RULE("─".repeat(80));
+/** The idle seat: the suggested next prompt sits dim in the empty input. */
+const IDLE_316 = [
+  `  pick both up when they report.`,
+  "",
+  `✻ Cogitated for 36s · done 5:02 PM · 3 shells still running`,
+  "",
+  TOP_316,
+  `${ESC}[39m❯ ${ESC}[2madd the real footer and labelled rule to paneIdle${ESC}[0m`,
+  BOTTOM_316,
+  FOOTER_316,
+].join("\n");
+
+test("2.1.316 calibration: the live idle seat (labelled rule, dim suggestion, · footer) reads idle", () => {
+  assert.deepEqual(paneIdle(IDLE_316), { idle: true });
+  // Without a session name the top rule is plain, and with no shells the footer is the
+  // mode alone.
+  assert.deepEqual(
+    paneIdle(
+      [
+        BOTTOM_316,
+        `${ESC}[39m❯ ${ESC}[2msome suggestion${ESC}[0m`,
+        BOTTOM_316,
+        `  ⏵⏵ bypass permissions on · 1 shell · ↓ to manage`,
+      ].join("\n"),
+    ),
+    { idle: true },
+  );
+});
+
+test("2.1.316 calibration: what must still read not idle", () => {
+  const swap = (from: string, to: string) => IDLE_316.replace(from, to);
+  for (const [pane, why] of [
+    // The same words typed (not dim) are a draft.
+    [swap(`${ESC}[2m`, ""), /draft/u],
+    // Dim switched off part way: the rest is typed.
+    [swap("labelled rule", `labelled${ESC}[22m rule`), /draft/u],
+    // A colour whose operands hold a 2 is not dim (38;2;r;g;b).
+    [swap(`${ESC}[2m`, `${ESC}[38;2;2;2;2m`), /draft/u],
+    // The glyph itself drawn dim is no box's prompt.
+    [swap(`${ESC}[39m❯`, `${ESC}[2m❯`), /dim|draft|prompt/u],
+    // Mid-turn, as captured: the busy marker in the footer.
+    [swap("· ↓ to manage", "· esc to interrupt · ↓ to manage"), /busy/u],
+    // A label on the bottom rule, or rules of different widths.
+    [
+      swap(BOTTOM_316, GREY_RULE(`${"─".repeat(66)} frond-gloss ─`)),
+      /not recognized|draft/u,
+    ],
+    [swap(BOTTOM_316, GREY_RULE("─".repeat(79))), /not recognized|draft/u],
+    // A label that is a whole draft line under an empty first line.
+    [
+      [TOP_316, "❯", `── keep this unsent note ─`, BOTTOM_316].join("\n"),
+      /not recognized|draft/u,
+    ],
+    // An unknown segment or extra text in the footer.
+    [
+      swap(
+        `${ESC}[38;5;44m3 shells`,
+        `${ESC}[38;5;44m3 shells npm test passed`,
+      ),
+      /footer/u,
+    ],
+    [swap("↓ to manage", "↓ to manage · done"), /footer/u],
+    // An old screen's labelled box with output under it.
+    [`${IDLE_316}\n${TOP_316}`, /not the last thing/u],
+    // Any escape other than SGR stays text and matches no shape.
+    [swap(`${ESC}[2m`, `${ESC}]8;;x${ESC}\\`), /draft/u],
+  ] as const) {
+    const verdict = paneIdle(pane);
+    assert.equal(verdict.idle, false, JSON.stringify(pane));
+    assert.match((verdict as { why: string }).why, why, JSON.stringify(pane));
+  }
+});
+
+// 🌫 on #179: capture-pane -e writes attribute changes against the previous cell across
+// lines, so dim set on one line is still on at the start of the next.
+test("2.1.316 calibration: dim carries across capture lines (🌫's witnesses), and the placeholder positives hold", () => {
+  const R = "─".repeat(44);
+  for (const [pane, why] of [
+    // Dim set on the rule line, never reset: the glyph below it is dim.
+    [`${ESC}[2m${R}\n❯\n${R}`, /dim/u],
+    // The same, with a reset only after the glyph.
+    [`${ESC}[2m${R}\n❯ ${ESC}[0;2msome suggestion\n${R}`, /dim/u],
+    // Explicit dim on the glyph, for comparison.
+    [`${R}\n${ESC}[2m❯\n${R}`, /dim/u],
+    // An escape other than SGR inside a dim span stays text (P3).
+    [
+      `${R}\n❯ ${ESC}[2msugg${ESC}]8;;x${ESC}\\gestion${ESC}[0m\n${R}`,
+      /draft/u,
+    ],
+  ] as const) {
+    const verdict = paneIdle(pane);
+    assert.equal(verdict.idle, false, JSON.stringify(pane));
+    assert.match((verdict as { why: string }).why, why, JSON.stringify(pane));
+  }
+  for (const pane of [
+    IDLE_316,
+    // Dim on the line above, reset before the glyph.
+    `${ESC}[2m${R}\n${ESC}[0m❯ ${ESC}[2msome suggestion${ESC}[0m\n${R}`,
+    // A suggestion left dim to the end of its line: the rule below reads as text.
+    `${R}\n❯ ${ESC}[2msome suggestion\n${ESC}[38;5;244m${R}`,
+  ]) {
+    assert.deepEqual(paneIdle(pane), { idle: true }, JSON.stringify(pane));
   }
 });
