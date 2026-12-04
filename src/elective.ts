@@ -220,39 +220,44 @@ const BUSY_REACH = 4;
 const SGR = /\u001b\[([0-9;]*)m/gu;
 
 /**
- * One captured line read two ways: `text`, with every SGR sequence removed, and
- * `solid`, the same with each dim (SGR 2) code point blanked to a space, so widths
- * still compare. Any other escape stays in both as text and so matches no shape (fail
- * closed). A capture without escapes reads the same both ways.
+ * A capture read line by line two ways: `text`, with every SGR sequence removed, and
+ * `solid`, the same with each dim (SGR 2) printable code point blanked to a space, so
+ * widths still compare. The dim state runs across the whole capture, not per line:
+ * `capture-pane -e` writes only changes against the previous cell, kept across its line
+ * loop, so a newline does not reset dim (🌫 on #179). Any other escape, and any control
+ * character, stays in both as text, dim or not, and so matches no shape (fail closed). A
+ * capture without escapes reads the same both ways.
  */
-function readLine(raw: string): { text: string; solid: string } {
-  let text = "";
-  let solid = "";
+function readCapture(capture: string): { text: string; solid: string }[] {
   let dim = false;
-  let from = 0;
-  const take = (chunk: string) => {
-    text += chunk;
-    solid += dim ? chunk.replace(/\S/gu, " ") : chunk;
-  };
-  for (const match of raw.matchAll(SGR)) {
-    take(raw.slice(from, match.index));
-    from = match.index + match[0].length;
-    const params = (match[1] ?? "").split(";");
-    for (let index = 0; index < params.length; index += 1) {
-      const param = params[index] ?? "";
-      if (param === "38" || param === "48" || param === "58") {
-        // An extended colour: its own operands are not attributes (38;2;r;g;b holds a 2).
-        index +=
-          params[index + 1] === "5" ? 2 : params[index + 1] === "2" ? 4 : 0;
-      } else if (param === "" || param === "0" || param === "22") {
-        dim = false;
-      } else if (param === "2") {
-        dim = true;
+  return capture.split("\n").map((raw) => {
+    let text = "";
+    let solid = "";
+    let from = 0;
+    const take = (chunk: string) => {
+      text += chunk;
+      solid += dim ? chunk.replace(/[^\s\p{Cc}]/gu, " ") : chunk;
+    };
+    for (const match of raw.matchAll(SGR)) {
+      take(raw.slice(from, match.index));
+      from = match.index + match[0].length;
+      const params = (match[1] ?? "").split(";");
+      for (let index = 0; index < params.length; index += 1) {
+        const param = params[index] ?? "";
+        if (param === "38" || param === "48" || param === "58") {
+          // An extended colour: its own operands are not attributes (38;2;r;g;b holds a 2).
+          index +=
+            params[index + 1] === "5" ? 2 : params[index + 1] === "2" ? 4 : 0;
+        } else if (param === "" || param === "0" || param === "22") {
+          dim = false;
+        } else if (param === "2") {
+          dim = true;
+        }
       }
     }
-  }
-  take(raw.slice(from));
-  return { text, solid };
+    take(raw.slice(from));
+    return { text, solid };
+  });
 }
 
 /** Display width proxy: code points (the box glyphs are one cell each). */
@@ -280,7 +285,7 @@ function width(line: string): number {
  * change that breaks the match makes it type nothing, never type blind.
  */
 export function paneIdle(capture: string): PaneVerdict {
-  const read = capture.split("\n").map(readLine);
+  const read = readCapture(capture);
   const lines = read.map((line) => line.text.replace(/\s+$/u, ""));
   let at = -1;
   for (let index = lines.length - 1; index >= 0; index -= 1) {

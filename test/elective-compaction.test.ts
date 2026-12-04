@@ -1593,3 +1593,35 @@ test("2.1.316 calibration: what must still read not idle", () => {
     assert.match((verdict as { why: string }).why, why, JSON.stringify(pane));
   }
 });
+
+// 🌫 on #179: capture-pane -e writes attribute changes against the previous cell across
+// lines, so dim set on one line is still on at the start of the next.
+test("2.1.316 calibration: dim carries across capture lines (🌫's witnesses), and the placeholder positives hold", () => {
+  const R = "─".repeat(44);
+  for (const [pane, why] of [
+    // Dim set on the rule line, never reset: the glyph below it is dim.
+    [`${ESC}[2m${R}\n❯\n${R}`, /dim/u],
+    // The same, with a reset only after the glyph.
+    [`${ESC}[2m${R}\n❯ ${ESC}[0;2msome suggestion\n${R}`, /dim/u],
+    // Explicit dim on the glyph, for comparison.
+    [`${R}\n${ESC}[2m❯\n${R}`, /dim/u],
+    // An escape other than SGR inside a dim span stays text (P3).
+    [
+      `${R}\n❯ ${ESC}[2msugg${ESC}]8;;x${ESC}\\gestion${ESC}[0m\n${R}`,
+      /draft/u,
+    ],
+  ] as const) {
+    const verdict = paneIdle(pane);
+    assert.equal(verdict.idle, false, JSON.stringify(pane));
+    assert.match((verdict as { why: string }).why, why, JSON.stringify(pane));
+  }
+  for (const pane of [
+    IDLE_316,
+    // Dim on the line above, reset before the glyph.
+    `${ESC}[2m${R}\n${ESC}[0m❯ ${ESC}[2msome suggestion${ESC}[0m\n${R}`,
+    // A suggestion left dim to the end of its line: the rule below reads as text.
+    `${R}\n❯ ${ESC}[2msome suggestion\n${ESC}[38;5;244m${R}`,
+  ]) {
+    assert.deepEqual(paneIdle(pane), { idle: true }, JSON.stringify(pane));
+  }
+});
