@@ -28,6 +28,7 @@
 import { execFile } from "node:child_process";
 
 import type { EarTarget } from "./config.ts";
+import { targetCan, targetCannot } from "./targets.ts";
 import type { Clock, Timers } from "./types.ts";
 
 export const ELECTIVE_LIMITS = {
@@ -521,9 +522,10 @@ export class ElectiveCompaction {
     if (!config) {
       throw new Error(`unknown ear ${ear}`);
     }
-    if (config.target !== "claude-channel") {
+    const cannot = targetCannot(config.target, "requestCompaction");
+    if (cannot !== null) {
       throw new Error(
-        `request_compaction needs a claude-channel ear; ear ${ear} is ${config.target}. Copilot CLI has /compact too, but no post-compaction hook (its sessionStart doesn't fire on a compaction, and preCompact only notifies), so nothing could prove the compaction happened (#177). Nothing was armed`,
+        `request_compaction needs a claude-channel ear; ear ${ear} is ${config.target}. ${cannot}. Nothing was armed`,
       );
     }
     if (!config.compaction.enabled || !config.compaction.tmuxTarget) {
@@ -688,7 +690,7 @@ export class ElectiveCompaction {
     const config = this.deps.config(ear);
     if (
       !config ||
-      config.target !== "claude-channel" ||
+      !targetCan(config.target, "requestCompaction") ||
       !config.compaction.enabled ||
       config.compaction.tmuxTarget !== target
     ) {
@@ -801,7 +803,7 @@ export class ElectiveCompaction {
     const target = config?.compaction.tmuxTarget ?? null;
     if (
       !config ||
-      config.target !== "claude-channel" ||
+      !targetCan(config.target, "requestCompaction") ||
       !config.compaction.enabled ||
       target === null
     ) {
@@ -1122,7 +1124,8 @@ export class ElectiveCompaction {
   public view(ear: string): object {
     const config = this.deps.config(ear);
     const enabled =
-      config?.target === "claude-channel" &&
+      config !== undefined &&
+      targetCan(config.target, "requestCompaction") &&
       config.compaction.enabled &&
       config.compaction.tmuxTarget !== null;
     const request = this.requests.get(ear);

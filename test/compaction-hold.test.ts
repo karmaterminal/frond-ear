@@ -21,7 +21,7 @@ import {
 import { TOOLS } from "../src/shim.ts";
 import { watchdogOutcome } from "../src/watchdog.ts";
 import { listenUnix } from "../src/server.ts";
-import { harness, testConfig } from "./helpers.ts";
+import { CHANNEL, harness, testConfig } from "./helpers.ts";
 
 const SESSION = "aaaaaaaa-1111-2222-3333-444444444444";
 const OTHER = "bbbbbbbb-1111-2222-3333-444444444444";
@@ -1003,4 +1003,40 @@ test("the gauge and the hold agree on invalid (#109); an all-zero synthetic row 
   const small = `${big}\n${row('{"input_tokens":3,"output_tokens":4}')}\n`;
   assert.equal(latestReading(small).tokens, 7);
   assert.equal(holdReading(small).tokens, 7);
+});
+
+test("hold_compaction on a Copilot ear is refused with the target and the reason, and holds nothing (#177 C2)", async () => {
+  const h = harness(
+    testConfig({
+      ears: {
+        scribe: {
+          target: "copilot-extension",
+          attachCanary: false,
+          channels: { [CHANNEL]: { mode: "mentions" } },
+        },
+      },
+    }),
+    { nonce: "hold-copilot" },
+  );
+  try {
+    const shim = h.attach("scribe", { sessionId: SESSION });
+    const set = await h.call(shim, "hold_compaction", {
+      reason: "waiting on CI run 42",
+      ttl_seconds: 3_600,
+    });
+    assert.equal(set.ok, false, set.text);
+    assert.match(set.text, /copilot-extension/u);
+    // The reason is that nothing could enforce it: Copilot's preCompact only notifies.
+    assert.match(set.text, /preCompact/u);
+    assert.match(set.text, /Nothing was held/u);
+    assert.equal(await holdView(h, shim), null);
+    assert.ok(
+      !h.logs.some((line) => line.includes("compaction.hold_set")),
+      "no hold was logged as set",
+    );
+    // An auto compaction of the session goes ahead as stock.
+    assert.equal((await auto(h)).block, undefined);
+  } finally {
+    h.dispose();
+  }
 });

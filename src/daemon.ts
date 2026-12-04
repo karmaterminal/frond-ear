@@ -166,6 +166,7 @@ import type {
   ReplyPart,
 } from "./store.ts";
 import { isDateTime, timeText, type StoreReset } from "./store-recovery.ts";
+import { targetCannot } from "./targets.ts";
 import type {
   BatchKind,
   Clock,
@@ -2755,6 +2756,18 @@ export class Daemon {
     args: Record<string, unknown>,
   ): string {
     const ear = this.requireHolder(client, "hold its compaction");
+    // Before anything is set or released: a target whose pre-compaction hook can't block
+    // would be told "held" for a hold nothing enforces (#177 C2).
+    const target = this.config.ears[ear]?.target;
+    if (target === undefined) {
+      throw new Error(`unknown ear ${ear}; nothing was held`);
+    }
+    const cannot = targetCannot(target, "holdCompaction");
+    if (cannot !== null) {
+      throw new Error(
+        `hold_compaction needs an ear whose pre-compaction hook can block; ear ${ear} is ${target}. ${cannot}. Nothing was held`,
+      );
+    }
     if (!client.sessionId) {
       throw new Error(
         "frond-ear does not know this session's id (its shim had no CLAUDE_CODE_SESSION_ID), so the PreCompact hook could not match a hold to it; nothing was held",
