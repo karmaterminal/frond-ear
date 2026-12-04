@@ -122,6 +122,13 @@ export interface QuotaAlertState {
   unknownReads: number;
   lastPostedLevel: PostedLevel | null;
   lastPostedAt: number | null;
+  /**
+   * An alert written before its send and kept until the send is confirmed (🌫 on #180). A
+   * send whose acknowledgement was lost may still have posted, so a retry of the same post
+   * to the same chat reuses this text exactly: the send ledger then knows it by its identity
+   * instead of posting a second line. It survives a daemon restart for the same reason.
+   */
+  pending: { post: PostedLevel; chatId: string; text: string } | null;
 }
 
 const FRESH: QuotaAlertState = {
@@ -132,6 +139,7 @@ const FRESH: QuotaAlertState = {
   unknownReads: 0,
   lastPostedLevel: null,
   lastPostedAt: null,
+  pending: null,
 };
 
 const LEVELS: readonly string[] = [
@@ -171,7 +179,21 @@ export function parseQuotaAlertState(raw: string | undefined): QuotaAlertState {
         : 0,
     lastPostedLevel: of<PostedLevel>(value.lastPostedLevel, POSTED),
     lastPostedAt: time(value.lastPostedAt),
+    pending: parsePending(value.pending),
   };
+}
+
+function parsePending(v: unknown): QuotaAlertState["pending"] {
+  if (!v || typeof v !== "object") return null;
+  const p = v as Record<string, unknown>;
+  return typeof p.post === "string" &&
+    POSTED.includes(p.post) &&
+    typeof p.chatId === "string" &&
+    /^\d{1,20}$/u.test(p.chatId) &&
+    typeof p.text === "string" &&
+    p.text !== ""
+    ? { post: p.post as PostedLevel, chatId: p.chatId, text: p.text }
+    : null;
 }
 
 /**
@@ -402,7 +424,16 @@ export class QuotaAlert {
     const chatId = this.deps.config(ear)?.chatId;
     if (!chatId) return;
     const state = this.state(ear);
-    const decision = quotaAlertDecide(state, reading.level);
+    let decision = quotaAlertDecide(state, reading.level);
+    // An unconfirmed alert may have been posted: if what the room may have heard now calls
+    // for a line (exhausted, then back), say it, rather than staying quiet.
+    if (decision.post === undefined && state.pending !== null) {
+      const told = quotaAlertDecide(
+        { ...state, lastPostedLevel: state.pending.post },
+        reading.level,
+      );
+      if (told.post !== undefined) decision = told;
+    }
     if (state.level !== reading.level) {
       this.deps.log("info", "quota_alert.level", {
         ear,
@@ -415,13 +446,28 @@ export class QuotaAlert {
     state.problem = reading.problem ?? null;
     state.lastKnown = decision.lastKnown;
     state.unknownReads = decision.unknownReads;
-    if (decision.post !== undefined) {
-      const text = quotaAlertLine(ear, decision.post, reading, at, {
-        lastKnown: decision.lastKnown,
-        unknownReads: decision.unknownReads,
-      });
+    if (decision.post === undefined) {
+      // Nothing to say now: an alert still pending is no longer true, so it is dropped.
+      state.pending = null;
+    } else {
+      // The same post to the same chat as an unconfirmed one: the very same text, so the
+      // send ledger can recognise it. Anything else is a new alert, written before its send.
+      const pending =
+        state.pending?.post === decision.post && state.pending.chatId === chatId
+          ? state.pending
+          : {
+              post: decision.post,
+              chatId,
+              text: quotaAlertLine(ear, decision.post, reading, at, {
+                lastKnown: decision.lastKnown,
+                unknownReads: decision.unknownReads,
+              }),
+            };
+      state.pending = pending;
+      if (!this.save(ear, state)) return;
       try {
-        await this.deps.post(ear, chatId, text);
+        await this.deps.post(ear, chatId, pending.text);
+        state.pending = null;
         state.lastPostedLevel = decision.post;
         state.lastPostedAt = this.deps.clock.now();
         this.deps.log("info", "quota_alert.posted", {
@@ -440,10 +486,17 @@ export class QuotaAlert {
       }
     }
     if (this.stopped) return;
+    this.save(ear, state);
+  }
+
+  /** Writes an ear's state; false (logged) when it could not be written. */
+  private save(ear: string, state: QuotaAlertState): boolean {
     try {
       this.deps.save(ear, JSON.stringify(state));
+      return true;
     } catch {
       this.deps.log("warn", "quota_alert.save_failed", { ear });
+      return false;
     }
   }
 }

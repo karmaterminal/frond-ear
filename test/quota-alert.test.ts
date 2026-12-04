@@ -580,12 +580,67 @@ test("a post that fails is not marked posted, and the next read tries again", as
   timers.advance(FAST);
   await component.settled();
   assert.equal(sent.length, 1);
+  // The retry is the very alert written before the first send, read time and all.
   assert.match(
     sent[0]!,
-    /^seat quota exhausted: weekly 100% \(read 03:00Z\)$/u,
+    /^seat quota exhausted: weekly 100% \(read 02:58Z\)$/u,
   );
   component.shutdown();
   assert.equal(timers.count, 0, "shutdown leaves no timer");
+});
+
+// 🌫 on #180: a send whose acknowledgement is lost may have posted. Its retry, and a retry
+// after a daemon restart, must be the same text, so the send ledger can dedupe it by identity.
+test("a send whose acknowledgement was lost is retried with the same text, across a restart too", async () => {
+  const clock = new FakeClock(NOW);
+  const timers = new FakeTimers(clock);
+  const attempts: string[] = [];
+  const saved = new Map<string, string>();
+  let level: "exhausted" | "ok" = "exhausted";
+  const make = () =>
+    new QuotaAlert({
+      clock,
+      timers,
+      ears: () => ["seat"],
+      config: () => ({
+        enabled: true,
+        chatId: CHANNEL,
+        claudeConfigDir: "/seat",
+      }),
+      read: async () => ({ level, weeklyPercent: level === "ok" ? 1 : 100 }),
+      post: async (_ear, _chat, text) => {
+        attempts.push(text);
+        throw new Error("acknowledgement lost");
+      },
+      load: (ear) => saved.get(ear),
+      save: (ear, value) => saved.set(ear, value),
+      log: () => {},
+    });
+  let component = make();
+  component.start();
+  timers.advance(0);
+  await component.settled();
+  timers.advance(FAST);
+  await component.settled();
+  assert.equal(attempts.length, 2);
+  assert.equal(attempts[1], attempts[0], "the retry is the same text");
+  // Written before the send: a restart finds it and retries it unchanged.
+  assert.match(saved.get("seat") ?? "", /"pending":\{"post":"exhausted"/u);
+  component.shutdown();
+  clock.advance(60 * 60_000);
+  component = make();
+  component.start();
+  timers.advance(0);
+  await component.settled();
+  assert.equal(attempts.length, 3);
+  assert.equal(attempts[2], attempts[0], "after a restart too");
+  // A different alert is a new text, and the stale one is dropped.
+  level = "ok";
+  timers.advance(FAST);
+  await component.settled();
+  assert.equal(attempts.length, 4);
+  assert.match(attempts[3]!, /^seat quota back: /u);
+  component.shutdown();
 });
 
 test("decide: the posting table", () => {
