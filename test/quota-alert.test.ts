@@ -35,12 +35,12 @@ const REFRESH = "sk-ant-ort01-QUOTA-ALERT-REFRESH-NEVER-USED";
 const POLL = QUOTA_ALERT_POLL_MS;
 const FAST = QUOTA_ALERT_FAST_POLL_MS;
 
-function seatDir(): string {
+function seatDir(token = TOKEN): string {
   const dir = mkdtempSync(join(tmpdir(), "quota-alert-seat-"));
   writeFileSync(
     join(dir, ".credentials.json"),
     JSON.stringify({
-      claudeAiOauth: { accessToken: TOKEN, refreshToken: REFRESH },
+      claudeAiOauth: { accessToken: token, refreshToken: REFRESH },
     }),
   );
   return dir;
@@ -669,4 +669,210 @@ test("decide: the posting table", () => {
     ).post,
     undefined,
   );
+});
+
+// ---- 🌫 on #180: shutdown drains a quota post; a reload discards a read of the old source ----
+
+const tick = async (rounds = 5) => {
+  for (let n = 0; n < rounds; n += 1) await flush();
+};
+
+test("🌫 #180: shutdown waits for a quota post in flight, and its receipt and state persist", async () => {
+  const api = new FakeUsage();
+  api.next = usage(100, 100);
+  const h = harness(config(on(seatDir())), { now: NOW, quotaFetch: api.impl });
+  try {
+    // Hold the bot's REST write open: the alert is mid-send when the daemon is asked to stop.
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const send = h.rest.sendMessage.bind(h.rest);
+    let writes = 0;
+    h.rest.sendMessage = async (...args: Parameters<typeof send>) => {
+      writes += 1;
+      await gate;
+      return send(...args);
+    };
+    h.timers.advance(0);
+    await tick();
+    assert.equal(writes, 1, "the alert's send is held open");
+
+    let settled = false;
+    const done = h.daemon.shutdown(2_000).then((result) => {
+      settled = true;
+      return result;
+    });
+    await tick();
+    assert.equal(settled, false, "shutdown waits for the quota post");
+    release();
+    assert.deepEqual(await done, { drained: true });
+    await alert(h).settled();
+
+    assert.deepEqual(
+      h.store.ambiguousSends(new Set()),
+      [],
+      "the send's receipt was recorded",
+    );
+    const saved = JSON.parse(
+      h.store.runtimeState("quota_alert.scribe") ?? "{}",
+    ) as Record<string, unknown>;
+    assert.equal(saved.lastPostedLevel, "exhausted");
+    assert.equal(saved.pending, null, "pending cleared");
+  } finally {
+    h.dispose();
+  }
+});
+
+test("🌫 #180 control: a shutdown with nothing in flight reports drained at once", async () => {
+  const api = new FakeUsage();
+  const h = harness(config(on(seatDir())), { now: NOW, quotaFetch: api.impl });
+  try {
+    await poll(h, 0);
+    assert.equal(api.calls.length, 1);
+    const started = Date.now();
+    assert.deepEqual(await h.daemon.shutdown(2_000), { drained: true });
+    assert.ok(Date.now() - started < 1_000, "no wait");
+  } finally {
+    h.dispose();
+  }
+});
+
+/** A usage endpoint that answers by which seat's (fake) token asked, each one gateable. */
+class TwoSeats {
+  public readonly asked: string[] = [];
+  public readonly bodies = new Map<string, object>();
+  public readonly gates = new Map<string, Promise<void>>();
+  public readonly impl: QuotaFetch = async (_url, init) => {
+    const auth = (init.headers as Record<string, string>).Authorization ?? "";
+    const token = auth.replace(/^Bearer /u, "");
+    this.asked.push(token);
+    await this.gates.get(token);
+    return new Response(JSON.stringify(this.bodies.get(token) ?? {}), {
+      status: 200,
+    });
+  };
+}
+
+const TOKEN_A = "sk-ant-oat01-QUOTA-ALERT-SEAT-A-FAKE";
+const TOKEN_B = "sk-ant-oat01-QUOTA-ALERT-SEAT-B-FAKE";
+
+test("🌫 #180: a read of the old seat that lands after a reload is discarded, and the new seat is read at once", async () => {
+  const api = new TwoSeats();
+  const a = seatDir(TOKEN_A);
+  const b = seatDir(TOKEN_B);
+  api.bodies.set(TOKEN_A, usage(100, 100));
+  api.bodies.set(TOKEN_B, usage(3, 0));
+  let release!: () => void;
+  api.gates.set(TOKEN_A, new Promise<void>((resolve) => (release = resolve)));
+  const h = harness(config(on(a)), { now: NOW, quotaFetch: api.impl });
+  try {
+    h.timers.advance(0);
+    await tick();
+    assert.deepEqual(api.asked, [TOKEN_A], "seat A's read is out");
+    h.daemon.reloadConfig(
+      config({ enabled: true, chatId: ROOM, claudeConfigDir: b }),
+    );
+    release();
+    await alert(h).settled();
+    await poll(h, 0);
+    assert.deepEqual(posts(h), [], "A's exhausted is not B's, nor posted");
+    assert.deepEqual(api.asked, [TOKEN_A, TOKEN_B], "B read promptly");
+    assert.equal(quotaView(h).level, "ok", "the state is B's reading");
+    assert.equal(quotaView(h).lastPostedLevel, null, "no back line either");
+
+    // Later, B's own exhausted is posted, to B's chat.
+    api.bodies.set(TOKEN_B, usage(100, 40));
+    await poll(h, POLL);
+    assert.equal(posts(h).length, 1);
+    assert.equal(posts(h)[0]!.chatId, ROOM);
+    assert.match(posts(h)[0]!.content, /^scribe quota exhausted: weekly 100%/u);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("🌫 #180 control: a reload that leaves the source unchanged keeps the read in flight, and it posts", async () => {
+  const api = new FakeUsage();
+  api.next = usage(100, 100);
+  let release!: () => void;
+  api.gate = new Promise<void>((resolve) => (release = resolve));
+  const cfg = config(on(seatDir()));
+  const h = harness(cfg, { now: NOW, quotaFetch: api.impl });
+  try {
+    h.timers.advance(0);
+    await tick();
+    h.daemon.reloadConfig(config(cfg.ears.scribe!.quotaAlert));
+    api.gate = undefined;
+    release();
+    await alert(h).settled();
+    await flush();
+    assert.equal(api.calls.length, 1);
+    assert.equal(posts(h).length, 1);
+    assert.match(posts(h)[0]!.content, /^scribe quota exhausted: /u);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("🌫 #180: a quota post still out past the drain bound is not drained, and nothing is written after", async () => {
+  const api = new FakeUsage();
+  api.next = usage(100, 100);
+  const h = harness(config(on(seatDir())), { now: NOW, quotaFetch: api.impl });
+  try {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const send = h.rest.sendMessage.bind(h.rest);
+    h.rest.sendMessage = async (...args: Parameters<typeof send>) => {
+      await gate;
+      return send(...args);
+    };
+    h.timers.advance(0);
+    await tick();
+    assert.deepEqual(await h.daemon.shutdown(50), { drained: false });
+    const before = h.store.runtimeState("quota_alert.scribe");
+    release();
+    await alert(h).settled();
+    assert.equal(
+      h.store.runtimeState("quota_alert.scribe"),
+      before,
+      "closed: the late outcome is not written",
+    );
+    const saved = JSON.parse(before ?? "{}") as {
+      pending: { post: string } | null;
+      lastPostedLevel: unknown;
+    };
+    assert.equal(saved.pending?.post, "exhausted", "a restart retries it");
+    assert.equal(saved.lastPostedLevel, null);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("🌫 #180: pointed at another seat between reads, the new seat is read at once; the room's last line is kept", async () => {
+  const api = new TwoSeats();
+  const a = seatDir(TOKEN_A);
+  const b = seatDir(TOKEN_B);
+  api.bodies.set(TOKEN_A, usage(100, 100));
+  api.bodies.set(TOKEN_B, usage(3, 0));
+  const h = harness(config(on(a)), { now: NOW, quotaFetch: api.impl });
+  try {
+    await poll(h, 0);
+    assert.equal(posts(h).length, 1, "A exhausted, posted");
+    h.daemon.reloadConfig(config(on(b)));
+    await poll(h, 0);
+    assert.deepEqual(api.asked, [TOKEN_A, TOKEN_B], "not at the next poll");
+    // The ear's readings start again from B; the room was told this ear was exhausted, and
+    // B's 3% is a change from that.
+    assert.equal(posts(h).length, 2);
+    assert.match(posts(h)[1]!.content, /^scribe quota back: weekly 3%/u);
+    // A chat change: the new chat heard nothing, so B's exhausted is said there.
+    api.bodies.set(TOKEN_B, usage(100, 0));
+    h.daemon.reloadConfig(
+      config({ enabled: true, chatId: ROOM, claudeConfigDir: b }),
+    );
+    await poll(h, 0);
+    assert.equal(posts(h).length, 3);
+    assert.equal(posts(h)[2]!.chatId, ROOM);
+  } finally {
+    h.dispose();
+  }
 });

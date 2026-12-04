@@ -966,6 +966,13 @@ the room hears both. It is **off by default**, per ear:
   level again. `ear_status` shows
   `quotaAlert: { enabled, level, lastReadAt, lastPostedLevel, lastPostedAt, problem? }`, and the
   counter `quota_alerts_posted.<ear>` counts the posts.
+- A config change that points the ear at another `claudeConfigDir` or `chatId` takes effect at
+  once: a read of the old seat still out is dropped, and the new one is read right away. Another
+  directory is another seat's quota, so the readings start again, but what the room was told is
+  kept: a seat with room to spare after an `exhausted` line posts `back`. Another chat has heard
+  nothing yet, so its first `near` or `exhausted` is posted there.
+- A daemon stop waits for an alert being sent, within the same bound as tool calls, so its
+  receipt and state are written before the store closes.
 
 ## 7. Survive a reboot
 

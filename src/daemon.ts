@@ -6115,10 +6115,14 @@ export class Daemon {
     this.elective.shutdown();
     this.quotaAlert.shutdown();
     let drained = true;
-    if (this.inFlight.size > 0) {
+    // Quota alerts run outside any tool call (🌫 on #180): a post in flight is drained with
+    // the calls, under the same bound, so its receipt and state are written before the store
+    // closes.
+    const quotaRuns = this.quotaAlert.running();
+    if (this.inFlight.size > 0 || quotaRuns.length > 0) {
       let timeout: NodeJS.Timeout | undefined;
       drained = await Promise.race([
-        Promise.allSettled([...this.inFlight]).then(() => true),
+        Promise.allSettled([...this.inFlight, ...quotaRuns]).then(() => true),
         new Promise<boolean>((resolve) => {
           timeout = setTimeout(() => resolve(false), drainMs);
         }),
@@ -6127,9 +6131,11 @@ export class Daemon {
       if (!drained) {
         this.logger.log("warn", "daemon.drain_timeout", {
           inFlight: this.inFlight.size,
+          quotaInFlight: this.quotaAlert.running().length,
         });
       }
     }
+    this.quotaAlert.close();
     // Return unconfirmed batches to the queue while the store is still open,
     // then stop all further ledger writes before closing connections (their
     // close events arrive asynchronously, after the store may be closed).

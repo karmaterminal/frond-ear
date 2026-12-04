@@ -129,6 +129,14 @@ export interface QuotaAlertState {
    * instead of posting a second line. It survives a daemon restart for the same reason.
    */
   pending: { post: PostedLevel; chatId: string; text: string } | null;
+  /**
+   * The seat directory the readings above came from (🌫 on #180). When the config points the
+   * ear at another directory, that is another seat's quota: the readings start again, while
+   * what the room was told is kept (it was told about this ear).
+   */
+  claudeConfigDir: string | null;
+  /** The chat `lastPosted*` was said in. Another chat has heard nothing yet. */
+  chatId: string | null;
 }
 
 const FRESH: QuotaAlertState = {
@@ -140,6 +148,8 @@ const FRESH: QuotaAlertState = {
   lastPostedLevel: null,
   lastPostedAt: null,
   pending: null,
+  claudeConfigDir: null,
+  chatId: null,
 };
 
 const LEVELS: readonly string[] = [
@@ -180,6 +190,12 @@ export function parseQuotaAlertState(raw: string | undefined): QuotaAlertState {
     lastPostedLevel: of<PostedLevel>(value.lastPostedLevel, POSTED),
     lastPostedAt: time(value.lastPostedAt),
     pending: parsePending(value.pending),
+    claudeConfigDir:
+      typeof value.claudeConfigDir === "string" ? value.claudeConfigDir : null,
+    chatId:
+      typeof value.chatId === "string" && /^\d{1,25}$/u.test(value.chatId)
+        ? value.chatId
+        : null,
   };
 }
 
@@ -295,7 +311,12 @@ export class QuotaAlert {
   private readonly states = new Map<string, QuotaAlertState>();
   private readonly timers = new Map<string, unknown>();
   private readonly inFlight = new Map<string, Promise<void>>();
-  private stopped = false;
+  /** Ears whose read was discarded because their source changed: read again at once. */
+  private readonly reread = new Set<string>();
+  /** Set by shutdown: no new read starts and no read in flight posts; a post in flight ends. */
+  private stopping = false;
+  /** Set by close, once the daemon's drain is over: nothing more is written. */
+  private closed = false;
 
   public constructor(deps: QuotaAlertDeps) {
     this.deps = deps;
@@ -308,7 +329,7 @@ export class QuotaAlert {
 
   /** After a config reload: ears turned off stop, ears turned on start. */
   public reconfigured(): void {
-    if (this.stopped) return;
+    if (this.stopping) return;
     for (const ear of [...this.timers.keys()]) {
       if (!this.enabled(ear)) {
         this.deps.timers.clearTimeout(this.timers.get(ear));
@@ -316,19 +337,25 @@ export class QuotaAlert {
       }
     }
     for (const ear of this.deps.ears()) {
-      if (
-        this.enabled(ear) &&
-        !this.timers.has(ear) &&
-        !this.inFlight.has(ear)
-      ) {
+      if (!this.enabled(ear) || this.inFlight.has(ear)) {
+        // A read in flight checks its source when it lands (readOnce).
+        continue;
+      }
+      if (!this.timers.has(ear) || this.sourceChanged(ear)) {
+        // Newly on, or pointed at another seat or chat: read it now, not at the next poll.
         this.schedule(ear, 0);
       }
     }
   }
 
-  /** Every read in flight, settled: for tests and shutdown. */
+  /** Every read in flight, settled: for tests. */
   public async settled(): Promise<void> {
     await Promise.allSettled([...this.inFlight.values()]);
+  }
+
+  /** The runs in flight now, for the daemon's bounded shutdown drain. */
+  public running(): Promise<void>[] {
+    return [...this.inFlight.values()];
   }
 
   public view(ear: string): object {
@@ -345,12 +372,33 @@ export class QuotaAlert {
     };
   }
 
+  /**
+   * Stops polling. A read still out posts nothing when it lands; a post already sent is let
+   * finish, and records its outcome, until `close` (the daemon drains `running()` between).
+   */
   public shutdown(): void {
-    this.stopped = true;
+    this.stopping = true;
     for (const timer of this.timers.values()) {
       this.deps.timers.clearTimeout(timer);
     }
     this.timers.clear();
+  }
+
+  /** After the drain, before the store closes: from here nothing is written. */
+  public close(): void {
+    this.stopping = true;
+    this.closed = true;
+  }
+
+  /** Whether the config names another seat directory or chat than the ear's state was read for. */
+  private sourceChanged(ear: string): boolean {
+    const config = this.deps.config(ear);
+    const state = this.state(ear);
+    return (
+      (state.claudeConfigDir !== null &&
+        state.claudeConfigDir !== config?.claudeConfigDir) ||
+      (state.chatId !== null && state.chatId !== config?.chatId)
+    );
   }
 
   private enabled(ear: string): boolean {
@@ -389,20 +437,23 @@ export class QuotaAlert {
 
   private fire(ear: string): void {
     this.timers.delete(ear);
-    if (this.stopped || !this.enabled(ear)) return;
+    if (this.stopping || !this.enabled(ear)) return;
     if (this.inFlight.has(ear)) {
       // One read per ear at a time: the read in flight schedules the next when it settles.
       return;
     }
     const run = this.readOnce(ear).finally(() => {
       this.inFlight.delete(ear);
-      if (!this.stopped && this.enabled(ear) && !this.timers.has(ear)) {
+      const again = this.reread.delete(ear);
+      if (!this.stopping && this.enabled(ear) && !this.timers.has(ear)) {
         const level = this.state(ear).level;
         this.schedule(
           ear,
-          level === "near" || level === "exhausted"
-            ? QUOTA_ALERT_FAST_POLL_MS
-            : QUOTA_ALERT_POLL_MS,
+          again
+            ? 0
+            : level === "near" || level === "exhausted"
+              ? QUOTA_ALERT_FAST_POLL_MS
+              : QUOTA_ALERT_POLL_MS,
         );
       }
     });
@@ -411,19 +462,50 @@ export class QuotaAlert {
 
   private async readOnce(ear: string): Promise<void> {
     const config = this.deps.config(ear);
-    if (!config?.claudeConfigDir) return;
+    const dir = config?.claudeConfigDir;
+    const chatId = config?.chatId;
+    if (!dir || !chatId) return;
     const at = this.deps.clock.now();
     let reading: QuotaReading;
     try {
-      reading = await this.deps.read(config.claudeConfigDir, at);
+      reading = await this.deps.read(dir, at);
     } catch {
       reading = { level: "unknown", problem: "usage read failed" };
     }
-    // Turned off, or the daemon stopped, while the read was out: it posts nothing.
-    if (this.stopped || !this.enabled(ear)) return;
-    const chatId = this.deps.config(ear)?.chatId;
-    if (!chatId) return;
+    // Turned off, or the daemon stopping, while the read was out: it posts nothing.
+    if (this.stopping || !this.enabled(ear)) return;
+    // Reloaded onto another seat or chat while the read was out (🌫 on #180): this reading
+    // is of the old seat, or for a chat no longer configured. Dropped before it touches
+    // anything; the new source is read at once (the run's `finally`).
+    const now = this.deps.config(ear);
+    if (now?.claudeConfigDir !== dir || now.chatId !== chatId) {
+      this.reread.add(ear);
+      this.deps.log("info", "quota_alert.read_discarded", { ear });
+      return;
+    }
     const state = this.state(ear);
+    if (state.claudeConfigDir !== null && state.claudeConfigDir !== dir) {
+      // Another seat's quota: its readings start again. What the room was told stays.
+      Object.assign(state, {
+        level: null,
+        lastReadAt: null,
+        problem: null,
+        lastKnown: null,
+        unknownReads: 0,
+        pending: null,
+      });
+      this.deps.log("info", "quota_alert.source_changed", { ear });
+    }
+    if (state.chatId !== null && state.chatId !== chatId) {
+      // Another chat has heard nothing of this ear's quota yet.
+      Object.assign(state, {
+        lastPostedLevel: null,
+        lastPostedAt: null,
+        pending: null,
+      });
+    }
+    state.claudeConfigDir = dir;
+    state.chatId = chatId;
     let decision = quotaAlertDecide(state, reading.level);
     // An unconfirmed alert may have been posted: if what the room may have heard now calls
     // for a line (exhausted, then back), say it, rather than staying quiet.
@@ -485,12 +567,14 @@ export class QuotaAlert {
         });
       }
     }
-    if (this.stopped) return;
     this.save(ear, state);
   }
 
   /** Writes an ear's state; false (logged) when it could not be written. */
   private save(ear: string, state: QuotaAlertState): boolean {
+    // After close the store may be gone: a late outcome stays in memory, and the `pending`
+    // written before its send is what a restart retries with.
+    if (this.closed) return false;
     try {
       this.deps.save(ear, JSON.stringify(state));
       return true;
