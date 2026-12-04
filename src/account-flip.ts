@@ -580,6 +580,16 @@ export class AccountFlip {
     string,
     Map<string, { file: string; at: number; reading: QuotaReading }>
   >();
+  /**
+   * Per ear, a count that only goes up (🩸 on #182): one more each time the ear's source is
+   * seen to differ from the last one seen, at a reload (`reconfigured`) or when a reading is
+   * taken or checked. A to B and back to A is two steps, never a return to the same epoch, so
+   * a reading from before is stale even when the values match again.
+   */
+  private readonly epochs = new Map<
+    string,
+    { epoch: number; source: string }
+  >();
   private stopping = false;
   private closed = false;
 
@@ -657,18 +667,46 @@ export class AccountFlip {
   }
 
   /**
-   * What a reading's decision depends on, now: the quota alert captures it as the reading is
-   * taken and hands it back with the reading (`afterRead`'s `origin`).
+   * After every config reload, before any reading is taken under it: each ear whose source
+   * changed moves to its next epoch. A reload that changes nothing for an ear leaves it be.
    */
-  public origin(ear: string): string {
+  public reconfigured(ears: readonly string[]): void {
+    for (const ear of new Set([...this.epochs.keys(), ...ears])) {
+      this.observe(ear);
+    }
+  }
+
+  /** The ear's epoch now, moved on if its source differs from the last one seen. */
+  private observe(ear: string): { epoch: number; source: string } {
     const config = this.deps.config(ear);
-    return config === undefined ? "" : this.source(config);
+    const source = config === undefined ? "" : this.source(config);
+    const seen = this.epochs.get(ear);
+    if (seen === undefined) {
+      const first = { epoch: 0, source };
+      this.epochs.set(ear, first);
+      return first;
+    }
+    if (seen.source !== source) {
+      seen.epoch += 1;
+      seen.source = source;
+    }
+    return seen;
   }
 
   /**
-   * Whether the source changed since the reading was taken (🌫 on #182): then the reading,
-   * and anything read for it, is dropped, nothing is said, and the ear is read again at once
-   * on its source now.
+   * What a reading's decision depends on, now: the ear's epoch and source. The quota alert
+   * captures it as the reading is taken and hands it back with the reading (`afterRead`'s
+   * `origin`).
+   */
+  public origin(ear: string): string {
+    const { epoch, source } = this.observe(ear);
+    return JSON.stringify([epoch, source]);
+  }
+
+  /**
+   * Whether the source changed since the reading was taken (🌫, 🩸 on #182): another epoch,
+   * even with the same values, is stale. Then the reading, and anything read for it, is
+   * dropped, nothing is said, and the ear is read again at once on its source now.
    */
   private stale(ear: string, origin: string): boolean {
     if (this.origin(ear) === origin) return false;

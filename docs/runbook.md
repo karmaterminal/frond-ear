@@ -1047,7 +1047,10 @@ by default**, per ear, needs `quotaAlert` enabled, and is refused for an ear tha
 - A reading is decided against the source it was taken for: the seat directory, chat, accounts
   and trigger in force when the quota was read. A reload that changes any of them while the
   quota alert posts, the seat's login is read or another account is read drops that reading,
-  posts nothing, and reads the ear again at once on its new source.
+  posts nothing, and reads the ear again at once on its new source. Each reload that changes an
+  ear's source moves it to its next epoch, and a reading is judged by its epoch, not only its
+  values: a reload to another seat and back drops a reading taken before both. A reload that
+  changes nothing for the ear keeps its epoch.
 
 ## 7. Survive a reboot
 

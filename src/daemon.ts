@@ -1069,6 +1069,9 @@ export class Daemon {
     this.prune();
     this.tick();
     this.canticle?.reconfigured();
+    // Before the quota alert reads under the new config: an ear whose flip source changed
+    // moves to its next epoch, so a reading from before is stale even if it changes back.
+    this.accountFlip.reconfigured(Object.keys(config.ears));
     this.quotaAlert.reconfigured();
     // An ear back in the config, or a lifted pause: what it is owed goes out now.
     this.wakeTick();

@@ -1079,6 +1079,67 @@ test("🌫 #182 (b): a reload onto another seat while the quota alert's own post
   }
 });
 
+test("🩸 #182: a reload A to B and back to A while a stored account is read posts nothing, and A is read again at once", async () => {
+  const s = seat();
+  const api = new FakeUsage();
+  api.next.live = usage(100, 100);
+  const held = gate();
+  api.holds.spare = held.wait;
+  const h = harness(flipConfig(s), { now: NOW, quotaFetch: api.impl });
+  try {
+    h.timers.advance(0);
+    await until(() => api.count("spare") === 1);
+    // The same values again at the end: only the epoch tells this reading is from before.
+    h.daemon.reloadConfig(flipConfig(seatB(s.store)));
+    h.daemon.reloadConfig(flipConfig(s));
+    held.open();
+    await quotaAlertOf(h).settled();
+    await flush();
+    assert.deepEqual(
+      flips(h),
+      [],
+      "the reading from before the reloads is never said",
+    );
+    assert.ok(
+      h.logs.some((line) => line.includes("account_flip.read_discarded")),
+    );
+    assert.equal(api.count("live"), 1);
+    h.timers.advance(0);
+    await quotaAlertOf(h).settled();
+    await flush();
+    assert.equal(api.count("live"), 2, "seat A was read again at once");
+    assert.deepEqual(
+      flips(h),
+      [
+        "would flip scribe to account spare; main resets 2026-12-08T03:00Z (read 02:58Z)",
+      ],
+      "and the fresh reading decides",
+    );
+  } finally {
+    h.dispose();
+  }
+});
+
+test("🩸 #182 control: with no reload while the stored account is read, it posts", async () => {
+  const s = seat();
+  const api = new FakeUsage();
+  api.next.live = usage(100, 100);
+  const held = gate();
+  api.holds.spare = held.wait;
+  const h = harness(flipConfig(s), { now: NOW, quotaFetch: api.impl });
+  try {
+    h.timers.advance(0);
+    await until(() => api.count("spare") === 1);
+    held.open();
+    await quotaAlertOf(h).settled();
+    await flush();
+    assert.equal(flips(h).length, 1);
+    assert.equal(api.count("live"), 1, "no extra read");
+  } finally {
+    h.dispose();
+  }
+});
+
 test("🌫 #182 (c) control: a reload that leaves the source as it was keeps the decision, and it posts", async () => {
   const s = seat();
   const api = new FakeUsage();
