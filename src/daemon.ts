@@ -58,7 +58,7 @@ import {
 } from "./egress.ts";
 import { ElectiveCompaction, systemTmux, type TmuxRunner } from "./elective.ts";
 import type { StructuredLogger } from "./logger.ts";
-import { AccountFlip } from "./account-flip.ts";
+import { AccountFlip, readLiveAccount } from "./account-flip.ts";
 import { QuotaAlert } from "./quota-alert.ts";
 import { readAccountQuota, readQuota, type QuotaFetch } from "./quota.ts";
 import {
@@ -843,11 +843,22 @@ export class Daemon {
               chatId: config.quotaAlert.enabled
                 ? config.quotaAlert.chatId
                 : null,
+              claudeConfigDir: config.quotaAlert.enabled
+                ? config.quotaAlert.claudeConfigDir
+                : null,
             };
       },
-      // A stored account's own file; readAccountQuota sends its token to the usage endpoint only.
-      read: (credentialsFile, now) =>
-        readAccountQuota(credentialsFile, now, options.quotaFetch),
+      // A stored account's own file, never the seat's live one under another name;
+      // readAccountQuota sends its token to the usage endpoint only.
+      read: (credentialsFile, claudeConfigDir, now) =>
+        readAccountQuota(
+          credentialsFile,
+          join(claudeConfigDir, ".credentials.json"),
+          now,
+          options.quotaFetch,
+        ),
+      // Only oauthAccount.accountUuid is taken from the seat's .claude.json.
+      liveAccount: (claudeConfigDir) => readLiveAccount(claudeConfigDir),
       // The quota alert's own path: the same gate, ledger and route check.
       post: (ear, chatId, text) =>
         this.postQuotaAlert(ear, chatId, text, "account_flip_posted"),

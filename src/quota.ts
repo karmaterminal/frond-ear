@@ -21,7 +21,11 @@
  */
 import { createHash } from "node:crypto";
 import {
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   renameSync,
@@ -44,11 +48,20 @@ export const BURN_PERCENT = 50;
 
 export type QuotaLevel = "ok" | "burn" | "near" | "exhausted" | "unknown";
 
+/** A usage window: the weekly one or the five-hour one. */
+export type QuotaWindow = "weekly" | "five_hour";
+
 export interface QuotaReading {
   level: QuotaLevel;
   weeklyPercent?: number;
   weeklyResetsAt?: string;
   fiveHourPercent?: number;
+  fiveHourResetsAt?: string;
+  /**
+   * For `near` and `exhausted`: the window(s) at that level, so a reset time can be the one
+   * that lifts it (#181). A weekly `locked_reason` counts as the weekly window.
+   */
+  limitedBy?: QuotaWindow[];
   /** Why the level is unknown: never the token or the response body. */
   problem?: string;
 }
@@ -80,11 +93,14 @@ export function quotaReading(body: unknown, now: number): QuotaReading {
   const fiveHourPercent = percent(fiveHour?.utilization);
   const resets =
     typeof weekly?.resets_at === "string" ? weekly.resets_at : undefined;
+  const fiveHourResets =
+    typeof fiveHour?.resets_at === "string" ? fiveHour.resets_at : undefined;
   const out: QuotaReading = {
     level: "ok",
     ...(weeklyPercent !== undefined ? { weeklyPercent } : {}),
     ...(resets ? { weeklyResetsAt: resets } : {}),
     ...(fiveHourPercent !== undefined ? { fiveHourPercent } : {}),
+    ...(fiveHourResets ? { fiveHourResetsAt: fiveHourResets } : {}),
   };
   const used = [weeklyPercent, fiveHourPercent].filter(
     (v): v is number => v !== undefined,
@@ -95,10 +111,18 @@ export function quotaReading(body: unknown, now: number): QuotaReading {
   const locked =
     typeof weekly?.locked_reason === "string" &&
     weekly.locked_reason.length > 0;
+  const at = (floor: number): QuotaWindow[] => [
+    ...((weeklyPercent ?? -1) >= floor ? (["weekly"] as const) : []),
+    ...((fiveHourPercent ?? -1) >= floor ? (["five_hour"] as const) : []),
+  ];
   if (locked || used.some((v) => v >= 100)) {
     out.level = "exhausted";
+    const full = at(100);
+    out.limitedBy =
+      locked && !full.includes("weekly") ? ["weekly", ...full] : full;
   } else if (used.some((v) => v >= NEAR_PERCENT)) {
     out.level = "near";
+    out.limitedBy = at(NEAR_PERCENT);
   } else if (weeklyPercent !== undefined && resets) {
     const days = (Date.parse(resets) - now) / 86_400_000;
     if (
@@ -347,21 +371,54 @@ export async function readQuota(
 
 /**
  * One usage read for a stored account (#181): a credentials file a seat may move to, not the
- * one it runs on. The same rules as `readQuota`, stricter: the file must be the reader's own and
- * not readable by group or others (0600), and an access token past its `expiresAt` is not sent
- * at all. Nothing is ever refreshed: an expired or revoked account reads `unknown` until a person
- * logs it in again. Never throws, and no reason names the file.
+ * one it runs on. The same rules as `readQuota`, stricter:
+ *
+ * - the file is opened without following a symlink (O_NOFOLLOW), and everything after is
+ *   checked on that one open descriptor, then read from it: no check-then-read race;
+ * - it must be a regular file owned by the daemon's user, unreadable by group and others;
+ * - it must not be the seat's live `.credentials.json` under another name (a symlinked
+ *   directory, a hard link): its device and inode are compared with the live file's, and when
+ *   the live file can't be compared the stored one is not read (🩸 on #182);
+ * - an access token past its `expiresAt` is not sent at all.
+ *
+ * Nothing is ever refreshed: an expired or revoked account reads `unknown` until a person logs
+ * it in again. Never throws, and no reason names a file.
  */
 export async function readAccountQuota(
   credentialsFile: string,
+  liveCredentialsFile: string,
   now: number,
   fetchImpl: QuotaFetch = fetch,
 ): Promise<QuotaReading> {
   let token: string;
+  let fd: number;
   try {
-    const stat = statSync(credentialsFile);
+    fd = openSync(
+      credentialsFile,
+      fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
+    );
+  } catch (error) {
+    return {
+      level: "unknown",
+      problem:
+        (error as NodeJS.ErrnoException).code === "ELOOP"
+          ? "credentials file is a symlink"
+          : "no readable credentials file",
+    };
+  }
+  try {
+    const stat = fstatSync(fd);
     if (!stat.isFile()) {
-      return { level: "unknown", problem: "no readable credentials file" };
+      return {
+        level: "unknown",
+        problem: "credentials file is not a regular file",
+      };
+    }
+    if (typeof process.getuid === "function" && stat.uid !== process.getuid()) {
+      return {
+        level: "unknown",
+        problem: "credentials file is not owned by the daemon's user",
+      };
     }
     if ((stat.mode & 0o077) !== 0) {
       return {
@@ -369,7 +426,25 @@ export async function readAccountQuota(
         problem: "credentials file is readable by group or others (not 0600)",
       };
     }
-    const credentials = JSON.parse(readFileSync(credentialsFile, "utf8")) as {
+    let live: { dev: number; ino: number } | undefined;
+    try {
+      live = statSync(liveCredentialsFile);
+    } catch (error) {
+      // No live file: nothing to be an alias of. Anything else: can't tell, so not read.
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        return {
+          level: "unknown",
+          problem: "the seat's live credentials can't be compared with it",
+        };
+      }
+    }
+    if (live !== undefined && live.dev === stat.dev && live.ino === stat.ino) {
+      return {
+        level: "unknown",
+        problem: "credentials file is the seat's live credentials file",
+      };
+    }
+    const credentials = JSON.parse(readFileSync(fd, "utf8")) as {
       claudeAiOauth?: { accessToken?: unknown; expiresAt?: unknown };
     };
     const value = credentials.claudeAiOauth?.accessToken;
@@ -386,6 +461,12 @@ export async function readAccountQuota(
     token = value;
   } catch {
     return { level: "unknown", problem: "no readable credentials file" };
+  } finally {
+    try {
+      closeSync(fd);
+    } catch {
+      // Already closed: nothing to do.
+    }
   }
   // No Claude Code runs on a stored account to renew it: say so, not that it will be renewed.
   return readUsage(token, now, fetchImpl, "stored");

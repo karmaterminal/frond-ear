@@ -6,9 +6,15 @@
  * not exhausted, the room hears one line, "would flip <ear> to account <label>; <label> resets
  * <time>". When every account reads exhausted, it hears that, once, and nothing else.
  *
- * - Config, per ear: `accounts = [{ label, credentialsFile }]` in order, the first being the one
- *   the seat is on now, and `accountFlip = { enabled, dryRun, on }`. It rides on the quota
- *   alert: no read of its own for the account in use, the same chat, the same post path.
+ * - Config, per ear: `accounts = [{ label, credentialsFile, accountUuid }]` in order, and
+ *   `accountFlip = { enabled, dryRun, on }`. It rides on the quota alert: no usage read of its
+ *   own for the account in use, the same chat, the same post path.
+ * - The account in use is established, never assumed (🩸 on #182): it is the configured account
+ *   whose `accountUuid` is the `oauthAccount.accountUuid` in the seat's own
+ *   `<claudeConfigDir>/.claude.json`, the file Claude Code keeps its login in when
+ *   CLAUDE_CONFIG_DIR is set. Only that one field is taken from the file. When it can't be read,
+ *   or names none of the accounts, nothing is posted, and ear_status says why.
+ * - The others are tried in config order after the one in use, wrapping round.
  * - The other accounts are read with their own credentials file (`readAccountQuota`): usage
  *   endpoint only, token never stored, never refreshed; a missing, loose, expired or refused file
  *   reads `unknown` and is skipped for the one after it. At most one read per account per
@@ -18,6 +24,9 @@
  *
  * Nothing here stops a process, writes a credentials file or resumes a session.
  */
+import { readFileSync, realpathSync } from "node:fs";
+import { join } from "node:path";
+
 import type { Clock } from "./types.ts";
 import type { QuotaLevel, QuotaReading } from "./quota.ts";
 
@@ -30,6 +39,11 @@ export interface AccountConfig {
   label: string;
   /** A copy of that account's `.credentials.json`, 0600, outside every checkout. Config only. */
   credentialsFile: string;
+  /**
+   * The account's `oauthAccount.accountUuid` (not a secret), lower case: how the account in use
+   * is recognised. Required on every account when the flip is enabled.
+   */
+  accountUuid: string | null;
 }
 
 export type AccountFlipOn = "exhausted" | "near";
@@ -49,7 +63,17 @@ export const ACCOUNT_FLIP_OFF: AccountFlipConfig = {
 };
 
 const FLIP_KEYS = ["enabled", "dryRun", "on"];
-const ACCOUNT_KEYS = ["label", "credentialsFile"];
+const ACCOUNT_KEYS = ["label", "credentialsFile", "accountUuid"];
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
+
+/** A path's real path, or undefined when it doesn't resolve (yet). */
+function real(path: string): string | undefined {
+  try {
+    return realpathSync(path);
+  } catch {
+    return undefined;
+  }
+}
 /** A label is said in the room: short, plain, no mention or markup can be in it. */
 const LABEL = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$/u;
 
@@ -84,8 +108,10 @@ export function parseAccounts(
     claudeConfigDir === null
       ? null
       : `${claudeConfigDir.replace(/\/+$/u, "")}/.credentials.json`;
+  const liveReal = live === null ? undefined : real(live);
   const labels = new Set<string>();
   const files = new Set<string>();
+  const uuids = new Set<string>();
   return value.map((entry: unknown, index) => {
     const at = `ears.${name}.accounts[${index}]`;
     if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
@@ -121,12 +147,32 @@ export function parseAccounts(
       );
     }
     files.add(file);
-    if (live !== null && file === live) {
+    if (
+      live !== null &&
+      (file === live || (liveReal !== undefined && real(file) === liveReal))
+    ) {
+      // A symlink to the live file is the live file (🩸 on #182). The read checks again, by
+      // device and inode, since either path can change after load.
       throw new Error(
         `${at}.credentialsFile (${label}) is the seat's live .credentials.json: name a stored copy, which a flip copies in`,
       );
     }
-    return { label, credentialsFile: file };
+    const uuid = fields.accountUuid ?? null;
+    if (uuid !== null && (typeof uuid !== "string" || !UUID.test(uuid))) {
+      throw new Error(
+        `${at}.accountUuid (${label}) must be a UUID (the account's oauthAccount.accountUuid)`,
+      );
+    }
+    const accountUuid = uuid === null ? null : uuid.toLowerCase();
+    if (accountUuid !== null) {
+      if (uuids.has(accountUuid)) {
+        throw new Error(
+          `${at}.accountUuid (${label}) is another account's too`,
+        );
+      }
+      uuids.add(accountUuid);
+    }
+    return { label, credentialsFile: file, accountUuid };
   });
 }
 
@@ -185,6 +231,12 @@ export function parseAccountFlip(
         `ears.${name}.accountFlip needs at least two ears.${name}.accounts: the one in use and one to move to`,
       );
     }
+    const missing = ear.accounts.findIndex((a) => a.accountUuid === null);
+    if (missing >= 0) {
+      throw new Error(
+        `ears.${name}.accounts[${missing}].accountUuid is required when accountFlip is enabled: the account in use is recognised by it, never assumed`,
+      );
+    }
   }
   return { enabled, dryRun, on };
 }
@@ -207,8 +259,17 @@ export function flipTriggered(on: AccountFlipOn, level: QuotaLevel): boolean {
 }
 
 /**
+ * Whether an account reading so could take the seat: below the trigger (🩸 on #182). Under
+ * `on: "exhausted"` anything not exhausted (a `near` account is allowed); under `on: "near"`
+ * only `ok` or `burn` (burn is ok with most of the week left), never another `near` one.
+ */
+export function flipViable(on: AccountFlipOn, level: QuotaLevel): boolean {
+  return level !== "unknown" && !flipTriggered(on, level);
+}
+
+/**
  * The trigger table. `others` are the stored accounts after the one in use, in order, as read
- * so far: the first that reads neither exhausted nor unknown is the target; if every one reads
+ * so far: the first below the trigger (`flipViable`) is the target; if every one reads
  * exhausted, that is said; an unknown one is skipped, and if nothing else is left, nothing is
  * said.
  */
@@ -226,10 +287,7 @@ export function accountFlipDecide(
           : "the account in use is below the trigger",
     };
   }
-  const target = others.find(
-    (other) =>
-      other.reading.level !== "exhausted" && other.reading.level !== "unknown",
-  );
+  const target = others.find((other) => flipViable(on, other.reading.level));
   if (target) return { kind: "flip", target: target.label };
   if (
     others.length > 0 &&
@@ -237,19 +295,40 @@ export function accountFlipDecide(
   ) {
     return { kind: "all_exhausted" };
   }
-  return { kind: "none", reason: "no other account can be read" };
+  return {
+    kind: "none",
+    reason: others.some((other) => other.reading.level === "near")
+      ? "no other account is below the trigger"
+      : "no other account can be read",
+  };
 }
 
 const iso = (at: number) => `${new Date(at).toISOString().slice(0, 16)}Z`;
 const clockTime = (at: number) =>
   `${new Date(at).toISOString().slice(11, 16)}Z`;
 
+/**
+ * When the window(s) that put an account at its level reset (🩸 on #182): the five-hour one
+ * for a five-hour exhaustion, the weekly one for a weekly one, the later of the two when both.
+ * Any of them without a known time, or a reading that doesn't say which: unknown.
+ */
+export function resetOf(reading: QuotaReading): number | undefined {
+  const windows = reading.limitedBy ?? [];
+  if (windows.length === 0) return undefined;
+  let latest = Number.NEGATIVE_INFINITY;
+  for (const window of windows) {
+    const raw =
+      window === "weekly" ? reading.weeklyResetsAt : reading.fiveHourResetsAt;
+    const at = raw === undefined ? Number.NaN : Date.parse(raw);
+    if (!Number.isFinite(at)) return undefined;
+    latest = Math.max(latest, at);
+  }
+  return latest;
+}
+
 function resets(label: string, reading: QuotaReading): string {
-  const at =
-    reading.weeklyResetsAt !== undefined
-      ? Date.parse(reading.weeklyResetsAt)
-      : Number.NaN;
-  return Number.isFinite(at)
+  const at = resetOf(reading);
+  return at !== undefined
     ? `${label} resets ${iso(at)}`
     : `${label} reset time unknown`;
 }
@@ -295,10 +374,17 @@ export interface AccountFlipState {
     readAt: number;
     problem?: string;
   }>;
-  lastPosted: { kind: PostedKind; target: string | null; at: number } | null;
+  /** What the room last heard: its kind, from which account in use, to which target. */
+  lastPosted: {
+    kind: PostedKind;
+    from: string | null;
+    target: string | null;
+    at: number;
+  } | null;
   /** A line written before its send, retried with the very same text (as quotaAlert). */
   pending: {
     kind: PostedKind;
+    from: string | null;
     target: string | null;
     chatId: string;
     text: string;
@@ -386,6 +472,7 @@ export function parseAccountFlipState(
       time(posted.at) !== null
         ? {
             kind: posted.kind as PostedKind,
+            from: label(posted.from),
             target: label(posted.target),
             at: posted.at as number,
           }
@@ -401,6 +488,7 @@ export function parseAccountFlipState(
       pending.text !== ""
         ? {
             kind: pending.kind as PostedKind,
+            from: label(pending.from),
             target: label(pending.target),
             chatId: pending.chatId,
             text: pending.text,
@@ -418,14 +506,55 @@ export interface AccountFlipEar {
   accountFlip: AccountFlipConfig;
   /** The quota alert's chat: where the line goes. */
   chatId: string | null;
+  /** The quota alert's seat directory: its `.claude.json` names the account in use. */
+  claudeConfigDir: string | null;
+}
+
+/** What the seat's `.claude.json` says of its login: its account uuid, or why not. */
+export type LiveAccount = { uuid: string } | { problem: string };
+
+/**
+ * The account a seat is logged in as now: `oauthAccount.accountUuid` from
+ * `<claudeConfigDir>/.claude.json`, where Claude Code keeps it when CLAUDE_CONFIG_DIR is set.
+ * (A seat on the default directory keeps it at `~/.claude.json`, beside `~/.claude`, which
+ * frond-ear doesn't guess: such a seat reads as not established.) Nothing else in the file is
+ * kept, logged or shown: it holds the account's email and more. Never throws.
+ */
+export function readLiveAccount(claudeConfigDir: string): LiveAccount {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(
+      readFileSync(join(claudeConfigDir, ".claude.json"), "utf8"),
+    );
+  } catch {
+    return { problem: "no readable .claude.json in the seat's config dir" };
+  }
+  const account =
+    parsed && typeof parsed === "object"
+      ? (parsed as { oauthAccount?: { accountUuid?: unknown } }).oauthAccount
+      : undefined;
+  const uuid =
+    account && typeof account === "object" ? account.accountUuid : undefined;
+  return typeof uuid === "string" && UUID.test(uuid)
+    ? { uuid: uuid.toLowerCase() }
+    : { problem: "no oauthAccount.accountUuid in the seat's .claude.json" };
 }
 
 export interface AccountFlipDeps {
   clock: Clock;
   /** An ear's config now, or undefined for an ear no longer configured. */
   config: (ear: string) => AccountFlipEar | undefined;
-  /** One usage read of a stored account (`readAccountQuota`). Never throws by contract. */
-  read: (credentialsFile: string, now: number) => Promise<QuotaReading>;
+  /**
+   * One usage read of a stored account (`readAccountQuota`), never of the seat's live file
+   * under `claudeConfigDir`. Never throws by contract.
+   */
+  read: (
+    credentialsFile: string,
+    claudeConfigDir: string,
+    now: number,
+  ) => Promise<QuotaReading>;
+  /** The seat's account now (`readLiveAccount`). Never throws by contract. */
+  liveAccount: (claudeConfigDir: string) => LiveAccount;
   /** Posts one line through the daemon's own outbound path. Throws when nothing was posted. */
   post: (ear: string, chatId: string, text: string) => Promise<void>;
   load: (ear: string) => string | undefined;
@@ -490,7 +619,9 @@ export class AccountFlip {
       // Copilot and other seats are not Claude logins: never flipped (config refuses it too).
       config.target === "claude-channel" &&
       config.accounts.length >= 2 &&
-      config.chatId !== null
+      config.accounts.every((account) => account.accountUuid !== null) &&
+      config.chatId !== null &&
+      config.claudeConfigDir !== null
     );
   }
 
@@ -513,6 +644,7 @@ export class AccountFlip {
   private source(config: AccountFlipEar): string {
     return JSON.stringify([
       config.accounts,
+      config.claudeConfigDir,
       config.chatId,
       config.accountFlip.on,
       this.enabled(config),
@@ -544,11 +676,8 @@ export class AccountFlip {
     const config = this.deps.config(ear);
     if (!this.enabled(config) || config === undefined) return;
     const chatId = config.chatId as string;
+    const dir = config.claudeConfigDir as string;
     const source = this.source(config);
-    const [current, ...rest] = config.accounts as [
-      AccountConfig,
-      ...AccountConfig[],
-    ];
     const state = this.state(ear);
     if (state.chatId !== null && state.chatId !== chatId) {
       // Another chat has heard nothing of this yet.
@@ -556,9 +685,43 @@ export class AccountFlip {
       state.pending = null;
     }
     state.chatId = chatId;
-    state.inUse = current.label;
     state.level = reading.level;
     state.lastReadAt = at;
+
+    // Which account the seat is on: established from its own login, or nothing is said.
+    let live: LiveAccount;
+    try {
+      live = this.deps.liveAccount(dir);
+    } catch {
+      live = { problem: "no readable .claude.json in the seat's config dir" };
+    }
+    const index =
+      "uuid" in live
+        ? config.accounts.findIndex((a) => a.accountUuid === live.uuid)
+        : -1;
+    if (index < 0) {
+      const why =
+        "problem" in live
+          ? live.problem
+          : "the seat's account is none of the configured accounts";
+      if (state.reason !== `in-use account not established: ${why}`) {
+        this.deps.log("warn", "account_flip.in_use_unknown", { ear, why });
+      }
+      state.inUse = null;
+      state.wouldFlipTo = null;
+      state.allExhausted = false;
+      state.reason = `in-use account not established: ${why}`;
+      // Says nothing, and forgets nothing it said.
+      this.save(ear, state);
+      return;
+    }
+    const current = config.accounts[index] as AccountConfig;
+    // The others in config order after the one in use, wrapping round; never the one in use.
+    const rest = [
+      ...config.accounts.slice(index + 1),
+      ...config.accounts.slice(0, index),
+    ];
+    state.inUse = current.label;
     const inUse = { label: current.label, reading };
 
     const others: LabelledReading[] = [];
@@ -567,15 +730,10 @@ export class AccountFlip {
       for (const account of rest) {
         const other = {
           label: account.label,
-          reading: await this.readAccount(ear, account),
+          reading: await this.readAccount(ear, account, dir),
         };
         others.push(other);
-        if (
-          other.reading.level !== "exhausted" &&
-          other.reading.level !== "unknown"
-        ) {
-          break;
-        }
+        if (flipViable(config.accountFlip.on, other.reading.level)) break;
       }
       if (this.stopping) return;
       // Reloaded while the accounts were read: these readings may be of accounts no longer
@@ -636,8 +794,10 @@ export class AccountFlip {
     }
 
     const target = decision.kind === "flip" ? decision.target : null;
+    const from = current.label;
     if (
       state.lastPosted?.kind === decision.kind &&
+      state.lastPosted.from === from &&
       state.lastPosted.target === target
     ) {
       state.pending = null;
@@ -649,11 +809,13 @@ export class AccountFlip {
     }
     const pending =
       state.pending?.kind === decision.kind &&
+      state.pending.from === from &&
       state.pending.target === target &&
       state.pending.chatId === chatId
         ? state.pending
         : {
             kind: decision.kind,
+            from,
             target,
             chatId,
             text: accountFlipLine(ear, decision, inUse, others, at),
@@ -665,6 +827,7 @@ export class AccountFlip {
       state.pending = null;
       state.lastPosted = {
         kind: decision.kind,
+        from,
         target,
         at: this.deps.clock.now(),
       };
@@ -690,6 +853,7 @@ export class AccountFlip {
   private async readAccount(
     ear: string,
     account: AccountConfig,
+    dir: string,
   ): Promise<QuotaReading> {
     let byLabel = this.readings.get(ear);
     if (!byLabel) {
@@ -698,21 +862,18 @@ export class AccountFlip {
     }
     const now = this.deps.clock.now();
     const kept = byLabel.get(account.label);
-    if (
-      kept &&
-      kept.file === account.credentialsFile &&
-      now - kept.at < ACCOUNT_FLIP_READ_MS
-    ) {
+    const source = `${dir}\u0000${account.credentialsFile}`;
+    if (kept && kept.file === source && now - kept.at < ACCOUNT_FLIP_READ_MS) {
       return kept.reading;
     }
     let reading: QuotaReading;
     try {
-      reading = await this.deps.read(account.credentialsFile, now);
+      reading = await this.deps.read(account.credentialsFile, dir, now);
     } catch {
       reading = { level: "unknown", problem: "usage read failed" };
     }
     byLabel.set(account.label, {
-      file: account.credentialsFile,
+      file: source,
       at: now,
       reading,
     });

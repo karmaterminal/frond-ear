@@ -28,11 +28,13 @@
       "accounts": [
         {
           "label": "main",
-          "credentialsFile": "/path/to/stored-accounts/main.credentials.json"
+          "credentialsFile": "/path/to/stored-accounts/main.credentials.json",
+          "accountUuid": "00000000-0000-4000-8000-000000000001"
         },
         {
           "label": "spare",
-          "credentialsFile": "/path/to/stored-accounts/spare.credentials.json"
+          "credentialsFile": "/path/to/stored-accounts/spare.credentials.json",
+          "accountUuid": "00000000-0000-4000-8000-000000000002"
         }
       ],
       "accountFlip": { "enabled": false, "dryRun": true, "on": "exhausted" }

@@ -3,7 +3,14 @@
 // flip"; when every account is exhausted, it hears that once. Nothing is swapped, stopped or
 // resumed. The usage endpoint is always a fake, and every credentials file a fake in a temp dir.
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -12,6 +19,8 @@ import {
   ACCOUNT_FLIP_READ_MS,
   AccountFlip,
   accountFlipDecide,
+  readLiveAccount,
+  resetOf,
   type AccountFlipEar,
 } from "../src/account-flip.ts";
 import { parseConfig } from "../src/config.ts";
@@ -22,6 +31,7 @@ import {
 } from "../src/quota-alert.ts";
 import {
   QUOTA_URL,
+  quotaReading,
   readAccountQuota,
   type QuotaFetch,
   type QuotaReading,
@@ -54,6 +64,32 @@ const TOKENS = {
 const REFRESH = "sk-ant-ort01-FLIP-REFRESH-NEVER-USED";
 type Who = keyof typeof TOKENS;
 
+// Placeholder account uuids (not secrets): what recognises the account in use.
+const UUIDS = {
+  main: "00000000-0000-4000-8000-000000000001",
+  spare: "00000000-0000-4000-8000-000000000002",
+  third: "00000000-0000-4000-8000-000000000003",
+  stranger: "00000000-0000-4000-8000-000000000099",
+};
+/** Stands in for the rest of the seat's .claude.json, which must never be shown. */
+const PRIVATE = "FLIP-PRIVATE-FIELD-NEVER-SHOWN";
+
+/** The seat's .claude.json, logged in as `uuid` (upper case: matched without case). */
+function login(dir: string, uuid: string | null): void {
+  writeFileSync(
+    join(dir, ".claude.json"),
+    JSON.stringify({
+      numStartups: 7,
+      projects: { [PRIVATE]: { history: [PRIVATE] } },
+      oauthAccount: {
+        ...(uuid !== null ? { accountUuid: uuid.toUpperCase() } : {}),
+        emailAddress: PRIVATE,
+        organizationName: PRIVATE,
+      },
+    }),
+  );
+}
+
 function credentials(
   file: string,
   token: string,
@@ -80,11 +116,20 @@ function credentials(
 function seat(): { dir: string; store: string } {
   const dir = mkdtempSync(join(tmpdir(), "account-flip-seat-"));
   credentials(join(dir, ".credentials.json"), TOKENS.live);
+  login(dir, UUIDS.main);
   const store = mkdtempSync(join(tmpdir(), "account-flip-store-"));
   credentials(join(store, "main.json"), TOKENS.main);
   credentials(join(store, "spare.json"), TOKENS.spare);
   credentials(join(store, "third.json"), TOKENS.third);
   return { dir, store };
+}
+
+/** A seat whose config dir has no .claude.json at all. */
+function seatWithout(): { dir: string; store: string } {
+  const s = seat();
+  const dir = mkdtempSync(join(tmpdir(), "account-flip-bare-"));
+  credentials(join(dir, ".credentials.json"), TOKENS.live);
+  return { dir, store: s.store };
 }
 
 const usage = (weekly: number, fiveHour: number, resetsAt = RESET) => ({
@@ -134,16 +179,24 @@ function scribe(extra: Record<string, unknown> = {}): Record<string, unknown> {
   };
 }
 
-const accountsOf = (store: string, labels: string[] = ["main", "spare"]) =>
+const accountsOf = (
+  store: string,
+  labels: Array<"main" | "spare" | "third"> = ["main", "spare"],
+) =>
   labels.map((label) => ({
     label,
     credentialsFile: join(store, `${label}.json`),
+    accountUuid: UUIDS[label],
   }));
 
 /** A scribe ear with the quota alert on and the flip in dry run. */
 function flipConfig(
   s: { dir: string; store: string },
-  options: { labels?: string[]; on?: string; enabled?: boolean } = {},
+  options: {
+    labels?: Array<"main" | "spare" | "third">;
+    on?: string;
+    enabled?: boolean;
+  } = {},
 ) {
   return testConfig({
     ears: {
@@ -199,9 +252,34 @@ test("config: accounts and accountFlip are off by default and parse an explicit 
   const s = { dir: "/seat/.claude", store: "/stored" };
   const ear = flipConfig(s, { on: "near" }).ears.scribe!;
   assert.deepEqual(ear.accounts, [
-    { label: "main", credentialsFile: "/stored/main.json" },
-    { label: "spare", credentialsFile: "/stored/spare.json" },
+    {
+      label: "main",
+      credentialsFile: "/stored/main.json",
+      accountUuid: UUIDS.main,
+    },
+    {
+      label: "spare",
+      credentialsFile: "/stored/spare.json",
+      accountUuid: UUIDS.spare,
+    },
   ]);
+  assert.equal(
+    testConfig({
+      ears: {
+        scribe: scribe({
+          accounts: [
+            {
+              label: "a",
+              credentialsFile: "/stored/a.json",
+              accountUuid: UUIDS.main.toUpperCase(),
+            },
+          ],
+        }),
+      },
+    }).ears.scribe!.accounts[0]!.accountUuid,
+    UUIDS.main,
+    "kept in lower case",
+  );
   assert.deepEqual(ear.accountFlip, {
     enabled: true,
     dryRun: true,
@@ -365,6 +443,45 @@ test("config: bad accounts and accountFlip shapes are refused, and no error name
     { quotaAlert, accounts: [two[0]], accountFlip: { enabled: true } },
     /needs at least two ears\.scribe\.accounts/u,
   );
+  refuses(
+    { accounts: [{ ...two[0], accountUuid: "not-a-uuid" }] },
+    /accounts\[0\]\.accountUuid \(main\) must be a UUID/u,
+  );
+  refuses(
+    { accounts: [{ ...two[0], accountUuid: 7 }] },
+    /accounts\[0\]\.accountUuid \(main\) must be a UUID/u,
+  );
+  refuses(
+    {
+      accounts: [two[0], { ...two[1], accountUuid: UUIDS.main.toUpperCase() }],
+    },
+    /accounts\[1\]\.accountUuid \(spare\) is another account's too/u,
+  );
+  refuses(
+    {
+      quotaAlert,
+      accounts: [two[0], { ...two[1], accountUuid: undefined }],
+      accountFlip: { enabled: true },
+    },
+    /accounts\[1\]\.accountUuid is required when accountFlip is enabled/u,
+  );
+  // 🩸 on #182: a symlink at another path to the live file is the live file.
+  const live = mkdtempSync(join(tmpdir(), "account-flip-secret-dir-live-"));
+  credentials(join(live, ".credentials.json"), TOKENS.live);
+  const aliasDir = mkdtempSync(
+    join(tmpdir(), "account-flip-secret-dir-alias-"),
+  );
+  symlinkSync(join(live, ".credentials.json"), join(aliasDir, "spare.json"));
+  refuses(
+    {
+      quotaAlert: { ...quotaAlert, claudeConfigDir: live },
+      accounts: [
+        two[0],
+        { ...two[1], credentialsFile: join(aliasDir, "spare.json") },
+      ],
+    },
+    /accounts\[1\]\.credentialsFile \(spare\) is the seat's live \.credentials\.json/u,
+  );
   assert.ok(messages.length > 20);
   for (const message of messages) {
     assert.ok(!message.includes("secret-dir"), message);
@@ -451,6 +568,67 @@ test("decide: the trigger table", () => {
     accountFlipDecide("near", "ok", [at("spare", "ok")]).kind,
     "none",
   );
+  // 🩸 on #182: under on: near the target must be below the trigger, not another near one.
+  assert.deepEqual(accountFlipDecide("near", "near", [at("spare", "near")]), {
+    kind: "none",
+    reason: "no other account is below the trigger",
+  });
+  assert.deepEqual(
+    accountFlipDecide("near", "near", [
+      at("spare", "near"),
+      at("third", "burn"),
+    ]),
+    { kind: "flip", target: "third" },
+    "burn is below near",
+  );
+  assert.deepEqual(
+    accountFlipDecide("near", "exhausted", [at("spare", "exhausted")]),
+    { kind: "all_exhausted" },
+  );
+});
+
+test("the reset said is the window that set the level: five-hour, weekly, the later of both", () => {
+  const WEEKLY = "2026-12-08T03:00:00Z";
+  const FIVE = "2026-12-05T06:00:00Z";
+  const body = (weekly: number, fiveHour: number) => ({
+    seven_day: { utilization: weekly, resets_at: WEEKLY },
+    five_hour: { utilization: fiveHour, resets_at: FIVE },
+  });
+  const fiveOnly = quotaReading(body(40, 100), NOW);
+  assert.equal(fiveOnly.level, "exhausted");
+  assert.deepEqual(fiveOnly.limitedBy, ["five_hour"]);
+  assert.equal(resetOf(fiveOnly), Date.parse(FIVE));
+  const weeklyOnly = quotaReading(body(100, 10), NOW);
+  assert.deepEqual(weeklyOnly.limitedBy, ["weekly"]);
+  assert.equal(resetOf(weeklyOnly), Date.parse(WEEKLY));
+  const both = quotaReading(body(100, 100), NOW);
+  assert.deepEqual(both.limitedBy, ["weekly", "five_hour"]);
+  assert.equal(resetOf(both), Date.parse(WEEKLY), "the later of the two");
+  const locked = quotaReading(
+    {
+      seven_day: { utilization: 40, resets_at: WEEKLY, locked_reason: "x" },
+      five_hour: { utilization: 100, resets_at: FIVE },
+    },
+    NOW,
+  );
+  assert.deepEqual(locked.limitedBy, ["weekly", "five_hour"]);
+  const nearFive = quotaReading(body(10, 90), NOW);
+  assert.equal(nearFive.level, "near");
+  assert.equal(resetOf(nearFive), Date.parse(FIVE));
+  assert.equal(
+    resetOf({
+      level: "exhausted",
+      limitedBy: ["five_hour"],
+      weeklyResetsAt: WEEKLY,
+    }),
+    undefined,
+    "the window's own time unknown: unknown, never the other window's",
+  );
+  assert.equal(
+    resetOf({ level: "exhausted", weeklyResetsAt: WEEKLY }),
+    undefined,
+  );
+  assert.equal(resetOf(quotaReading(body(10, 10), NOW)), undefined);
 });
 
 // ---- the daemon --------------------------------------------------------------------------
@@ -619,6 +797,193 @@ test("near triggers only when configured", async () => {
   }
 });
 
+test("a near target: allowed under on: exhausted, skipped for one below the trigger under on: near", async () => {
+  for (const on of ["exhausted", "near"] as const) {
+    const s = seat();
+    const api = new FakeUsage();
+    api.next.live = usage(100, 100);
+    api.next.spare = usage(90, 10, SPARE_RESET);
+    const h = harness(
+      flipConfig(s, { on, labels: ["main", "spare", "third"] }),
+      { now: NOW, quotaFetch: api.impl },
+    );
+    try {
+      await poll(h, 0);
+      assert.match(
+        flips(h)[0] ?? "",
+        on === "exhausted"
+          ? /^would flip scribe to account spare; /u
+          : /^would flip scribe to account third; /u,
+        on,
+      );
+      assert.equal(flips(h).length, 1, on);
+    } finally {
+      h.dispose();
+    }
+  }
+});
+
+// ---- which account is in use (🩸 on #182) ------------------------------------------------
+
+test("in use is the account the seat's .claude.json names: candidates follow it, wrapping, never itself", async () => {
+  // The seat is on spare (accounts[1]): the next is third (accounts[2]).
+  let s = seat();
+  login(s.dir, UUIDS.spare);
+  let api = new FakeUsage();
+  api.next.live = usage(100, 100, SPARE_RESET);
+  let h = harness(flipConfig(s, { labels: ["main", "spare", "third"] }), {
+    now: NOW,
+    quotaFetch: api.impl,
+  });
+  try {
+    await poll(h, 0);
+    assert.deepEqual(flips(h), [
+      "would flip scribe to account third; spare resets 2026-12-09T05:00Z (read 02:58Z)",
+    ]);
+    assert.equal(flipView(h).inUse, "spare");
+    assert.equal(
+      api.count("spare"),
+      0,
+      "the account in use is never a candidate",
+    );
+  } finally {
+    h.dispose();
+  }
+  // The seat is on third (the last), and main is exhausted too: it wraps to main, then spare.
+  s = seat();
+  login(s.dir, UUIDS.third);
+  api = new FakeUsage();
+  api.next.live = usage(100, 100);
+  api.next.main = 401;
+  h = harness(flipConfig(s, { labels: ["main", "spare", "third"] }), {
+    now: NOW,
+    quotaFetch: api.impl,
+  });
+  try {
+    await poll(h, 0);
+    assert.deepEqual(flips(h), [
+      "would flip scribe to account spare; third resets 2026-12-08T03:00Z (read 02:58Z)",
+    ]);
+    assert.deepEqual(
+      (flipView(h).readings as Array<{ label: string }>).map((r) => r.label),
+      ["main", "spare"],
+      "read in order after third, wrapping",
+    );
+    assert.equal(api.count("third"), 0);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("in use not established: no match, no uuid or no .claude.json posts nothing, and ear_status says why", async () => {
+  const cases: Array<[string, (dir: string) => void, RegExp]> = [
+    [
+      "no match",
+      (dir) => login(dir, UUIDS.stranger),
+      /none of the configured accounts/u,
+    ],
+    ["no uuid", (dir) => login(dir, null), /no oauthAccount\.accountUuid/u],
+    [
+      "unparseable",
+      (dir) => writeFileSync(join(dir, ".claude.json"), "{"),
+      /no readable \.claude\.json/u,
+    ],
+    ["missing", () => {}, /no readable \.claude\.json/u],
+  ];
+  for (const [name, setUp, why] of cases) {
+    const s = name === "missing" ? seatWithout() : seat();
+    setUp(s.dir);
+    const api = new FakeUsage();
+    api.next.live = usage(100, 100);
+    const h = harness(flipConfig(s), { now: NOW, quotaFetch: api.impl });
+    try {
+      await poll(h, 0);
+      await poll(h, FAST);
+      assert.deepEqual(flips(h), [], name);
+      assert.equal(
+        api.count("spare") + api.count("main"),
+        0,
+        `${name}: no account read`,
+      );
+      const view = flipView(h);
+      assert.equal(view.inUse, null, name);
+      assert.equal(view.wouldFlipTo, null, name);
+      assert.match(
+        String(view.reason),
+        /^in-use account not established: /u,
+        name,
+      );
+      assert.match(String(view.reason), why, name);
+      assert.equal(
+        posts(h).length,
+        1,
+        `${name}: the quota alert itself still says exhausted`,
+      );
+      const seen = [
+        ...h.logs,
+        JSON.stringify(h.daemon.earStatus("scribe")),
+        h.store.runtimeState("account_flip.scribe") ?? "",
+      ].join("\n");
+      assert.ok(
+        !seen.includes(PRIVATE),
+        `${name}: nothing else from .claude.json`,
+      );
+    } finally {
+      h.dispose();
+    }
+  }
+});
+
+test("readLiveAccount takes only the account uuid, and nothing else from the file", () => {
+  const dir = mkdtempSync(join(tmpdir(), "account-flip-live-"));
+  login(dir, UUIDS.spare);
+  const live = readLiveAccount(dir);
+  assert.deepEqual(live, { uuid: UUIDS.spare });
+  assert.ok(!JSON.stringify(live).includes(PRIVATE));
+  assert.deepEqual(
+    readLiveAccount(mkdtempSync(join(tmpdir(), "account-flip-none-"))),
+    { problem: "no readable .claude.json in the seat's config dir" },
+  );
+});
+
+test("an exhaustion of the five-hour window says the five-hour reset; a weekly one, the weekly", async () => {
+  const WEEKLY = "2026-12-08T03:00:00Z";
+  const FIVE = "2026-12-05T06:00:00Z";
+  for (const [window, live, expected] of [
+    [
+      "five_hour",
+      {
+        seven_day: { utilization: 40, resets_at: WEEKLY },
+        five_hour: { utilization: 100, resets_at: FIVE },
+      },
+      "main resets 2026-12-05T06:00Z",
+    ],
+    [
+      "weekly",
+      {
+        seven_day: { utilization: 100, resets_at: WEEKLY },
+        five_hour: { utilization: 10, resets_at: FIVE },
+      },
+      "main resets 2026-12-08T03:00Z",
+    ],
+  ] as const) {
+    const s = seat();
+    const api = new FakeUsage();
+    api.next.live = live;
+    const h = harness(flipConfig(s), { now: NOW, quotaFetch: api.impl });
+    try {
+      await poll(h, 0);
+      assert.deepEqual(
+        flips(h),
+        [`would flip scribe to account spare; ${expected} (read 02:58Z)`],
+        window,
+      );
+    } finally {
+      h.dispose();
+    }
+  }
+});
+
 test("back below the trigger re-arms it: the next exhaustion is said again", async () => {
   const s = seat();
   const api = new FakeUsage();
@@ -714,7 +1079,7 @@ test("ear_status shows the dry run; no credentials path or token is in any post,
         },
         { label: "third", level: "ok", readAt: NOW },
       ],
-      lastPosted: { kind: "flip", target: "third", at: NOW },
+      lastPosted: { kind: "flip", from: "main", target: "third", at: NOW },
     });
     // Every token went only to the usage endpoint, each in its own request.
     assert.ok(api.urls.every((url) => url === QUOTA_URL));
@@ -765,11 +1130,20 @@ function component(
   const ear: AccountFlipEar = {
     target: options.target ?? "claude-channel",
     accounts: [
-      { label: "main", credentialsFile: "/stored/main.json" },
-      { label: "spare", credentialsFile: "/stored/spare.json" },
+      {
+        label: "main",
+        credentialsFile: "/stored/main.json",
+        accountUuid: UUIDS.main,
+      },
+      {
+        label: "spare",
+        credentialsFile: "/stored/spare.json",
+        accountUuid: UUIDS.spare,
+      },
     ],
     accountFlip: { enabled: true, dryRun: true, on: "exhausted" },
     chatId: CHANNEL,
+    claudeConfigDir: "/seat/.claude",
   };
   const reads: string[] = [];
   return {
@@ -783,6 +1157,7 @@ function component(
         reads.push(file);
         return options.read?.(file) ?? { level: "ok", weeklyPercent: 1 };
       },
+      liveAccount: () => ({ uuid: UUIDS.main }),
       post: async (_ear, _chat, text) => options.post?.(text),
       load: (key) => saved.get(key),
       save: (key, value) => saved.set(key, value),
@@ -812,7 +1187,7 @@ test("a would-flip whose acknowledgement was lost is retried with the same text,
   assert.equal(attempts[1], attempts[0], "the retry is the same text");
   assert.match(
     saved.get("seat") ?? "",
-    /"pending":\{"kind":"flip","target":"spare"/u,
+    /"pending":\{"kind":"flip","from":"main","target":"spare"/u,
   );
   assert.ok(
     !(saved.get("seat") ?? "").includes("/stored/"),
@@ -861,15 +1236,20 @@ test("readAccountQuota: only a 0600, unexpired file's token is sent, only to the
     });
     return new Response(JSON.stringify(usage(40, 10)), { status: 200 });
   };
+  const live = join(dir, "seat", ".credentials.json");
   const good = credentials(join(dir, "good.json"), TOKENS.spare, {
     expiresAt: NOW + 60_000,
   });
-  assert.equal((await readAccountQuota(good, NOW, fetchImpl)).level, "ok");
+  assert.equal(
+    (await readAccountQuota(good, live, NOW, fetchImpl)).level,
+    "ok",
+    "no live file: no alias possible",
+  );
   assert.deepEqual(sent, [{ url: QUOTA_URL, auth: `Bearer ${TOKENS.spare}` }]);
 
   const refusals: Array<[string, RegExp]> = [
     [join(dir, "absent.json"), /^no readable credentials file$/u],
-    [dir, /^no readable credentials file$/u],
+    [dir, /^credentials file is not a regular file$/u],
     [
       credentials(join(dir, "loose.json"), TOKENS.spare, { mode: 0o640 }),
       /not 0600/u,
@@ -881,7 +1261,7 @@ test("readAccountQuota: only a 0600, unexpired file's token is sent, only to the
     [credentials(join(dir, "empty.json"), ""), /^no OAuth access token$/u],
   ];
   for (const [file, problem] of refusals) {
-    const reading = await readAccountQuota(file, NOW, fetchImpl);
+    const reading = await readAccountQuota(file, live, NOW, fetchImpl);
     assert.equal(reading.level, "unknown", file);
     assert.match(reading.problem ?? "", problem, file);
     assert.ok(
@@ -890,4 +1270,86 @@ test("readAccountQuota: only a 0600, unexpired file's token is sent, only to the
     );
   }
   assert.equal(sent.length, 1, "none of them sent a token");
+});
+
+// 🩸 on #182: a 0600 symlink at another path to the live .credentials.json passed the config
+// and sent the live token. The read opens without following, and compares device and inode.
+test("readAccountQuota: a symlink or hard link to the live file is refused, and nothing is fetched", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "account-flip-alias-"));
+  const seatDir = join(dir, "seat");
+  mkdirSync(seatDir);
+  const live = credentials(join(seatDir, ".credentials.json"), TOKENS.live);
+  const stored = join(dir, "stored");
+  mkdirSync(stored);
+  let fetched = 0;
+  const fetchImpl: QuotaFetch = async () => {
+    fetched += 1;
+    return new Response(JSON.stringify(usage(40, 10)), { status: 200 });
+  };
+  symlinkSync(live, join(stored, "symlink.json"));
+  linkSync(live, join(stored, "hardlink.json"));
+  // A symlinked directory: the last component is a plain file, so only the inode tells.
+  symlinkSync(seatDir, join(dir, "seat-alias"));
+  const cases: Array<[string, string, RegExp]> = [
+    [
+      "symlink",
+      join(stored, "symlink.json"),
+      /^credentials file is a symlink$/u,
+    ],
+    [
+      "hard link",
+      join(stored, "hardlink.json"),
+      /^credentials file is the seat's live credentials file$/u,
+    ],
+    [
+      "symlinked directory",
+      join(dir, "seat-alias", ".credentials.json"),
+      /^credentials file is the seat's live credentials file$/u,
+    ],
+  ];
+  for (const [name, file, problem] of cases) {
+    const reading = await readAccountQuota(file, live, NOW, fetchImpl);
+    assert.equal(reading.level, "unknown", name);
+    assert.match(reading.problem ?? "", problem, name);
+  }
+  assert.equal(fetched, 0, "no alias ever sent the live token");
+  // Control: a regular stored copy beside them is read.
+  const copy = credentials(join(stored, "copy.json"), TOKENS.spare);
+  assert.equal(
+    (await readAccountQuota(copy, live, NOW, fetchImpl)).level,
+    "ok",
+  );
+  assert.equal(fetched, 1);
+});
+
+test("an alias of the live file configured as an account is never read through the daemon either", async () => {
+  const s = seat();
+  // Made an alias after the config loaded: the read itself must refuse it.
+  const api = new FakeUsage();
+  api.next.live = usage(100, 100);
+  const config = flipConfig(s, { labels: ["main", "spare", "third"] });
+  const alias = join(s.store, "spare-alias.json");
+  linkSync(join(s.dir, ".credentials.json"), alias);
+  config.ears.scribe!.accounts[1]!.credentialsFile = alias;
+  const h = harness(config, { now: NOW, quotaFetch: api.impl });
+  try {
+    await poll(h, 0);
+    assert.deepEqual(flips(h), [
+      "would flip scribe to account third; main resets 2026-12-08T03:00Z (read 02:58Z)",
+    ]);
+    assert.equal(
+      api.count("live"),
+      1,
+      "the live token only for the seat's own read",
+    );
+    const spare = (
+      flipView(h).readings as Array<{ label: string; problem?: string }>
+    ).find((r) => r.label === "spare");
+    assert.equal(
+      spare?.problem,
+      "credentials file is the seat's live credentials file",
+    );
+  } finally {
+    h.dispose();
+  }
 });
