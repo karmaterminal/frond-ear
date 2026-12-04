@@ -164,6 +164,12 @@ const BOX_PROMPT = /^\s*│\s*[>❯]\s*│$/u;
 const BOX_BOTTOM = /^\s*╰─+╯$/u;
 /** Its ruled input: a rule, the bare empty prompt, the same rule again. */
 const RULE = /^\s*─+$/u;
+/**
+ * The ruled input's top rule when the session has a name: the name set into the rule's
+ * right end, `───── frond-gloss ─` (2.1.316 on 🍃's seat). Only the top rule carries it;
+ * the bottom rule stays plain and the same width.
+ */
+const LABELLED_RULE = /^\s*─+ [^\s─](?:[^─]{0,62}[^\s─])? ─+$/u;
 const RULED_PROMPT = /^\s*[>❯]$/u;
 /** A border or rule this short is no input box's (a draft can be all glyphs too). */
 const MIN_BORDER = 20;
@@ -176,25 +182,31 @@ const MAX_FOOTER = 4;
 /**
  * What Claude Code 2.1 draws under an idle input box, one segment at a time (🩸 on
  * #178: any other line there reads as output after an old screen's box). A footer line
- * is one or more of these, separated by two or more spaces, and nothing else. Kept small
- * on purpose and uncalibrated against a live seat: capture the seat's own idle footer
- * before enabling, and add its exact shape here if it differs. A seat with a custom
+ * is one or more of these, separated by two or more spaces or by ` · `, and nothing
+ * else. Calibrated on 🍃's seat (2.1.316, idle, three background shells):
+ * `⏵⏵ bypass permissions on · 3 shells · ↓ to manage`. A seat with a custom
  * statusLine under the box reads as not idle (fail closed) until its shape is added.
  */
 const FOOTER_SEGMENTS: readonly RegExp[] = [
   /** The shortcuts hint. */
   /^\? for shortcuts$/u,
-  /** The permission mode: ⏵⏵ bypass permissions / accept edits, ⏸ plan mode. */
-  /^(?:⏵⏵|⏸) [a-z ]{3,40} on \(shift\+tab to cycle\)$/u,
+  /**
+   * The permission mode: ⏵⏵ bypass permissions / accept edits, ⏸ plan mode; with the
+   * cycle hint, or without it when other segments follow (2.1.316).
+   */
+  /^(?:⏵⏵|⏸) [a-z ]{3,40} on(?: \(shift\+tab to cycle\))?$/u,
   /** The context indicator near the limit. */
   /^Context left until auto-compact: \d{1,3}%$/u,
+  /** Background shells, and the hint to manage them (2.1.316). */
+  /^\d{1,3} shells?$/u,
+  /^↓ to manage$/u,
 ];
 
 /** A non-blank footer line made only of known footer segments. */
 function footerLine(line: string): boolean {
   return line
     .trim()
-    .split(/\s{2,}/u)
+    .split(/\s{2,}|\s·\s/u)
     .every((segment) =>
       FOOTER_SEGMENTS.some((pattern) => pattern.test(segment)),
     );
@@ -204,13 +216,52 @@ const BUSY = [/esc to interrupt/iu, /running \w+ hooks?/iu];
 /** How far above the prompt line the spinner can sit (it, a blank line, the border). */
 const BUSY_REACH = 4;
 
+/** One SGR sequence (`capture-pane -e` emits these and nothing else for colour). */
+const SGR = /\u001b\[([0-9;]*)m/gu;
+
+/**
+ * One captured line read two ways: `text`, with every SGR sequence removed, and
+ * `solid`, the same with each dim (SGR 2) code point blanked to a space, so widths
+ * still compare. Any other escape stays in both as text and so matches no shape (fail
+ * closed). A capture without escapes reads the same both ways.
+ */
+function readLine(raw: string): { text: string; solid: string } {
+  let text = "";
+  let solid = "";
+  let dim = false;
+  let from = 0;
+  const take = (chunk: string) => {
+    text += chunk;
+    solid += dim ? chunk.replace(/\S/gu, " ") : chunk;
+  };
+  for (const match of raw.matchAll(SGR)) {
+    take(raw.slice(from, match.index));
+    from = match.index + match[0].length;
+    const params = (match[1] ?? "").split(";");
+    for (let index = 0; index < params.length; index += 1) {
+      const param = params[index] ?? "";
+      if (param === "38" || param === "48" || param === "58") {
+        // An extended colour: its own operands are not attributes (38;2;r;g;b holds a 2).
+        index +=
+          params[index + 1] === "5" ? 2 : params[index + 1] === "2" ? 4 : 0;
+      } else if (param === "" || param === "0" || param === "22") {
+        dim = false;
+      } else if (param === "2") {
+        dim = true;
+      }
+    }
+  }
+  take(raw.slice(from));
+  return { text, solid };
+}
+
 /** Display width proxy: code points (the box glyphs are one cell each). */
 function width(line: string): number {
   return [...line].length;
 }
 
 /**
- * Whether a pane capture (`tmux capture-pane -p`) shows Claude Code idle with an empty
+ * Whether a pane capture (`tmux capture-pane -p -e`) shows Claude Code idle with an empty
  * input box. Fails closed, and matches whole shapes, never a first character (🌫 on
  * #178: a draft line starting `──` once read as the border). Idle only when no busy
  * marker shows just above the box and the last prompt-looking line is the empty prompt
@@ -229,7 +280,8 @@ function width(line: string): number {
  * change that breaks the match makes it type nothing, never type blind.
  */
 export function paneIdle(capture: string): PaneVerdict {
-  const lines = capture.split("\n").map((line) => line.replace(/\s+$/u, ""));
+  const read = capture.split("\n").map(readLine);
+  const lines = read.map((line) => line.text.replace(/\s+$/u, ""));
   let at = -1;
   for (let index = lines.length - 1; index >= 0; index -= 1) {
     if (PROMPT.test(lines[index] ?? "")) {
@@ -249,10 +301,19 @@ export function paneIdle(capture: string): PaneVerdict {
   ) {
     return { idle: false, why: "the pane is busy (a turn or hook is running)" };
   }
-  const prompt = lines[at] ?? "";
-  const content = (PROMPT.exec(prompt)?.[1] ?? "")
-    .replace(/[│┃|]\s*$/u, "")
-    .trim();
+  // The prompt line as typed: dim text after the glyph is Claude Code's suggested next
+  // prompt, drawn in the empty box and gone at the first key (2.1.316). Only dim text
+  // reads as a placeholder, and only on this line; a glyph that no longer matches with
+  // it blanked is not an empty box.
+  const prompt = (read[at]?.solid ?? "").replace(/\s+$/u, "");
+  const typed = PROMPT.exec(prompt);
+  if (typed === null) {
+    return {
+      idle: false,
+      why: "the input prompt is drawn dim (a placeholder, not the box's own glyph)",
+    };
+  }
+  const content = (typed[1] ?? "").replace(/[│┃|]\s*$/u, "").trim();
   if (content !== "") {
     return {
       idle: false,
@@ -270,16 +331,21 @@ export function paneIdle(capture: string): PaneVerdict {
     width(above) === width(below) &&
     above.indexOf("╭") === below.indexOf("╰");
   const ruled =
-    RULE.test(above) &&
     RULED_PROMPT.test(prompt) &&
-    below === above &&
-    width(above.trim()) >= MIN_BORDER;
+    RULE.test(below) &&
+    (below === above ||
+      (LABELLED_RULE.test(above) && width(above) === width(below))) &&
+    width(below.trim()) >= MIN_BORDER;
   if (box || ruled) {
     const footer = lines.slice(at + 2).filter((line) => line.trim() !== "");
     if (
       footer.length > MAX_FOOTER ||
       footer.some(
-        (line) => PROMPT.test(line) || BOX_TOP.test(line) || RULE.test(line),
+        (line) =>
+          PROMPT.test(line) ||
+          BOX_TOP.test(line) ||
+          RULE.test(line) ||
+          LABELLED_RULE.test(line),
       )
     ) {
       return {
@@ -790,7 +856,8 @@ export class ElectiveCompaction {
         return;
       }
       const capture = await this.deps.tmux(
-        argv("capture-pane", "-p", "-t", paneId),
+        // -e keeps the attributes: the suggested next prompt is dim text in the empty box.
+        argv("capture-pane", "-p", "-e", "-t", paneId),
       );
       if (!this.live(request, "armed")) {
         return;
