@@ -24,7 +24,7 @@
  *
  * Nothing here stops a process, writes a credentials file or resumes a session.
  */
-import { readFileSync, realpathSync } from "node:fs";
+import { readFileSync, realpathSync, statSync } from "node:fs";
 import { join } from "node:path";
 
 import type { Clock } from "./types.ts";
@@ -510,6 +510,24 @@ export interface AccountFlipEar {
   claudeConfigDir: string | null;
 }
 
+/**
+ * Which generation of the seat's live `.credentials.json` is there (🌫 on #182): its device,
+ * inode, size and modification time in nanoseconds. Never its contents. A login writes a new
+ * file or rewrites it, and either shows here. Never throws.
+ */
+export function readLiveGeneration(claudeConfigDir: string): string {
+  try {
+    const stat = statSync(join(claudeConfigDir, ".credentials.json"), {
+      bigint: true,
+    });
+    return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}`;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT"
+      ? "absent"
+      : "unreadable";
+  }
+}
+
 /** What the seat's `.claude.json` says of its login: its account uuid, or why not. */
 export type LiveAccount = { uuid: string } | { problem: string };
 
@@ -555,6 +573,8 @@ export interface AccountFlipDeps {
   ) => Promise<QuotaReading>;
   /** The seat's account now (`readLiveAccount`). Never throws by contract. */
   liveAccount: (claudeConfigDir: string) => LiveAccount;
+  /** The live credentials file's generation (`readLiveGeneration`); absent: not compared. */
+  liveGeneration?: (claudeConfigDir: string) => string;
   /**
    * Asks the quota alert to read the ear again at once, on its source now (`rereadSoon`):
    * after a reading was dropped because its source changed under it.
@@ -694,6 +714,70 @@ export class AccountFlip {
   }
 
   /**
+   * The seat's login now, as one comparable string: the account uuid from `.claude.json` (or
+   * why there is none) and the live credentials file's generation. Never a token. The quota
+   * alert takes it on both sides of its usage request (`provenance`); the flip takes it again
+   * after each of its own waits.
+   */
+  private capture(dir: string): string {
+    let live: LiveAccount;
+    try {
+      live = this.deps.liveAccount(dir);
+    } catch {
+      live = { problem: "no readable .claude.json in the seat's config dir" };
+    }
+    let generation: string;
+    try {
+      generation = this.deps.liveGeneration?.(dir) ?? "";
+    } catch {
+      generation = "unreadable";
+    }
+    return JSON.stringify([
+      "uuid" in live ? live.uuid : null,
+      "problem" in live ? live.problem : null,
+      generation,
+    ]);
+  }
+
+  /** The seat's login now, for the quota alert to bind to a reading; undefined when off. */
+  public provenance(ear: string): string | undefined {
+    const config = this.deps.config(ear);
+    if (!this.enabled(config) || config === undefined) return undefined;
+    return this.capture(config.claudeConfigDir as string);
+  }
+
+  /** The account a captured login names, or why it names none. */
+  private static liveOf(taken: string): LiveAccount {
+    try {
+      const [uuid, problem] = JSON.parse(taken) as [unknown, unknown];
+      if (typeof uuid === "string") return { uuid };
+      return {
+        problem:
+          typeof problem === "string"
+            ? problem
+            : "no oauthAccount.accountUuid in the seat's .claude.json",
+      };
+    } catch {
+      return { problem: "no readable .claude.json in the seat's config dir" };
+    }
+  }
+
+  /**
+   * Whether the seat's login moved off the one the reading was taken under (🌫 on #182): a
+   * manual login in the same directory changes no config and no epoch. Then the reading is
+   * not that account's: dropped, nothing said, and the seat read again at once.
+   */
+  private loginMoved(ear: string, dir: string, taken: string): boolean {
+    if (this.capture(dir) === taken) return false;
+    this.deps.log("info", "account_flip.read_discarded", {
+      ear,
+      why: "the seat's login changed",
+    });
+    this.deps.reread?.(ear);
+    return true;
+  }
+
+  /**
    * What a reading's decision depends on, now: the ear's epoch and source. The quota alert
    * captures it as the reading is taken and hands it back with the reading (`afterRead`'s
    * `origin`).
@@ -724,9 +808,10 @@ export class AccountFlip {
     reading: QuotaReading,
     at: number,
     origin: string = this.origin(ear),
+    provenance?: { before: string; after: string },
   ): Promise<void> {
     try {
-      await this.step(ear, reading, at, origin);
+      await this.step(ear, reading, at, origin, provenance);
     } catch (error) {
       this.deps.log("warn", "account_flip.failed", {
         ear,
@@ -740,6 +825,7 @@ export class AccountFlip {
     reading: QuotaReading,
     at: number,
     origin: string,
+    provenance?: { before: string; after: string },
   ): Promise<void> {
     if (this.stopping) return;
     // The quota alert's own post was awaited before this: checked first, before anything.
@@ -748,6 +834,21 @@ export class AccountFlip {
     if (!this.enabled(config) || config === undefined) return;
     const chatId = config.chatId as string;
     const dir = config.claudeConfigDir as string;
+    // The login the reading is of (🌫 on #182): the one on both sides of its usage request.
+    // One that moved while it was out leaves the reading nobody's; one that moved since (the
+    // alert's post was awaited) leaves it not the seat's now. Either: dropped, read again.
+    if (provenance !== undefined && provenance.before !== provenance.after) {
+      this.deps.log("info", "account_flip.read_discarded", {
+        ear,
+        why: "the seat's login changed during the usage read",
+      });
+      this.deps.reread?.(ear);
+      return;
+    }
+    const taken = provenance?.before ?? this.capture(dir);
+    if (this.loginMoved(ear, dir, taken)) return;
+    // The seat's files were just read: the config may have moved meanwhile too.
+    if (this.stale(ear, origin)) return;
     const state = this.state(ear);
     if (state.chatId !== null && state.chatId !== chatId) {
       // Another chat has heard nothing of this yet.
@@ -758,14 +859,8 @@ export class AccountFlip {
     state.level = reading.level;
     state.lastReadAt = at;
 
-    // Which account the seat is on: established from its own login, or nothing is said.
-    let live: LiveAccount;
-    try {
-      live = this.deps.liveAccount(dir);
-    } catch {
-      live = { problem: "no readable .claude.json in the seat's config dir" };
-    }
-    if (this.stale(ear, origin)) return;
+    // Which account the seat is on: the one the reading was taken under, or nothing is said.
+    const live = AccountFlip.liveOf(taken);
     const index =
       "uuid" in live
         ? config.accounts.findIndex((a) => a.accountUuid === live.uuid)
@@ -806,6 +901,7 @@ export class AccountFlip {
         // Reloaded while it was read: these readings may be for another seat, accounts no
         // longer configured, or another chat. Dropped, and read again on the source now.
         if (this.stale(ear, origin)) return;
+        if (this.loginMoved(ear, dir, taken)) return;
         others.push(other);
         if (flipViable(config.accountFlip.on, other.reading.level)) break;
       }
@@ -889,6 +985,7 @@ export class AccountFlip {
           };
     // Last look before anything is written ahead or sent.
     if (this.stale(ear, origin)) return;
+    if (this.loginMoved(ear, dir, taken)) return;
     state.pending = pending;
     if (!this.save(ear, state)) return;
     try {

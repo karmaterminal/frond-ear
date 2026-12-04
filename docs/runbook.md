@@ -1051,6 +1051,16 @@ by default**, per ear, needs `quotaAlert` enabled, and is refused for an ear tha
   ear's source moves it to its next epoch, and a reading is judged by its epoch, not only its
   values: a reload to another seat and back drops a reading taken before both. A reload that
   changes nothing for the ear keeps its epoch.
+- A reading is also bound to the login it was taken under, which a person can change by hand
+  in the same directory without any reload. Just before and just after the usage request, the
+  daemon notes the account uuid in `.claude.json` and the live `.credentials.json`'s device,
+  inode, size and modification time (never its contents). The account in use for the decision is
+  that uuid. If either moved while the request was out, or moves before the line is posted
+  (during the quota alert's own post, a stored account's read), the reading is dropped, nothing
+  is posted, and the seat is read again at once. Claude Code renewing its own token rewrites the
+  file too, so a renewal during a read costs one more read. The quota alert's own lines don't
+  look at this: a login changed during its read can make it post one line for the old account,
+  and the fresh read that follows corrects it.
 
 ## 7. Survive a reboot
 

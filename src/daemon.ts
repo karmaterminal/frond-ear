@@ -63,7 +63,11 @@ import {
 } from "./egress.ts";
 import { ElectiveCompaction, systemTmux, type TmuxRunner } from "./elective.ts";
 import type { StructuredLogger } from "./logger.ts";
-import { AccountFlip, readLiveAccount } from "./account-flip.ts";
+import {
+  AccountFlip,
+  readLiveAccount,
+  readLiveGeneration,
+} from "./account-flip.ts";
 import { QuotaAlert } from "./quota-alert.ts";
 import { readAccountQuota, readQuota, type QuotaFetch } from "./quota.ts";
 import {
@@ -864,6 +868,8 @@ export class Daemon {
         ),
       // Only oauthAccount.accountUuid is taken from the seat's .claude.json.
       liveAccount: (claudeConfigDir) => readLiveAccount(claudeConfigDir),
+      // The live credentials file's device, inode, size and mtime: never its contents.
+      liveGeneration: (claudeConfigDir) => readLiveGeneration(claudeConfigDir),
       // A reading dropped because its source changed: the quota alert reads again at once.
       reread: (ear) => this.quotaAlert.rereadSoon(ear),
       // The quota alert's own path: the same gate, ledger and route check.
@@ -893,8 +899,10 @@ export class Daemon {
       log: (level, event, fields) => this.logger.log(level, event, fields),
       // Captured as each reading is taken, and handed back with it.
       origin: (ear) => this.accountFlip.origin(ear),
-      afterRead: (ear, reading, at, origin) =>
-        this.accountFlip.afterRead(ear, reading, at, origin),
+      // Which login a reading is of: taken on both sides of the usage request.
+      provenance: (ear) => this.accountFlip.provenance(ear),
+      afterRead: (ear, reading, at, origin, provenance) =>
+        this.accountFlip.afterRead(ear, reading, at, origin, provenance),
     });
     this.botLimiter = new WakeLimiter(options.config.botLoop);
     this.ambientLimiter = new WakeLimiter(options.config.ambientWake);

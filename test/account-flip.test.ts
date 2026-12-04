@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import {
   chmodSync,
   linkSync,
+  renameSync,
   mkdirSync,
   mkdtempSync,
   symlinkSync,
@@ -60,6 +61,8 @@ const TOKENS = {
   live: "sk-ant-oat01-FLIP-LIVE-NEVER-PRINT-ME",
   /** A second seat's live token: another seat directory (🌫 on #182). */
   liveB: "sk-ant-oat01-FLIP-LIVEB-NEVER-PRINT-ME",
+  /** The seat's live token after a manual login to spare in the same dir (🌫 on #182). */
+  liveSpare: "sk-ant-oat01-FLIP-LIVESPARE-NEVER-PRINT-ME",
   main: "sk-ant-oat01-FLIP-MAIN-NEVER-PRINT-ME",
   spare: "sk-ant-oat01-FLIP-SPARE-NEVER-PRINT-ME",
   third: "sk-ant-oat01-FLIP-THIRD-NEVER-PRINT-ME",
@@ -147,6 +150,7 @@ class FakeUsage {
   public readonly next: Record<Who, object | number> = {
     live: usage(10, 5),
     liveB: usage(10, 5),
+    liveSpare: usage(10, 5, SPARE_RESET),
     main: usage(10, 5),
     spare: usage(20, 5, SPARE_RESET),
     third: usage(30, 5),
@@ -1115,6 +1119,182 @@ test("🩸 #182: a reload A to B and back to A while a stored account is read po
       ],
       "and the fresh reading decides",
     );
+  } finally {
+    h.dispose();
+  }
+});
+
+// ---- a manual login change in the same seat dir, no reload (🌫 on #182) -------------------
+
+/**
+ * A person logs the seat in as spare by hand: the live credentials file is replaced (a new
+ * file renamed over it, as a login writes it) and .claude.json names spare. No config reload.
+ */
+function handoffToSpare(dir: string): void {
+  const next = join(dir, ".credentials.json.next");
+  credentials(next, TOKENS.liveSpare);
+  renameSync(next, join(dir, ".credentials.json"));
+  login(dir, UUIDS.spare);
+}
+
+test("🌫 #182: a login moved to spare while the live usage read is out: no would-flip, and spare is read at once", async () => {
+  const s = seat();
+  const api = new FakeUsage();
+  api.next.live = usage(100, 100);
+  const held = gate();
+  api.holds.live = held.wait;
+  const h = harness(flipConfig(s, { labels: ["main", "spare", "third"] }), {
+    now: NOW,
+    quotaFetch: api.impl,
+  });
+  try {
+    h.timers.advance(0);
+    await until(() => api.count("live") === 1);
+    handoffToSpare(s.dir);
+    held.open();
+    await quotaAlertOf(h).settled();
+    await flush();
+    assert.deepEqual(flips(h), [], "main's reading is never spare's");
+    assert.equal(
+      api.count("third") + api.count("spare"),
+      0,
+      "no candidate read",
+    );
+    assert.ok(
+      h.logs.some((line) => line.includes("account_flip.read_discarded")),
+    );
+    h.timers.advance(0);
+    await quotaAlertOf(h).settled();
+    await flush();
+    assert.equal(api.count("liveSpare"), 1, "spare's live usage read at once");
+    assert.deepEqual(flips(h), [], "spare has room: nothing to say");
+    assert.equal(flipView(h).inUse, "spare");
+    assert.equal(flipView(h).level, "ok");
+  } finally {
+    h.dispose();
+  }
+});
+
+test("🌫 #182: a login moved while the quota alert's post is out: no would-flip, and the seat is read at once", async () => {
+  const s = seat();
+  const api = new FakeUsage();
+  api.next.live = usage(100, 100);
+  const h = harness(flipConfig(s, { labels: ["main", "spare", "third"] }), {
+    now: NOW,
+    quotaFetch: api.impl,
+  });
+  const held = gate();
+  const send = h.rest.sendMessage.bind(h.rest);
+  let first = true;
+  h.rest.sendMessage = async (...args: Parameters<typeof send>) => {
+    if (first) {
+      first = false;
+      await held.wait;
+    }
+    return send(...args);
+  };
+  try {
+    h.timers.advance(0);
+    await until(() => !first);
+    handoffToSpare(s.dir);
+    held.open();
+    await quotaAlertOf(h).settled();
+    await flush();
+    assert.deepEqual(flips(h), []);
+    assert.equal(
+      api.count("third") + api.count("spare"),
+      0,
+      "no candidate read",
+    );
+    h.timers.advance(0);
+    await quotaAlertOf(h).settled();
+    assert.equal(api.count("liveSpare"), 1, "the seat read again at once");
+  } finally {
+    h.dispose();
+  }
+});
+
+test("🌫 #182: a login moved while a stored account is read: no would-flip, and the seat is read at once", async () => {
+  const s = seat();
+  const api = new FakeUsage();
+  api.next.live = usage(100, 100);
+  const held = gate();
+  api.holds.spare = held.wait;
+  const h = harness(flipConfig(s, { labels: ["main", "spare", "third"] }), {
+    now: NOW,
+    quotaFetch: api.impl,
+  });
+  try {
+    h.timers.advance(0);
+    await until(() => api.count("spare") === 1);
+    handoffToSpare(s.dir);
+    held.open();
+    await quotaAlertOf(h).settled();
+    await flush();
+    assert.deepEqual(flips(h), []);
+    h.timers.advance(0);
+    await quotaAlertOf(h).settled();
+    assert.equal(api.count("liveSpare"), 1, "the seat read again at once");
+    assert.deepEqual(flips(h), []);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("the same login's credentials rewritten during the read (a token refresh) costs one read, never a wrong line", async () => {
+  const s = seat();
+  const api = new FakeUsage();
+  api.next.live = usage(100, 100);
+  const held = gate();
+  api.holds.live = held.wait;
+  const h = harness(flipConfig(s), { now: NOW, quotaFetch: api.impl });
+  try {
+    h.timers.advance(0);
+    await until(() => api.count("live") === 1);
+    // Claude Code renews its token: a new file, same account, same uuid.
+    const next = join(s.dir, ".credentials.json.next");
+    credentials(next, TOKENS.live);
+    renameSync(next, join(s.dir, ".credentials.json"));
+    held.open();
+    await quotaAlertOf(h).settled();
+    await flush();
+    assert.deepEqual(flips(h), [], "the generation moved: not trusted");
+    delete api.holds.live;
+    h.timers.advance(0);
+    await quotaAlertOf(h).settled();
+    await flush();
+    assert.equal(api.count("live"), 2, "read again at once");
+    assert.deepEqual(flips(h), [
+      "would flip scribe to account spare; main resets 2026-12-08T03:00Z (read 02:58Z)",
+    ]);
+    const logs = h.logs.join("\n");
+    assert.ok(!logs.includes(UUIDS.main), "no uuid in a log");
+    assert.ok(!logs.includes(".credentials"), "no file in a log");
+  } finally {
+    h.dispose();
+  }
+});
+
+test("🌫 #182 control: the login unchanged while the live usage read is out: main to spare, posted once", async () => {
+  const s = seat();
+  const api = new FakeUsage();
+  api.next.live = usage(100, 100);
+  const held = gate();
+  api.holds.live = held.wait;
+  const h = harness(flipConfig(s, { labels: ["main", "spare", "third"] }), {
+    now: NOW,
+    quotaFetch: api.impl,
+  });
+  try {
+    h.timers.advance(0);
+    await until(() => api.count("live") === 1);
+    held.open();
+    await quotaAlertOf(h).settled();
+    await flush();
+    assert.deepEqual(flips(h), [
+      "would flip scribe to account spare; main resets 2026-12-08T03:00Z (read 02:58Z)",
+    ]);
+    assert.equal(api.count("live"), 1, "no extra read");
   } finally {
     h.dispose();
   }
