@@ -61,6 +61,25 @@ export interface EarConfig {
   accountFlip: AccountFlipConfig;
 }
 
+/**
+ * Seat credentials frond-ear knows of, never sent as a reply's file (🌫 on #182): every ear's
+ * stored accounts' `credentialsFile`, and each named seat directory's live `.credentials.json`
+ * and `.claude.json`, whether or not the quota alert or the flip is on. Derived from the config
+ * now, so a reload that adds an account protects its file at once.
+ */
+export function seatCredentialPaths(config: Config): string[] {
+  const paths = new Set<string>();
+  for (const ear of Object.values(config.ears)) {
+    for (const account of ear.accounts) paths.add(account.credentialsFile);
+    const dir = ear.quotaAlert.claudeConfigDir;
+    if (dir !== null) {
+      paths.add(join(dir, ".credentials.json"));
+      paths.add(join(dir, ".claude.json"));
+    }
+  }
+  return [...paths];
+}
+
 export interface Config {
   botUserId: string;
   principals: string[];

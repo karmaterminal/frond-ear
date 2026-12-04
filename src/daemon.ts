@@ -46,7 +46,12 @@ import {
 } from "./canticle/derived.ts";
 import { canticleStatusFor } from "./canticle/ear-scope.ts";
 import { messageText } from "./components.ts";
-import { CANTICLE_KEY_ID, CANTICLE_STATION, type Config } from "./config.ts";
+import {
+  CANTICLE_KEY_ID,
+  CANTICLE_STATION,
+  seatCredentialPaths,
+  type Config,
+} from "./config.ts";
 import {
   RoomEgress,
   RoomRefused,
@@ -4121,7 +4126,11 @@ export class Daemon {
           ear,
           roots: this.config.ears[ear]?.sendFileRoots ?? [],
           maxBytes: this.config.limits.maxSendFileBytes,
-          protectedPaths: this.options.protectedPaths ?? [],
+          // The daemon's own files, and every seat credential the config names now.
+          protectedPaths: [
+            ...(this.options.protectedPaths ?? []),
+            ...seatCredentialPaths(this.config),
+          ],
         });
         // Superseded sessions included; null for a script or a tools-only shim.
         const sessionEar = client.attachedAs ?? null;
