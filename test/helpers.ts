@@ -16,6 +16,7 @@ import type {
   DaemonMessage,
 } from "../src/protocol.ts";
 import { RecordingRest } from "../src/rest.ts";
+import type { QuotaFetch } from "../src/quota.ts";
 import { EventStore } from "../src/store.ts";
 import type { Clock, DiscordMessage, Timers } from "../src/types.ts";
 
@@ -240,6 +241,8 @@ export function harness(
     now?: number;
     /** A fake tmux for elective compaction (#176); tests never reach a real pane. */
     tmux?: TmuxRunner;
+    /** A fake usage endpoint for quota alerts; tests never reach the real one. */
+    quotaFetch?: QuotaFetch;
   } = {},
 ): Harness {
   const clock = new FakeClock(options.now);
@@ -285,6 +288,12 @@ export function harness(
     ...(options.githubToken ? { githubToken: options.githubToken } : {}),
     // Never the real tmux in a test: a harness without a fake gets one that refuses.
     tmux: options.tmux ?? (async () => ({ code: 1, stdout: "" })),
+    // Never the real usage endpoint in a test: a harness without a fake gets one that fails.
+    quotaFetch:
+      options.quotaFetch ??
+      (async () => {
+        throw new Error("no quota fetch in this test");
+      }),
   });
   let callId = 0;
   const flush = () => new Promise<void>((resolve) => setImmediate(resolve));

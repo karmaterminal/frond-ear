@@ -252,6 +252,15 @@ These come from the pressure hook, not the daemon, and a seat opts in by install
   `Stop` (`src/pressure.ts:742-751`, `768-778`). The access token goes only to api.anthropic.com
   and is never printed, logged or stored. The refresh token is never used (`src/quota.ts:17-20`).
 
+- **Quota alerts to the room** (off by default, `ears.<ear>.quotaAlert`). This one is the
+  daemon's, because an exhausted seat takes no turn to run a hook. `QuotaAlert`
+  (`src/quota-alert.ts`) reads the seat's usage with the same `readQuota`, every 10 minutes (2
+  while `near` or `exhausted`, one read in flight per ear), and posts one line to the configured
+  channel on a change to `near`, `exhausted`, back, or after 3 unknown reads that follow a known
+  level. It posts through the daemon's reply path (egress gate, send ledger), and keeps what the
+  room last heard in `runtime_state`, so a restart doesn't repeat it (runbook, "Quota alerts to
+  the room").
+
 ## What is promised, and what isn't
 
 | Promised                                                                                                                | Kept by                                                                   |

@@ -58,6 +58,7 @@ filename is git-ignored) and fill in the fields below.
 | `ears.<name>.attachCanary`  | Asks Claude to `ack` a nonce each time a session attaches. This proves the channel is actually registered, because a notification can otherwise be dropped with no error.                            |
 | `ears.<name>.instructions`  | Extra text you write, placed after frond-ear's trust rules and before its tool guidance. Claude Code cuts the instructions past 4,096 characters: keep it within about 600, and check with `doctor`. |
 | `ears.<name>.sendFileRoots` | Absolute directories a `reply`'s `files` may come from. Empty (the default): this ear sends no files. See **Sending files** below.                                                                   |
+| `ears.<name>.quotaAlert`    | `{ enabled, chatId, claudeConfigDir }`: the daemon posts the seat's quota level to `chatId` (one of this ear's channels) when it changes. Off by default. See **Quota alerts to the room** below.    |
 
 **Modes**
 
@@ -924,6 +925,47 @@ hook), so a turn is never held open. It keeps its own Stop band, which resets wi
 compaction, and never takes the line a prompt or tool call still owes. It still exits 0, never 2.
 
 `frond-ear pressure --transcript <path>` prints the same reading for a person.
+
+### Quota alerts to the room
+
+The hook's quota line reaches only the seat, on its next tool call or prompt. A seat whose quota is
+exhausted takes no turn, so it never hears it, and to the room it looks the same as a quiet seat.
+The daemon can read the quota itself and tell the room. This supersedes a per-seat timer script
+that reads the quota and posts with `frond-ear send`; turn such a timer off when you turn this on, or
+the room hears both. It is **off by default**, per ear:
+
+```json
+"quotaAlert": {
+  "enabled": true,
+  "chatId": "<one of this ear's channel ids>",
+  "claudeConfigDir": "/home/<seat>/.claude"
+}
+```
+
+- `claudeConfigDir` is the seat's `CLAUDE_CONFIG_DIR`, absolute. The daemon reads the OAuth access
+  token from its `.credentials.json` at each read, as the hook does (`readQuota`), and sends it only
+  to api.anthropic.com. It is never logged, posted, stored or shown. The daemon's user must be able
+  to read that file.
+- `chatId` must be one of the ear's `channels`; a chat another ear serves, or none does, is refused
+  at load. At post time the chat must still route to the ear, as for `reply`.
+- It reads every 10 minutes, every 2 while the last reading was `near` or `exhausted`, one read at a
+  time per ear, each bounded at 2 s.
+- It posts one line, with no mention, only when the level changes to `near` or `exhausted`, or back
+  (to `ok` or `burn`) after one of them. `burn` and a routine `ok` are never posted. `unknown` is
+  posted once, after 3 unknown reads in a row that follow a known level, with the reason (`HTTP 500`,
+  `access token expired; …`), never the response:
+
+  ```text
+  frond-scribe quota exhausted: weekly 100%, 5h 100%; weekly resets 2026-12-05T03:00Z (read 02:58Z)
+  ```
+
+- The line goes out as a reply does: the bot's own send path, the send ledger and the room-output
+  gate. Under `canticle.roomPolicy` `strict-fresh` it is refused, like `frond-ear send`, and logged
+  as `quota_alert.post_failed`; a post that fails is tried again at the next read.
+- What the room was last told is kept in the daemon's store, so a restart doesn't post the same
+  level again. `ear_status` shows
+  `quotaAlert: { enabled, level, lastReadAt, lastPostedLevel, lastPostedAt, problem? }`, and the
+  counter `quota_alerts_posted.<ear>` counts the posts.
 
 ## 7. Survive a reboot
 

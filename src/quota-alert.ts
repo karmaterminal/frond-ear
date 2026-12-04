@@ -1,0 +1,449 @@
+/**
+ * Quota alerts to the room (figs, 2026-12-03): a Claude Code seat whose subscription quota is
+ * exhausted goes silent, and can't take a turn to say so. The pressure hook (quota.ts) only tells
+ * the seat itself, on its next tool call, which an exhausted seat never makes. So the daemon reads
+ * the seat's usage itself, with the same reader (`readQuota`), and posts one plain line to a
+ * configured chat when the level changes.
+ *
+ * - Off by default, per ear: `ears.<ear>.quotaAlert = { enabled, chatId, claudeConfigDir }`. The
+ *   chat must be one of the ear's own channels.
+ * - Reads every 10 minutes, every 2 while the last reading was `near` or `exhausted`; never more
+ *   than one read in flight per ear. Each read is bounded by QUOTA_FETCH_TIMEOUT_MS (`readQuota`).
+ * - Posts only on a change among `near`, `exhausted` and back (to `ok` or `burn`) after one of
+ *   them; never `burn` itself, never a routine `ok`. `unknown` posts once, only after
+ *   QUOTA_ALERT_UNKNOWN_READS unknown reads in a row that follow a known level, with the reason
+ *   class from `problem` (never the response body).
+ * - What the room was last told survives a daemon restart (runtime_state), so the same level is
+ *   not posted again.
+ *
+ * The OAuth access token is read and sent by `readQuota` alone, only to api.anthropic.com. This
+ * module never sees it: it is not in a line, a log, the stored state or ear_status.
+ */
+import type { Clock, Timers } from "./types.ts";
+import type { QuotaLevel, QuotaReading } from "./quota.ts";
+
+export const QUOTA_ALERT_POLL_MS = 10 * 60_000;
+/** While the last reading was near or exhausted. */
+export const QUOTA_ALERT_FAST_POLL_MS = 2 * 60_000;
+/** Unknown reads in a row, after a known level, before the room is told the quota can't be read. */
+export const QUOTA_ALERT_UNKNOWN_READS = 3;
+
+/** An ear's `quotaAlert` config: off unless an operator turns it on and names the chat and the seat. */
+export interface QuotaAlertConfig {
+  enabled: boolean;
+  /** The chat the line goes to: one of the ear's own channels. */
+  chatId: string | null;
+  /** The seat's Claude config directory (its CLAUDE_CONFIG_DIR), absolute. */
+  claudeConfigDir: string | null;
+}
+
+export const QUOTA_ALERT_OFF: QuotaAlertConfig = {
+  enabled: false,
+  chatId: null,
+  claudeConfigDir: null,
+};
+
+const KEYS = ["enabled", "chatId", "claudeConfigDir"];
+const CHANNEL_ID = /^\d{1,25}$/u;
+
+export function parseQuotaAlert(
+  value: unknown,
+  name: string,
+  channels: Record<string, unknown>,
+): QuotaAlertConfig {
+  if (value === undefined) {
+    return { ...QUOTA_ALERT_OFF };
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error(`ears.${name}.quotaAlert must be an object`);
+  }
+  const fields = value as Record<string, unknown>;
+  for (const key of Object.keys(fields)) {
+    if (!KEYS.includes(key)) {
+      throw new Error(
+        `ears.${name}.quotaAlert.${key}: unknown key (it takes ${KEYS.join(", ")})`,
+      );
+    }
+  }
+  const enabled = fields.enabled ?? false;
+  if (typeof enabled !== "boolean") {
+    throw new Error(`ears.${name}.quotaAlert.enabled must be true or false`);
+  }
+  const chatId = fields.chatId ?? null;
+  if (chatId !== null) {
+    if (typeof chatId !== "string" || !CHANNEL_ID.test(chatId)) {
+      throw new Error(
+        `ears.${name}.quotaAlert.chatId must be a Discord channel ID (digits, as a string)`,
+      );
+    }
+    if (!Object.hasOwn(channels, chatId)) {
+      throw new Error(
+        `ears.${name}.quotaAlert.chatId ${chatId} is not one of ears.${name}.channels: the alert posts only to a channel this ear serves`,
+      );
+    }
+  }
+  const dir = fields.claudeConfigDir ?? null;
+  if (
+    dir !== null &&
+    (typeof dir !== "string" ||
+      !dir.startsWith("/") ||
+      dir.split("/").includes("..") ||
+      dir.replace(/\/+$/u, "") === "" ||
+      /[\u0000-\u001f\u007f]/u.test(dir))
+  ) {
+    throw new Error(
+      `ears.${name}.quotaAlert.claudeConfigDir must be an absolute directory (not /, no ..)`,
+    );
+  }
+  if (enabled && (chatId === null || dir === null)) {
+    throw new Error(
+      `ears.${name}.quotaAlert needs chatId and claudeConfigDir when it is enabled`,
+    );
+  }
+  return {
+    enabled,
+    chatId: chatId as string | null,
+    claudeConfigDir: dir as string | null,
+  };
+}
+
+/** What the room was last told: a level, back (`ok`), or that the quota can't be read. */
+export type PostedLevel = "ok" | "near" | "exhausted" | "unknown";
+
+/** Per ear, kept in the daemon's runtime_state as JSON. Never the token, never a response body. */
+export interface QuotaAlertState {
+  /** The latest reading's level; null before the first. */
+  level: QuotaLevel | null;
+  lastReadAt: number | null;
+  problem: string | null;
+  /** The latest level other than unknown. */
+  lastKnown: QuotaLevel | null;
+  /** Unknown reads in a row. */
+  unknownReads: number;
+  lastPostedLevel: PostedLevel | null;
+  lastPostedAt: number | null;
+}
+
+const FRESH: QuotaAlertState = {
+  level: null,
+  lastReadAt: null,
+  problem: null,
+  lastKnown: null,
+  unknownReads: 0,
+  lastPostedLevel: null,
+  lastPostedAt: null,
+};
+
+const LEVELS: readonly string[] = [
+  "ok",
+  "burn",
+  "near",
+  "exhausted",
+  "unknown",
+];
+const POSTED: readonly string[] = ["ok", "near", "exhausted", "unknown"];
+
+/** A stored state, read defensively: anything malformed is dropped, field by field. */
+export function parseQuotaAlertState(raw: string | undefined): QuotaAlertState {
+  if (raw === undefined) return { ...FRESH };
+  let value: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object") return { ...FRESH };
+    value = parsed as Record<string, unknown>;
+  } catch {
+    return { ...FRESH };
+  }
+  const time = (v: unknown) =>
+    typeof v === "number" && Number.isFinite(v) ? v : null;
+  const of = <T extends string>(v: unknown, allowed: readonly string[]) =>
+    typeof v === "string" && allowed.includes(v) ? (v as T) : null;
+  return {
+    level: of<QuotaLevel>(value.level, LEVELS),
+    lastReadAt: time(value.lastReadAt),
+    problem: typeof value.problem === "string" ? value.problem : null,
+    lastKnown: of<QuotaLevel>(value.lastKnown, LEVELS),
+    unknownReads:
+      typeof value.unknownReads === "number" &&
+      Number.isSafeInteger(value.unknownReads) &&
+      value.unknownReads >= 0
+        ? value.unknownReads
+        : 0,
+    lastPostedLevel: of<PostedLevel>(value.lastPostedLevel, POSTED),
+    lastPostedAt: time(value.lastPostedAt),
+  };
+}
+
+/**
+ * What one reading does to an ear's state: what to post, if anything. `burn` counts as back:
+ * it is a level below `near`, never posted for itself.
+ */
+export function quotaAlertDecide(
+  state: Pick<
+    QuotaAlertState,
+    "lastPostedLevel" | "lastKnown" | "unknownReads"
+  >,
+  level: QuotaLevel,
+): {
+  post: PostedLevel | undefined;
+  lastKnown: QuotaLevel | null;
+  unknownReads: number;
+} {
+  if (level === "unknown") {
+    const unknownReads = state.unknownReads + 1;
+    const post =
+      unknownReads >= QUOTA_ALERT_UNKNOWN_READS &&
+      state.lastKnown !== null &&
+      state.lastPostedLevel !== "unknown"
+        ? "unknown"
+        : undefined;
+    return { post, lastKnown: state.lastKnown, unknownReads };
+  }
+  const posted = state.lastPostedLevel;
+  let post: PostedLevel | undefined;
+  if (level === "near" || level === "exhausted") {
+    post = posted === level ? undefined : level;
+  } else if (
+    posted === "near" ||
+    posted === "exhausted" ||
+    posted === "unknown"
+  ) {
+    post = "ok";
+  }
+  return { post, lastKnown: level, unknownReads: 0 };
+}
+
+const iso = (at: number) => `${new Date(at).toISOString().slice(0, 16)}Z`;
+const clockTime = (at: number) =>
+  `${new Date(at).toISOString().slice(11, 16)}Z`;
+const percent = (value: number) => `${Math.floor(value)}%`;
+
+/**
+ * The one line posted: the ear, the level, the weekly and five-hour percent when known, the
+ * weekly reset (ISO, UTC) and when the reading was taken. Plain text: no mention can be in it
+ * (the ear name is config-validated, the rest is numbers and fixed words).
+ */
+export function quotaAlertLine(
+  ear: string,
+  post: PostedLevel,
+  reading: QuotaReading,
+  readAt: number,
+  context: { lastKnown?: QuotaLevel | null; unknownReads?: number } = {},
+): string {
+  const read = `(read ${clockTime(readAt)})`;
+  if (post === "unknown") {
+    const since = context.lastKnown ? ` since ${context.lastKnown}` : "";
+    return `${ear} quota can't be read: ${reading.problem ?? "the check failed"}; ${context.unknownReads ?? QUOTA_ALERT_UNKNOWN_READS} reads in a row${since} ${read}`;
+  }
+  const windows: string[] = [];
+  if (reading.weeklyPercent !== undefined) {
+    windows.push(`weekly ${percent(reading.weeklyPercent)}`);
+  }
+  if (reading.fiveHourPercent !== undefined) {
+    windows.push(`5h ${percent(reading.fiveHourPercent)}`);
+  }
+  const resets =
+    reading.weeklyResetsAt !== undefined
+      ? Date.parse(reading.weeklyResetsAt)
+      : Number.NaN;
+  const parts = [windows.join(", ")];
+  if (Number.isFinite(resets)) parts.push(`weekly resets ${iso(resets)}`);
+  const head = post === "ok" ? `${ear} quota back` : `${ear} quota ${post}`;
+  return `${head}: ${parts.filter((part) => part !== "").join("; ")} ${read}`;
+}
+
+export interface QuotaAlertDeps {
+  clock: Clock;
+  timers: Timers;
+  /** The ears in the config now. */
+  ears: () => string[];
+  /** An ear's quotaAlert config now, or undefined for an ear no longer configured. */
+  config: (ear: string) => QuotaAlertConfig | undefined;
+  /** One usage read for a Claude config directory (`readQuota`). Never throws by contract. */
+  read: (claudeConfigDir: string, now: number) => Promise<QuotaReading>;
+  /** Posts one line through the daemon's own outbound path. Throws when nothing was posted. */
+  post: (ear: string, chatId: string, text: string) => Promise<void>;
+  load: (ear: string) => string | undefined;
+  save: (ear: string, value: string) => void;
+  log: (level: "info" | "warn", event: string, fields: object) => void;
+}
+
+export class QuotaAlert {
+  private readonly deps: QuotaAlertDeps;
+  private readonly states = new Map<string, QuotaAlertState>();
+  private readonly timers = new Map<string, unknown>();
+  private readonly inFlight = new Map<string, Promise<void>>();
+  private stopped = false;
+
+  public constructor(deps: QuotaAlertDeps) {
+    this.deps = deps;
+  }
+
+  /** Starts a read for every enabled ear now. */
+  public start(): void {
+    this.reconfigured();
+  }
+
+  /** After a config reload: ears turned off stop, ears turned on start. */
+  public reconfigured(): void {
+    if (this.stopped) return;
+    for (const ear of [...this.timers.keys()]) {
+      if (!this.enabled(ear)) {
+        this.deps.timers.clearTimeout(this.timers.get(ear));
+        this.timers.delete(ear);
+      }
+    }
+    for (const ear of this.deps.ears()) {
+      if (
+        this.enabled(ear) &&
+        !this.timers.has(ear) &&
+        !this.inFlight.has(ear)
+      ) {
+        this.schedule(ear, 0);
+      }
+    }
+  }
+
+  /** Every read in flight, settled: for tests and shutdown. */
+  public async settled(): Promise<void> {
+    await Promise.allSettled([...this.inFlight.values()]);
+  }
+
+  public view(ear: string): object {
+    const state = this.state(ear);
+    return {
+      enabled: this.enabled(ear),
+      level: state.level,
+      lastReadAt: state.lastReadAt,
+      lastPostedLevel: state.lastPostedLevel,
+      lastPostedAt: state.lastPostedAt,
+      ...(state.level === "unknown" && state.problem !== null
+        ? { problem: state.problem }
+        : {}),
+    };
+  }
+
+  public shutdown(): void {
+    this.stopped = true;
+    for (const timer of this.timers.values()) {
+      this.deps.timers.clearTimeout(timer);
+    }
+    this.timers.clear();
+  }
+
+  private enabled(ear: string): boolean {
+    const config = this.deps.config(ear);
+    return (
+      config !== undefined &&
+      config.enabled &&
+      config.chatId !== null &&
+      config.claudeConfigDir !== null
+    );
+  }
+
+  private state(ear: string): QuotaAlertState {
+    let state = this.states.get(ear);
+    if (!state) {
+      let raw: string | undefined;
+      try {
+        raw = this.deps.load(ear);
+      } catch {
+        raw = undefined;
+      }
+      state = parseQuotaAlertState(raw);
+      this.states.set(ear, state);
+    }
+    return state;
+  }
+
+  private schedule(ear: string, ms: number): void {
+    const existing = this.timers.get(ear);
+    if (existing !== undefined) this.deps.timers.clearTimeout(existing);
+    this.timers.set(
+      ear,
+      this.deps.timers.setTimeout(() => this.fire(ear), ms),
+    );
+  }
+
+  private fire(ear: string): void {
+    this.timers.delete(ear);
+    if (this.stopped || !this.enabled(ear)) return;
+    if (this.inFlight.has(ear)) {
+      // One read per ear at a time: the read in flight schedules the next when it settles.
+      return;
+    }
+    const run = this.readOnce(ear).finally(() => {
+      this.inFlight.delete(ear);
+      if (!this.stopped && this.enabled(ear) && !this.timers.has(ear)) {
+        const level = this.state(ear).level;
+        this.schedule(
+          ear,
+          level === "near" || level === "exhausted"
+            ? QUOTA_ALERT_FAST_POLL_MS
+            : QUOTA_ALERT_POLL_MS,
+        );
+      }
+    });
+    this.inFlight.set(ear, run);
+  }
+
+  private async readOnce(ear: string): Promise<void> {
+    const config = this.deps.config(ear);
+    if (!config?.claudeConfigDir) return;
+    const at = this.deps.clock.now();
+    let reading: QuotaReading;
+    try {
+      reading = await this.deps.read(config.claudeConfigDir, at);
+    } catch {
+      reading = { level: "unknown", problem: "usage read failed" };
+    }
+    // Turned off, or the daemon stopped, while the read was out: it posts nothing.
+    if (this.stopped || !this.enabled(ear)) return;
+    const chatId = this.deps.config(ear)?.chatId;
+    if (!chatId) return;
+    const state = this.state(ear);
+    const decision = quotaAlertDecide(state, reading.level);
+    if (state.level !== reading.level) {
+      this.deps.log("info", "quota_alert.level", {
+        ear,
+        level: reading.level,
+        ...(reading.problem ? { problem: reading.problem } : {}),
+      });
+    }
+    state.level = reading.level;
+    state.lastReadAt = at;
+    state.problem = reading.problem ?? null;
+    state.lastKnown = decision.lastKnown;
+    state.unknownReads = decision.unknownReads;
+    if (decision.post !== undefined) {
+      const text = quotaAlertLine(ear, decision.post, reading, at, {
+        lastKnown: decision.lastKnown,
+        unknownReads: decision.unknownReads,
+      });
+      try {
+        await this.deps.post(ear, chatId, text);
+        state.lastPostedLevel = decision.post;
+        state.lastPostedAt = this.deps.clock.now();
+        this.deps.log("info", "quota_alert.posted", {
+          ear,
+          chatId,
+          level: decision.post,
+        });
+      } catch (error) {
+        // Not marked posted: the next read, still a change, tries again.
+        this.deps.log("warn", "quota_alert.post_failed", {
+          ear,
+          chatId,
+          level: decision.post,
+          failure: error instanceof Error ? error.name : "unknown",
+        });
+      }
+    }
+    if (this.stopped) return;
+    try {
+      this.deps.save(ear, JSON.stringify(state));
+    } catch {
+      this.deps.log("warn", "quota_alert.save_failed", { ear });
+    }
+  }
+}

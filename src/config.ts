@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { CLASS_BY_NAME } from "./canticle/ids.ts";
 import { ROOM_POLICIES, type RoomPolicy } from "./egress.ts";
 import { parseCompaction, type CompactionConfig } from "./elective.ts";
+import { parseQuotaAlert, type QuotaAlertConfig } from "./quota-alert.ts";
 import type { Mode } from "./types.ts";
 
 export interface ChannelConfig {
@@ -40,6 +41,11 @@ export interface EarConfig {
    * turn's end, when the session asks. Off by default; never a guessed pane.
    */
   compaction: CompactionConfig;
+  /**
+   * Quota alerts to the room: the daemon reads the seat's Claude subscription usage and posts
+   * one line to `chatId` (one of this ear's channels) when the level changes. Off by default.
+   */
+  quotaAlert: QuotaAlertConfig;
 }
 
 export interface Config {
@@ -810,6 +816,7 @@ export function parseConfig(candidate: unknown): Config {
       instructions: (value.instructions as string | undefined) ?? "",
       sendFileRoots: [...(sendFileRoots as string[])],
       compaction: parseCompaction(value.compaction, name),
+      quotaAlert: parseQuotaAlert(value.quotaAlert, name, channels),
     };
   }
 

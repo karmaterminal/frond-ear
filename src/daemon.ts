@@ -58,6 +58,8 @@ import {
 } from "./egress.ts";
 import { ElectiveCompaction, systemTmux, type TmuxRunner } from "./elective.ts";
 import type { StructuredLogger } from "./logger.ts";
+import { QuotaAlert } from "./quota-alert.ts";
+import { readQuota, type QuotaFetch } from "./quota.ts";
 import {
   WakeLimiter,
   classify,
@@ -238,6 +240,11 @@ export interface DaemonOptions {
    * fake. Only ever called for an ear whose config enables it, with its own tmuxTarget.
    */
   tmux?: TmuxRunner;
+  /**
+   * The usage read of quota alerts (`ears.<ear>.quotaAlert`): the global fetch by default;
+   * tests pass a fake. Only ever called by `readQuota`, with GET to QUOTA_URL.
+   */
+  quotaFetch?: QuotaFetch;
 }
 
 interface Client {
@@ -720,6 +727,8 @@ export class Daemon {
    */
   /** Elective compaction (#176): requests, their seams and proofs, in memory only. */
   private readonly elective: ElectiveCompaction;
+  /** Quota alerts to the room (`ears.<ear>.quotaAlert`), off unless an ear enables them. */
+  private readonly quotaAlert: QuotaAlert;
   /** Ears whose pane the daemon is typing into: their Discord batches wait (#176). */
   private readonly typing = new Set<string>();
   /**
@@ -818,6 +827,24 @@ export class Daemon {
         }
       },
     });
+    this.quotaAlert = new QuotaAlert({
+      clock: this.clock,
+      timers: this.timers,
+      ears: () => Object.keys(this.config.ears),
+      config: (ear) => this.config.ears[ear]?.quotaAlert,
+      // The seat's own config directory; readQuota reads its token and sends it nowhere else.
+      read: (claudeConfigDir, now) =>
+        readQuota(
+          { CLAUDE_CONFIG_DIR: claudeConfigDir },
+          now,
+          options.quotaFetch,
+        ),
+      post: (ear, chatId, text) => this.postQuotaAlert(ear, chatId, text),
+      load: (ear) => this.store.runtimeState(`quota_alert.${ear}`),
+      save: (ear, value) =>
+        this.store.setRuntimeState(`quota_alert.${ear}`, value),
+      log: (level, event, fields) => this.logger.log(level, event, fields),
+    });
     this.botLimiter = new WakeLimiter(options.config.botLoop);
     this.ambientLimiter = new WakeLimiter(options.config.ambientWake);
     this.batchesBefore = this.store.batchHighWater();
@@ -871,6 +898,7 @@ export class Daemon {
     this.canticle?.start();
     // Schedules that came due while the daemon was down are owed now, coalesced.
     this.wakeTick();
+    this.quotaAlert.start();
   }
 
   /**
@@ -990,6 +1018,7 @@ export class Daemon {
     this.prune();
     this.tick();
     this.canticle?.reconfigured();
+    this.quotaAlert.reconfigured();
     // An ear back in the config, or a lifted pause: what it is owed goes out now.
     this.wakeTick();
   }
@@ -4880,7 +4909,7 @@ export class Daemon {
    * through here, so it is checked again; an earlier allow is never reused.
    */
   private async roomOutput<T>(
-    client: Client,
+    client: Client | undefined,
     chatEar: string,
     output: RoomOutput,
     write: (permit: RoomPermit) => Promise<T>,
@@ -4922,12 +4951,15 @@ export class Daemon {
    * is judged as canticle_custody and ear_status judge it, over the last CUSTODY_WINDOW_MS.
    * A session it superseded, or whose ear was removed, keeps the exposures of its own
    * attach, but frond-ear can't place them against a boundary; a CLI or tools-only
-   * connection has none. Both read as unknown.
+   * connection has none, nor has the daemon speaking for itself (no client: a quota alert). Both read as unknown.
    */
-  private speakerCustody(client: Client, chatEar: string): SpeakerCustody {
-    const sessionId = client.sessionId ?? null;
+  private speakerCustody(
+    client: Client | undefined,
+    chatEar: string,
+  ): SpeakerCustody {
+    const sessionId = client?.sessionId ?? null;
     if (
-      client.ear !== undefined &&
+      client?.ear !== undefined &&
       this.isAttachedSession(client, client.ear)
     ) {
       const { view, since } = this.custodyOver(client.ear, CUSTODY_WINDOW_MS);
@@ -4948,7 +4980,7 @@ export class Daemon {
       idleCompactDueAt: null,
       now,
     };
-    if (client.attachedAs === undefined) {
+    if (client === undefined || client.attachedAs === undefined) {
       return {
         ear: chatEar,
         speaker: "other",
@@ -5539,6 +5571,37 @@ export class Daemon {
   }
 
   /**
+   * A quota alert (quota-alert.ts): one line from the daemon itself, through the same path
+   * a reply takes, the egress gate (as a speaker with no session, like `frond-ear send`),
+   * the write-ahead send ledger and the bot's REST client. Only to a chat that routes to
+   * this ear now (`earForChat`, the rule `reply` keeps). Throws when nothing was posted.
+   */
+  private async postQuotaAlert(
+    ear: string,
+    chatId: string,
+    text: string,
+  ): Promise<void> {
+    if (this.closing || this.stopped) {
+      throw new Error("the daemon is shutting down");
+    }
+    if (this.earForChat(chatId) !== ear) {
+      throw new Error(`chat ${chatId} does not route to ear ${ear}`);
+    }
+    await this.roomOutput(
+      undefined,
+      ear,
+      {
+        tool: "reply",
+        chatId,
+        replyTo: undefined,
+        identity: replyKey(chatId, undefined, text, []),
+      },
+      (permit) => this.sendReply(permit, chatId, text, undefined, null),
+    );
+    this.store.increment(`quota_alerts_posted.${ear}`);
+  }
+
+  /**
    * Sends a reply as one Discord message per chunk, and returns their ids. An
    * identical retry of a reply that did not finish resumes it (#55): `earlier`
    * lists the parts Discord had already confirmed, which are not posted again,
@@ -5913,6 +5976,7 @@ export class Daemon {
           pressure: this.pressureView(name),
           hold: this.holdView(name),
           compaction: this.elective.view(name),
+          quotaAlert: this.quotaAlert.view(name),
           ...(canticleDelivery ? { canticleDelivery } : {}),
           ...(canticleCustody ? { canticleCustody } : {}),
           ...(canticleExposure ? { canticleExposure } : {}),
@@ -6049,6 +6113,7 @@ export class Daemon {
     }
     this.canticle?.stop();
     this.elective.shutdown();
+    this.quotaAlert.shutdown();
     let drained = true;
     if (this.inFlight.size > 0) {
       let timeout: NodeJS.Timeout | undefined;
