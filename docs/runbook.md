@@ -473,6 +473,9 @@ minutes after its last request. The `hold_compaction` tool lets the session say 
   60% of it (600000 for a 1M window, 120000 for 200k), for example by prefixing the hook's
   command: `FROND_EAR_HOLD_CEILING=600000 node /path/to/frond-ear/src/cli.ts precompact --ear <ear> --hook`.
   Unset or unusable, a hold blocks nothing.
+- **Claude Code only.** On a `copilot-extension` ear the tool is refused and nothing is held:
+  Copilot CLI's `preCompact` hook only notifies and can't block a compaction (#177). The Copilot
+  installer leaves the tool out.
 - **Everything else allows**: a manual `/compact`, another session, an expired hold, a down
   daemon, and stdin that is malformed, oversized or never ends. The hook does its work in a child
   process and kills it at 4 s (stdin 1 s, daemon 2.5 s inside), so even a read that blocks

@@ -94,13 +94,10 @@ const REF_SCHEMA = {
 };
 
 /**
- * Tools only a Claude Code session can use, left out of the Copilot extension's list; the
- * daemon refuses them for a Copilot ear too. request_compaction (#176): Copilot CLI has
- * /compact, but no post-compaction hook to prove one ran (#177).
+ * Tools only a Claude Code session can use (hold_compaction, request_compaction), derived
+ * from the target capability table in targets.ts, which says why for each target (#177).
  */
-export const CLAUDE_ONLY_TOOLS: ReadonlySet<string> = new Set([
-  "request_compaction",
-]);
+export { CLAUDE_ONLY_TOOLS } from "./targets.ts";
 
 export const TOOLS = [
   {

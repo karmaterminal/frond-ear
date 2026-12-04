@@ -61,7 +61,8 @@ import { HttpDiscordRest, RecordingRest } from "./rest.ts";
 import { runSend } from "./send.ts";
 import { runStatus } from "./status-cli.ts";
 import { listenTcp, listenUnix } from "./server.ts";
-import { ancestorPids, ChannelShim, CLAUDE_ONLY_TOOLS, TOOLS } from "./shim.ts";
+import { ancestorPids, ChannelShim, TOOLS } from "./shim.ts";
+import { toolsForTarget } from "./targets.ts";
 import { EventStore } from "./store.ts";
 import { timeText } from "./store-recovery.ts";
 import type { DiscordMessage } from "./types.ts";
@@ -1108,7 +1109,7 @@ function runCopilotExtension(argv: string[]): void {
   const tcp = tcpTarget(env);
   const config = {
     ear,
-    tools: TOOLS.filter((tool) => !CLAUDE_ONLY_TOOLS.has(tool.name)),
+    tools: toolsForTarget("copilot-extension", TOOLS),
     ...(tcp
       ? {
           tcp,

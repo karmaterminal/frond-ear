@@ -166,6 +166,7 @@ import type {
   ReplyPart,
 } from "./store.ts";
 import { isDateTime, timeText, type StoreReset } from "./store-recovery.ts";
+import { targetCannot } from "./targets.ts";
 import type {
   BatchKind,
   Clock,
@@ -2779,6 +2780,20 @@ export class Daemon {
     }
     if (args.release !== undefined && args.release !== false) {
       throw new Error("release must be true");
+    }
+    // Setting, not releasing: a target whose pre-compaction hook can't block would be told
+    // "held" for a hold nothing enforces (#177 C2). Release stays open to the owner on any
+    // target, so a hold set before a reload changed the ear's target can still be lifted
+    // (#183 review).
+    const target = this.config.ears[ear]?.target;
+    if (target === undefined) {
+      throw new Error(`unknown ear ${ear}; nothing was held`);
+    }
+    const cannot = targetCannot(target, "holdCompaction");
+    if (cannot !== null) {
+      throw new Error(
+        `hold_compaction needs an ear whose pre-compaction hook can block; ear ${ear} is ${target}. ${cannot}. Nothing was held`,
+      );
     }
     const reason = stringArg(args, "reason", true).trim();
     if (reason === "" || reason.length > HOLD_LIMITS.maxReason) {
