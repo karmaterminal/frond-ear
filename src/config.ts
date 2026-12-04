@@ -4,6 +4,12 @@ import { join } from "node:path";
 
 import { CLASS_BY_NAME } from "./canticle/ids.ts";
 import { ROOM_POLICIES, type RoomPolicy } from "./egress.ts";
+import {
+  parseAccountFlip,
+  parseAccounts,
+  type AccountConfig,
+  type AccountFlipConfig,
+} from "./account-flip.ts";
 import { parseCompaction, type CompactionConfig } from "./elective.ts";
 import { parseQuotaAlert, type QuotaAlertConfig } from "./quota-alert.ts";
 import type { Mode } from "./types.ts";
@@ -46,6 +52,32 @@ export interface EarConfig {
    * one line to `chatId` (one of this ear's channels) when the level changes. Off by default.
    */
   quotaAlert: QuotaAlertConfig;
+  /**
+   * The seat's stored accounts (#181), in order, the first being the one it is on now. Their
+   * labels are all anyone sees; a credentialsFile path stays in the config.
+   */
+  accounts: AccountConfig[];
+  /** Account flip (#181), dry run only: says in the quotaAlert chat which account it would move to. */
+  accountFlip: AccountFlipConfig;
+}
+
+/**
+ * Seat credentials frond-ear knows of, never sent as a reply's file (🌫 on #182): every ear's
+ * stored accounts' `credentialsFile`, and each named seat directory's live `.credentials.json`
+ * and `.claude.json`, whether or not the quota alert or the flip is on. Derived from the config
+ * now, so a reload that adds an account protects its file at once.
+ */
+export function seatCredentialPaths(config: Config): string[] {
+  const paths = new Set<string>();
+  for (const ear of Object.values(config.ears)) {
+    for (const account of ear.accounts) paths.add(account.credentialsFile);
+    const dir = ear.quotaAlert.claudeConfigDir;
+    if (dir !== null) {
+      paths.add(join(dir, ".credentials.json"));
+      paths.add(join(dir, ".claude.json"));
+    }
+  }
+  return [...paths];
 }
 
 export interface Config {
@@ -807,6 +839,12 @@ export function parseConfig(candidate: unknown): Config {
         `ears.${name}.sendFileRoots must be an array of absolute directories (not /, no ..)`,
       );
     }
+    const quotaAlert = parseQuotaAlert(value.quotaAlert, name, channels);
+    const accounts = parseAccounts(
+      value.accounts,
+      name,
+      quotaAlert.claudeConfigDir,
+    );
     ears[name] = {
       target: target as EarTarget,
       channels,
@@ -816,7 +854,13 @@ export function parseConfig(candidate: unknown): Config {
       instructions: (value.instructions as string | undefined) ?? "",
       sendFileRoots: [...(sendFileRoots as string[])],
       compaction: parseCompaction(value.compaction, name),
-      quotaAlert: parseQuotaAlert(value.quotaAlert, name, channels),
+      quotaAlert,
+      accounts,
+      accountFlip: parseAccountFlip(value.accountFlip, name, {
+        target,
+        accounts,
+        quotaAlertEnabled: quotaAlert.enabled,
+      }),
     };
   }
 

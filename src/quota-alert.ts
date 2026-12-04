@@ -304,6 +304,28 @@ export interface QuotaAlertDeps {
   load: (ear: string) => string | undefined;
   save: (ear: string, value: string) => void;
   log: (level: "info" | "warn", event: string, fields: object) => void;
+  /**
+   * Runs after each reading is settled and stored, inside the same read (#181's account flip,
+   * dry run): one at a time per ear, and drained with it at shutdown. Not for a discarded read.
+   * `origin` is what `origin(ear)` said when the reading was taken, unchanged since (🌫 on
+   * #182): the hook checks it against the config it finds after each of its own waits.
+   * `provenance` is what `provenance(ear)` said just before the usage request and just after
+   * it returned: which login the reading is of, if it held still.
+   */
+  afterRead?: (
+    ear: string,
+    reading: QuotaReading,
+    at: number,
+    origin: string,
+    provenance: { before: string; after: string } | undefined,
+  ) => Promise<void>;
+  /** A fingerprint of the source a reading is taken for, captured as it is taken. */
+  origin?: (ear: string) => string;
+  /**
+   * Which login the seat is on, as a non-secret fingerprint (never a token), or undefined when
+   * the hook doesn't need it: taken on both sides of the usage request (🌫 on #182).
+   */
+  provenance?: (ear: string) => string | undefined;
 }
 
 export class QuotaAlert {
@@ -345,6 +367,19 @@ export class QuotaAlert {
         // Newly on, or pointed at another seat or chat: read it now, not at the next poll.
         this.schedule(ear, 0);
       }
+    }
+  }
+
+  /**
+   * Reads the ear again at once, on the source configured now (🌫 on #182): when a read in
+   * flight settles, if one is, else now. Never a second timer: one already set is moved up.
+   */
+  public rereadSoon(ear: string): void {
+    if (this.stopping || !this.enabled(ear)) return;
+    if (this.inFlight.has(ear)) {
+      this.reread.add(ear);
+    } else {
+      this.schedule(ear, 0);
     }
   }
 
@@ -445,7 +480,12 @@ export class QuotaAlert {
     const run = this.readOnce(ear).finally(() => {
       this.inFlight.delete(ear);
       const again = this.reread.delete(ear);
-      if (!this.stopping && this.enabled(ear) && !this.timers.has(ear)) {
+      // A re-read asked for replaces a timer already set (schedule clears it): never two.
+      if (
+        !this.stopping &&
+        this.enabled(ear) &&
+        (again || !this.timers.has(ear))
+      ) {
         const level = this.state(ear).level;
         this.schedule(
           ear,
@@ -466,12 +506,25 @@ export class QuotaAlert {
     const chatId = config?.chatId;
     if (!dir || !chatId) return;
     const at = this.deps.clock.now();
+    // Bound to this reading for good: whatever reloads while it is out, the hook judges the
+    // reading against the source it was taken for, never the one it finds.
+    const origin = this.deps.origin?.(ear) ?? "";
+    // The login on both sides of the request: a login changed by hand in the same directory
+    // while it was out leaves the reading's account unknown (🌫 on #182). Only the hook acts
+    // on that; this alert's own lines are as before.
+    const before = this.deps.provenance?.(ear);
     let reading: QuotaReading;
     try {
       reading = await this.deps.read(dir, at);
     } catch {
       reading = { level: "unknown", problem: "usage read failed" };
     }
+    const after =
+      before === undefined ? undefined : this.deps.provenance?.(ear);
+    const provenance =
+      before === undefined || after === undefined
+        ? undefined
+        : { before, after };
     // Turned off, or the daemon stopping, while the read was out: it posts nothing.
     if (this.stopping || !this.enabled(ear)) return;
     // Reloaded onto another seat or chat while the read was out (🌫 on #180): this reading
@@ -570,6 +623,10 @@ export class QuotaAlert {
       }
     }
     this.save(ear, state);
+    if (this.deps.afterRead && !this.stopping && this.enabled(ear)) {
+      // The post above was awaited: a reload in that time is the hook's to see, by `origin`.
+      await this.deps.afterRead(ear, reading, at, origin, provenance);
+    }
   }
 
   /** Writes an ear's state; false (logged) when it could not be written. */

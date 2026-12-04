@@ -261,6 +261,15 @@ These come from the pressure hook, not the daemon, and a seat opts in by install
   room last heard in `runtime_state`, so a restart doesn't repeat it (runbook, "Quota alerts to
   the room").
 
+- **Account flip, dry run** (off by default, `ears.<ear>.accounts` + `accountFlip`, #181).
+  `AccountFlip` (`src/account-flip.ts`) runs inside each quota alert read (`afterRead`). When the
+  account in use (the one whose `accountUuid` the seat's `.claude.json` names; otherwise nothing
+  is said) reads at the trigger level, it reads the other stored accounts in order after it with
+  `readAccountQuota` (their own 0600 file, opened without following symlinks and refused if it is
+  the live file by device and inode, never refreshed) and posts once through the same path
+  which account it would move to, or that every account is exhausted. It swaps nothing yet; only
+  labels leave the config (runbook, "Account flip, dry run").
+
 ## What is promised, and what isn't
 
 | Promised                                                                                                                | Kept by                                                                   |
