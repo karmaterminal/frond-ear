@@ -530,8 +530,9 @@ export class QuotaAlert {
     state.lastKnown = decision.lastKnown;
     state.unknownReads = decision.unknownReads;
     if (decision.post === undefined) {
-      // Nothing to say now: an alert still pending is no longer true, so it is dropped.
-      state.pending = null;
+      // Nothing to say now. A known level makes a pending alert untrue, so it is dropped;
+      // an unknown read says nothing about it, so it stays for the next retry (🌫 on #180).
+      if (reading.level !== "unknown") state.pending = null;
     } else {
       // The same post to the same chat as an unconfirmed one: the very same text, so the
       // send ledger can recognise it. Anything else is a new alert, written before its send.

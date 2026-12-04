@@ -917,3 +917,62 @@ test("an unconfirmed alert survives a switch to another seat, and the new seat's
   assert.match(attempts[1]!, /^seat quota back: weekly 3%/u);
   component.shutdown();
 });
+
+// 🌫 on #180: a lost acknowledgement, then one unknown read, then a restart. The retry must
+// still be the first text, inside the ledger's dedupe window.
+test("an unknown read between a lost acknowledgement and a restart keeps the pending text", async () => {
+  const clock = new FakeClock(NOW);
+  const timers = new FakeTimers(clock);
+  const attempts: string[] = [];
+  const saved = new Map<string, string>();
+  const levels: ("exhausted" | "unknown")[] = [
+    "exhausted",
+    "unknown",
+    "exhausted",
+  ];
+  let i = 0;
+  const make = () =>
+    new QuotaAlert({
+      clock,
+      timers,
+      ears: () => ["seat"],
+      config: () => ({
+        enabled: true,
+        chatId: CHANNEL,
+        claudeConfigDir: "/seat",
+      }),
+      read: async () => {
+        const level = levels[Math.min(i++, levels.length - 1)]!;
+        return level === "unknown"
+          ? { level, problem: "http 500" }
+          : { level, weeklyPercent: 100 };
+      },
+      post: async (_ear, _chat, text) => {
+        attempts.push(text);
+        if (attempts.length === 1) throw new Error("acknowledgement lost");
+      },
+      load: (ear) => saved.get(ear),
+      save: (ear, value) => saved.set(ear, value),
+      log: () => {},
+    });
+  let component = make();
+  component.start();
+  timers.advance(0);
+  await component.settled();
+  timers.advance(FAST);
+  await component.settled();
+  assert.equal(attempts.length, 1, "the unknown read posts nothing");
+  component.shutdown();
+  clock.advance(60_000);
+  component = make();
+  component.start();
+  timers.advance(0);
+  await component.settled();
+  assert.equal(attempts.length, 2);
+  assert.equal(
+    attempts[1],
+    attempts[0],
+    "the retry after the restart is the first text",
+  );
+  component.shutdown();
+});
