@@ -1040,3 +1040,36 @@ test("hold_compaction on a Copilot ear is refused with the target and the reason
     h.dispose();
   }
 });
+
+test("a hold set on a Claude ear stays releasable by its owner after a reload makes the ear Copilot; a new one is refused (#183 review)", async () => {
+  const claude = testConfig();
+  const h = harness(claude, { nonce: "hold-reload" });
+  try {
+    const shim = h.attach("scribe", { sessionId: SESSION });
+    const set = await h.call(shim, "hold_compaction", {
+      reason: "waiting on CI run 42",
+      ttl_seconds: 3_600,
+    });
+    assert.equal(set.ok, true, set.text);
+    // Only the target changes, so the same session stays attached and its hold stands.
+    const copilot = structuredClone(claude);
+    copilot.ears.scribe!.target = "copilot-extension";
+    h.daemon.reloadConfig(copilot);
+    assert.match((await auto(h)).block ?? "", /waiting on CI run 42/u);
+
+    const again = await h.call(shim, "hold_compaction", {
+      reason: "another",
+      ttl_seconds: 3_600,
+    });
+    assert.equal(again.ok, false, again.text);
+    assert.match(again.text, /Nothing was held/u);
+
+    const release = await h.call(shim, "hold_compaction", { release: true });
+    assert.equal(release.ok, true, release.text);
+    assert.match(release.text, /hold released/u);
+    assert.equal(await holdView(h, shim), null);
+    assert.equal((await auto(h)).block, undefined, "stock again");
+  } finally {
+    h.dispose();
+  }
+});
