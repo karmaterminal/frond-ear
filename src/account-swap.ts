@@ -2823,6 +2823,21 @@ export class AccountSwap {
       if (!seam) this.setTyping(ear, false);
       return { phase: record.phase, waits: waiting, seam };
     };
+    // 🌿 on #186 R1: the recorded bound first, as #185 does for its own. Past it, nothing is read,
+    // asked, signalled or written: halted for a person, whatever hold the swap has kept.
+    if (
+      record.rollbackBy !== null &&
+      this.deps.clock.now() >= record.rollbackBy
+    ) {
+      return {
+        phase: this.halt(
+          ear,
+          record,
+          `${why}; no idle seam to stop the seat at within ${SWAP_LIMITS.rollbackSeamMs / 60_000} min (its recorded bound passed)`,
+          this.notStopped(record),
+        ),
+      };
+    }
     if (!this.ready(config)) {
       return waits("the swap was turned off or its config changed");
     }
@@ -2858,7 +2873,14 @@ export class AccountSwap {
         at: this.deps.clock.now(),
         why: "why" in custody ? custody.why : null,
       });
-      if ("why" in custody) return waits(custody.why);
+      if ("why" in custody) {
+        // A hold not the swap's seen before the swap's own could be taken (🌿 on #186 R2), or a
+        // rez reader that can't answer (held, by #185's rule): the live login is recorded from
+        // this first sight, so lifting it never undoes an account move made under it
+        // (`parkMoved`, once the swap's own hold is taken).
+        if (custody.parks === true) this.parkSeen(ear, record);
+        return waits(custody.why);
+      }
       took = custody.took;
       rezFresh = true;
     }
@@ -3022,23 +3044,32 @@ export class AccountSwap {
   }
 
   /**
-   * A hold not the swap's stands (🌿 on #186): parked in the phase it is in, nothing written,
-   * the swap's own hold kept, delivery let go, and no stop-wait bound running (a fresh one
-   * starts if the stop wait resumes). Said once per park; logged on every poll.
+   * A hold not the swap's is seen, whether the swap's own came first or not (🌿 on #186, R2): no
+   * stop-wait bound runs while it stands, and the live login is recorded from the first sight
+   * (kept across a restart), so lifting it never undoes an account move made under it.
    */
-  private parkOther(ear: string, record: SwapRecord, other: string): SwapPhase {
+  private parkSeen(ear: string, record: SwapRecord): void {
     if (record.rollbackBy !== null) {
       record.rollbackBy = null;
       this.save(ear);
     }
     if (record.parkGeneration === null) {
       // What the live login was when the park began: a person's account move writes a fresh
-      // login under their hold, and lifting the hold must never undo it (🌿 on #186).
+      // login under their hold, and lifting the hold must never undo it.
       const dir = this.configOf(ear)?.claudeConfigDir ?? null;
       record.parkGeneration =
         dir === null ? "unreadable" : this.generation(ear, dir);
       this.save(ear);
     }
+  }
+
+  /**
+   * A hold not the swap's stands (🌿 on #186): parked in the phase it is in, nothing written,
+   * the swap's own hold kept, delivery let go, and no stop-wait bound running (a fresh one
+   * starts if the stop wait resumes). Said once per park; logged on every poll.
+   */
+  private parkOther(ear: string, record: SwapRecord, other: string): SwapPhase {
+    this.parkSeen(ear, record);
     this.setTyping(ear, false);
     this.log("warn", "account_swap.rollback_waits", {
       ear,
@@ -3130,6 +3161,16 @@ export class AccountSwap {
         halt: "the resumed Claude Code is not a version the swap was proved on, so it is not stopped",
       };
     }
+    // 🌿 on #186 R3: the forward stop's own refusals. With no Stop hook behind this seam, they
+    // keep it out of an elective compaction's window: refused, it waits (bounded), never signals.
+    const refused = () =>
+      this.deps.electiveBusy(ear)
+        ? "an elective compaction is in flight"
+        : this.deps.holdActive(ear)
+          ? "a hold_compaction stands"
+          : null;
+    const early = refused();
+    if (early !== null) return { wait: early };
     const socket = config.tmuxSocket;
     const argv = (...rest: string[]) =>
       socket === null ? rest : ["-S", socket, ...rest];
@@ -3186,6 +3227,15 @@ export class AccountSwap {
     // A hold not the swap's set meanwhile: someone else is taking the seat down; not signalled.
     const other = this.otherHold(ear, config);
     if (other !== null) return { park: other };
+    const late = refused();
+    if (late !== null) return { wait: late };
+    // The recorded bound, right before the signal too (R1).
+    if (
+      record.rollbackBy !== null &&
+      this.deps.clock.now() >= record.rollbackBy
+    ) {
+      return { wait: "the recorded bound passed before the signal" };
+    }
     try {
       this.deps.procs.terminate(claude);
     } catch (error) {
@@ -4561,7 +4611,7 @@ export class AccountSwap {
     ear: string,
     record: SwapRecord,
     config: Ready,
-  ): Promise<{ took: boolean } | { why: string }> {
+  ): Promise<{ took: boolean } | { why: string; parks?: boolean }> {
     let took = false;
     // The hold on record must be at the canonical name in the dir pinned at arm (🌿 on #185).
     if (
@@ -4593,12 +4643,11 @@ export class AccountSwap {
     if (record.hold === null) {
       const before = await this.ask(ear, config);
       if (before !== "not-held") {
-        return {
-          why:
-            before === "held"
-              ? "a hold not the swap's keeps the seat down"
-              : `${READER_TOO_OLD} (${before.unsupported})`,
-        };
+        // Held while the swap holds none: a hold not the swap's (🌿 on #186 R2). An answer rez
+        // can't give counts as held (#185's rule), so it too records the live login (`parks`).
+        return before === "held"
+          ? { why: "a hold not the swap's keeps the seat down", parks: true }
+          : { why: `${READER_TOO_OLD} (${before.unsupported})`, parks: true };
       }
       // takeHold checks the hold dir against the arm pin ("take").
       const taken = this.takeHold(ear, record, config);
