@@ -13,7 +13,9 @@
  *
  * or `abandoned` (nothing written: the seat resumes on the old account), `rolled_back` (the
  * outgoing login restored), or `halted` (left stopped, the rez hold kept, for a person). A
- * daemon restart mid-swap is settled by `recover`, never forgotten.
+ * daemon restart mid-swap is settled by `recover`, never forgotten. A stored state that can't be
+ * read is never acted on and never overwritten: every entry point refuses until a person repairs
+ * it.
  *
  * - **Preconditions** (§1) are checked when armed, again before the stop, and again
  *   immediately before the rename: the ear's source epoch, the seat's login (account uuid and
@@ -24,20 +26,33 @@
  *   pid among the shim's ancestors, the pane read idle, and all of it re-read right before
  *   SIGTERM. Delivery is held from the first pane read. SIGTERM only, waited for, bounded.
  * - **The rez hold** (q2, 🌿 on #181): the seat-survival kit's SEAT_REZ_DISABLED file. One
- *   already there stops the swap before anything is touched; otherwise the swap sets its own
- *   before the stop and releases only its own.
- * - **No live writer** (§3, q6 as 🌿 answered it): no shim holds the ear, the stopped Claude
- *   Code is gone, and nothing at or below it in the shim's own ancestor chain still runs with
- *   the seat's CLAUDE_CONFIG_DIR. Only those pids' environments are read, and only that one
- *   variable is kept; never a scan of every process.
+ *   already there stops the swap before anything is touched; otherwise the swap records its
+ *   intent (nonce and path), then sets its own before the stop, and releases only a file that
+ *   still holds its own nonce, at the path it recorded.
+ * - **No live writer** (§3, q6 as 🌿 answered it). Immediately before SIGTERM, Claude Code's
+ *   whole descendant tree is walked from it through `/proc/<pid>/task/<tid>/children` and
+ *   recorded: a lane it started under setsid keeps its parent pid until Claude Code exits, so
+ *   it is in the walk. After the stop, nothing is written while a shim holds the ear, while the
+ *   stopped Claude Code's pid lives, or while any pid of that walk (or of the shim's chain below
+ *   Claude Code) lives with the seat's CLAUDE_CONFIG_DIR or with an environment that can't be
+ *   read. Only those pids are looked at, and of each environment only that one variable is
+ *   kept; never a scan of every process. What this does not see: a process started outside
+ *   that tree with the seat's dir and no shim (a person's `claude` by hand, a cron job), and a
+ *   child Claude Code forks after the walk and before SIGTERM lands.
  * - **The write** (§3): one swap per seat dir across daemons by a kernel-released lock; the
  *   outgoing live file backed up from an O_NOFOLLOW fd; the target's bytes (from the checked fd)
- *   written to a 0600 temp beside the live file, fsynced, renamed over it, the directory
- *   fsynced, and read back with `timingSafeEqual`. Only the boolean is kept.
- * - **Rollback** (§5): the same procedure in reverse from the backup, once per swap.
+ *   written to a 0600 temp beside the live file, its identity recorded before any byte, fsynced,
+ *   renamed over it, the directory fsynced, and read back with `timingSafeEqual`. Only the
+ *   boolean is kept. Whether a rename happened is read from the files, never inferred from a
+ *   throw.
+ * - **Rollback** (§5): the same procedure in reverse from the backup, once per swap. A flip
+ *   back to an account with a backup newer than its stored file is refused until #181 q5 says
+ *   which copy to use.
  * - **Never** (§6): a token, a digest of one, a stored file's path or any `.claude.json` field
- *   but the uuid is logged, said, stored or shown. Labels, phases, pids and file generations
- *   (device, inode, size, mtime) only. Nothing here refreshes a token or starts a session.
+ *   but the uuid is logged, said, stored or shown. Labels, phases, pids, file generations
+ *   (device, inode, size, mtime), errno codes and the rez hold's own path only. Nothing here
+ *   refreshes a token or starts a session. A room line, a log line or the delivery hold failing
+ *   never changes what the swap does.
  */
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import {
@@ -47,6 +62,7 @@ import {
   fsyncSync,
   lstatSync,
   openSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   renameSync,
@@ -54,7 +70,7 @@ import {
   writeSync,
   type BigIntStats,
 } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 import {
@@ -81,6 +97,8 @@ export const SWAP_LIMITS = {
   /** After SIGTERM, how long the process and its shim may take to go. */
   stopMs: 30_000,
   stopPollMs: 250,
+  /** A descendant tree larger than this is not walked to its end: refused. */
+  maxTree: 4096,
 } as const;
 
 const LIVE_NAME = ".credentials.json";
@@ -102,6 +120,7 @@ export interface SwapStat {
   uid: number;
   mode: number;
   nlink: number;
+  mtimeMs: number;
   /** `dev:ino:size:mtimeNs`, as `readLiveGeneration` writes it. */
   generation: string;
   /** `dev:ino`. */
@@ -121,6 +140,8 @@ export interface SwapFs {
   rename(from: string, to: string): void;
   unlink(path: string): void;
   realpath(path: string): string;
+  /** A directory's entry names. */
+  list(dir: string): string[];
 }
 
 function toStat(stat: BigIntStats): SwapStat {
@@ -131,6 +152,7 @@ function toStat(stat: BigIntStats): SwapStat {
     uid: Number(stat.uid),
     mode: Number(stat.mode),
     nlink: Number(stat.nlink),
+    mtimeMs: Number(stat.mtimeMs),
     generation: `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}`,
     identity: `${stat.dev}:${stat.ino}`,
   };
@@ -155,9 +177,10 @@ export const systemSwapFs: SwapFs = {
   rename: (from, to) => renameSync(from, to),
   unlink: (path) => unlinkSync(path),
   realpath: (path) => realpathSync(path),
+  list: (dir) => readdirSync(dir),
 };
 
-/** The processes the swap looks at: only pids it was handed, never a scan of every one. */
+/** The processes the swap looks at: only pids it was handed or walked to, never every one. */
 export interface SwapProcs {
   /** `kill(pid, 0)`: false only on ESRCH (another user's pid reads alive: fail closed). */
   alive(pid: number): boolean;
@@ -168,6 +191,8 @@ export interface SwapProcs {
    * null when unset, undefined when it can't be read.
    */
   configDir(pid: number): string | null | undefined;
+  /** That pid's children (every thread's), or undefined when they can't be read. */
+  children(pid: number): number[] | undefined;
   /** The daemon's uid. */
   uid(): number;
 }
@@ -206,6 +231,23 @@ export const systemSwapProcs: SwapProcs = {
     }
     return null;
   },
+  children: (pid) => {
+    try {
+      const found = new Set<number>();
+      for (const tid of readdirSync(`/proc/${pid}/task`)) {
+        const text = readFileSync(`/proc/${pid}/task/${tid}/children`, "utf8");
+        for (const part of text.split(/\s+/u)) {
+          const child = Number(part);
+          if (part !== "" && Number.isSafeInteger(child) && child > 1) {
+            found.add(child);
+          }
+        }
+      }
+      return [...found];
+    } catch {
+      return undefined;
+    }
+  },
   uid: () => (typeof process.getuid === "function" ? process.getuid() : -1),
 };
 
@@ -220,7 +262,7 @@ const heldLocks = new Set<DatabaseSync>();
  * One swap per seat dir, across daemons: SQLite's own POSIX lock on a sidecar in the seat dir
  * (`db-lock.ts`), held by an open connection inside an exclusive transaction. The kernel drops
  * it when the process dies, however it dies, so a crash never leaves a stale lock. "held" when
- * another holds it.
+ * another holds it; throws when the lock can't be tried at all.
  */
 export function lockSeatSwap(seatDir: string): SeatLock | "held" {
   const connection = new DatabaseSync(
@@ -268,7 +310,7 @@ const PHASES: readonly string[] = [
 ];
 const SETTLED: readonly SwapPhase[] = ["rolled_back", "halted", "abandoned"];
 
-/** One swap, as written ahead to runtime state. Labels, uuids, pids, generations: no path. */
+/** One swap, as written ahead to runtime state. Labels, uuids, pids, generations, the hold's path. */
 export interface SwapRecord {
   id: string;
   phase: SwapPhase;
@@ -279,18 +321,22 @@ export interface SwapRecord {
   /** The holder session whose Stop was the seam. */
   sessionId: string | null;
   claudePid: number | null;
-  /** The holder shim's ancestor pids at the seam: the only pids ever looked at. */
+  /** The holder shim's ancestor pids at the seam. */
   hostPids: number[];
+  /** Claude Code's descendants, walked just before SIGTERM. */
+  tree: number[];
   /** The live file's generation when armed, after the stop, and as written. */
   armedGeneration: string;
   stoppedGeneration: string | null;
   writtenGeneration: string | null;
-  /** The temp's `dev:ino` once made: only that file is ever removed by that name. */
+  /** The temp's `dev:ino`, recorded before any byte: only that file is removed by that name. */
   temp: string | null;
   /** The outgoing login's backup: its name inside backupDir, never a path. */
   backup: string | null;
-  /** The nonce in the rez hold this swap set; null when it holds none. */
+  /** The nonce this swap's rez hold holds (recorded before the file is made), or null. */
   hold: string | null;
+  /** Where that hold is: released there, whatever the config says by then. */
+  holdPath: string | null;
   rolledBack: boolean;
   armedAt: number;
   armExpiresAt: number;
@@ -304,95 +350,107 @@ export interface SwapState {
   ineligible: string[];
 }
 
+/** A stored state that can't be read: refused, never repaired or overwritten. Fixed words. */
+export class SwapStateError extends Error {}
+
 const LABEL = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$/u;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 const GENERATION = /^\d+:\d+:\d+:\d+$|^absent$|^unreadable$/u;
+const REAL_GENERATION = /^\d+:\d+:\d+:\d+$/u;
 const IDENTITY = /^\d+:\d+$/u;
 const HEX = /^[0-9a-f]{16,64}$/u;
+const SESSION = /^[A-Za-z0-9-]{1,64}$/u;
 const BACKUP =
   /^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}\.\d{8}T\d{6}Z\.[0-9a-f]{16}(?:\.failed)?\.credentials\.json$/u;
+const PATH = (x: unknown): x is string =>
+  typeof x === "string" &&
+  x.startsWith("/") &&
+  !x.split("/").includes("..") &&
+  !/[\u0000-\u001f\u007f]/u.test(x);
 
-/** A stored state, read defensively: a malformed record is dropped whole. */
+/**
+ * A stored state, read strictly: nothing stored is a fresh state; anything else that isn't
+ * exactly a state, field by field, throws a SwapStateError (fixed words, no value in them).
+ */
 export function parseSwapState(raw: string | undefined): SwapState {
-  const fresh: SwapState = { swap: null, ineligible: [] };
-  if (raw === undefined) return fresh;
-  let v: Record<string, unknown>;
+  if (raw === undefined) return { swap: null, ineligible: [] };
+  let parsed: unknown;
   try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== "object") return fresh;
-    v = parsed as Record<string, unknown>;
+    parsed = JSON.parse(raw);
   } catch {
-    return fresh;
+    throw new SwapStateError("the swap's stored state is not JSON");
   }
-  const ineligible = Array.isArray(v.ineligible)
-    ? v.ineligible.filter(
-        (x): x is string => typeof x === "string" && LABEL.test(x),
-      )
-    : [];
-  const r = v.swap as Record<string, unknown> | null | undefined;
-  if (!r || typeof r !== "object") return { swap: null, ineligible };
-  const str = (x: unknown, re: RegExp) =>
-    typeof x === "string" && re.test(x) ? x : null;
-  const pid = (x: unknown) =>
-    typeof x === "number" && Number.isSafeInteger(x) && x > 1 ? x : null;
-  const time = (x: unknown) =>
-    typeof x === "number" && Number.isFinite(x) ? x : null;
-  const id = str(r.id, HEX);
-  const phase =
-    typeof r.phase === "string" && PHASES.includes(r.phase)
-      ? (r.phase as SwapPhase)
-      : null;
-  const from = str(r.from, LABEL);
-  const to = str(r.to, LABEL);
-  const fromUuid = str(r.fromUuid, UUID);
-  const toUuid = str(r.toUuid, UUID);
-  const armedGeneration = str(r.armedGeneration, GENERATION);
-  const armedAt = time(r.armedAt);
-  const armExpiresAt = time(r.armExpiresAt);
-  const updatedAt = time(r.updatedAt);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new SwapStateError("the swap's stored state is not an object");
+  }
+  const v = parsed as Record<string, unknown>;
   if (
-    id === null ||
-    phase === null ||
-    from === null ||
-    to === null ||
-    fromUuid === null ||
-    toUuid === null ||
-    armedGeneration === null ||
-    armedAt === null ||
-    armExpiresAt === null ||
-    updatedAt === null
+    !Array.isArray(v.ineligible) ||
+    !v.ineligible.every((x) => typeof x === "string" && LABEL.test(x))
   ) {
-    return { swap: null, ineligible };
+    throw new SwapStateError(
+      "the swap's stored state has a malformed ineligible list",
+    );
   }
+  const ineligible = [...(v.ineligible as string[])];
+  if (v.swap === null) return { swap: null, ineligible };
+  const r = v.swap as Record<string, unknown>;
+  const bad = (field: string) =>
+    new SwapStateError(
+      `the swap's stored state has a malformed swap record (${field})`,
+    );
+  if (!r || typeof r !== "object" || Array.isArray(r)) throw bad("record");
+  const str = (field: string, re: RegExp): string => {
+    const x = r[field];
+    if (typeof x !== "string" || !re.test(x)) throw bad(field);
+    return x;
+  };
+  const maybe = (field: string, re: RegExp): string | null =>
+    r[field] === null ? null : str(field, re);
+  const pidOk = (x: unknown) =>
+    typeof x === "number" && Number.isSafeInteger(x) && x > 1;
+  const pids = (field: string): number[] => {
+    const x = r[field];
+    if (!Array.isArray(x) || !x.every(pidOk)) throw bad(field);
+    return [...(x as number[])];
+  };
+  const time = (field: string): number => {
+    const x = r[field];
+    if (typeof x !== "number" || !Number.isFinite(x)) throw bad(field);
+    return x;
+  };
+  if (typeof r.phase !== "string" || !PHASES.includes(r.phase)) {
+    throw bad("phase");
+  }
+  if (r.claudePid !== null && !pidOk(r.claudePid)) throw bad("claudePid");
+  if (r.holdPath !== null && !PATH(r.holdPath)) throw bad("holdPath");
+  if (typeof r.rolledBack !== "boolean") throw bad("rolledBack");
+  if (r.why !== null && typeof r.why !== "string") throw bad("why");
   return {
     ineligible,
     swap: {
-      id,
-      phase,
-      from,
-      to,
-      fromUuid,
-      toUuid,
-      sessionId:
-        typeof r.sessionId === "string" &&
-        /^[A-Za-z0-9-]{1,64}$/u.test(r.sessionId)
-          ? r.sessionId
-          : null,
-      claudePid: pid(r.claudePid),
-      hostPids: Array.isArray(r.hostPids)
-        ? r.hostPids.flatMap((x) => (pid(x) === null ? [] : [x as number]))
-        : [],
-      armedGeneration,
-      stoppedGeneration: str(r.stoppedGeneration, GENERATION),
-      writtenGeneration: str(r.writtenGeneration, GENERATION),
-      temp: str(r.temp, IDENTITY),
-      backup: str(r.backup, BACKUP),
-      hold: str(r.hold, HEX),
-      rolledBack: r.rolledBack === true,
-      armedAt,
-      armExpiresAt,
-      updatedAt,
-      why: typeof r.why === "string" ? r.why : null,
+      id: str("id", HEX),
+      phase: r.phase as SwapPhase,
+      from: str("from", LABEL),
+      to: str("to", LABEL),
+      fromUuid: str("fromUuid", UUID),
+      toUuid: str("toUuid", UUID),
+      sessionId: maybe("sessionId", SESSION),
+      claudePid: r.claudePid as number | null,
+      hostPids: pids("hostPids"),
+      tree: pids("tree"),
+      armedGeneration: str("armedGeneration", GENERATION),
+      stoppedGeneration: maybe("stoppedGeneration", GENERATION),
+      writtenGeneration: maybe("writtenGeneration", GENERATION),
+      temp: maybe("temp", IDENTITY),
+      backup: maybe("backup", BACKUP),
+      hold: maybe("hold", HEX),
+      holdPath: r.holdPath as string | null,
+      rolledBack: r.rolledBack,
+      armedAt: time("armedAt"),
+      armExpiresAt: time("armExpiresAt"),
+      updatedAt: time("updatedAt"),
+      why: r.why as string | null,
     },
   };
 }
@@ -416,6 +474,7 @@ export interface AccountSwapDeps {
   config(ear: string): SwapEar | undefined;
   fs: SwapFs;
   procs: SwapProcs;
+  /** `lockSeatSwap`. May throw: the swap treats a throw as a lock not taken. */
   lock(seatDir: string): SeatLock | "held";
   tmux: TmuxRunner;
   /** The ear's source epoch now (`AccountFlip.origin`): compared only, never stored. */
@@ -436,12 +495,13 @@ export interface AccountSwapDeps {
   electiveBusy(ear: string): boolean;
   /** A hold_compaction stands for the ear. */
   holdActive(ear: string): boolean;
-  /** Holds (or lets go) the ear's Discord batches. */
+  /** Holds (or lets go) the ear's Discord batches. May throw: never fatal. */
   typing(ear: string, on: boolean): void;
-  /** One room line. Labels and fixed words only. */
+  /** One room line. Labels and fixed words only. May throw: never fatal. */
   say(ear: string, text: string): void;
   load(ear: string): string | undefined;
   save(ear: string, value: string): void;
+  /** May throw: never fatal. */
   log(level: "info" | "warn", event: string, fields: object): void;
 }
 
@@ -465,8 +525,35 @@ const stamp = (at: number) =>
 const sameBytes = (a: Uint8Array, b: Uint8Array) =>
   a.length === b.length && timingSafeEqual(a, b);
 
+/** An error's errno code (or its class name): never its message, which can hold a path. */
+export function errorCode(error: unknown): string {
+  const code = (error as { code?: unknown } | null)?.code;
+  if (typeof code === "string" && /^[A-Z][A-Z0-9_]{0,31}$/u.test(code)) {
+    return code;
+  }
+  return error instanceof Error ? error.name.slice(0, 40) : "unknown";
+}
+
+const reason = (error: unknown, otherwise: string) =>
+  error instanceof Refusal
+    ? error.message
+    : `${otherwise} (${errorCode(error)})`;
+
+/**
+ * An outgoing backup of `label` (`.` escaped). A `.failed` file is not one: it holds whatever was
+ * live when a rollback ran, which may not be that account's login at all.
+ */
+const backupOf = (label: string) =>
+  new RegExp(
+    `^${label.replace(/\./gu, "\\.")}\\.\\d{8}T\\d{6}Z\\.[0-9a-f]{16}\\.credentials\\.json$`,
+    "u",
+  );
+
+type Ready = SwapEar & { claudeConfigDir: string; tmuxTarget: string };
+
 export class AccountSwap {
   private readonly deps: AccountSwapDeps;
+  /** Only states that were read: nothing saves an ear whose state could not be. */
   private readonly states = new Map<string, SwapState>();
   /** The epoch each armed swap was planned under: memory only (it holds config). */
   private readonly origins = new Map<string, string>();
@@ -477,45 +564,106 @@ export class AccountSwap {
     this.deps = deps;
   }
 
-  // ---- reading the world -----------------------------------------------------------------
+  // ---- notifications: never fatal ------------------------------------------------------------
 
-  private state(ear: string): SwapState {
-    let state = this.states.get(ear);
-    if (!state) {
-      let raw: string | undefined;
-      try {
-        raw = this.deps.load(ear);
-      } catch {
-        raw = undefined;
-      }
-      state = parseSwapState(raw);
-      this.states.set(ear, state);
+  private log(level: "info" | "warn", event: string, fields: object): void {
+    try {
+      this.deps.log(level, event, fields);
+    } catch {
+      // A log line can't change what the swap does.
     }
-    return state;
   }
 
-  private save(ear: string): boolean {
-    const record = this.state(ear).swap;
-    if (record) record.updatedAt = this.deps.clock.now();
+  /** An unexpected throw, caught: its errno code is logged, nothing else of it. */
+  private unexpected(ear: string, where: string, error: unknown): void {
+    this.log("warn", "account_swap.unexpected", {
+      ear,
+      where,
+      code: errorCode(error),
+    });
+  }
+
+  private say(ear: string, text: string): void {
     try {
-      this.deps.save(ear, JSON.stringify(this.state(ear)));
+      this.deps.say(ear, text);
+    } catch (error) {
+      this.unexpected(ear, "say", error);
+    }
+  }
+
+  private setTyping(ear: string, on: boolean): void {
+    if (on === this.holding.has(ear)) return;
+    if (on) this.holding.add(ear);
+    else this.holding.delete(ear);
+    try {
+      this.deps.typing(ear, on);
+    } catch (error) {
+      this.unexpected(ear, "typing", error);
+    }
+  }
+
+  private configOf(ear: string): SwapEar | undefined {
+    try {
+      return this.deps.config(ear);
+    } catch (error) {
+      this.unexpected(ear, "config", error);
+      return undefined;
+    }
+  }
+
+  // ---- state ---------------------------------------------------------------------------------
+
+  /** The ear's state, or why it can't be read: then nothing acts, and nothing saves over it. */
+  private load(ear: string): SwapState | { unreadable: string } {
+    const kept = this.states.get(ear);
+    if (kept) return kept;
+    let raw: string | undefined;
+    try {
+      raw = this.deps.load(ear);
+    } catch (error) {
+      this.unexpected(ear, "load", error);
+      const why = "the swap's stored state could not be loaded";
+      this.log("warn", "account_swap.state_unreadable", { ear, why });
+      return { unreadable: why };
+    }
+    try {
+      const state = parseSwapState(raw);
+      this.states.set(ear, state);
+      return state;
+    } catch (error) {
+      const why =
+        error instanceof SwapStateError
+          ? error.message
+          : "the swap's stored state could not be read";
+      this.log("warn", "account_swap.state_unreadable", { ear, why });
+      return { unreadable: why };
+    }
+  }
+
+  /** Writes a state that was read; false (logged) when it could not be written. */
+  private save(ear: string): boolean {
+    const state = this.states.get(ear);
+    if (!state) return false;
+    if (state.swap) state.swap.updatedAt = this.deps.clock.now();
+    try {
+      this.deps.save(ear, JSON.stringify(state));
       return true;
-    } catch {
-      this.deps.log("warn", "account_swap.save_failed", { ear });
+    } catch (error) {
+      this.unexpected(ear, "save", error);
       return false;
     }
   }
 
-  /** A phase, written ahead. Throws a refusal when it can't be: nothing acts on an unsaved step. */
+  /** A phase, written ahead (one retry). Throws a refusal, the phase unchanged, when it can't be. */
   private enter(ear: string, record: SwapRecord, phase: SwapPhase): void {
     const prior = record.phase;
     record.phase = phase;
-    if (!this.save(ear)) {
+    if (!this.save(ear) && !this.save(ear)) {
       // Not entered: the step it was written ahead for never runs.
       record.phase = prior;
       throw new Refusal("the swap's state could not be written ahead");
     }
-    this.deps.log("info", "account_swap.phase", {
+    this.log("info", "account_swap.phase", {
       ear,
       id: record.id,
       phase,
@@ -525,10 +673,7 @@ export class AccountSwap {
   }
 
   /** Whether the config lets the swap act for this ear at all. */
-  private ready(config: SwapEar | undefined): config is SwapEar & {
-    claudeConfigDir: string;
-    tmuxTarget: string;
-  } {
+  private ready(config: SwapEar | undefined): config is Ready {
     return (
       config !== undefined &&
       config.target === "claude-channel" &&
@@ -553,11 +698,12 @@ export class AccountSwap {
   }
 
   /** The live file's generation, by lstat (a symlink reads as its own, never followed). */
-  private generation(dir: string): string {
+  private generation(ear: string, dir: string): string {
     try {
       const stat = this.deps.fs.lstat(join(dir, LIVE_NAME));
       return stat === undefined ? "absent" : stat.generation;
-    } catch {
+    } catch (error) {
+      this.unexpected(ear, "generation", error);
       return "unreadable";
     }
   }
@@ -573,6 +719,39 @@ export class AccountSwap {
   }
 
   /**
+   * Null when no backup of `account` is newer than its stored file, else why: which copy a
+   * flip back must use is #181 q5, still open, so such a target is refused rather than given
+   * the stale stored copy.
+   */
+  private staleStored(
+    ear: string,
+    config: SwapEar,
+    account: AccountConfig,
+  ): string | null {
+    const dir = config.accountFlip.swap.backupDir as string;
+    try {
+      const mine = this.deps.fs
+        .list(dir)
+        .filter((name) => backupOf(account.label).test(name));
+      if (mine.length === 0) return null;
+      const stored = this.deps.fs.lstat(account.credentialsFile);
+      const newer = mine.some((name) => {
+        const backup = this.deps.fs.lstat(join(dir, name));
+        return (
+          backup !== undefined &&
+          (stored === undefined || backup.mtimeMs > stored.mtimeMs)
+        );
+      });
+      return newer
+        ? `account ${account.label} has a backup newer than its stored file; which copy a flip back uses is open (#181 q5), so it is refused until a person re-stores it`
+        : null;
+    } catch (error) {
+      this.unexpected(ear, "backups", error);
+      return `the backups of account ${account.label} can't be compared with its stored file (${errorCode(error)})`;
+    }
+  }
+
+  /**
    * Every plan check again (§1), at a commit point. Null to go on, else why not. `generation`
    * is the live file's generation the step expects: the armed one before the stop, the one
    * recorded after the stop at the rename.
@@ -582,9 +761,10 @@ export class AccountSwap {
     record: SwapRecord,
     generation: string,
   ): string | null {
-    const config = this.deps.config(ear);
-    if (!this.ready(config))
+    const config = this.configOf(ear);
+    if (!this.ready(config)) {
       return "the swap was turned off or its config changed";
+    }
     if (
       !this.account(config, record.from, record.fromUuid) ||
       !this.account(config, record.to, record.toUuid)
@@ -598,10 +778,11 @@ export class AccountSwap {
     if (!("uuid" in live) || live.uuid !== record.fromUuid) {
       return "the seat's login changed since the plan";
     }
-    if (this.generation(config.claudeConfigDir) !== generation) {
+    if (this.generation(ear, config.claudeConfigDir) !== generation) {
       return "the seat's live credentials file changed since the plan";
     }
-    if (this.state(ear).ineligible.includes(record.to)) {
+    const state = this.states.get(ear);
+    if (state?.ineligible.includes(record.to)) {
       return `account ${record.to} is marked ineligible`;
     }
     if (this.deps.electiveBusy(ear))
@@ -617,9 +798,12 @@ export class AccountSwap {
    * Arms the swap, or says why not. Touches no file.
    */
   public arm(ear: string, input: { target: string; origin: string }): string {
-    const config = this.deps.config(ear);
+    const state = this.load(ear);
+    if ("unreadable" in state) {
+      return `not armed: ${state.unreadable}; nothing acts until a person repairs it`;
+    }
+    const config = this.configOf(ear);
     if (!this.ready(config)) return "not armed: the swap is off for this ear";
-    const state = this.state(ear);
     const current = state.swap;
     if (
       current?.phase === "armed" &&
@@ -631,8 +815,9 @@ export class AccountSwap {
     if (current && !SETTLED.includes(current.phase)) {
       return `not armed: a swap is already ${current.phase} for this ear; one at a time`;
     }
-    if (this.deps.electiveBusy(ear))
+    if (this.deps.electiveBusy(ear)) {
       return "not armed: an elective compaction is in flight";
+    }
     if (this.deps.holdActive(ear)) return "not armed: a hold_compaction stands";
     if (state.ineligible.includes(input.target)) {
       return `not armed: account ${input.target} is marked ineligible until a person clears it`;
@@ -647,8 +832,15 @@ export class AccountSwap {
         : undefined;
     const to = config.accounts.find((a) => a.label === input.target);
     if (!from) return "not armed: the account in use is not established";
-    if (!to || to === from)
+    if (!to || to === from) {
       return "not armed: the target is not another configured account";
+    }
+    const generation = this.generation(ear, config.claudeConfigDir);
+    if (!REAL_GENERATION.test(generation)) {
+      return "not armed: the seat's live credentials file is absent or unreadable";
+    }
+    const stale = this.staleStored(ear, config, to);
+    if (stale !== null) return `not armed: ${stale}`;
     const now = this.deps.clock.now();
     state.swap = {
       id: randomBytes(8).toString("hex"),
@@ -660,12 +852,14 @@ export class AccountSwap {
       sessionId: null,
       claudePid: null,
       hostPids: [],
-      armedGeneration: this.generation(config.claudeConfigDir),
+      tree: [],
+      armedGeneration: generation,
       stoppedGeneration: null,
       writtenGeneration: null,
       temp: null,
       backup: null,
       hold: null,
+      holdPath: null,
       rolledBack: false,
       armedAt: now,
       armExpiresAt: now + SWAP_LIMITS.armMs,
@@ -677,7 +871,7 @@ export class AccountSwap {
       state.swap = current;
       return "not armed: its state could not be written";
     }
-    this.deps.log("info", "account_swap.armed", {
+    this.log("info", "account_swap.armed", {
       ear,
       from: from.label,
       to: to.label,
@@ -689,26 +883,30 @@ export class AccountSwap {
 
   /**
    * The holder session's Stop hook, with the pid of its Claude Code. Runs the swap to its end
-   * or back to armed, and returns the phase it left. Never throws.
+   * or back to armed, and returns the phase it left ("unreadable": its state can't be read, so
+   * nothing was done). Never throws.
    */
   public async seam(
     ear: string,
     sessionId: string,
     claudePid: number,
-  ): Promise<SwapPhase | "none"> {
-    const record = this.state(ear).swap;
+  ): Promise<SwapPhase | "none" | "unreadable"> {
+    const state = this.load(ear);
+    if ("unreadable" in state) return "unreadable";
+    const record = state.swap;
     if (!record || record.phase !== "armed") return "none";
     if (this.busy.has(ear)) return record.phase;
     if (this.deps.clock.now() >= record.armExpiresAt) {
       return this.abandon(ear, record, "no idle seam within the arm window");
     }
     const pids = this.deps.hostPids(ear, sessionId);
-    if (pids === undefined)
+    if (pids === undefined) {
       return this.skip(
         ear,
         record,
         "the Stop is not from the session holding the ear",
       );
+    }
     if (
       !Number.isSafeInteger(claudePid) ||
       claudePid <= 1 ||
@@ -724,13 +922,19 @@ export class AccountSwap {
     try {
       return await this.commit(ear, record, sessionId, claudePid, pids);
     } catch (error) {
-      // An unexpected throw before the stop left the seat untouched; after it, rollback decides.
-      const why =
-        error instanceof Refusal ? error.message : "an unexpected failure";
-      if (record.phase === "armed") return this.abandon(ear, record, why);
-      if (record.phase === "writing") return this.rollbackNow(ear, record, why);
-      if (record.phase === "stopping" || record.phase === "stopped")
+      // Every step settles its own failures; this is only what none of them expected.
+      this.unexpected(ear, "seam", error);
+      const why = reason(error, "an unexpected failure");
+      if (
+        record.phase === "armed" ||
+        record.phase === "stopping" ||
+        record.phase === "stopped"
+      ) {
         return this.abandon(ear, record, why);
+      }
+      if (record.phase === "writing" || record.phase === "rolling_back") {
+        return this.halt(ear, record, why);
+      }
       return record.phase;
     } finally {
       this.busy.delete(ear);
@@ -741,18 +945,30 @@ export class AccountSwap {
     this.setTyping(ear, false);
     record.why = why;
     this.save(ear);
-    this.deps.log("info", "account_swap.skipped", { ear, why });
+    this.log("info", "account_swap.skipped", { ear, why });
     return record.phase;
   }
 
-  private setTyping(ear: string, on: boolean): void {
-    if (on && !this.holding.has(ear)) {
-      this.holding.add(ear);
-      this.deps.typing(ear, true);
-    } else if (!on && this.holding.has(ear)) {
-      this.holding.delete(ear);
-      this.deps.typing(ear, false);
+  /** Claude Code's descendants, walked down from it; null when the walk can't be completed. */
+  private walk(claudePid: number): number[] | null {
+    const seen = new Set<number>();
+    const queue = [claudePid];
+    while (queue.length > 0) {
+      const pid = queue.shift() as number;
+      const children = this.deps.procs.children(pid);
+      if (children === undefined) {
+        // A child that exited mid-walk has none left; anything else can't be told.
+        if (pid === claudePid || this.deps.procs.alive(pid)) return null;
+        continue;
+      }
+      for (const child of children) {
+        if (child === claudePid || seen.has(child)) continue;
+        seen.add(child);
+        if (seen.size > SWAP_LIMITS.maxTree) return null;
+        queue.push(child);
+      }
     }
+    return [...seen];
   }
 
   private async commit(
@@ -765,10 +981,7 @@ export class AccountSwap {
     await this.deps.sleep(SWAP_LIMITS.settleMs);
     const before = this.recheck(ear, record, record.armedGeneration);
     if (before !== null) return this.abandon(ear, record, before);
-    const config = this.deps.config(ear) as SwapEar & {
-      claudeConfigDir: string;
-      tmuxTarget: string;
-    };
+    const config = this.configOf(ear) as Ready;
     const socket = config.tmuxSocket;
     const argv = (...rest: string[]) =>
       socket === null ? rest : ["-S", socket, ...rest];
@@ -780,8 +993,9 @@ export class AccountSwap {
       argv,
       config.tmuxTarget,
     );
-    if (pane.kind === "unreadable")
+    if (pane.kind === "unreadable") {
       return this.skip(ear, record, "tmux could not resolve the pane");
+    }
     if (!pids.includes(pane.panePid)) {
       return this.abandon(
         ear,
@@ -801,7 +1015,8 @@ export class AccountSwap {
         config.claudeConfigDir,
         this.deps.clock.now(),
       );
-    } catch {
+    } catch (error) {
+      this.unexpected(ear, "read_target", error);
       reading = { level: "unknown", problem: "usage read failed" };
     }
     if (!flipViable(config.accountFlip.on, reading.level)) {
@@ -815,16 +1030,8 @@ export class AccountSwap {
     if (again !== null) return this.abandon(ear, record, again);
 
     // The rez hold: one already set means held down on purpose (sps#84).
-    const hold = this.takeHold(config);
-    if (typeof hold !== "string") return this.abandon(ear, record, hold.why);
-    record.hold = hold;
-    if (!this.save(ear)) {
-      return this.abandon(
-        ear,
-        record,
-        "the swap's state could not be written ahead",
-      );
-    }
+    const held = this.takeHold(ear, record, config);
+    if (held !== null) return this.abandon(ear, record, held);
 
     // The commit point: the same pane, the same process, still the holder's, still idle,
     // every plan check again. Anything else: back to armed, nothing done.
@@ -847,20 +1054,37 @@ export class AccountSwap {
     const still = await this.idle(argv, pane.paneId);
     if (still !== null) return this.unhold(ear, record, still);
     const last = this.recheck(ear, record, record.armedGeneration);
-    if (last !== null) {
-      this.releaseHold(ear, record);
-      return this.abandon(ear, record, last);
+    if (last !== null) return this.abandon(ear, record, last);
+    // Claude Code's whole tree, while it still runs: after it exits, its children are
+    // reparented and can't be found from it.
+    const tree = this.walk(claudePid);
+    if (tree === null) {
+      return this.abandon(
+        ear,
+        record,
+        "Claude Code's process tree can't be read, so a writer it leaves behind could not be found",
+      );
     }
 
     record.sessionId = sessionId;
     record.claudePid = claudePid;
     record.hostPids = [...holder];
-    this.enter(ear, record, "stopping");
+    record.tree = tree;
+    try {
+      this.enter(ear, record, "stopping");
+    } catch (error) {
+      return this.abandon(ear, record, reason(error, "an unexpected failure"));
+    }
     try {
       this.deps.procs.terminate(claudePid);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ESRCH") {
-        return this.abandon(ear, record, "SIGTERM could not be sent");
+        this.unexpected(ear, "terminate", error);
+        return this.abandon(
+          ear,
+          record,
+          `SIGTERM could not be sent (${errorCode(error)})`,
+        );
       }
     }
     const deadline = this.deps.clock.now() + SWAP_LIMITS.stopMs;
@@ -874,8 +1098,12 @@ export class AccountSwap {
       }
       await this.deps.sleep(SWAP_LIMITS.stopPollMs);
     }
-    record.stoppedGeneration = this.generation(config.claudeConfigDir);
-    this.enter(ear, record, "stopped");
+    record.stoppedGeneration = this.generation(ear, config.claudeConfigDir);
+    try {
+      this.enter(ear, record, "stopped");
+    } catch (error) {
+      return this.abandon(ear, record, reason(error, "an unexpected failure"));
+    }
     return this.write(ear, record);
   }
 
@@ -898,139 +1126,116 @@ export class AccountSwap {
     return this.skip(ear, record, why);
   }
 
-  // ---- the rez hold (q2) -------------------------------------------------------------------
+  // ---- files: small steps that clean up after themselves ---------------------------------------
 
-  private holdText(nonce: string): Buffer {
-    return Buffer.from(`frond-ear account swap ${nonce}\n`);
+  private fsyncDir(dir: string): void {
+    const { fs } = this.deps;
+    const fd = fs.open(dir, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY);
+    try {
+      fs.fsync(fd);
+    } finally {
+      fs.close(fd);
+    }
   }
 
-  private takeHold(config: SwapEar): string | { why: string } {
-    const path = config.accountFlip.swap.rezHoldFile as string;
+  private closeQuietly(ear: string, fd: number): void {
+    try {
+      this.deps.fs.close(fd);
+    } catch (error) {
+      this.unexpected(ear, "close", error);
+    }
+  }
+
+  /** Removes `path` only while it is still the file `identity` names; whether it is gone. */
+  private removeIfSame(ear: string, path: string, identity: string): boolean {
+    try {
+      const stat = this.deps.fs.lstat(path);
+      if (stat === undefined) return true;
+      if (stat.identity !== identity) return false;
+      this.deps.fs.unlink(path);
+      return true;
+    } catch (error) {
+      this.unexpected(ear, "remove", error);
+      return false;
+    }
+  }
+
+  /**
+   * A new file, created exclusively, never through a symlink, 0600 and the daemon's own before
+   * any byte goes in. `record`, if given, is told its `dev:ino` (and must keep it) before any
+   * byte. Written, fsynced. On any failure after the open, the file is removed by identity.
+   */
+  private createFile(
+    ear: string,
+    path: string,
+    bytes: Uint8Array,
+    record?: (identity: string) => boolean,
+  ): string {
     const { fs } = this.deps;
-    const nonce = randomBytes(8).toString("hex");
     let fd: number;
     try {
       fd = fs.open(path, CREATE_FLAGS, 0o600);
     } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      return {
-        why:
-          code === "EEXIST" || code === "ELOOP"
-            ? "the seat's rez hold is already set: held down on purpose; ask whoever set it"
-            : "the seat's rez hold could not be set",
-      };
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+        throw new Refusal(
+          "a file the swap writes already exists (a leftover from an earlier swap)",
+        );
+      }
+      this.unexpected(ear, "create", error);
+      throw new Refusal(
+        `a file the swap writes could not be created (${errorCode(error)})`,
+      );
     }
+    let identity: string | null = null;
     try {
-      fs.writeAll(fd, this.holdText(nonce));
+      const stat = fs.fstat(fd);
+      identity = stat.identity;
+      if (
+        !stat.isFile ||
+        stat.uid !== this.deps.procs.uid() ||
+        (stat.mode & 0o777) !== 0o600
+      ) {
+        throw new Refusal(
+          "a file the swap created is not the daemon's own 0600 file",
+        );
+      }
+      if (record && !record(identity)) {
+        throw new Refusal("the swap's state could not be written ahead");
+      }
+      fs.writeAll(fd, bytes);
       fs.fsync(fd);
-    } catch {
-      fs.close(fd);
-      return { why: "the seat's rez hold could not be written" };
+    } catch (error) {
+      this.closeQuietly(ear, fd);
+      if (identity !== null) this.removeIfSame(ear, path, identity);
+      if (error instanceof Refusal) throw error;
+      this.unexpected(ear, "create", error);
+      throw new Refusal(
+        `a file the swap writes could not be written (${errorCode(error)})`,
+      );
     }
-    fs.close(fd);
-    return nonce;
-  }
-
-  /** Removes the rez hold only when it is still this swap's own. */
-  private releaseHold(ear: string, record: SwapRecord): void {
-    if (record.hold === null) return;
-    const config = this.deps.config(ear);
-    const path = config?.accountFlip.swap.rezHoldFile ?? null;
-    const { fs } = this.deps;
-    let ours = false;
-    if (path !== null) {
-      try {
-        const fd = fs.open(path, READ_FLAGS);
-        try {
-          ours = sameBytes(fs.readAll(fd), this.holdText(record.hold));
-        } finally {
-          fs.close(fd);
-        }
-        if (ours) fs.unlink(path);
-      } catch {
-        ours = false;
-      }
-    }
-    if (!ours) {
-      this.deps.log("warn", "account_swap.hold_not_ours", {
-        ear,
-        id: record.id,
-      });
-    }
-    record.hold = null;
-    this.save(ear);
-  }
-
-  // ---- no live writer, and the write (§3) --------------------------------------------------
-
-  /**
-   * Null when nothing can write the seat's credentials now, else why. q6: only the holder
-   * shim's own pids are looked at, those at or below the stopped Claude Code (its ancestors
-   * above it are the pane's shell and tmux, which may carry the variable and write nothing).
-   */
-  private liveWriter(
-    ear: string,
-    record: SwapRecord,
-    dir: string,
-  ): string | null {
-    if (this.deps.attached(ear))
-      return "a shim holds the ear: a Claude Code for the seat runs";
-    const claude = record.claudePid;
-    if (claude === null) return "no stopped Claude Code is on record";
-    const at = record.hostPids.indexOf(claude);
-    const scan = at < 0 ? [claude] : record.hostPids.slice(0, at + 1);
-    let seat: string;
-    try {
-      seat = this.deps.fs.realpath(dir);
-    } catch {
-      seat = dir;
-    }
-    let alive = 0;
-    let found: string | null = null;
-    for (const pid of scan) {
-      if (!this.deps.procs.alive(pid)) continue;
-      alive += 1;
-      if (pid === claude) {
-        found ??= "the stopped Claude Code's pid is alive";
-        continue;
-      }
-      const its = this.deps.procs.configDir(pid);
-      if (its === undefined) {
-        found ??= "a process of the seat's chain can't be read";
-        continue;
-      }
-      let real: string | null = its;
-      try {
-        if (its !== null) real = this.deps.fs.realpath(its);
-      } catch {
-        // Compared as written.
-      }
-      if (real === seat || its === dir)
-        found ??= "a process runs with the seat's CLAUDE_CONFIG_DIR";
-    }
-    this.deps.log("info", "account_swap.writer_scan", {
-      ear,
-      scanned: scan.length,
-      alive,
-    });
-    return found;
+    this.closeQuietly(ear, fd);
+    return identity;
   }
 
   /** A file the swap reads: no symlink, regular, the daemon's own, 0600-tight, one name. */
   private checked(fd: number, what: string): SwapStat {
     const stat = this.deps.fs.fstat(fd);
     if (!stat.isFile) throw new Refusal(`${what} is not a regular file`);
-    if (stat.uid !== this.deps.procs.uid())
+    if (stat.uid !== this.deps.procs.uid()) {
       throw new Refusal(`${what} is not owned by the daemon's user`);
-    if ((stat.mode & 0o077) !== 0)
+    }
+    if ((stat.mode & 0o077) !== 0) {
       throw new Refusal(`${what} is readable by group or others (not 0600)`);
-    if (stat.nlink !== 1)
+    }
+    if (stat.nlink !== 1) {
       throw new Refusal(`${what} has another name (a hard link)`);
+    }
     return stat;
   }
 
   /** Reads a file the swap checked on the same descriptor it reads from. */
   private readChecked(
+    ear: string,
     path: string,
     what: string,
   ): { bytes: Buffer; stat: SwapStat } {
@@ -1039,26 +1244,31 @@ export class AccountSwap {
     try {
       fd = fs.open(path, READ_FLAGS);
     } catch (error) {
-      throw new Refusal(
-        (error as NodeJS.ErrnoException).code === "ELOOP"
-          ? `${what} is a symlink`
-          : `${what} can't be opened`,
-      );
+      if ((error as NodeJS.ErrnoException).code === "ELOOP") {
+        throw new Refusal(`${what} is a symlink`);
+      }
+      this.unexpected(ear, "open", error);
+      throw new Refusal(`${what} can't be opened (${errorCode(error)})`);
     }
     try {
       const stat = this.checked(fd, what);
       return { bytes: fs.readAll(fd), stat };
+    } catch (error) {
+      if (error instanceof Refusal) throw error;
+      this.unexpected(ear, "read", error);
+      throw new Refusal(`${what} can't be read (${errorCode(error)})`);
     } finally {
-      fs.close(fd);
+      this.closeQuietly(ear, fd);
     }
   }
 
   /** The backup dir: a real directory, not a symlink, the daemon's own, 0700-tight. */
-  private checkBackupDir(dir: string): void {
+  private checkBackupDir(ear: string, dir: string): void {
     let stat: SwapStat | undefined;
     try {
       stat = this.deps.fs.lstat(dir);
-    } catch {
+    } catch (error) {
+      this.unexpected(ear, "backup_dir", error);
       stat = undefined;
     }
     if (stat === undefined || !stat.isDirectory || stat.isSymbolicLink) {
@@ -1071,55 +1281,9 @@ export class AccountSwap {
     }
   }
 
-  private fsyncDir(dir: string): void {
-    const { fs } = this.deps;
-    const fd = fs.open(dir, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY);
-    try {
-      fs.fsync(fd);
-    } finally {
-      fs.close(fd);
-    }
-  }
-
-  /**
-   * A new file, created exclusively, never through a symlink, 0600 and the daemon's own before
-   * any byte goes in; written, fsynced. Its `dev:ino`.
-   */
-  private createFile(path: string, bytes: Uint8Array): string {
-    const { fs } = this.deps;
-    let fd: number;
-    try {
-      fd = fs.open(path, CREATE_FLAGS, 0o600);
-    } catch (error) {
-      throw new Refusal(
-        (error as NodeJS.ErrnoException).code === "EEXIST"
-          ? "a file the swap writes already exists (a leftover from an earlier swap)"
-          : "a file the swap writes could not be created",
-      );
-    }
-    let identity: string;
-    try {
-      const stat = fs.fstat(fd);
-      if (
-        !stat.isFile ||
-        stat.uid !== this.deps.procs.uid() ||
-        (stat.mode & 0o777) !== 0o600
-      ) {
-        throw new Refusal(
-          "a file the swap created is not the daemon's own 0600 file",
-        );
-      }
-      identity = stat.identity;
-      fs.writeAll(fd, bytes);
-      fs.fsync(fd);
-    } finally {
-      fs.close(fd);
-    }
-    return identity;
-  }
-
   /** The outgoing live bytes into backupDir under a fresh name; the name. */
   private backup(
+    ear: string,
     dir: string,
     label: string,
     id: string,
@@ -1127,37 +1291,63 @@ export class AccountSwap {
     failed: boolean,
   ): string {
     const name = `${label}.${stamp(this.deps.clock.now())}.${id}${failed ? ".failed" : ""}.credentials.json`;
-    this.createFile(join(dir, name), bytes);
-    this.fsyncDir(dir);
-    const back = this.readChecked(join(dir, name), "the backup");
-    if (!sameBytes(back.bytes, bytes))
+    this.createFile(ear, join(dir, name), bytes);
+    try {
+      this.fsyncDir(dir);
+    } catch (error) {
+      this.unexpected(ear, "fsync_dir", error);
+      throw new Refusal(
+        `the backup dir could not be fsynced (${errorCode(error)})`,
+      );
+    }
+    const back = this.readChecked(ear, join(dir, name), "the backup");
+    if (!sameBytes(back.bytes, bytes)) {
       throw new Refusal("the backup did not read back the same");
+    }
     return name;
   }
 
-  /** Removes this swap's temp, only if the file there is the one it made. */
+  /** Removes this swap's temp, found by its fixed name, only if it is the one it made. */
   private dropTemp(ear: string, dir: string, record: SwapRecord): void {
     if (record.temp === null) return;
-    const path = join(dir, SWAP_TEMP_NAME);
-    try {
-      const stat = this.deps.fs.lstat(path);
-      if (stat !== undefined && stat.identity === record.temp)
-        this.deps.fs.unlink(path);
-    } catch {
-      this.deps.log("warn", "account_swap.temp_left", { ear, id: record.id });
+    if (this.removeIfSame(ear, join(dir, SWAP_TEMP_NAME), record.temp)) {
+      record.temp = null;
+      this.save(ear);
+    } else {
+      this.log("warn", "account_swap.temp_left", { ear, id: record.id });
     }
-    record.temp = null;
   }
 
-  /** The target's bytes, from the one checked descriptor, never the live file under a new name. */
+  /** Whether the temp was renamed over the live file, read from the files. */
+  private renamed(
+    ear: string,
+    dir: string,
+    identity: string,
+  ): "yes" | "no" | "unknown" {
+    try {
+      const temp = this.deps.fs.lstat(join(dir, SWAP_TEMP_NAME));
+      const live = this.deps.fs.lstat(join(dir, LIVE_NAME));
+      if (temp?.identity === identity) return "no";
+      if (temp === undefined && live?.identity === identity) return "yes";
+      return "unknown";
+    } catch (error) {
+      this.unexpected(ear, "renamed", error);
+      return "unknown";
+    }
+  }
+
+  /** The target's stored bytes, from one checked descriptor, never the live file renamed. */
   private targetBytes(
+    ear: string,
     config: SwapEar,
     record: SwapRecord,
     liveIdentity: string | null,
+    usable: boolean,
   ): Buffer {
     const to = this.account(config, record.to, record.toUuid);
     if (!to) throw new Refusal("the target is no longer configured");
     const { bytes, stat } = this.readChecked(
+      ear,
       to.credentialsFile,
       "the target's stored file",
     );
@@ -1166,6 +1356,7 @@ export class AccountSwap {
         "the target's stored file is the seat's live credentials file",
       );
     }
+    if (!usable) return bytes;
     let oauth: { accessToken?: unknown; expiresAt?: unknown } | undefined;
     try {
       oauth = (
@@ -1188,31 +1379,226 @@ export class AccountSwap {
     return bytes;
   }
 
+  /** The seat dir's lock, or why not (a throw is a lock not taken, its code logged). */
+  private lockSeat(
+    ear: string,
+    dir: string,
+    during: string,
+  ): SeatLock | { why: string } {
+    let lock: SeatLock | "held";
+    try {
+      lock = this.deps.lock(dir);
+    } catch (error) {
+      this.unexpected(ear, `lock:${during}`, error);
+      return {
+        why: `the seat dir's lock could not be taken (${errorCode(error)})`,
+      };
+    }
+    if (lock === "held") {
+      this.log("info", "account_swap.lock_held", { ear, during });
+      return { why: "another swap holds the seat dir's lock" };
+    }
+    return lock;
+  }
+
+  private unlock(ear: string, lock: SeatLock): void {
+    try {
+      lock.release();
+    } catch (error) {
+      this.unexpected(ear, "unlock", error);
+    }
+  }
+
+  // ---- the rez hold (q2) -------------------------------------------------------------------
+
+  private holdText(nonce: string): Buffer {
+    return Buffer.from(`frond-ear account swap ${nonce}\n`);
+  }
+
+  /**
+   * Sets this swap's own rez hold, its nonce and path recorded first. Null when set; else why
+   * not, with no file of its own left behind.
+   */
+  private takeHold(
+    ear: string,
+    record: SwapRecord,
+    config: Ready,
+  ): string | null {
+    const path = config.accountFlip.swap.rezHoldFile as string;
+    const nonce = randomBytes(8).toString("hex");
+    record.hold = nonce;
+    record.holdPath = path;
+    if (!this.save(ear)) {
+      record.hold = null;
+      record.holdPath = null;
+      return "the swap's state could not be written ahead";
+    }
+    const forget = () => {
+      record.hold = null;
+      record.holdPath = null;
+      this.save(ear);
+    };
+    const { fs } = this.deps;
+    let fd: number;
+    try {
+      fd = fs.open(path, CREATE_FLAGS, 0o600);
+    } catch (error) {
+      forget();
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "EEXIST" || code === "ELOOP") {
+        return "the seat's rez hold is already set: held down on purpose; ask whoever set it";
+      }
+      this.unexpected(ear, "hold", error);
+      return `the seat's rez hold could not be set (${errorCode(error)})`;
+    }
+    let identity: string | null = null;
+    try {
+      identity = fs.fstat(fd).identity;
+      fs.writeAll(fd, this.holdText(nonce));
+      fs.fsync(fd);
+      this.closeQuietly(ear, fd);
+      this.fsyncDir(dirname(path));
+      return null;
+    } catch (error) {
+      this.unexpected(ear, "hold", error);
+      this.closeQuietly(ear, fd);
+      const gone = identity !== null && this.removeIfSame(ear, path, identity);
+      if (gone) {
+        try {
+          this.fsyncDir(dirname(path));
+        } catch (fsync) {
+          this.unexpected(ear, "hold", fsync);
+        }
+        forget();
+      }
+      return `the seat's rez hold could not be written (${errorCode(error)})`;
+    }
+  }
+
+  /** Removes the rez hold this swap recorded, at the path it recorded, only if still its own. */
+  private releaseHold(ear: string, record: SwapRecord): void {
+    if (record.hold === null) return;
+    const path = record.holdPath;
+    const { fs } = this.deps;
+    let released = false;
+    if (path !== null) {
+      try {
+        let ours = false;
+        let fd: number | undefined;
+        try {
+          fd = fs.open(path, READ_FLAGS);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+          released = true;
+        }
+        if (fd !== undefined) {
+          try {
+            ours = sameBytes(fs.readAll(fd), this.holdText(record.hold));
+          } finally {
+            this.closeQuietly(ear, fd);
+          }
+          if (ours) {
+            fs.unlink(path);
+            this.fsyncDir(dirname(path));
+            released = true;
+          }
+        }
+      } catch (error) {
+        this.unexpected(ear, "release_hold", error);
+      }
+    }
+    if (!released) {
+      this.log("warn", "account_swap.hold_not_ours", { ear, id: record.id });
+    }
+    record.hold = null;
+    record.holdPath = null;
+    this.save(ear);
+  }
+
+  // ---- no live writer, and the write (§3) --------------------------------------------------
+
+  /**
+   * Null when nothing known can write the seat's credentials now, else why: no shim on the ear,
+   * the stopped Claude Code gone, and no pid of its walked tree or of the shim's chain below it
+   * alive with the seat's CLAUDE_CONFIG_DIR or with an environment that can't be read.
+   */
+  private liveWriter(
+    ear: string,
+    record: SwapRecord,
+    dir: string,
+  ): string | null {
+    if (this.deps.attached(ear)) {
+      return "a shim holds the ear: a Claude Code for the seat runs";
+    }
+    const claude = record.claudePid;
+    if (claude === null) return "no stopped Claude Code is on record";
+    if (this.deps.procs.alive(claude)) {
+      return "the stopped Claude Code's pid is alive";
+    }
+    const at = record.hostPids.indexOf(claude);
+    const below = at < 0 ? [] : record.hostPids.slice(0, at);
+    const scan = [...new Set([...below, ...record.tree])].filter(
+      (pid) => pid !== claude,
+    );
+    let seat = dir;
+    try {
+      seat = this.deps.fs.realpath(dir);
+    } catch (error) {
+      this.unexpected(ear, "realpath", error);
+    }
+    let alive = 0;
+    let found: string | null = null;
+    for (const pid of scan) {
+      if (!this.deps.procs.alive(pid)) continue;
+      alive += 1;
+      const its = this.deps.procs.configDir(pid);
+      if (its === undefined) {
+        found ??= "a process of Claude Code's tree can't be read";
+        continue;
+      }
+      if (its === null) continue;
+      let real = its;
+      try {
+        real = this.deps.fs.realpath(its);
+      } catch {
+        // Compared as written: a dir that doesn't resolve is not the seat's.
+      }
+      if (real === seat || its === dir) {
+        found ??=
+          "a process of Claude Code's tree runs with the seat's CLAUDE_CONFIG_DIR";
+      }
+    }
+    this.log("info", "account_swap.writer_scan", {
+      ear,
+      scanned: scan.length,
+      alive,
+    });
+    return found;
+  }
+
   private async write(ear: string, record: SwapRecord): Promise<SwapPhase> {
-    const config = this.deps.config(ear);
-    if (!this.ready(config))
+    const config = this.configOf(ear);
+    if (!this.ready(config)) {
       return this.abandon(
         ear,
         record,
         "the swap was turned off or its config changed",
       );
+    }
     const dir = config.claudeConfigDir;
     const livePath = join(dir, LIVE_NAME);
+    const tempPath = join(dir, SWAP_TEMP_NAME);
+    const backups = config.accountFlip.swap.backupDir as string;
     const writer = this.liveWriter(ear, record, dir);
     if (writer !== null) return this.abandon(ear, record, writer);
-    const lock = this.deps.lock(dir);
-    if (lock === "held")
-      return this.abandon(
-        ear,
-        record,
-        "another swap holds the seat dir's lock",
-      );
-    let renamed = false;
-    let target: Buffer | undefined;
+    const lock = this.lockSeat(ear, dir, "write");
+    if ("why" in lock) return this.abandon(ear, record, lock.why);
     try {
+      let target: Buffer;
       try {
-        this.checkBackupDir(config.accountFlip.swap.backupDir as string);
+        this.checkBackupDir(ear, backups);
         const outgoing = this.readChecked(
+          ear,
           livePath,
           "the seat's live credentials file",
         );
@@ -1222,17 +1608,30 @@ export class AccountSwap {
           );
         }
         record.backup = this.backup(
-          config.accountFlip.swap.backupDir as string,
+          ear,
+          backups,
           record.from,
           record.id,
           outgoing.bytes,
           false,
         );
-        if (!this.save(ear))
+        if (!this.save(ear)) {
           throw new Refusal("the swap's state could not be written ahead");
-        target = this.targetBytes(config, record, outgoing.stat.identity);
-        const tempPath = join(dir, SWAP_TEMP_NAME);
-        record.temp = this.createFile(tempPath, target);
+        }
+        const to = this.account(config, record.to, record.toUuid);
+        const stale = to ? this.staleStored(ear, config, to) : null;
+        if (stale !== null) throw new Refusal(stale);
+        target = this.targetBytes(
+          ear,
+          config,
+          record,
+          outgoing.stat.identity,
+          true,
+        );
+        this.createFile(ear, tempPath, target, (identity) => {
+          record.temp = identity;
+          return this.save(ear);
+        });
         this.enter(ear, record, "writing");
         // Immediately before the rename: no writer, the live file as it was after the stop,
         // every plan check again.
@@ -1240,19 +1639,47 @@ export class AccountSwap {
           this.liveWriter(ear, record, dir) ??
           this.recheck(ear, record, record.stoppedGeneration as string);
         if (late !== null) throw new Refusal(late);
-        this.deps.fs.rename(tempPath, livePath);
-        renamed = true;
-        record.temp = null;
-        this.fsyncDir(dir);
       } catch (error) {
-        if (renamed) throw error;
+        if (!(error instanceof Refusal)) this.unexpected(ear, "write", error);
         this.dropTemp(ear, dir, record);
         return this.abandon(
           ear,
           record,
-          error instanceof Refusal
-            ? error.message
-            : "an unexpected failure before the rename",
+          reason(error, "an unexpected failure before the rename"),
+        );
+      }
+      // The rename. Whether it happened is read from the files, never assumed from a throw.
+      const identity = record.temp as string;
+      try {
+        this.deps.fs.rename(tempPath, livePath);
+      } catch (error) {
+        this.unexpected(ear, "rename", error);
+        const where = this.renamed(ear, dir, identity);
+        if (where === "no") {
+          this.dropTemp(ear, dir, record);
+          return this.abandon(
+            ear,
+            record,
+            `the rename failed (${errorCode(error)})`,
+          );
+        }
+        if (where === "unknown") {
+          return this.halt(
+            ear,
+            record,
+            `the rename failed (${errorCode(error)}) and the files can't tell whether it happened`,
+          );
+        }
+      }
+      record.temp = null;
+      try {
+        this.fsyncDir(dir);
+      } catch (error) {
+        this.unexpected(ear, "fsync_dir", error);
+        return this.restore(
+          ear,
+          record,
+          `the seat dir could not be fsynced after the rename (${errorCode(error)})`,
         );
       }
       // Read back: a boolean, nothing else kept.
@@ -1263,30 +1690,39 @@ export class AccountSwap {
           same = sameBytes(this.deps.fs.readAll(fd), target);
           record.writtenGeneration = this.deps.fs.fstat(fd).generation;
         } finally {
-          this.deps.fs.close(fd);
+          this.closeQuietly(ear, fd);
         }
-      } catch {
+      } catch (error) {
+        this.unexpected(ear, "read_back", error);
         same = false;
       }
-      if (!same)
+      if (!same) {
         return this.restore(
           ear,
           record,
           "the live file did not read back as the target",
-          lock,
         );
-      this.enter(ear, record, "written");
+      }
       record.why = null;
-      this.deps.log("info", "account_swap.written", {
+      try {
+        this.enter(ear, record, "written");
+      } catch {
+        // The swap is good; only its record isn't. Never rolled back for that: said, left for
+        // a person, and a restart's recover reads the files and finds it written.
+        return this.halt(
+          ear,
+          record,
+          "the swap was written, but its state could not be saved",
+        );
+      }
+      this.log("info", "account_swap.written", {
         ear,
         from: record.from,
         to: record.to,
       });
       return "written";
-    } catch {
-      return this.restore(ear, record, "a step failed after the rename", lock);
     } finally {
-      lock.release();
+      this.unlock(ear, lock);
     }
   }
 
@@ -1297,59 +1733,65 @@ export class AccountSwap {
    * from the resume and verify step, call this too). Only while no Claude Code runs for the
    * seat; once per swap. Never throws.
    */
-  public async rollback(ear: string, why: string): Promise<SwapPhase | "none"> {
-    const record = this.state(ear).swap;
-    if (!record || (record.phase !== "written" && record.phase !== "writing"))
-      return "none";
-    return this.rollbackNow(ear, record, why);
+  public async rollback(
+    ear: string,
+    why: string,
+  ): Promise<SwapPhase | "none" | "unreadable"> {
+    const state = this.load(ear);
+    if ("unreadable" in state) return "unreadable";
+    const record = state.swap;
+    if (!record || record.phase !== "written") return "none";
+    try {
+      return this.rollbackNow(ear, record, why);
+    } catch (error) {
+      this.unexpected(ear, "rollback", error);
+      return record.phase;
+    }
   }
 
   private rollbackNow(ear: string, record: SwapRecord, why: string): SwapPhase {
-    const config = this.deps.config(ear);
-    if (!config?.claudeConfigDir)
+    const config = this.configOf(ear);
+    if (!config?.claudeConfigDir) {
       return this.halt(ear, record, `${why}; the seat's config is gone`);
-    if (record.rolledBack)
+    }
+    if (record.rolledBack) {
       return this.halt(
         ear,
         record,
         `${why}; a rollback already ran for this swap`,
       );
+    }
     const writer = this.liveWriter(ear, record, config.claudeConfigDir);
     if (writer !== null) {
       // Not consumed: a rollback while a Claude Code runs waits for a seam (§5).
-      this.deps.log("warn", "account_swap.rollback_waits", {
-        ear,
-        why: writer,
-      });
+      this.log("warn", "account_swap.rollback_waits", { ear, why: writer });
       return record.phase;
     }
-    const lock = this.deps.lock(config.claudeConfigDir);
-    if (lock === "held") return record.phase;
+    const lock = this.lockSeat(ear, config.claudeConfigDir, "rollback");
+    if ("why" in lock) return record.phase;
     try {
-      return this.restore(ear, record, why, lock);
+      return this.restore(ear, record, why);
     } finally {
-      lock.release();
+      this.unlock(ear, lock);
     }
   }
 
-  /** The reverse write, under a held lock. */
-  private restore(
-    ear: string,
-    record: SwapRecord,
-    why: string,
-    _lock: SeatLock,
-  ): SwapPhase {
-    const config = this.deps.config(ear);
+  /** The reverse write, under a lock the caller holds. Never throws. */
+  private restore(ear: string, record: SwapRecord, why: string): SwapPhase {
+    const config = this.configOf(ear);
     const dir = config?.claudeConfigDir ?? null;
     const backups = config?.accountFlip.swap.backupDir ?? null;
-    if (record.rolledBack)
+    if (record.rolledBack) {
       return this.halt(
         ear,
         record,
         `${why}; a rollback already ran for this swap`,
       );
-    const state = this.state(ear);
-    if (!state.ineligible.includes(record.to)) state.ineligible.push(record.to);
+    }
+    const state = this.states.get(ear);
+    if (state && !state.ineligible.includes(record.to)) {
+      state.ineligible.push(record.to);
+    }
     record.rolledBack = true;
     record.why = why;
     try {
@@ -1369,20 +1811,46 @@ export class AccountSwap {
       );
     }
     const livePath = join(dir, LIVE_NAME);
+    const tempPath = join(dir, SWAP_TEMP_NAME);
     try {
-      this.checkBackupDir(backups);
+      this.checkBackupDir(ear, backups);
       // The live bytes first, so nothing is lost.
-      if (this.deps.fs.lstat(livePath) !== undefined) {
+      let present: SwapStat | undefined;
+      try {
+        present = this.deps.fs.lstat(livePath);
+      } catch (error) {
+        this.unexpected(ear, "restore", error);
+        throw new Refusal(
+          `the live file can't be looked at (${errorCode(error)})`,
+        );
+      }
+      if (present !== undefined) {
         const now = this.readChecked(
+          ear,
           livePath,
           "the seat's live credentials file",
         );
-        this.backup(backups, record.to, record.id, now.bytes, true);
+        this.backup(ear, backups, record.to, record.id, now.bytes, true);
       }
-      const old = this.readChecked(join(backups, record.backup), "the backup");
-      record.temp = this.createFile(join(dir, SWAP_TEMP_NAME), old.bytes);
-      this.save(ear);
-      this.deps.fs.rename(join(dir, SWAP_TEMP_NAME), livePath);
+      const old = this.readChecked(
+        ear,
+        join(backups, record.backup),
+        "the backup",
+      );
+      const identity = this.createFile(ear, tempPath, old.bytes, (made) => {
+        record.temp = made;
+        return this.save(ear);
+      });
+      try {
+        this.deps.fs.rename(tempPath, livePath);
+      } catch (error) {
+        this.unexpected(ear, "rename", error);
+        if (this.renamed(ear, dir, identity) !== "yes") {
+          throw new Refusal(
+            `the restoring rename failed (${errorCode(error)})`,
+          );
+        }
+      }
       record.temp = null;
       this.fsyncDir(dir);
       const fd = this.deps.fs.open(livePath, READ_FLAGS);
@@ -1390,34 +1858,38 @@ export class AccountSwap {
       try {
         same = sameBytes(this.deps.fs.readAll(fd), old.bytes);
       } finally {
-        this.deps.fs.close(fd);
+        this.closeQuietly(ear, fd);
       }
-      if (!same)
+      if (!same) {
         throw new Refusal("the restored file did not read back as the backup");
+      }
     } catch (error) {
+      if (!(error instanceof Refusal)) this.unexpected(ear, "restore", error);
       this.dropTemp(ear, dir, record);
-      const failure =
-        error instanceof Refusal ? error.message : "an unexpected failure";
-      return this.halt(ear, record, `${why}; the rollback failed: ${failure}`);
+      return this.halt(
+        ear,
+        record,
+        `${why}; the rollback failed: ${reason(error, "an unexpected failure")}`,
+      );
     }
     record.phase = "rolled_back";
     this.releaseHold(ear, record);
     this.setTyping(ear, false);
     this.save(ear);
-    this.deps.log("warn", "account_swap.rolled_back", {
+    this.log("warn", "account_swap.rolled_back", {
       ear,
       from: record.from,
       to: record.to,
       why,
     });
-    this.deps.say(
+    this.say(
       ear,
       `account swap for ${ear} rolled back to ${record.from}: ${why}. ${record.to} is not swapped to again until a person clears it`,
     );
     return "rolled_back";
   }
 
-  // ---- endings -----------------------------------------------------------------------------
+  // ---- endings: never throw -------------------------------------------------------------------
 
   /**
    * Nothing written (or nothing left written): the rez hold released, so the seat's own resume
@@ -1426,7 +1898,7 @@ export class AccountSwap {
    */
   private abandon(ear: string, record: SwapRecord, why: string): SwapPhase {
     const stopped = record.phase !== "armed";
-    const config = this.deps.config(ear);
+    const config = this.configOf(ear);
     if (config?.claudeConfigDir)
       this.dropTemp(ear, config.claudeConfigDir, record);
     this.releaseHold(ear, record);
@@ -1435,14 +1907,14 @@ export class AccountSwap {
     record.why = why;
     this.origins.delete(ear);
     this.save(ear);
-    this.deps.log("warn", "account_swap.abandoned", {
+    this.log("warn", "account_swap.abandoned", {
       ear,
       from: record.from,
       to: record.to,
       why,
     });
     if (stopped) {
-      this.deps.say(
+      this.say(
         ear,
         `account swap for ${ear} abandoned: ${why}. Nothing was written; it resumes on ${record.from}`,
       );
@@ -1457,13 +1929,13 @@ export class AccountSwap {
     this.setTyping(ear, false);
     this.origins.delete(ear);
     this.save(ear);
-    this.deps.log("warn", "account_swap.halted", {
+    this.log("warn", "account_swap.halted", {
       ear,
       from: record.from,
       to: record.to,
       why,
     });
-    this.deps.say(
+    this.say(
       ear,
       `account swap for ${ear} halted: ${why}. The seat is left stopped, its rez hold kept, for a person`,
     );
@@ -1475,10 +1947,14 @@ export class AccountSwap {
   /**
    * Settles a swap a daemon restart left mid-way (its seam and epoch were memory only). Never
    * resumes a stop: everything before the rename is abandoned; a rename that happened is kept
-   * (`written`) only when the live file is the target's bytes. Returns the phase it left.
+   * (`written`) only when the live file is the target's stored bytes (compared as bytes: a
+   * token that expired since doesn't change what was written). Returns the phase it left.
+   * Never throws.
    */
-  public recover(ear: string): SwapPhase | "none" {
-    const record = this.state(ear).swap;
+  public recover(ear: string): SwapPhase | "none" | "unreadable" {
+    const state = this.load(ear);
+    if ("unreadable" in state) return "unreadable";
+    const record = state.swap;
     if (
       !record ||
       SETTLED.includes(record.phase) ||
@@ -1486,30 +1962,42 @@ export class AccountSwap {
     ) {
       return record?.phase ?? "none";
     }
+    try {
+      return this.recoverNow(ear, record);
+    } catch (error) {
+      this.unexpected(ear, "recover", error);
+      return record.phase;
+    }
+  }
+
+  private recoverNow(ear: string, record: SwapRecord): SwapPhase {
     const why = `the daemon restarted while the swap was ${record.phase}`;
     if (record.phase === "armed" || record.phase === "stopping") {
       return this.abandon(ear, record, why);
     }
-    const config = this.deps.config(ear);
+    const config = this.configOf(ear);
     const dir = config?.claudeConfigDir ?? null;
-    if (dir === null || config === undefined)
+    if (dir === null || config === undefined) {
       return this.halt(ear, record, `${why}; the seat's config is gone`);
-    const lock = this.deps.lock(dir);
-    if (lock === "held") return record.phase;
+    }
+    const lock = this.lockSeat(ear, dir, "recover");
+    if ("why" in lock) return record.phase;
     try {
       if (record.phase === "stopped") return this.abandon(ear, record, why);
-      const livePath = join(dir, LIVE_NAME);
       const backups = config.accountFlip.swap.backupDir;
-      if (record.backup === null || backups === null)
+      if (record.backup === null || backups === null) {
         return this.halt(ear, record, `${why}; no backup on record`);
+      }
       let live: Buffer;
       let old: Buffer;
       try {
         live = this.readChecked(
-          livePath,
+          ear,
+          join(dir, LIVE_NAME),
           "the seat's live credentials file",
         ).bytes;
         old = this.readChecked(
+          ear,
           join(backups, record.backup),
           "the backup",
         ).bytes;
@@ -1517,12 +2005,13 @@ export class AccountSwap {
         return this.halt(
           ear,
           record,
-          `${why}; ${error instanceof Refusal ? error.message : "an unexpected failure"}`,
+          `${why}; ${reason(error, "an unexpected failure")}`,
         );
       }
       if (sameBytes(live, old)) {
-        // The outgoing login is what is live: the rename never happened, or the rollback did.
+        // The outgoing login is what is live: the rename never happened, or the rollback's did.
         if (record.phase === "rolling_back") {
+          this.dropTemp(ear, dir, record);
           record.phase = "rolled_back";
           this.releaseHold(ear, record);
           this.save(ear);
@@ -1530,19 +2019,32 @@ export class AccountSwap {
         }
         return this.abandon(ear, record, why);
       }
-      if (record.phase === "rolling_back")
+      if (record.phase === "rolling_back") {
         return this.halt(ear, record, `${why}; the rollback did not finish`);
-      // writing: the rename happened if the live file is now the target's bytes.
+      }
+      // writing: the rename happened if the live file is now the target's stored bytes.
       let target: Buffer | null = null;
       try {
-        target = this.targetBytes(config, record, null);
-      } catch {
+        target = this.targetBytes(ear, config, record, null, false);
+      } catch (error) {
+        this.log("warn", "account_swap.recover_target", {
+          ear,
+          why: reason(error, "an unexpected failure"),
+        });
         target = null;
       }
       if (target !== null && sameBytes(live, target)) {
-        record.temp = null;
-        record.writtenGeneration = this.generation(dir);
-        this.enter(ear, record, "written");
+        this.dropTemp(ear, dir, record);
+        record.writtenGeneration = this.generation(ear, dir);
+        try {
+          this.enter(ear, record, "written");
+        } catch {
+          return this.halt(
+            ear,
+            record,
+            `${why}; the swap was written, but its state could not be saved`,
+          );
+        }
         return "written";
       }
       return this.halt(
@@ -1551,26 +2053,32 @@ export class AccountSwap {
         `${why}; the live file is neither the outgoing login nor the target`,
       );
     } finally {
-      lock.release();
+      this.unlock(ear, lock);
     }
   }
 
   /** A person clears a target a rollback marked. */
   public clearIneligible(ear: string, label: string): boolean {
-    const state = this.state(ear);
+    const state = this.load(ear);
+    if ("unreadable" in state) return false;
     const before = state.ineligible.length;
     state.ineligible = state.ineligible.filter((one) => one !== label);
     if (state.ineligible.length === before) return false;
-    this.save(ear);
-    return true;
+    return this.save(ear);
   }
 
-  /** ear_status's view: labels, phase, times, why. No generation, pid set or file name. */
+  /** ear_status's view: labels, phase, times, why. No generation, pid set, file name or path. */
   public view(ear: string): object {
-    const state = this.state(ear);
+    const state = this.load(ear);
+    if ("unreadable" in state) {
+      return {
+        enabled: this.ready(this.configOf(ear)),
+        unreadable: state.unreadable,
+      };
+    }
     const record = state.swap;
     return {
-      enabled: this.ready(this.deps.config(ear)),
+      enabled: this.ready(this.configOf(ear)),
       phase: record?.phase ?? null,
       from: record?.from ?? null,
       to: record?.to ?? null,

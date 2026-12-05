@@ -14,10 +14,11 @@ import {
   readFileSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 
 import type { AccountConfig } from "../src/account-flip.ts";
@@ -50,6 +51,10 @@ const CLAUDE = 5001;
 const PANE_PID = 4242;
 const TMUX = 4000;
 const CHAIN = [SH, CLAUDE, PANE_PID, TMUX];
+/** The shim itself: Claude Code's grandchild, with the seat's environment. */
+const SHIM = 5003;
+/** A `claude -p` lane Claude Code started under setsid: its child, in its own session. */
+const LANE = 5010;
 
 /** Dummy values only: every one of them is grepped for in every capture. */
 const DUMMY = {
@@ -192,7 +197,10 @@ interface FsEvent {
 }
 
 interface Hooks {
+  /** Before a write's bytes go in: may throw (a failed write) or crash the daemon. */
+  beforeWrite?: (path: string) => void;
   afterWrite?: (path: string) => void;
+  beforeFsync?: (path: string) => void;
   beforeRename?: (from: string, to: string) => void;
   afterRename?: (from: string, to: string) => void;
   /** Reports another owner for a path's descriptor. */
@@ -234,8 +242,9 @@ function recordingFs(r: {
       return systemSwapFs.readAll(fd);
     },
     writeAll(fd, bytes) {
-      alive();
       const path = paths.get(fd) ?? "";
+      r.hooks.beforeWrite?.(path);
+      alive();
       r.events.push({
         op: "write",
         path,
@@ -245,6 +254,7 @@ function recordingFs(r: {
       r.hooks.afterWrite?.(path);
     },
     fsync(fd) {
+      r.hooks.beforeFsync?.(paths.get(fd) ?? "");
       alive();
       r.events.push({ op: "fsync", path: paths.get(fd) ?? "" });
       systemSwapFs.fsync(fd);
@@ -271,6 +281,10 @@ function recordingFs(r: {
       alive();
       return systemSwapFs.realpath(path);
     },
+    list(dir) {
+      alive();
+      return systemSwapFs.list(dir);
+    },
   };
 }
 
@@ -282,6 +296,15 @@ class FakeProcs implements SwapProcs {
   public readonly stubborn = new Set<number>();
   public uidValue = process.getuid?.() ?? 0;
   public onTerm: ((pid: number) => void) | undefined;
+  /** pid → its children; a pid listed in `unreadable` reads as undefined. */
+  public readonly kids = new Map<number, number[]>();
+  public readonly unreadable = new Set<number>();
+  public readonly walked: number[] = [];
+  public children(pid: number): number[] | undefined {
+    this.walked.push(pid);
+    if (this.unreadable.has(pid) || !this.table.has(pid)) return undefined;
+    return this.kids.get(pid) ?? [];
+  }
   public alive(pid: number): boolean {
     return this.table.has(pid);
   }
@@ -321,11 +344,15 @@ function rig(s: Seat) {
   procs.table.set(CLAUDE, s.dir);
   procs.table.set(PANE_PID, s.dir);
   procs.table.set(TMUX, null);
+  procs.table.set(SHIM, s.dir);
+  procs.kids.set(CLAUDE, [SH]);
+  procs.kids.set(SH, [SHIM]);
   procs.onTerm = (pid) => {
     if (r.dead) return;
     if (pid === CLAUDE && !procs.stubborn.has(pid)) {
       procs.table.delete(CLAUDE);
       procs.table.delete(SH);
+      procs.table.delete(SHIM);
       world.attached = false;
     }
   };
@@ -439,7 +466,10 @@ function leaksNothing(h: Rig): void {
   const captures = [
     ...h.logs,
     ...h.said,
-    ...h.store.values(),
+    // The rez hold's path is the one path the state keeps (to release that very file).
+    ...[...h.store.values()].map((value) =>
+      value.split(JSON.stringify(h.s.hold).slice(1, -1)).join("<hold>"),
+    ),
     JSON.stringify(h.swap.view(EAR)),
   ].join("\n");
   for (const dummy of ALL_DUMMIES) {
@@ -497,7 +527,9 @@ withSeat(
     assert.equal(tempThere(h.s), false);
     assert.deepEqual(h.said, [], "nothing said before it is verified");
     // q6: only the shim's own pids were looked at, and only those at or below Claude Code.
-    assert.ok(h.procs.asked.every((pid) => CHAIN.includes(pid)));
+    assert.ok(h.procs.asked.every((pid) => [...CHAIN, SHIM].includes(pid)));
+    // The descendant walk starts at Claude Code and goes only down its tree.
+    assert.deepEqual(h.procs.walked, [CLAUDE, SH, SHIM]);
     assert.ok(
       !h.procs.asked.includes(PANE_PID) && !h.procs.asked.includes(TMUX),
     );
@@ -921,12 +953,20 @@ const shapes: Array<[string, (h: Rig) => void, RegExp]> = [
     /is a symlink/u,
   ],
   [
-    "a hard link of the live file (an alias)",
+    "the live file through a symlinked directory (an alias O_NOFOLLOW can't see)",
     (h) => {
-      rmSync(join(h.s.store, "spare.json"));
-      linkSync(h.s.live, join(h.s.store, "spare.json"));
+      const alias = join(h.s.root, "alias-dir");
+      symlinkSync(h.s.dir, alias);
+      const [main, spare] = accounts(h.s) as [AccountConfig, AccountConfig];
+      h.setConfig({
+        ...earConfig(h.s),
+        accounts: [
+          main,
+          { ...spare, credentialsFile: join(alias, ".credentials.json") },
+        ],
+      });
     },
-    /hard link|is the seat's live credentials file/u,
+    /^the target's stored file is the seat's live credentials file$/u,
   ],
   [
     "a hard link of another file",
@@ -935,7 +975,7 @@ const shapes: Array<[string, (h: Rig) => void, RegExp]> = [
         join(h.s.store, "spare.json"),
         join(h.s.root, "second-name.json"),
       ),
-    /has another name \(a hard link\)/u,
+    /^the target's stored file has another name \(a hard link\)$/u,
   ],
   [
     "another user's",
@@ -991,6 +1031,11 @@ const liveShapes: Array<[string, (h: Rig) => void, RegExp]> = [
     /live credentials file is not owned/u,
   ],
   [
+    "the live file has a second name (a hard link of it elsewhere)",
+    (h) => linkSync(h.s.live, join(h.s.root, "live-second-name.json")),
+    /^the seat's live credentials file has another name \(a hard link\)$/u,
+  ],
+  [
     "the backup dir is 0755",
     (h) => chmodSync(h.s.backups, 0o755),
     /backup dir is not the daemon's own 0700/u,
@@ -1021,7 +1066,25 @@ for (const [name, change, why] of liveShapes) {
 }
 
 withSeat(
-  "write: the live file a symlink after the stop: refused (generation and O_NOFOLLOW)",
+  "write: the live file rewritten between the stop and the backup: refused by its generation",
+  async (h) => {
+    arm(h);
+    const lock = h.deps.lock;
+    h.deps.lock = (dir) => {
+      plant(h.s.live, creds(DUMMY.writeBack, DUMMY.liveRefresh));
+      return lock(dir);
+    };
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.equal(
+      state(h).swap?.why,
+      "the seat's live credentials file changed after the stop",
+    );
+    assert.ok(!h.r.events.some((e) => e.op === "rename"));
+  },
+);
+
+withSeat(
+  "write: the live file a symlink after the stop: refused by O_NOFOLLOW",
   async (h) => {
     arm(h);
     h.procs.onTerm = ((original) => (pid: number) => {
@@ -1032,7 +1095,10 @@ withSeat(
       symlinkSync(real, h.s.live);
     })(h.procs.onTerm);
     assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
-    assert.match(state(h).swap?.why ?? "", /symlink|changed after the stop/u);
+    assert.equal(
+      state(h).swap?.why,
+      "the seat's live credentials file is a symlink",
+    );
     assert.ok(!h.r.events.some((e) => e.op === "rename"));
   },
 );
@@ -1295,20 +1361,23 @@ withSeat(
 
 // ---- the state is labels only ------------------------------------------------------------------
 
-test("state: a malformed or path-bearing record is dropped, field by field", () => {
+test("state: nothing stored is a fresh state; anything malformed is refused, never repaired", () => {
   assert.deepEqual(parseSwapState(undefined), { swap: null, ineligible: [] });
-  assert.deepEqual(parseSwapState("{"), { swap: null, ineligible: [] });
-  assert.deepEqual(
-    parseSwapState(
-      JSON.stringify({
-        swap: { phase: "armed" },
-        ineligible: ["ok", "/a/path"],
-      }),
-    ),
-    {
-      swap: null,
-      ineligible: ["ok"],
-    },
+  assert.throws(() => parseSwapState("{"), /not JSON/u);
+  assert.throws(() => parseSwapState("[]"), /not an object/u);
+  assert.throws(
+    () =>
+      parseSwapState(
+        JSON.stringify({ swap: null, ineligible: ["ok", "/a/path"] }),
+      ),
+    /ineligible/u,
+  );
+  assert.throws(
+    () =>
+      parseSwapState(
+        JSON.stringify({ swap: { phase: "armed" }, ineligible: [] }),
+      ),
+    /malformed swap record \(record\)|malformed swap record/u,
   );
 });
 
@@ -1433,4 +1502,506 @@ test("config: the swap is off by default, refused when on (each missing piece na
   const guarded = seatCredentialPaths(config);
   assert.ok(guarded.includes(swapOn.backupDir));
   assert.ok(guarded.includes(join(dir, SWAP_TEMP_NAME)));
+});
+
+// ---- review fixes: Claude Code's own descendants are writers too ----------------------------
+
+withSeat(
+  "no live writer: a setsid lane under Claude Code outlives its SIGTERM on the seat's dir: nothing written",
+  async (h) => {
+    h.procs.table.set(LANE, h.s.dir);
+    h.procs.kids.set(CLAUDE, [SH, LANE]);
+    arm(h);
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    stoppedNothingWritten(
+      h,
+      /^a process of Claude Code's tree runs with the seat's CLAUDE_CONFIG_DIR$/u,
+    );
+    assert.ok(h.procs.asked.includes(LANE));
+    assert.deepEqual(state(h).swap?.tree, [SH, LANE, SHIM]);
+  },
+);
+
+withSeat(
+  "no live writer: a lane whose environment can't be read after the stop: refused",
+  async (h) => {
+    h.procs.table.set(LANE, undefined);
+    h.procs.kids.set(SH, [SHIM, LANE]);
+    arm(h);
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    stoppedNothingWritten(
+      h,
+      /^a process of Claude Code's tree can't be read$/u,
+    );
+  },
+);
+
+withSeat(
+  "no live writer: a lane on another config dir (or its pid reused) is no writer",
+  async (h) => {
+    h.procs.table.set(LANE, "/another/config");
+    h.procs.kids.set(CLAUDE, [SH, LANE]);
+    arm(h);
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "written");
+  },
+);
+
+withSeat(
+  "no live writer: Claude Code's tree can't be walked before the stop: never signalled",
+  async (h) => {
+    h.procs.unreadable.add(CLAUDE);
+    arm(h);
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.match(state(h).swap?.why ?? "", /process tree can't be read/u);
+    assert.deepEqual(h.said, []);
+    untouched(h);
+  },
+);
+
+// ---- review fixes: a state that can't be read is never acted on or overwritten ---------------
+
+const unreadableStates: Array<[string, (h: Rig) => void]> = [
+  [
+    "its load throws",
+    (h) => {
+      h.deps.load = () => {
+        throw Object.assign(new Error("store gone"), { code: "EIO" });
+      };
+    },
+  ],
+  ["it is not JSON", (h) => h.store.set(EAR, "{")],
+  [
+    "a field fails its check",
+    (h) => {
+      arm(h);
+      const value = JSON.parse(h.store.get(EAR) ?? "{}") as {
+        swap: Record<string, unknown>;
+      };
+      value.swap.temp = "../elsewhere";
+      h.store.set(EAR, JSON.stringify(value));
+    },
+  ],
+];
+for (const [name, setup] of unreadableStates) {
+  withSeat(
+    `state: when ${name}, arm, seam, recover and rollback refuse and nothing overwrites it`,
+    async (h) => {
+      setup(h);
+      const before = h.store.get(EAR);
+      const swap = h.restart();
+      assert.match(
+        swap.arm(EAR, { target: "spare", origin: "epoch-0" }),
+        /^not armed: the swap's stored state .*; nothing acts until a person repairs it$/u,
+      );
+      assert.equal(await swap.seam(EAR, SESSION, CLAUDE), "unreadable");
+      assert.equal(swap.recover(EAR), "unreadable");
+      assert.equal(await swap.rollback(EAR, "a later trigger"), "unreadable");
+      assert.equal(swap.clearIneligible(EAR, "spare"), false);
+      assert.match(JSON.stringify(swap.view(EAR)), /"unreadable":"/u);
+      assert.equal(h.store.get(EAR), before, "never overwritten");
+      assert.deepEqual(h.procs.terms, []);
+      assert.ok(
+        h.logs.some((line) => line.includes("account_swap.state_unreadable")),
+      );
+    },
+  );
+}
+
+// ---- review fixes: a notification or a save is never mistaken for a rename -------------------
+
+withSeat(
+  "notify: say throwing in the abandon path after the stop: abandoned, never rolled back",
+  async (h) => {
+    h.deps.say = () => {
+      throw new Error("the room is down");
+    };
+    arm(h);
+    chmodSync(join(h.s.store, "spare.json"), 0o644);
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.equal(liveText(h.s), h.s.liveBytes);
+    assert.deepEqual(state(h).ineligible, [], "the target is not blamed");
+    assert.ok(!backups(h.s).some((name) => name.includes(".failed.")));
+    assert.equal(existsSync(h.s.hold), false);
+    assert.ok(h.logs.some((line) => line.includes('"where":"say"')));
+  },
+);
+
+withSeat(
+  "notify: log and typing throwing everywhere: the swap still runs to written",
+  async (h) => {
+    h.deps.log = () => {
+      throw new Error("log sink gone");
+    };
+    h.deps.typing = () => {
+      throw new Error("typing gone");
+    };
+    arm(h);
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "written");
+    assert.equal(liveText(h.s), creds(DUMMY.spare, DUMMY.spareRefresh));
+  },
+);
+
+withSeat(
+  "notify: say throwing after a good rollback: rolled back, not halted",
+  async (h) => {
+    h.deps.say = () => {
+      throw new Error("the room is down");
+    };
+    arm(h);
+    let once = false;
+    h.r.hooks.afterRename = (_from, to) => {
+      if (to === h.s.live && !once) {
+        once = true;
+        plant(h.s.live, creds(DUMMY.writeBack, DUMMY.liveRefresh));
+      }
+    };
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "rolled_back");
+    assert.equal(liveText(h.s), h.s.liveBytes);
+    assert.equal(existsSync(h.s.hold), false);
+  },
+);
+
+withSeat(
+  "save: written can't be saved: halted honestly, the good swap not rolled back; recover finds it written",
+  async (h) => {
+    arm(h);
+    const save = h.deps.save;
+    h.deps.save = (ear, value) => {
+      if (parseSwapState(value).swap?.phase === "written") {
+        throw new Error("no space left");
+      }
+      save(ear, value);
+    };
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "halted");
+    assert.equal(liveText(h.s), creds(DUMMY.spare, DUMMY.spareRefresh));
+    assert.deepEqual(state(h).ineligible, []);
+    assert.ok(!backups(h.s).some((name) => name.includes(".failed.")));
+    h.deps.save = save;
+    // The state on disk says writing (or halted); a restart's recover reads the files.
+    const after = h.restart();
+    const phaseNow = phase(h);
+    assert.ok(
+      phaseNow === "writing" || phaseNow === "halted",
+      String(phaseNow),
+    );
+    if (phaseNow === "writing") assert.equal(after.recover(EAR), "written");
+  },
+);
+
+// ---- review fixes: leftover temps are removed by their identity --------------------------------
+
+withSeat(
+  "temp: its write fails: the temp removed by identity, the errno logged, and the next swap is not blocked",
+  async (h) => {
+    arm(h);
+    const temp = join(h.s.dir, SWAP_TEMP_NAME);
+    let once = false;
+    h.r.hooks.beforeWrite = (path) => {
+      if (path === temp && !once) {
+        once = true;
+        throw Object.assign(new Error("disk"), { code: "EIO" });
+      }
+    };
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.equal(tempThere(h.s), false);
+    assert.equal(liveText(h.s), h.s.liveBytes);
+    assert.ok(h.logs.some((line) => line.includes('"code":"EIO"')));
+    // The seat came back on main; the next swap goes through.
+    h.procs.table.set(CLAUDE, h.s.dir);
+    h.procs.table.set(SH, h.s.dir);
+    h.procs.table.set(SHIM, h.s.dir);
+    h.world.attached = true;
+    assert.match(arm(h), /^armed/u);
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "written");
+  },
+);
+
+withSeat(
+  "temp: the created temp fails its own check: removed by identity",
+  async (h) => {
+    arm(h);
+    const temp = join(h.s.dir, SWAP_TEMP_NAME);
+    h.r.hooks.uid = (path) => (path === temp ? 12345 : undefined);
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.equal(tempThere(h.s), false);
+  },
+);
+
+withSeat(
+  "restart between the temp's creation and its bytes: recover removes it by its recorded identity",
+  async (h) => {
+    arm(h);
+    const temp = join(h.s.dir, SWAP_TEMP_NAME);
+    h.r.hooks.beforeWrite = (path) => {
+      if (path === temp) h.r.dead = true;
+    };
+    await h.swap.seam(EAR, SESSION, CLAUDE);
+    assert.ok(tempThere(h.s), "the dead daemon left an empty temp");
+    assert.match(state(h).swap?.temp ?? "", /^\d+:\d+$/u);
+    h.r.hooks = {};
+    assert.equal(h.restart().recover(EAR), "abandoned");
+    assert.equal(tempThere(h.s), false);
+    assert.equal(existsSync(h.s.hold), false);
+  },
+);
+
+withSeat(
+  "temp: a leftover temp that isn't this swap's is never removed",
+  async (h) => {
+    plant(join(h.s.dir, SWAP_TEMP_NAME), "someone else's");
+    arm(h);
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.match(state(h).swap?.why ?? "", /already exists/u);
+    assert.equal(
+      readFileSync(join(h.s.dir, SWAP_TEMP_NAME), "utf8"),
+      "someone else's",
+    );
+  },
+);
+
+// ---- review fixes: the rez hold never leaks ----------------------------------------------------
+
+withSeat(
+  "hold: its write fails: the half-written hold removed, nothing stopped",
+  async (h) => {
+    arm(h);
+    h.r.hooks.beforeWrite = (path) => {
+      if (path === h.s.hold) {
+        throw Object.assign(new Error("disk"), { code: "EIO" });
+      }
+    };
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    untouched(h);
+  },
+);
+
+withSeat(
+  "hold: its directory is fsynced after it is made and after it is removed",
+  async (h) => {
+    arm(h);
+    h.world.captures = [IDLE_BOX, BUSY];
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "armed");
+    const ev = h.r.events;
+    const made = ev.findIndex((e) => e.op === "write" && e.path === h.s.hold);
+    const gone = ev.findIndex((e) => e.op === "unlink" && e.path === h.s.hold);
+    const dir = dirname(h.s.hold);
+    assert.ok(made >= 0 && gone > made);
+    assert.ok(
+      ev.some(
+        (e, i) => i > made && i < gone && e.op === "fsync" && e.path === dir,
+      ),
+    );
+    assert.ok(
+      ev.some((e, i) => i > gone && e.op === "fsync" && e.path === dir),
+    );
+  },
+);
+
+withSeat(
+  "restart between taking the hold and recording it: the intent was recorded first, so recover releases it",
+  async (h) => {
+    arm(h);
+    h.r.hooks.afterWrite = (path) => {
+      if (path === h.s.hold) h.r.dead = true;
+    };
+    await h.swap.seam(EAR, SESSION, CLAUDE);
+    assert.ok(existsSync(h.s.hold));
+    h.r.hooks = {};
+    assert.equal(h.restart().recover(EAR), "abandoned");
+    assert.equal(existsSync(h.s.hold), false);
+    untouched(h);
+  },
+);
+
+withSeat(
+  "hold: the config's hold path changes between taking and releasing: the file taken is the one released",
+  async (h) => {
+    arm(h);
+    const other = join(h.s.root, "another-hold");
+    plant(other, "a person's hold\n");
+    let reads = 0;
+    const tmux = h.deps.tmux;
+    h.deps.tmux = async (argv) => {
+      if (argv.includes("display-message") && ++reads === 2) {
+        const config = earConfig(h.s);
+        h.setConfig({
+          ...config,
+          accountFlip: {
+            ...config.accountFlip,
+            swap: { ...config.accountFlip.swap, rezHoldFile: other },
+          },
+        });
+        return { code: 0, stdout: `%7 ${PANE_PID + 1}\n` };
+      }
+      return tmux(argv);
+    };
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "armed");
+    assert.equal(existsSync(h.s.hold), false, "the hold taken is released");
+    assert.equal(readFileSync(other, "utf8"), "a person's hold\n");
+  },
+);
+
+// ---- review fixes: recover and rollback never throw, and read bytes without the expiry ------------
+
+withSeat(
+  "restart after the rename, once the target's access token has expired: still recognised as written",
+  async (h) => {
+    arm(h);
+    h.r.hooks.afterRename = () => {
+      h.r.dead = true;
+    };
+    await h.swap.seam(EAR, SESSION, CLAUDE);
+    assert.equal(phase(h), "writing");
+    h.r.hooks = {};
+    h.clock.advance(2 * 3_600_000);
+    assert.equal(h.restart().recover(EAR), "written");
+  },
+);
+
+withSeat(
+  "lock: a throwing lock never escapes write, recover or rollback, and its code is logged",
+  async (h) => {
+    arm(h);
+    const lock = h.deps.lock;
+    h.deps.lock = () => {
+      throw Object.assign(new Error("lock"), { code: "EACCES" });
+    };
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.match(
+      state(h).swap?.why ?? "",
+      /lock could not be taken \(EACCES\)/u,
+    );
+    assert.ok(h.logs.some((line) => line.includes('"code":"EACCES"')));
+    // A written swap: rollback and recover with a throwing lock return, never throw.
+    h.deps.lock = lock;
+    h.procs.table.set(CLAUDE, h.s.dir);
+    h.procs.table.set(SH, h.s.dir);
+    h.procs.table.set(SHIM, h.s.dir);
+    h.world.attached = true;
+    arm(h);
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "written");
+    h.deps.lock = () => {
+      throw Object.assign(new Error("lock"), { code: "EACCES" });
+    };
+    assert.equal(await h.swap.rollback(EAR, "a later trigger"), "written");
+    const value = JSON.parse(h.store.get(EAR) ?? "{}") as {
+      swap: { phase: string };
+    };
+    value.swap.phase = "writing";
+    h.store.set(EAR, JSON.stringify(value));
+    assert.equal(h.restart().recover(EAR), "writing");
+  },
+);
+
+withSeat(
+  "lock: recover and rollback skipping on a held lock say so in the log",
+  async (h) => {
+    arm(h);
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "written");
+    const other = lockSeatSwap(h.s.dir);
+    assert.notEqual(other, "held");
+    try {
+      assert.equal(await h.swap.rollback(EAR, "a later trigger"), "written");
+      const value = JSON.parse(h.store.get(EAR) ?? "{}") as {
+        swap: { phase: string };
+      };
+      value.swap.phase = "writing";
+      h.store.set(EAR, JSON.stringify(value));
+      assert.equal(h.restart().recover(EAR), "writing");
+    } finally {
+      if (other !== "held") other.release();
+    }
+    const held = h.logs.filter((line) =>
+      line.includes("account_swap.lock_held"),
+    );
+    assert.equal(held.length, 2);
+  },
+);
+
+// ---- review fixes: q5, and a live file that isn't there -----------------------------------------
+
+/** The seat on spare now, main's stored file an hour old, a backup of main from just now. */
+/** A backup of main, dated `at` (its mtime set explicitly, never the wall clock). */
+function mainBackup(h: Rig, name: string, at: number): void {
+  const path = join(h.s.backups, name);
+  plant(path, creds(DUMMY.live, DUMMY.liveRefresh));
+  utimesSync(path, new Date(at), new Date(at));
+}
+
+function flipBack(h: Rig): void {
+  plant(h.s.live, creds(DUMMY.spare, DUMMY.spareRefresh));
+  plant(join(h.s.dir, ".claude.json"), claudeJson(UUIDS.spare));
+  const old = new Date(NOW - 3_600_000);
+  utimesSync(join(h.s.store, "main.json"), old, old);
+}
+
+withSeat(
+  "q5: a flip back to an account with a backup newer than its stored file is refused at arm",
+  (h) => {
+    flipBack(h);
+    mainBackup(
+      h,
+      "main.20261205T025900Z.0123456789abcdef.credentials.json",
+      NOW,
+    );
+    assert.match(
+      h.swap.arm(EAR, { target: "main", origin: "epoch-0" }),
+      /^not armed: account main has a backup newer than its stored file; which copy a flip back uses is open \(#181 q5\)/u,
+    );
+  },
+);
+
+withSeat(
+  "q5: the same, when the backup appears after arming: refused at the byte read, nothing written",
+  async (h) => {
+    flipBack(h);
+    assert.match(
+      h.swap.arm(EAR, { target: "main", origin: "epoch-0" }),
+      /^armed/u,
+    );
+    h.world.onSleep = () => {
+      h.world.onSleep = undefined;
+      mainBackup(
+        h,
+        "main.20261205T025900Z.0123456789abcdef.credentials.json",
+        NOW,
+      );
+    };
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.match(state(h).swap?.why ?? "", /#181 q5/u);
+    assert.equal(liveText(h.s), creds(DUMMY.spare, DUMMY.spareRefresh));
+  },
+);
+
+withSeat(
+  "q5 control: a backup of another account, or an older one, doesn't block the flip back",
+  async (h) => {
+    flipBack(h);
+    const older = join(
+      h.s.backups,
+      "main.20261205T010000Z.0123456789abcdef.credentials.json",
+    );
+    plant(older, creds(DUMMY.live, DUMMY.liveRefresh));
+    const ancient = new Date(NOW - 7_200_000);
+    utimesSync(older, ancient, ancient);
+    plant(
+      join(
+        h.s.backups,
+        "main.2.20261205T025900Z.0123456789abcdef.credentials.json",
+      ),
+      creds(DUMMY.live, DUMMY.liveRefresh),
+    );
+    assert.match(
+      h.swap.arm(EAR, { target: "main", origin: "epoch-0" }),
+      /^armed/u,
+    );
+  },
+);
+
+withSeat("arm: refused while the live credentials file is absent", (h) => {
+  rmSync(h.s.live);
+  assert.match(
+    arm(h),
+    /^not armed: the seat's live credentials file is absent or unreadable/u,
+  );
 });

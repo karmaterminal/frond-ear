@@ -1092,11 +1092,17 @@ Its config shape, checked in this order before that last refusal:
 - Order, at a Stop of the session holding the ear with its Claude Code's pid: every dry-run check
   again, the pane read idle, the target re-read uncached, the rez hold set (one already there:
   stop, it is held down on purpose), the pane and every check read again, `SIGTERM`, a bounded
-  wait. Then, with no shim on the ear and nothing in the shim's own pid chain at or below Claude
-  Code still running for the seat dir: a lock on the seat dir, the outgoing live file backed up,
-  the target written to `.credentials.json.frond-ear-swap` (`0600`) beside it, fsynced, every
-  check again, renamed over it, the directory fsynced, read back. A failed read-back restores the
-  backup once and marks the target ineligible. `backupDir` and the temp are never sent as files.
+  wait. Claude Code's whole descendant tree is walked just before the `SIGTERM`. Then, with no
+  shim on the ear, Claude Code gone, and no pid of that tree alive with the seat's
+  `CLAUDE_CONFIG_DIR` (or with an environment it can't read): a lock on the seat dir, the
+  outgoing live file backed up, the target written to `.credentials.json.frond-ear-swap`
+  (`0600`) beside it, fsynced, every check again, renamed over it, the directory fsynced, read
+  back. A failed read-back restores the backup once and marks the target ineligible.
+  `backupDir` and the temp are never sent as files.
+- Not seen by that check: a process started outside Claude Code's tree with the seat's dir and
+  no shim (a `claude` run by hand). A flip back to an account whose backup is newer than its
+  stored file is refused until #181 q5 decides which copy it uses. A stored state that can't be
+  read is never acted on or overwritten.
 
 ## 7. Survive a reboot
 
