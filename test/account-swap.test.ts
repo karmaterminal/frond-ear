@@ -4299,3 +4299,204 @@ withSeat(
     assert.equal(x.liveTrusted(EAR), false);
   },
 );
+
+// ---- fix round 1: a proof is bound to the bytes it was read from, and custody is re-read after
+// every await -----------------------------------------------------------------------------------
+
+/** A token of the outgoing account, as if something wrote it into the seat's live file. */
+const STRANGER = creds(DUMMY.writeBack, DUMMY.liveRefresh);
+
+/** The seat's live file rewritten in place (a new generation: size and mtime move). */
+function rewriteLive(h: Rig, text: string): void {
+  plant(h.s.live, text);
+}
+
+/** Runs `inject` once, while the first fetch to `which` is pending, before it answers. */
+function duringFetch(
+  h: Rig,
+  which: "profile" | "usage",
+  inject: () => void,
+): { fired: () => boolean } {
+  const fetch = h.deps.fetch;
+  let fired = false;
+  h.deps.fetch = async (url, init) => {
+    const answer = fetch(url, init);
+    if (!fired && url.endsWith(`/api/oauth/${which}`)) {
+      fired = true;
+      // Another event lands while the request is out: after it was sent, before its answer.
+      await Promise.resolve();
+      inject();
+    }
+    return await answer;
+  };
+  return { fired: () => fired };
+}
+
+withSeat(
+  "fix 1: the live token changes after a profile match and the new one is another account's: never verified",
+  async (h) => {
+    await written(h);
+    h.world.profiles.set(DUMMY.writeBack, UUIDS.main);
+    let verifyPolls = 0;
+    comeback(h, {
+      relabel: false,
+      then: () => {
+        const prior = h.world.onSleep;
+        h.world.onSleep = () => {
+          prior?.();
+          // The first verify poll matched spare's token; now main's is live, and the label
+          // reads spare: a cached proof would call this verified.
+          if (++verifyPolls === 2) {
+            rewriteLive(h, STRANGER);
+            plant(claudeJsonPath(h.s), stampedJson(UUIDS.spare));
+          }
+        };
+      },
+    });
+    const ended = await h.swap.resume(EAR);
+    assert.notEqual(ended, "verified");
+    assert.equal(ended, "rollback_due");
+    assert.match(state(h).swap?.why ?? "", /profile names another account/u);
+    assert.ok(!h.said.some((line) => /moved to account spare;/u.test(line)));
+  },
+);
+
+withSeat(
+  "fix 1: a refresh to another token of the same account re-reads both proofs and then verifies",
+  async (h) => {
+    await written(h);
+    const refreshed = "dummy-swap-spare-refreshed-access";
+    h.world.profiles.set(refreshed, UUIDS.spare);
+    let verifyPolls = 0;
+    comeback(h, {
+      relabel: false,
+      then: () => {
+        const prior = h.world.onSleep;
+        h.world.onSleep = () => {
+          prior?.();
+          if (++verifyPolls === 2) {
+            rewriteLive(h, creds(refreshed, DUMMY.spareRefresh));
+            plant(claudeJsonPath(h.s), stampedJson(UUIDS.spare));
+          }
+        };
+      },
+    });
+    assert.equal(await h.swap.resume(EAR), "verified");
+    const profiles = h.world.requests.filter((r) => r.url.endsWith("/profile"));
+    const usages = h.world.requests.filter((r) => r.url.endsWith("/usage"));
+    assert.equal(profiles.length, 2, "(a) re-read from the new bytes");
+    assert.equal(usages.length, 2, "(c) re-read from the new bytes");
+    assert.ok(!capturesOf(h).includes(refreshed));
+  },
+);
+
+for (const [name, which, inject, why] of [
+  [
+    "another session's SessionStart, during the profile request",
+    "profile",
+    (h: Rig) => h.swap.sessionStart(EAR, OTHER_SESSION, 8001),
+    /^a SessionStart came for another session \(bbbbbbbb\), not the pinned one$/u,
+  ],
+  [
+    "the pinned session started again from another Claude Code, during the profile request",
+    "profile",
+    (h: Rig) => h.swap.sessionStart(EAR, SESSION, 8002),
+    /pinned session started again from another Claude Code/u,
+  ],
+  [
+    "a new writer on the seat's dir, during the usage request",
+    "usage",
+    (h: Rig) => h.procs.table.set(STRAY, h.s.dir),
+    /^a second process on the seat's dir: /u,
+  ],
+  [
+    "the holder shim gone, during the usage request",
+    "usage",
+    (h: Rig) => {
+      h.world.attached = false;
+    },
+    /let go of the ear/u,
+  ],
+] as Array<[string, "profile" | "usage", (h: Rig) => void, RegExp]>) {
+  withSeat(`fix 2: ${name}: abandoned, never verified`, async (h) => {
+    await written(h);
+    const trap = duringFetch(h, which, () => inject(h));
+    comeback(h);
+    const ended = await h.swap.resume(EAR);
+    assert.ok(trap.fired(), "the event landed while the request was out");
+    assert.equal(ended, "abandoned");
+    assert.match(state(h).swap?.why ?? "", why);
+    assert.equal(liveText(h.s), target(), "nothing written");
+    assert.equal(h.said.length, 1);
+    assert.match(h.said[0] ?? "", /abandoned after the write/u);
+  });
+}
+
+withSeat(
+  "fix 2: the live file replaced by another account's during the usage request: the stale proofs dropped, rollback",
+  async (h) => {
+    await written(h);
+    h.world.profiles.set(DUMMY.writeBack, UUIDS.main);
+    const trap = duringFetch(h, "usage", () => rewriteLive(h, STRANGER));
+    comeback(h);
+    const ended = await h.swap.resume(EAR);
+    assert.ok(trap.fired());
+    assert.equal(ended, "rollback_due");
+    assert.match(state(h).swap?.why ?? "", /profile names another account/u);
+  },
+);
+
+withSeat(
+  "fix 2: an answer to a request whose bytes changed under it is not acted on (a mismatch read from old bytes)",
+  async (h) => {
+    await written(h);
+    // The swap's own target bytes answer mismatch while out; by the answer, spare's refreshed
+    // token is live. The mismatch was about bytes no longer there: no rollback for it.
+    const refreshed = "dummy-swap-spare-refreshed-access";
+    h.world.profiles.set(DUMMY.spare, UUIDS.main);
+    h.world.profiles.set(refreshed, UUIDS.spare);
+    const trap = duringFetch(h, "profile", () =>
+      rewriteLive(h, creds(refreshed, DUMMY.spareRefresh)),
+    );
+    comeback(h);
+    assert.equal(await h.swap.resume(EAR), "verified");
+    assert.ok(trap.fired());
+  },
+);
+
+withSeat(
+  "fix 3: the rez hold dir replaced while rez is asked about the retaken hold: no restore, it waits",
+  async (h) => {
+    await written(h);
+    let trapped = false;
+    h.world.onSleep = () => {
+      // Once the resume released the hold and the seat stayed down, the next rez answer is
+      // the retake's: during it, the hold dir is swapped for another one.
+      if (trapped || existsSync(h.s.hold) || h.world.rezAnswer) return;
+      h.world.rezAnswer = (plain) => {
+        if (!trapped && existsSync(h.s.hold)) {
+          trapped = true;
+          renameSync(h.s.holdDir, `${h.s.holdDir}.moved`);
+          mkdirSync(h.s.holdDir, { mode: 0o700 });
+          return "held";
+        }
+        return rezHeld(plain) ? "held" : "not-held";
+      };
+    };
+    const ended = await h.swap.resume(EAR);
+    assert.ok(trapped, "the retake's rez answer was the trap");
+    assert.equal(ended, "rollback_due");
+    assert.equal(
+      liveText(h.s),
+      target(),
+      "nothing restored under a hold rez can't see",
+    );
+    assert.ok(
+      h.logs.some(
+        (line) =>
+          line.includes("account_swap.rollback_waits") &&
+          line.includes("changed since arm"),
+      ),
+    );
+  },
+);

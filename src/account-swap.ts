@@ -960,8 +960,11 @@ export class AccountSwap {
   /** The epoch each armed swap was planned under: memory only (it holds config). */
   private readonly origins = new Map<string, string>();
   private readonly busy = new Set<string>();
-  /** A SessionStart for another session than the pinned one, heard while resuming. */
-  private readonly heard = new Map<string, { other: string }>();
+  /**
+   * A SessionStart that breaks the resumed seat's custody, heard after the write: another
+   * session's, or the pinned session's from another Claude Code than the one on record.
+   */
+  private readonly heard = new Map<string, { why: string }>();
   private readonly holding = new Set<string>();
   /**
    * The identities (device, inode) of the hold dir's path components as checked at arm, and the
@@ -2905,12 +2908,23 @@ export class AccountSwap {
         return;
       }
       if (sessionId !== record.sessionId) {
+        const other = SESSION.test(sessionId)
+          ? sessionId.slice(0, 8)
+          : "unnamed";
         this.heard.set(ear, {
-          other: SESSION.test(sessionId) ? sessionId.slice(0, 8) : "unnamed",
+          why: `a SessionStart came for another session (${other}), not the pinned one`,
         });
         return;
       }
       if (!Number.isSafeInteger(claudePid) || claudePid <= 1) return;
+      if (record.resumedPid !== null && record.resumedPid !== claudePid) {
+        // The pid on record is never replaced: a second start of the pinned session is a
+        // second Claude Code on the seat, whichever of the two holds the ear.
+        this.heard.set(ear, {
+          why: "the pinned session started again from another Claude Code",
+        });
+        return;
+      }
       record.resumedPid = claudePid;
       this.save(ear);
     } catch (error) {
@@ -3259,11 +3273,7 @@ export class AccountSwap {
     for (;;) {
       const heard = this.heard.get(ear);
       if (heard !== undefined) {
-        return this.abandonAfterWrite(
-          ear,
-          record,
-          `a SessionStart came for another session (${heard.other}), not the pinned one`,
-        );
+        return this.abandonAfterWrite(ear, record, heard.why);
       }
       if (this.deps.attached(ear)) {
         const pids = this.deps.hostPids(ear, pinned);
@@ -3359,18 +3369,24 @@ export class AccountSwap {
       : `a second process on the seat's dir: ${others}`;
   }
 
-  /** The live access token, read through the checked descriptor; the bytes zeroed after. */
+  /**
+   * The live access token, read through the checked descriptor, with the generation of the
+   * bytes it came from (that descriptor's fstat); the bytes zeroed after.
+   */
   private liveToken(
     ear: string,
     dir: string,
-  ): { token: string } | { why: string } {
+  ): { token: string; generation: string } | { why: string } {
     let bytes: Buffer;
+    let generation: string;
     try {
-      bytes = this.readChecked(
+      const read = this.readChecked(
         ear,
         join(dir, LIVE_NAME),
         "the seat's live credentials file",
-      ).bytes;
+      );
+      bytes = read.bytes;
+      generation = read.stat.generation;
     } catch (error) {
       return {
         why: reason(error, "the seat's live credentials file can't be read"),
@@ -3383,7 +3399,7 @@ export class AccountSwap {
         }
       ).claudeAiOauth?.accessToken;
       return typeof token === "string" && token !== ""
-        ? { token }
+        ? { token, generation }
         : { why: "the seat's live credentials file has no OAuth access token" };
     } catch {
       return {
@@ -3395,9 +3411,37 @@ export class AccountSwap {
   }
 
   /**
+   * The resumed seat's custody, read now: no SessionStart since the write broke it (another
+   * session, or the pinned one from another Claude Code), the Claude Code on record is `pid`
+   * and still the pinned session's holder, and nothing else of the daemon's user runs on the
+   * seat's dir. Null when it holds; else why not. Synchronous: the caller acts on it before
+   * its next await.
+   */
+  private custody(
+    ear: string,
+    record: SwapRecord,
+    dir: string,
+    pid: number | null,
+  ): string | null {
+    const heard = this.heard.get(ear);
+    if (heard !== undefined) return heard.why;
+    if (pid === null || record.resumedPid !== pid) {
+      return "the pinned session started again from another Claude Code";
+    }
+    return this.secondClaude(ear, record, dir);
+  }
+
+  /**
    * (a) the live login's profile names the target, (b) `.claude.json` names the target,
    * (c) a usage read with that login is a known level below the trigger; polled until
-   * `verifyBy`. Every step re-checks that the resumed Claude Code is the only one on the seat.
+   * `verifyBy`.
+   *
+   * (a) and (c) are each bound to the generation (device, inode, size, mtime) of the live
+   * bytes their token came from: when the live file's generation is another, both are dropped
+   * and read again from the new bytes. An answer is acted on only if the bytes it was asked
+   * with are still live when it comes back. After every await, custody is read again
+   * (`custody`); every outcome is decided on a snapshot (custody, generation, `.claude.json`)
+   * taken after the poll's last await, with no await between it and the phase it enters.
    */
   private async verify(
     ear: string,
@@ -3406,14 +3450,17 @@ export class AccountSwap {
   ): Promise<SwapPhase> {
     const dir = config.claudeConfigDir as string;
     const by = record.verifyBy ?? this.deps.clock.now();
-    let profile: "match" | "mismatch" | "refused" | "unknown" = "unknown";
-    let below = false;
-    let labelled = false;
+    const pid = record.resumedPid;
+    let profile: { generation: string } | null = null;
+    let usage: { generation: string; below: boolean } | null = null;
     let refusals = 0;
     for (;;) {
-      const second = this.secondClaude(ear, record, dir);
-      if (second !== null) return this.abandonAfterWrite(ear, record, second);
-      if (profile !== "match" || !below) {
+      let broken = this.custody(ear, record, dir, pid);
+      if (broken !== null) return this.abandonAfterWrite(ear, record, broken);
+      const before = this.generation(ear, dir);
+      if (profile?.generation !== before) profile = null;
+      if (usage?.generation !== before) usage = null;
+      if (profile === null || usage === null) {
         const live = this.liveToken(ear, dir);
         if ("why" in live) {
           this.log("warn", "account_swap.verify_unread", {
@@ -3422,50 +3469,80 @@ export class AccountSwap {
             why: live.why,
           });
         } else {
-          let refused = false;
-          if (profile !== "match") {
-            profile = await readProfileMatches(
+          let asked: "match" | "mismatch" | "refused" | "unknown" | null = null;
+          let reading: QuotaReading | null = null;
+          if (profile === null) {
+            asked = await readProfileMatches(
               live.token,
               record.toUuid,
               this.deps.fetch,
             );
-            refused = profile === "refused";
+            broken = this.custody(ear, record, dir, pid);
+            if (broken !== null) {
+              return this.abandonAfterWrite(ear, record, broken);
+            }
           }
-          if (profile === "match" && !below) {
-            const reading = await readUsageWithToken(
+          if (usage === null && (profile !== null || asked === "match")) {
+            reading = await readUsageWithToken(
               live.token,
               this.deps.clock.now(),
               this.deps.fetch,
             );
-            if (reading.level === "exhausted") {
+            broken = this.custody(ear, record, dir, pid);
+            if (broken !== null) {
+              return this.abandonAfterWrite(ear, record, broken);
+            }
+          }
+          if (this.generation(ear, dir) !== live.generation) {
+            // The bytes these answers were asked with are gone: nothing is concluded from
+            // them, and the next poll reads the new bytes.
+            this.log("info", "account_swap.verify_stale", {
+              ear,
+              id: record.id,
+            });
+          } else {
+            if (asked === "match") profile = { generation: live.generation };
+            const refused =
+              asked === "refused" || reading?.problem === LIVE_TOKEN_REFUSED;
+            refusals = refused ? refusals + 1 : 0;
+            if (asked === "mismatch") {
+              return await this.rollbackDue(
+                ear,
+                record,
+                `the live login is not account ${record.to}'s: its profile names another account`,
+              );
+            }
+            if (reading?.level === "exhausted") {
               return await this.rollbackDue(
                 ear,
                 record,
                 `account ${record.to} reads exhausted after the swap`,
               );
             }
-            refused ||= reading.problem === LIVE_TOKEN_REFUSED;
-            below = flipViable(config.accountFlip.on, reading.level);
-          }
-          refusals = refused ? refusals + 1 : 0;
-          if (profile === "mismatch") {
-            return await this.rollbackDue(
-              ear,
-              record,
-              `the live login is not account ${record.to}'s: its profile names another account`,
-            );
-          }
-          if (refusals >= SWAP_LIMITS.refusals) {
-            return await this.rollbackDue(
-              ear,
-              record,
-              `the live login was refused (HTTP 401) ${refusals} reads in a row`,
-            );
+            if (refusals >= SWAP_LIMITS.refusals) {
+              return await this.rollbackDue(
+                ear,
+                record,
+                `the live login was refused (HTTP 401) ${refusals} reads in a row`,
+              );
+            }
+            if (reading !== null) {
+              usage = {
+                generation: live.generation,
+                below: flipViable(config.accountFlip.on, reading.level),
+              };
+            }
           }
         }
       }
+      // The decision, on a snapshot taken after this poll's last await.
+      broken = this.custody(ear, record, dir, pid);
+      if (broken !== null) return this.abandonAfterWrite(ear, record, broken);
+      const now = this.generation(ear, dir);
+      const proven = profile?.generation === now;
+      const below = usage?.generation === now && usage.below;
       const named = this.live(dir);
-      labelled = "uuid" in named && named.uuid === record.toUuid;
+      const labelled = "uuid" in named && named.uuid === record.toUuid;
       if (
         "uuid" in named &&
         named.uuid !== record.toUuid &&
@@ -3477,18 +3554,16 @@ export class AccountSwap {
           "the seat's .claude.json names neither account (a mislabelled stored login)",
         );
       }
-      if (profile === "match" && labelled && below) {
-        return this.verified(ear, record);
-      }
+      if (proven && labelled && below) return this.verified(ear, record);
       if (this.deps.clock.now() >= by) {
-        if (profile === "match" && !labelled) {
+        if (proven && !labelled) {
           return this.verifiedUnlabelled(ear, record, below);
         }
         return this.unconfirmed(
           ear,
           record,
           labelled,
-          profile === "match"
+          proven
             ? "its usage was not read below the trigger"
             : "whose account the live login is could not be read",
         );
@@ -3666,6 +3741,12 @@ export class AccountSwap {
     if ((await this.ask(ear, config)) !== "held") {
       this.letGo(ear, record);
       return "with the swap's hold set again, the seat's rez does not read it as held";
+    }
+    // After that await: the hold dir is still the one checked and holding the swap's file.
+    const still = this.checkHoldDir(ear, holdPaths(config, ear).dir, "stop");
+    if (still !== null) {
+      this.letGo(ear, record);
+      return still;
     }
     return null;
   }
