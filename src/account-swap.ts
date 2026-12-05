@@ -631,6 +631,13 @@ export interface SwapRecord {
    * generation: changed (or unreadable) by then, halted.
    */
   stopGeneration: string | null;
+  /**
+   * The live credentials file's generation since a rollback poll first saw no Claude Code (and
+   * nothing else) running for the seat; null while one runs. Only a running Claude Code
+   * refreshes its own token, so while none does, the login changing between polls is someone
+   * else's write: halted. Kept across a restart.
+   */
+  idleGeneration: string | null;
   /** The resumed Claude Code (from its SessionStart) and the shim's ancestors when it came back. */
   resumedPid: number | null;
   resumedHostPids: number[];
@@ -816,6 +823,7 @@ export function parseSwapState(raw: string | undefined): SwapState {
       rollbackBy: laterTime("rollbackBy"),
       parkGeneration: later("parkGeneration", GENERATION),
       stopGeneration: later("stopGeneration", GENERATION),
+      idleGeneration: later("idleGeneration", GENERATION),
       resumedPid: resumedPid as number | null,
       resumedHostPids:
         r.resumedHostPids === undefined ? [] : pids("resumedHostPids"),
@@ -1055,6 +1063,8 @@ const PARK_MOVED =
   "the seat's live login changed (or can't be read) while a hold not the swap's stood: a person or the running seat touched it, and which is not guessed, so nothing is written over it";
 const STOP_MOVED =
   "the seat's live login changed (or can't be read) during the rollback's stop: a person or the stopping seat touched it, and which is not guessed, so nothing is written over it";
+const IDLE_MOVED =
+  "the seat's live login changed (or can't be read) between two polls while no Claude Code ran for it: a person or a process wrote it, and which is not guessed, so nothing is written over it";
 const POLL_MOVED =
   "the seat's live login changed (or can't be read) while the rollback checked the seat: a person or a process touched it, and which is not guessed, so nothing is written over it";
 
@@ -1525,6 +1535,7 @@ export class AccountSwap {
       rollbackBy: null,
       parkGeneration: null,
       stopGeneration: null,
+      idleGeneration: null,
       resumedPid: null,
       resumedHostPids: [],
       armedAt: now,
@@ -2811,8 +2822,9 @@ export class AccountSwap {
     const letGoIfTook = () => {
       if (took && !resumed) this.letGo(ear, record);
     };
+    let pinned: string | undefined;
     const parks = (other: string) => ({
-      phase: this.parkOther(ear, record, other),
+      phase: this.parkOther(ear, record, other, pinned),
       waits: other,
       parked: true,
     });
@@ -2843,7 +2855,13 @@ export class AccountSwap {
           ),
         };
       }
-      if (kind === "hold") this.noteHold(ear, record);
+      // Any wait while a hold not the swap's stands, whatever its own reason (a busy pane read
+      // while a person takes the seat down: 🌫 on #186), is a park: that sighting records.
+      if (record.hold !== null && this.ready(config)) {
+        const other = this.otherHold(ear, config);
+        if (other !== null) return parks(other);
+      }
+      if (kind === "hold") this.noteHold(ear, record, pinned);
       this.log("warn", "account_swap.rollback_waits", { ear, why: waiting });
       if (!seam) this.setTyping(ear, false);
       return { phase: record.phase, waits: waiting, seam };
@@ -2866,6 +2884,11 @@ export class AccountSwap {
     if (!this.ready(config)) {
       return waits("the swap was turned off or its config changed", "config");
     }
+    // 🌫 on #186 (S2): the live login this poll may write over, pinned before its first await
+    // (a stop pins it again right before SIGTERM, `stopGeneration`). A hold seen later in the
+    // poll records this pin, and the write runs only onto it: a login changed during any await
+    // of the poll halts, whatever came and went meanwhile.
+    pinned = record.stopGeneration ?? this.generation(ear, dir);
     // The swap's own rez hold first, before the seat is read or touched (🌿's race on #185:
     // without it, rez could relaunch the seat between polls).
     //
@@ -2903,7 +2926,7 @@ export class AccountSwap {
         // rez reader that can't answer (held, by #185's rule): the live login is recorded from
         // this first sight, so lifting it never undoes an account move made under it
         // (`parkMoved`, once the swap's own hold is taken).
-        if (custody.parks === true) this.parkSeen(ear, record);
+        if (custody.parks === true) this.parkSeen(ear, record, pinned);
         return waits(custody.why);
       }
       took = custody.took;
@@ -2933,11 +2956,13 @@ export class AccountSwap {
         ),
       };
     }
-    // The live login this poll may write over, pinned here with no hold but the swap's own
-    // standing; a stop below pins it again right before SIGTERM (`stopGeneration`). The write
-    // runs only onto that generation, whatever came and went during the awaits between (🪨).
-    let pinned = record.stopGeneration ?? this.generation(ear, dir);
     let writer = writerNow();
+    if (writer !== null && record.idleGeneration !== null) {
+      // A Claude Code runs for the seat: its own token refreshes change the login legitimately,
+      // so the idle pin starts again once nothing runs (the stop's own pin covers SIGTERM on).
+      record.idleGeneration = null;
+      this.save(ear);
+    }
     if (writer !== null && resumed) {
       // The stop wait: bounded from here, its bound kept across a restart.
       if (record.rollbackBy === null) {
@@ -2975,6 +3000,20 @@ export class AccountSwap {
     if (writer !== null) {
       letGoIfTook();
       return waits(writer, "writer");
+    }
+    // Nothing runs for the seat: from the first poll that sees so, the live login is pinned
+    // across polls (`idleGeneration`); changed since, it is someone else's write (an account
+    // move between two polls, no hold ever seen): halted, nothing written.
+    const idle = this.idleMoved(ear, record, dir, pinned);
+    if (idle !== null) {
+      return {
+        phase: this.halt(
+          ear,
+          record,
+          `${why}; ${idle}`,
+          this.notStopped(record),
+        ),
+      };
     }
     if (!rezFresh) {
       // Immediately before any write: rez asked at once, then the hold and the seat read again
@@ -3018,6 +3057,21 @@ export class AccountSwap {
           ear,
           record,
           `${why}; ${record.stopGeneration !== null ? STOP_MOVED : POLL_MOVED}`,
+          this.notStopped(record),
+        ),
+      };
+    }
+    // The recorded bound again, after this poll's last await (🌫 on #186): crossed during it,
+    // nothing is written.
+    if (
+      record.rollbackBy !== null &&
+      this.deps.clock.now() >= record.rollbackBy
+    ) {
+      return {
+        phase: this.halt(
+          ear,
+          record,
+          `${why}; its recorded bound passed before the write`,
           this.notStopped(record),
         ),
       };
@@ -3099,15 +3153,40 @@ export class AccountSwap {
   }
 
   /**
+   * While no Claude Code runs for the seat (the caller saw none): null when the live login is
+   * the generation pinned since the first such poll (pinned now, from this poll's own
+   * pre-await pin, when there is none), else why not.
+   */
+  private idleMoved(
+    ear: string,
+    record: SwapRecord,
+    dir: string,
+    pinned: string | undefined,
+  ): string | null {
+    if (record.idleGeneration === null) {
+      record.idleGeneration = pinned ?? this.generation(ear, dir);
+      this.save(ear);
+      return null;
+    }
+    const now = this.generation(ear, dir);
+    return !REAL_GENERATION.test(record.idleGeneration) ||
+      now !== record.idleGeneration
+      ? IDLE_MOVED
+      : null;
+  }
+
+  /**
    * A wait on a hold condition not provably the swap's own (🌫 on #186): the live login is
    * recorded from its first sight, so the same lift check (`parkMoved`) applies whatever the
    * condition was. No bound is stopped by it (only a hold not the swap's does, `parkSeen`).
    */
-  private noteHold(ear: string, record: SwapRecord): void {
+  private noteHold(ear: string, record: SwapRecord, since?: string): void {
     if (record.parkGeneration !== null) return;
+    // `since`: the generation pinned before the caller's first await (🌫 on #186, S2), so a
+    // login changed during that await is never what the lift compares against.
     const dir = this.configOf(ear)?.claudeConfigDir ?? null;
     record.parkGeneration =
-      dir === null ? "unreadable" : this.generation(ear, dir);
+      since ?? (dir === null ? "unreadable" : this.generation(ear, dir));
     this.save(ear);
   }
 
@@ -3130,14 +3209,14 @@ export class AccountSwap {
    * stop-wait bound runs while it stands, and the live login is recorded from the first sight
    * (kept across a restart), so lifting it never undoes an account move made under it.
    */
-  private parkSeen(ear: string, record: SwapRecord): void {
+  private parkSeen(ear: string, record: SwapRecord, since?: string): void {
     if (record.rollbackBy !== null) {
       record.rollbackBy = null;
       this.save(ear);
     }
     // What the live login was when the park began: a person's account move writes a fresh
     // login under their hold, and lifting the hold must never undo it.
-    this.noteHold(ear, record);
+    this.noteHold(ear, record, since);
   }
 
   /**
@@ -3145,8 +3224,13 @@ export class AccountSwap {
    * the swap's own hold kept, delivery let go, and no stop-wait bound running (a fresh one
    * starts if the stop wait resumes). Said once per park; logged on every poll.
    */
-  private parkOther(ear: string, record: SwapRecord, other: string): SwapPhase {
-    this.parkSeen(ear, record);
+  private parkOther(
+    ear: string,
+    record: SwapRecord,
+    other: string,
+    since?: string,
+  ): SwapPhase {
+    this.parkSeen(ear, record, since);
     this.setTyping(ear, false);
     this.log("warn", "account_swap.rollback_waits", {
       ear,
@@ -4920,12 +5004,17 @@ export class AccountSwap {
       }
       let live: Buffer;
       let old: Buffer;
+      // 🌫 on #186 (S2): the generation of the very bytes read as the outgoing login, so a login
+      // changed during an await before the reverse relabel is never relabelled for main.
+      let liveGeneration: string;
       try {
-        live = this.readChecked(
+        const read = this.readChecked(
           ear,
           join(dir, LIVE_NAME),
           "the seat's live credentials file",
-        ).bytes;
+        );
+        live = read.bytes;
+        liveGeneration = read.stat.generation;
         old = this.readChecked(
           ear,
           join(backups, record.backup),
@@ -4978,10 +5067,27 @@ export class AccountSwap {
                 `${why}; the reverse relabel can't run: ${custody.why}`,
               );
             }
+            // After rez's answer, before anything else: still the login read as the outgoing one.
+            // Only synchronous code from here to the relabel.
+            const nowGeneration = this.generation(ear, dir);
+            if (
+              nowGeneration !== liveGeneration ||
+              nowGeneration === "unreadable"
+            ) {
+              return this.halt(
+                ear,
+                record,
+                `${why}; the seat's live login changed (or can't be read) while rez was asked before the reverse relabel: a person or a process touched it, and which is not guessed, so nothing is relabelled`,
+                "Nothing more was written: its .claude.json is not relabelled, and the swap's own rez hold is kept; left for a person",
+              );
+            }
             // With the swap's own hold proven, a hold not the swap's: parked, nothing written,
-            // finished by a later poll once it is lifted (🌿 on #186).
+            // finished by a later poll once it is lifted (🌿 on #186); the login read above is
+            // what the lift compares against.
             const other = this.otherHold(ear, config);
-            if (other !== null) return this.parkOther(ear, record, other);
+            if (other !== null) {
+              return this.parkOther(ear, record, other, liveGeneration);
+            }
             // After rez's answer: still nothing on the seat.
             const after = writer();
             if (after !== null) {
