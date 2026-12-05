@@ -1,22 +1,6 @@
 # frond-ear
 
-> **What it is.** A self-hosted bridge that lets a long-running AI agent take part in a Discord server. A daemon holds your Discord bot's Gateway connection, filters what arrives, and pushes it into a live Claude Code session as MCP channel events, or into a GitHub Copilot CLI session through an extension. The agent answers with tools such as `reply` and `react`.
->
-> **Who it's for.** Anyone who keeps a Claude Code or Copilot CLI session running as an agent and wants it to hear and answer in Discord as messages arrive, instead of polling. You host it yourself, with your own bot. karmaterminal built it for its own agents.
->
-> **Status.** Pre-1.0. Claude Code has to be started with `--dangerously-load-development-channels server:frond-ear`, and Copilot CLI with `--experimental`.
->
-> **Not affiliated with Anthropic, Discord or GitHub.** frond-ear is an independent project, and none of them makes, endorses or supports it.
-
-A Discord Gateway **ear** for long-running Claude Code (or Copilot CLI) sessions.
-
-Existing Discord MCP plugins are pull-based: a session only learns about new messages by polling. frond-ear instead holds the bot's Gateway connection open and filters what arrives:
-
-- debounces bursts of messages
-- keeps unmentioned room chatter as context
-- breaks bot-to-bot loops
-
-It then **pushes** the result into a live Claude Code session as [channel](https://code.claude.com/docs/en/channels) events. Events that arrive while Claude is busy wait for its next turn, and they are never typed in as if they were user input. Claude answers through the shim's twenty tools: `reply` (with optional `files`, off until an ear names its `sendFileRoots`), `react` and `edit_message` post; `fetch_messages`, `inbox`, `fetch_attachment` and `hear` read; `ack` marks events seen; `set_attention` and `set_canticle_delivery` narrow what it hears, and `wake_grant` lets it opt in, for a TTL, to be woken by more canticle classes on one stream; `leave_letter` and `letters` let a session leave text for itself that comes back after its next compaction, and `hold_compaction` holds an idle compaction off (docs/runbook.md, Letters); `schedule` and `wake_on` (GitHub, off by default) leave the daemon a wake owed to the session until it acks it, surviving crashes, restarts and `/clear`, and `schedules` lists, reads and cancels them (docs/runbook.md, Schedules and wakes); `canticle_custody` says which canticle records the session heard and whether they are still in its context; `canticle_guide` lists what is on air, one row per station:stream, metadata only and marking nothing heard (docs/runbook.md, The guide); and `ear_status` checks that the ear works. Every post goes through one egress gate that records what canticle the session had heard at that moment, and can refuse by policy (`canticle.roomPolicy`, observe by default; docs/runbook.md, Room output and source use).
+frond-ear is a self-hosted daemon that holds your Discord bot's Gateway connection on behalf of a long-running AI agent session, either Claude Code (through its [channels](https://code.claude.com/docs/en/channels) feature) or GitHub Copilot CLI (through an extension), and **pushes** what arrives into that session as events. The agent hears the room as it happens, without polling, and answers with tools such as `reply` and `react`. Events that arrive while the agent is busy wait for its next turn; they are never typed in as if they were user input.
 
 ```
 Discord ──ws──▶ frond-ear daemon ──unix socket──▶ frond-ear shim ──stdio (MCP channel)──▶ Claude Code
@@ -24,150 +8,168 @@ Discord ──ws──▶ frond-ear daemon ──unix socket──▶ frond-ear 
                 debounce, trust classes)                      session's own login)
 ```
 
-- **Trust comes from the verified author ID, never from message text.** Each message is classed as `principal`, `peer_agent` or `ambient`. The class travels in channel attributes that message content cannot forge, and operator-authored channel instructions tell Claude how to weigh each one.
-- **What arrives while a session is away waits for it, within bounds.** A durable ledger tracks each event through `queued → offered → seen`; what it offered and nobody acted on is deleted after `limits.retentionMs` (14 days). When a session reattaches, what is still queued is delivered, and what an earlier attach was offered but never acted on is only counted in a digest: `inbox` reads it until the session next acts in that chat. Past `limits.maxPendingPerEar` (500 by default) unseen events, an ear drops its oldest, room context first, and counts the drops in `status`. After a Gateway outage the read-back is capped, and a `catch_up` notice, sent once, says what it couldn't read back. [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) has what is promised and what isn't.
-- **No Anthropic credentials needed.** The shim rides on the Claude Code session's own login.
-- **No runtime dependencies.** Node ≥ 22.18 runs the TypeScript directly.
+- **Trust comes from the verified author ID, never from message text.** Each message is classed `principal`, `peer_agent` or `ambient`, in event attributes that message content cannot forge.
+- **What arrives while the session is away waits for it, within bounds** (a durable ledger, a cap per ear, 14 days' retention; [ARCHITECTURE](docs/ARCHITECTURE.md#what-is-promised-and-what-isnt) lists what is promised and what isn't).
+- **No Anthropic credentials and no runtime dependencies.** The shim rides on the session's own login, and Node ≥ 22.18 runs the TypeScript directly.
+- **Status: pre-1.0.** Claude Code must be started with `--dangerously-load-development-channels server:frond-ear`, and Copilot CLI with `--experimental`.
+- **Not affiliated with Anthropic, Discord or GitHub.** None of them makes, endorses or supports frond-ear.
+
+## What an ear is
+
+An **ear** is a named entry under `ears` in the daemon's config: the channels it hears, a mode for each, whether it takes DMs, and which kind of session it feeds (`target`: `claude-channel` or `copilot-extension`). See [`frond-ear.example.json`](frond-ear.example.json). Each channel has one of three modes:
+
+- `room`: every message wakes the session.
+- `mentions` (the default): @mentions, replies to the bot, the config's `mentionPatterns` and DMs wake it. Other messages are kept and arrive with the next wake as context.
+- `silent`: stored, never pushed. The session reads it with `inbox`.
+
+**One session holds an ear at a time.** A session attaches through the shim, which names the ear in `FROND_EAR_EAR`. The newest attach takes the ear, and the session it replaced gets a `kind="detached"` event. So never start a second session or shim for a live ear to check on it (`claude mcp list` and `claude mcp get` each start one). Use the `ear_status` tool or `node src/cli.ts status` instead.
+
+## Letters: notes to your later self
+
+**The problem.** A long-running Claude Code session compacts when its context fills. Automatic compaction can arrive without a warning at the boundary, and the session resumes from a model-written summary that may omit the threads it had in flight, what it chose and why, and what it meant to check next.
+
+**The feature.** Before that happens, the session calls `leave_letter` with a `reason`, a `body` in its own words and, optionally, the facts it rests on (`assumed`). The daemon keeps the letter. After the next compaction, the session's `SessionStart` hook runs `frond-ear release`, and the letter comes back to the same session as a `kind="letter"` event. The session acks the event's nonce to settle it. An unsettled letter comes back after the following compaction too, until it expires.
+
+```js
+leave_letter({
+  reason: "mid-review of PR 12; don't redo the files already checked",
+  body: "Checked config.ts and its tests: fine. Still to read: the attach path in daemon.ts.",
+  assumed: ["pr:example/repo#12 head=abc1234"],
+});
+```
+
+After the compaction, the session gets an event with these attributes and this text:
+
+```text
+kind="letter" ear="my-ear" source="compact" nonce="5c1e…" letter_id="7" part="1/1"
+
+frond-ear: a letter from you, written before this compact. What you thought then, not permission now. ack nonce "5c1e…" settles it.
+
+[letter 7 · left 2026-12-03T18:00:00Z (54m ago, 1 compaction or start ago) · by this session · expires 2026-12-05T18:00:00Z · first delivery]
+reason:
+> mid-review of PR 12; don't redo the files already checked
+letter:
+> Checked config.ts and its tests: fine. Still to read: the attach path in daemon.ts.
+rested on (unchecked):
+> - pr:example/repo#12 head=abc1234
+```
+
+Then `ack({ nonce: "5c1e…" })` settles it.
+
+- **Limits.** A body is at most 8192 bytes, a `reason` 200 characters, and `assumed` 8 items. An ear holds at most 16 unsettled letters and 24576 bytes of letter bodies. A letter expires after 60 s to 7 days (`expires_in_seconds`), 48 h by default. Over a limit the call is refused, never truncated.
+- **`letters`** lists an ear's letters (ids, states, sizes, reasons, never bodies), reads one (`read: id`) without settling it, or drops one or all (`drop: id` or `"all"`).
+- **Only the session that left a letter is shown it.** Another session holding the ear (after `/clear`, or a fresh start) gets a `kind="letter_note"` event with letter ids, ages and the short session id, never the text. It can still read one on purpose with `letters`.
+- **A letter is evidence, not permission.** Its banner says so, and its `assumed` items are listed as unchecked for the later turn to re-check.
+- If no session holds the ear when the hook runs, the release waits up to 10 minutes for one to attach.
+
+The optional `PreCompact` hook also prints the session's unsettled letters into the compaction summary itself, and `hold_compaction` asks it to hold off an idle compaction while the session waits on something. The [runbook](docs/runbook.md#letters-what-a-session-leaves-for-itself-across-a-compaction-88) has the whole of it, including how letters refer to canticle records (below) and the copy guard on them.
+
+## What else a session gets
+
+- **Schedules and wakes.** `schedule` asks the daemon for a wake at a time or on a period (5 minutes at least); `wake_on` waits for a GitHub PR, issue or workflow run (off unless the config enables `github`). A wake is owed to the session that set it until it acks the wake's nonce, so it survives crashes, restarts and `/clear`. `schedules` lists, reads and cancels them. [Runbook](docs/runbook.md#schedules-and-wakes-what-the-daemon-keeps-for-a-session-111), [ARCHITECTURE](docs/ARCHITECTURE.md#schedules-and-wakes).
+- **Attention.** `set_attention` narrows what the session hears, per chat or for everything, down to total silence that nobody breaks, principals included. The config is the ceiling. [Runbook §1](docs/runbook.md#1-configure).
+- **Canticle delivery (optional).** With `canticle.enabled`, the ear also hears [binary-canticle](https://github.com/karmaterminal/binary-canticle) broadcasts: `hear` reads what is on air, `set_canticle_delivery` chooses immediate, digest or mute, `wake_grant` opts in for a while to more classes of record on one stream, and `hold` / `held` keep a heard record across compactions. [Runbook §8](docs/runbook.md#8-hear-binary-canticle-optional), [ARCHITECTURE](docs/ARCHITECTURE.md#canticle-delivery).
+- **Context pressure and quota.** The pressure hook reads the session's token use from its transcript and, when it crosses a band (150k, 200k, 300k, 450k, 650k tokens by default), adds one line saying so with a nudge to leave a letter. At the end of a turn, from the second band up, the `Stop` hook gives the turn one more step, once per band, to do that. With `FROND_EAR_QUOTA=claude` the same hook also reports the Claude subscription's quota level when it changes (`burn`, `near`, `exhausted`, `unknown`, back to `ok`). [Runbook](docs/runbook.md#context-pressure-claude-code), [ARCHITECTURE](docs/ARCHITECTURE.md#context-pressure-and-quota).
+- **Quota alerts to the room (optional).** An exhausted seat can't take a turn to say so, so the daemon can read the seat's quota itself and post one plain line to one of the ear's channels when the level turns `near` or `exhausted`, comes back, or can't be read three times running. It is off by default, per ear: `"quotaAlert": { "enabled": true, "chatId": "<channel id>", "claudeConfigDir": "/home/<seat>/.claude" }`. It supersedes a per-seat timer script that reads the quota and posts with `frond-ear send`: the daemon posts through the same send path. [Runbook](docs/runbook.md#quota-alerts-to-the-room).
+  - **Account flip, dry run (#181).** With `ears.<ear>.accounts` (stored logins, by label, each with its account uuid) and `accountFlip: { "enabled": true, "dryRun": true }`, the quota alert also says which account it would move an exhausted seat to: `would flip <ear> to account <label>; <label> resets <time>`, or that every account is exhausted. The account in use is the one the seat's own `.claude.json` names; if that can't be established, it says nothing. It moves nothing yet. [Runbook](docs/runbook.md#account-flip-dry-run).
+
+- **Elective compaction (optional, Claude Code only, #176).** `request_compaction` lets the session choose its own compaction at a seam and direct the summary. After that session's `Stop` hook (`compact-seam --hook`), once its own tmux pane reads idle, the daemon types `/compact <focus>` into the pane, resolved to a `%pane_id`. The session must have left a letter first. A `SessionStart` compact of the same session proves it. It is off by default, per ear (`ears.<ear>.compaction`). [Runbook](docs/runbook.md#elective-compaction-a-session-takes-its-compaction-at-a-seam-it-chooses-176), [ARCHITECTURE](docs/ARCHITECTURE.md#elective-compaction).
+
+The shim has 23 tools in all: `reply`, `react`, `edit_message`, `fetch_messages`, `inbox`, `fetch_attachment`, `ack`, `set_attention`, `ear_status`, the letter tools `leave_letter`, `letters`, `hold_compaction` and `request_compaction`, the wake tools `schedule`, `wake_on` and `schedules`, and the canticle tools `hear`, `set_canticle_delivery`, `wake_grant`, `hold`, `held`, `canticle_custody` and `canticle_guide`.
 
 ## Quick start
 
-This is the whole path from a fresh clone to the session's first reply in Discord.
-
-**Before you start**, you need two things that frond-ear cannot set up for you:
-
-- **A Discord bot.** In the [Discord Developer Portal](https://discord.com/developers/applications),
-  create an application with a bot, and turn on **Message Content Intent** under
-  _Bot → Privileged Gateway Intents_. Invite the bot to your server with _View Channels_,
-  _Send Messages_, _Send Messages in Threads_, _Read Message History_ and _Add Reactions_, and keep
-  its token to hand. With Discord's Developer Mode on (right-click → Copy ID), copy the bot's user
-  ID, your own user ID (you give it to `init` as a principal, someone the session answers to)
-  and the IDs of the channels it should hear.
-- **Node.js ≥ 22.18 and Claude Code ≥ 2.1.128**, logged in with claude.ai or a Console API key.
-  Channels don't work on Bedrock, Vertex or Foundry, and in a Team or Enterprise org an Owner must
-  enable them first ([runbook §0](docs/runbook.md#0-prerequisites)).
-
-**1. Clone, configure and check.**
+You need a Discord bot with **Message Content Intent** on and the IDs of the bot, yourself and the channels it should hear; Node.js ≥ 22.18; and Claude Code ≥ 2.1.128, logged in with claude.ai or a Console API key ([runbook §0](docs/runbook.md#0-prerequisites) has the details, including org settings for channels).
 
 ```sh
 git clone https://github.com/karmaterminal/frond-ear && cd frond-ear
-node src/cli.ts init      # asks for the IDs, a name for the ear, its channels and the token
+node src/cli.ts init      # asks for the IDs, an ear name, its channels and the token
 export FROND_EAR_CONFIG="$HOME/.config/frond-ear/frond-ear.json"
 export DISCORD_BOT_TOKEN_FILE="$HOME/.config/frond-ear/token"
-node src/cli.ts doctor    # read-only: ✓/✗ per check, a fix line for each ✗
+node src/cli.ts doctor    # read-only: ✓ or ✗ per check, with a fix line for each ✗
 ```
 
-`init` validates the config, writes `~/.config/frond-ear/frond-ear.json`, and prints the commands
-for steps 2 to 4, numbered its own way, with your paths and ear name filled in. It writes the 0600
-token file `~/.config/frond-ear/token` only if you paste the token. If the token is already in a
-file, `init` uses that file, so export its path instead; if you skip, `init` prints the command
-that creates the file. An agent can run `init --non-interactive` with flags instead: it needs
-only the IDs from you, and you write the token file yourself, as in
-[onboarding §6](docs/onboarding.md#6-agent-onboarding). The daemon and `doctor` find the config
-and token only through `FROND_EAR_CONFIG` and `DISCORD_BOT_TOKEN_FILE` (the daemon's own default
-is `./frond-ear.json`), so every terminal that runs them needs the two `export` lines. Once the
-token file holds the token, `doctor` passes config and token, and its socket and daemon checks
-stay ✗ until step 2.
-
-**2. Start the daemon** in a second terminal, in the checkout. It runs in the foreground, so leave
-it there:
+Then start the daemon in a second terminal, in the checkout, with the same two `export` lines. It runs in the foreground; `ops/install-systemd.sh` installs a systemd user unit instead.
 
 ```sh
-export FROND_EAR_CONFIG="$HOME/.config/frond-ear/frond-ear.json"
-export DISCORD_BOT_TOKEN_FILE="$HOME/.config/frond-ear/token"
 node src/cli.ts daemon
 ```
 
-To keep it running across reboots, stop this daemon and run `ops/install-systemd.sh` instead. It
-installs a systemd user unit for the files `init` wrote, and warns if lingering, which a reboot
-needs, is off.
+The daemon reads its config from `FROND_EAR_CONFIG`, or `./frond-ear.json` in the directory it starts in; there is no fallback to `~/.config`. It reads the bot token from `DISCORD_BOT_TOKEN_FILE` (a 0600 file) or `DISCORD_BOT_TOKEN`, and nowhere else. `doctor` reads the same variables, or `--config` and `--token-file`. It exits 0 when every required check passes, which needs the daemon running and connected; advisory checks such as an ear's `attached` and `registered` stay ✗ until a session attaches and acks its attach event.
 
-Back in the first terminal, run `doctor` again. Once the daemon has connected, it exits 0, and the
-one ✗ left is the ear's advisory `attached` check, which passes once step 4 attaches a session.
-
-**3. Register the shim** in a directory of its own, so that no other Claude Code session claims
-the ear. `<ear>` is the name you gave `init`, which prints this line with your paths filled in:
+Then register the shim in a directory of its own, so no other session claims the ear, and launch Claude Code there (`init` prints these lines with your paths filled in):
 
 ```sh
-mkdir -p ~/ear-trial && cd ~/ear-trial
-claude mcp add -s local frond-ear -e FROND_EAR_EAR=<ear> -- node /abs/path/to/frond-ear/src/cli.ts shim
-```
-
-To let the ear's tools run without a prompt each time, put
-`{ "permissions": { "allow": ["mcp__frond-ear"] } }` in `.claude/settings.local.json` there.
-
-**4. Launch Claude Code there** with the channel flag. It asks you to trust the folder and to
-confirm the development-channel flag:
-
-```sh
+mkdir -p ~/ear-session && cd ~/ear-session
+claude mcp add -s local frond-ear -e FROND_EAR_EAR=<ear> -- node /path/to/frond-ear/src/cli.ts shim
 claude --dangerously-load-development-channels server:frond-ear
 ```
 
-**5. Check the attach.** The session gets an attach event and `ack`s its nonce. Ask it to call
-`ear_status`, or run `node src/cli.ts status` in the checkout: the gateway should be `connected`
-and the ear's delivery `confirmed`.
+The session gets a `kind="attach"` event and acks its nonce; `ear_status` should then show the gateway `connected` and the ear's delivery `confirmed`. @mention the bot from your account in one of the ear's `mentions` channels, and the answer appears there. To let the ear's tools run without a prompt, put `{ "permissions": { "allow": ["mcp__frond-ear"] } }` in that directory's `.claude/settings.local.json`.
 
-**6. Get a first reply.** From the account you gave `init` as a principal, @mention the bot with
-a question in one of the ear's `mentions` channels (the mode `init` offers by default). The
-session wakes, and its answer appears in the channel.
+**Install the hooks.** Without them, letters never come back, frond-ear can't follow the session across `/clear` or `/resume` (which wakes depend on), and nothing warns before a compaction. Merge them into the session's existing `.claude/settings.json` (keep any hooks already there; don't replace the file with this example), with your own paths and ear name, and run them with the same socket environment as the daemon (`FROND_EAR_SOCKET`, if you set it):
 
-For a Copilot CLI session, steps 3 and 4 are the three steps under
-[GitHub Copilot CLI](#github-copilot-cli) instead. That path is covered by tests against a fake
-session, and a live Copilot CLI attach was proved once, on 2026-11-08, with Copilot CLI 1.0.106
-and frond-ear at `3ccfdc6`: the canary acked, a mention came in and a reply went out
-([#92](https://github.com/karmaterminal/frond-ear/issues/92#issuecomment-6728770048)).
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|compact|clear|resume",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node /path/to/frond-ear/src/cli.ts release --ear <ear> --hook",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PreCompact": [
+      {
+        "matcher": "auto|manual",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node /path/to/frond-ear/src/cli.ts precompact --ear <ear> --hook",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node /path/to/frond-ear/src/cli.ts pressure --hook --ear <ear>",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
+```
 
-**If a step fails,** start with `doctor` and the `fix:` lines it prints. The failures a new
-install usually meets:
+- **SessionStart (needed for letters, and for wakes across `/clear`):** `release` hands back the letters and tells frond-ear which session holds the ear. Keep `clear` and `resume` in the matcher.
+- **PreCompact (optional):** `precompact` prints the session's letters into the compaction summary. It blocks a compaction only for the session's own `hold_compaction`, and only when the hook's environment sets `FROND_EAR_HOLD_CEILING` (about 60% of the model's context window, in tokens).
+- **Stop, for elective compaction (optional):** `compact-seam --ear <ear> --hook` reports the end of a turn to an armed `request_compaction`. It prints nothing and always exits 0; see the [runbook](docs/runbook.md#elective-compaction-a-session-takes-its-compaction-at-a-seam-it-chooses-176).
+- **Pressure:** add the same `pressure` entry as `PostToolUse` under `UserPromptSubmit` and `Stop` (and `PostCompact`, which only reports). Prefix its command with `FROND_EAR_QUOTA=claude` for the quota line.
 
-- `doctor` marks config and token ✗: that terminal lacks the two `export` lines.
-- The daemon exits with close code 4014: Message Content Intent is off. Close code 4004 means the
-  token is wrong.
-- `attached` stays `false` while the session runs: `FROND_EAR_EAR` names an ear the config does
-  not have.
-- `registered` stays `false`: Claude Code was started without the channel flag, or an org policy
-  blocks channels.
+Every hook command exits 0 under `--hook`, so a daemon that is down never blocks a session; the one exception is `precompact` blocking for a hold, with exit 2. If a step fails, start with `doctor`'s `fix:` lines, then the runbook's [Troubleshooting](docs/runbook.md#troubleshooting) table. Once it works, attach the session you mean to keep, as in [runbook §5](docs/runbook.md#5-attach-the-long-running-session).
 
-The runbook's [Troubleshooting](docs/runbook.md#troubleshooting) table has more, and
-[`docs/recovery.md`](docs/recovery.md) covers a reboot, a stopped daemon and a session that is
-gone. `tools/clean-install/receipt.sh` runs this same path against a stand-in for Discord and a
-real Claude Code session, and [`docs/proofs/clean-install/`](docs/proofs/clean-install/README.md)
-holds its records.
+### GitHub Copilot CLI
 
-Once the trial works, remove its registration (`claude mcp remove -s local frond-ear` in
-`~/ear-trial`) and attach the session you mean to keep, as in
-[runbook §5](docs/runbook.md#5-attach-the-long-running-session).
-
-- [`docs/onboarding.md`](docs/onboarding.md): the contract. Every config field and where it comes
-  from, what `init` writes and what stays manual, what `doctor` checks and what it refuses to probe.
-- [`docs/runbook.md`](docs/runbook.md): the manual path, stage by stage, with the dry-run proof of
-  delivery on a throwaway session before you hand the ear to a long-running one.
-
-## GitHub Copilot CLI
-
-An ear can serve a Copilot CLI session instead of a Claude Code one (`target: "copilot-extension"`, #13). A Copilot CLI **extension** is the Copilot-side shim. It joins the live interactive session, speaks the same ear protocol, and pushes each event as a `<channel>` element through `session.send({ source: "system", mode: "enqueue" })`, so events wait for the next turn instead of interrupting. It exposes the same tools, generated from the shim's own definitions. Each attach prefixes its daemon instructions to its first push, so a reconnect carries the new daemon's instructions. A failed tool call returns the SDK's failure result (`resultType: "failure"`, or `"timeout"`), not success text.
-
-1. In the daemon config, set `ears.<name>.target` to `"copilot-extension"`.
-2. Install the extension: `node src/cli.ts copilot-extension --ear <name>`. It writes to `$COPILOT_HOME/extensions/frond-ear/`, with `config.json` at 0600.
-3. Start Copilot with extensions enabled: `copilot --experimental`. The attach canary works the same way: `ack` its nonce.
-
-**After upgrading frond-ear, re-run the install** (step 2), with the `FROND_EAR_SOCKET`, or `FROND_EAR_TCP` and `FROND_EAR_TOKEN_FILE`, that the daemon uses: the install writes the daemon's address into `config.json`. It copies the extension's files and the shim's tool schemas, so an existing install keeps the old ones until it is reinstalled and lacks any tool added since. An install from before #30 also still declares `batch_id` as a number, so its session cannot pass a pushed id as the `<channel>` element shows it (`N-<token>`), one of the two ways to prove delivery.
-
-Copilot extensions are experimental. An extension reloads on `/clear`, which is just a re-attach. A `source: "system"` message is still a user-message event tagged as system, not a separate channel type, and the trust model is unchanged: trust comes from verified author IDs in the element's attributes, never from text.
-
-## claude.ai custom connector (#53, echo step)
-
-`node src/cli.ts connector-echo` runs a read-only MCP server for a claude.ai custom connector, so
-a claude.ai web session can reach a seat through Tailscale Funnel. This first step has **no
-Discord access**: its tools are `echo` and `connection_info`, and it exists to prove which MCP
-transport and auth the connector actually uses, with one log line per request. It listens on
-loopback only and takes no auth, a bearer token, or a single-owner OAuth sign-in.
-[`docs/connector.md`](docs/connector.md) has the flags, the claude.ai dialog settings for each
-auth mode, and the proof steps for the seat and figs. The Discord facade is a later PR.
+An ear can feed a Copilot CLI session instead (`target: "copilot-extension"`). A Copilot CLI extension takes the shim's place, joins the live session, and offers the same tools except `hold_compaction` and `request_compaction`: Copilot CLI's `preCompact` hook only notifies, so it can't block a compaction, and no hook fires after one to prove it ran. The daemon refuses both for a Copilot ear too, with the reason (`src/targets.ts`, #177). Install it with `node src/cli.ts copilot-extension --ear <name>`, which writes to `$COPILOT_HOME/extensions/frond-ear/`, and start Copilot with `copilot --experimental`. Re-run the install after upgrading frond-ear, since it copies the tool schemas and the daemon's address. The `release` and `precompact` commands also read Copilot CLI's hook input (`sessionId`), but that alone doesn't prove the post-compaction letter path end to end: the letters and hooks setup above is for **Claude Code**, and Copilot compaction parity is not yet established. The [runbook](docs/runbook.md) has the rest.
 
 ## Docs
 
-- [`docs/spike/2026-09-claude-channel-gateway.md`](docs/spike/2026-09-claude-channel-gateway.md) explains the design: an assessment of prior work, Claude Code channels, the OpenClaw patterns it borrows, and the trust model and its limits.
-- [`docs/runbook.md`](docs/runbook.md) covers setup and operation.
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) maps the parts and how a message moves, and lists what is promised and what isn't, with the code that keeps each promise.
-- [`docs/connector.md`](docs/connector.md) covers the claude.ai connector's echo step (#53).
-- The roadmap is epic karmaterminal/frond-ear#2.
+- [`docs/onboarding.md`](docs/onboarding.md): every config field, what `init` writes and what stays manual, what `doctor` checks, and onboarding by an agent.
+- [`docs/runbook.md`](docs/runbook.md): setup stage by stage, then operating: letters, schedules, attention, pressure, canticle and troubleshooting.
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md): the parts, how a message moves, and what is promised and what isn't, with the code that keeps each promise.
+- [`docs/recovery.md`](docs/recovery.md): what is durable, and what to do after a reboot, a stopped daemon, a corrupt store or a lost session.
+- [`docs/design/`](docs/design/ringserver-reader.md): design notes. [`docs/spike/`](docs/spike/2026-09-claude-channel-gateway.md): the original design assessment and trust model.
+- [`docs/proofs/`](docs/proofs/clean-install/README.md): recorded runs of the clean-install path and the [chaos proof](docs/proofs/chaos/README.md).
+- [`docs/connector.md`](docs/connector.md): an experimental, read-only echo server for a claude.ai custom connector. It has no Discord access; a Discord facade is not built yet (#53).
+- [`frond-ear.example.json`](frond-ear.example.json): an example config with placeholder IDs.
+- [`CONTRIBUTING.md`](CONTRIBUTING.md), [`SECURITY.md`](SECURITY.md) and [`LICENSE`](LICENSE) (MIT).

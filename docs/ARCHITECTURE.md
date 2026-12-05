@@ -132,6 +132,39 @@ hook's `release --hook` hands it back afterwards as `kind="letter"` events under
 - `precompact --hook` also prints the session's own letters into the compaction summary,
   read-only (runbook, "Letters into the compaction summary", #102).
 
+## Elective compaction
+
+A session can ask for its own compaction with `request_compaction`, and direct its summary with
+`focus` (#176; runbook, "Elective compaction"). The daemon arms the request and types
+`/compact <focus>` into the ear's configured tmux pane, but only after that session's `Stop` hook
+(`compact-seam --hook`) reports a seam and the pane reads idle (`ElectiveCompaction`,
+`src/elective.ts`).
+
+- **Off by default, per ear.** `ears.<ear>.compaction.enabled` with an explicit `tmuxTarget`
+  (`parseCompaction`). The tool works on `claude-channel` ears only. Copilot CLI has `/compact` but
+  no post-compaction hook to prove a compaction ran (#177).
+- **Preconditions**: the session holds the ear, has left an unsettled letter since the last
+  release (`freshLetter`, `src/letters.ts`), and has no hold standing. One request is in flight per
+  ear, with a cooldown after it settles (`ELECTIVE_LIMITS`). The focus is one line of at most 500
+  characters, with no control characters and no leading `/` (`normalizeFocus`).
+- **Never mid-turn.** Only after that session's `Stop`, and only when the pane runs the shim's own
+  Claude process (its `pane_pid` is among the shim's ancestor pids) and `paneIdle` finds an empty
+  prompt and no busy marker. The idle check fails closed: a pane that isn't idle stays armed.
+  Discord batches for the ear wait while it types.
+- **Revocable until the first key.** While the pane is read, the request is still armed. A
+  takeover, a hold, a compaction or a cancel settles it, and every condition is checked again just
+  before the text. A proof that lands while `Enter` is still returning is kept. Owed outcomes are
+  kept per session (#178).
+- **One pane, by id.** The target is resolved once per seam to its `%pane_id` and `pane_pid`, and
+  every later tmux command names only that id. The id and the pid are checked again right before
+  the text and before `Enter` (#178). A change before the text sends nothing. A change after it
+  sends no `Enter` and fails as `possible-stranded-draft`, and the session is told.
+- **Literal keys, argv only**: `send-keys -l`, then a separate `Enter`.
+- **Proof**: done only on a `SessionStart` with `source=compact` for the same session (the
+  release hook); otherwise failed, with no retry. The outcome goes to the session as a
+  `kind="elective_compaction"` event, at once or at its next attach.
+- In memory only, like a hold. `ear_status` shows the state under `compaction`, never the focus.
+
 ## Schedules and wakes
 
 - `schedule` (a time, or every N minutes, 5 at least) and `wake_on` (one GitHub target, off by
@@ -218,6 +251,24 @@ These come from the pressure hook, not the daemon, and a seat opts in by install
   `src/quota.ts:157-166`). The line goes out on `PostToolUse` and `UserPromptSubmit` only, never on
   `Stop` (`src/pressure.ts:742-751`, `768-778`). The access token goes only to api.anthropic.com
   and is never printed, logged or stored. The refresh token is never used (`src/quota.ts:17-20`).
+
+- **Quota alerts to the room** (off by default, `ears.<ear>.quotaAlert`). This one is the
+  daemon's, because an exhausted seat takes no turn to run a hook. `QuotaAlert`
+  (`src/quota-alert.ts`) reads the seat's usage with the same `readQuota`, every 10 minutes (2
+  while `near` or `exhausted`, one read in flight per ear), and posts one line to the configured
+  channel on a change to `near`, `exhausted`, back, or after 3 unknown reads that follow a known
+  level. It posts through the daemon's reply path (egress gate, send ledger), and keeps what the
+  room last heard in `runtime_state`, so a restart doesn't repeat it (runbook, "Quota alerts to
+  the room").
+
+- **Account flip, dry run** (off by default, `ears.<ear>.accounts` + `accountFlip`, #181).
+  `AccountFlip` (`src/account-flip.ts`) runs inside each quota alert read (`afterRead`). When the
+  account in use (the one whose `accountUuid` the seat's `.claude.json` names; otherwise nothing
+  is said) reads at the trigger level, it reads the other stored accounts in order after it with
+  `readAccountQuota` (their own 0600 file, opened without following symlinks and refused if it is
+  the live file by device and inode, never refreshed) and posts once through the same path
+  which account it would move to, or that every account is exhausted. It swaps nothing yet; only
+  labels leave the config (runbook, "Account flip, dry run").
 
 ## What is promised, and what isn't
 

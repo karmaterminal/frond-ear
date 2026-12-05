@@ -58,6 +58,9 @@ filename is git-ignored) and fill in the fields below.
 | `ears.<name>.attachCanary`  | Asks Claude to `ack` a nonce each time a session attaches. This proves the channel is actually registered, because a notification can otherwise be dropped with no error.                            |
 | `ears.<name>.instructions`  | Extra text you write, placed after frond-ear's trust rules and before its tool guidance. Claude Code cuts the instructions past 4,096 characters: keep it within about 600, and check with `doctor`. |
 | `ears.<name>.sendFileRoots` | Absolute directories a `reply`'s `files` may come from. Empty (the default): this ear sends no files. See **Sending files** below.                                                                   |
+| `ears.<name>.quotaAlert`    | `{ enabled, chatId, claudeConfigDir }`: the daemon posts the seat's quota level to `chatId` (one of this ear's channels) when it changes. Off by default. See **Quota alerts to the room** below.    |
+| `ears.<name>.accounts`      | `[{ label, credentialsFile, accountUuid }]`: the seat's stored logins, in order; the one in use is recognised by its uuid. Only labels are ever shown. See **Account flip, dry run** below.          |
+| `ears.<name>.accountFlip`   | `{ enabled, dryRun, on }`: says in the quota alert's chat which account an exhausted seat would move to. Dry run only. Off by default. See **Account flip, dry run** below.                          |
 
 **Modes**
 
@@ -84,6 +87,9 @@ leave the host, and refuses the whole reply, posting nothing, unless every file:
 - resolves, symlinks followed, under one of the ear's `sendFileRoots`;
 - has no dot-named file or directory between that root and itself (`.ssh`, `.env`, `.config`);
 - is not the daemon's own config, database (with its `-wal`, `-shm` and `.lock`) or token file;
+- is not a seat credential the config names: any ear's `accounts[].credentialsFile`, or a
+  `quotaAlert.claudeConfigDir`'s `.credentials.json` and `.claude.json`, whether or not the quota
+  alert or the flip is on, nor a symlink or hard link to one;
 - is a regular file, and together they fit `limits.maxSendFileBytes`.
 
 The files ride on the last message of the reply, after the text, which may be empty. Their
@@ -205,6 +211,7 @@ claude --resume <session id> --dangerously-load-development-channels server:fron
 | Post from a script           | `node src/cli.ts send --chat <id> "<text>"`, below                                                                               |
 | Letters across a compaction  | `leave_letter`, then a `SessionStart` hook running `release --hook` (and a `PreCompact` hook running `precompact --hook`), below |
 | Wakes that outlive a session | `schedule`, `wake_on`, `schedules`; the same `SessionStart` hook with `clear` in its matcher, below                              |
+| Choose a compaction          | `request_compaction`, a `Stop` hook running `compact-seam --hook`, and `ears.<ear>.compaction` (off by default), below           |
 
 **One ear's status.** `frond-ear status --ear <name>` (#151) prints only what a reader asking
 about that ear needs, for a watcher that reads one ear: `ear` (the scope), that ear's row in
@@ -466,6 +473,9 @@ minutes after its last request. The `hold_compaction` tool lets the session say 
   60% of it (600000 for a 1M window, 120000 for 200k), for example by prefixing the hook's
   command: `FROND_EAR_HOLD_CEILING=600000 node /path/to/frond-ear/src/cli.ts precompact --ear <ear> --hook`.
   Unset or unusable, a hold blocks nothing.
+- **Claude Code only.** On a `copilot-extension` ear the tool is refused and nothing is held:
+  Copilot CLI's `preCompact` hook only notifies and can't block a compaction (#177). The Copilot
+  installer leaves the tool out.
 - **Everything else allows**: a manual `/compact`, another session, an expired hold, a down
   daemon, and stdin that is malformed, oversized or never ends. The hook does its work in a child
   process and kills it at 4 s (stdin 1 s, daemon 2.5 s inside), so even a read that blocks
@@ -498,6 +508,195 @@ apart. The ceiling and the pending-bytes reading keep a hold far from the limit,
 proof. Until a seat's own trial shows what happens, treat a hold as an opt-in experiment, and keep
 it short. It costs tokens too: idle compaction exists because the one-hour cache has expired, so
 the next turn after a blocked one re-reads the whole context uncached.
+
+### Elective compaction: a session takes its compaction at a seam it chooses (#176)
+
+Letters carry threads across a compaction, and a hold puts one off. Neither lets a session
+**choose** one. Claude Code compacts on demand with `/compact [instructions]`, and the
+instructions steer the summary. But `/compact` goes into the TUI's input box, and a channel
+notification can't run a slash command. So the session asks with a tool, and the daemon types the
+command into the seat's own tmux pane, only after the turn has ended.
+
+1. **`request_compaction {reason, focus?}`** arms a request (`{cancel: true}` withdraws an armed
+   one). Nothing is typed then. It is refused:
+   - on a `copilot-extension` ear. Copilot CLI has `/compact` too, but no post-compaction hook
+     (its `sessionStart` doesn't fire on a compaction, and `preCompact` only notifies), so step 4
+     could prove nothing (#177). The Copilot installer leaves the tool out;
+   - when the ear's `compaction` is not enabled (the default);
+   - for anything but the session holding the ear, by a known session id that isn't in doubt;
+   - **without a letter**: the session must have left an unsettled, unexpired letter since its
+     last compaction or start. Write the phylactery first; the error says to call `leave_letter`;
+   - while this session's `hold_compaction` stands (a hold says not now; a request says now);
+   - while another request is armed, firing or fired, and within 10 minutes after one settles
+     (`ELECTIVE_LIMITS.cooldownMs`);
+   - for a bad `focus`. It must be one line, with no control or format characters (escapes, tabs,
+     bidi marks), must not start with `/`, and may be at most 500 characters. It is normalized
+     (NFC, runs of spaces collapsed, trimmed) and may be empty, which types a plain `/compact`.
+     `reason` is one line of 1 to 200 characters.
+2. **The seam.** The seat's `Stop` hook runs `frond-ear compact-seam --ear <ear> --hook`. When it
+   names the session that armed the request, the daemon waits 1.5 s and then:
+   - **resolves the target once** to the pane's own id and process:
+     `display-message -p -t <target> '#{pane_id} #{pane_pid}'`. A session or window name follows
+     whichever pane is active, on every command, so after this one call every tmux command names
+     only that `%pane_id` (#178; tmux never reuses a pane id while its server runs). The pid must
+     be among the ancestor pids the shim reported (#111), so the pane runs this session's Claude
+     Code. Otherwise the request **fails** (wrong target), and nothing is typed;
+   - reads the pane (`capture-pane -p -t <%pane_id>`). It is **idle** only when no busy marker
+     (`esc to interrupt`, a running hook) shows just above the box and the last prompt line is
+     the empty prompt of one of Claude Code 2.1's two input shapes, matched whole (#178):
+     - a bordered box: `╭───╮` directly above, `│ > │` with nothing else inside, and `╰───╯`
+       directly below, all three the same width;
+     - a ruled input: a rule of `─` directly above, a bare `>` or `❯`, and the same rule directly
+       below.
+
+     A border shorter than 20 cells doesn't count. An empty input is one line tall, so a line
+     between the prompt and the bottom border is a draft, even one that starts with `──` or is
+     made only of box glyphs. Under the box there may be at most 4 lines, and each must be blank or
+     made only of known Claude Code 2.1 footer segments (`FOOTER_SEGMENTS`), separated by two or
+     more spaces:
+     - the shortcuts hint, `? for shortcuts`;
+     - the permission mode, such as `⏵⏵ bypass permissions on (shift+tab to cycle)` or
+       `⏸ plan mode on (shift+tab to cycle)`;
+     - the context indicator, `Context left until auto-compact: N%`.
+
+     Any other line there, or an allowed one with extra text, reads as output under an old
+     screen's box (🩸 on #178), so the pane is not idle. A seat with a custom status line under the
+     box reads as not idle until its shape is added. A draft, a
+     multi-line draft, a dialog (`❯ 1. Yes`), a placeholder hint, a stale screen or an
+     unrecognized layout is not idle: nothing is typed, `skips` and `lastSkip` say why, and the
+     request waits for the next `Stop`. An armed request that finds no idle seam within 30 minutes
+     fails.
+
+   - **The read is revocable** (🌫 on #178). While the pane is being read, the request is still
+     `armed` (`request.reading` is true). A takeover by another session, a new hold, a compaction
+     of this session or `cancel: true` settles it then, and nothing is typed. Right before the
+     first key, every condition is checked again: the ear's config still enables it with the same
+     target, no hold stands, and the shim holding the ear for this session still descends from
+     the pane's process. A detached shim makes it wait for the next `Stop`. Only the first
+     keystroke makes the request `firing`, and only from then can it no longer be withdrawn.
+
+3. **The relay.** Right before the text, the pane is checked again: the same `%pane_id`, still
+   there, with the same `pane_pid`, still among this session's shim ancestors. If any of that
+   changed (the pane was killed or respawned), the request **fails** and no key is sent. Then
+   `tmux send-keys -t <%pane_id> -l "/compact <focus>"`, run as argv (`execFile`), never through
+   a shell. 300 ms later the same check runs again, and only if it passes does a separate
+   `tmux send-keys -t <%pane_id> Enter` follow. The ear's Discord batches wait from the pane read
+   until Enter, so a push can't start a turn under the keys; they flow once Enter is sent.
+   Canticle pushes, wakes and Claude Code's own background notifications are not held.
+   - **Stranded draft.** If the check between the text and Enter fails, the text is already in
+     that pane's input box, and Enter can't safely go anywhere: not to the pane, which is no
+     longer this session's, and never to another pane. No Enter is sent. The request **fails**
+     with a reason starting `possible-stranded-draft`, and the session's event says that
+     `/compact …` may be sitting unsubmitted in that pane. If the pane still exists, the draft
+     blocks channel injection there until someone clears it by hand. Nothing is retried.
+   - Between the last check and each `send-keys` there is still a window of one tmux call. A
+     pane respawned exactly there would take the keys into its new process. A pane id can't be
+     moved to another pane, though, so the keys can never reach a different pane.
+4. **The proof.** The request is **done** only when the seat's `SessionStart` hook
+   (`release --hook`, already installed for letters) reports `source=compact` for the **same
+   session id** within 10 minutes. That counts from the moment `Enter` is handed to tmux, even
+   when the proof lands before tmux's own answer to the `Enter` comes back: it is kept and
+   reconciled then (🌫 on #178). A `SessionStart` that comes after the text but before `Enter`
+   is not these keys' proof. `Enter` is withheld then, as for a changed pane
+   (`possible-stranded-draft`). Any other `SessionStart` meanwhile (another session's compact,
+   a `startup`, a `clear`), or the timeout, makes it **failed**. **The first decisive
+   `SessionStart` wins**, and later ones never overturn it: an invalidation first stays
+   failed, and a proof first stays done. That holds the same whether it lands while tmux's
+   answer to the `Enter` is still pending or after it returned. Nothing is retried. The session
+   gets a `kind="elective_compaction"` event with the outcome: at once if it holds the ear, or at
+   its next attach. Owed outcomes are kept per session (at most 8 sessions per ear, the oldest
+   dropped first), so one session's outcome never overwrites another's. A `PreCompact` with `trigger=manual` for that session after the keys is kept as
+   `precompactAt`. It corroborates the proof but doesn't replace it.
+
+**How it meets letters and holds.** The typed `/compact <focus>` runs `PreCompact` with
+`trigger=manual`, so `precompact --hook` prints the session's letters as summary instructions, and
+Claude Code adds them to the focus. The letter that the precondition asked for therefore rides
+into the summary, and the `SessionStart` release hands it back afterwards. A hold never blocks a
+manual `/compact`, so frond-ear doesn't let both stand: a request is refused while a hold stands,
+setting a hold cancels an armed request (the hold's result says so), and a hold found at the seam
+cancels it too. A compaction of this session that lands while the request is still armed (an idle
+auto compaction, say) cancels it, and so does another session taking the ear.
+
+**Config** (per ear, off by default; it reloads live):
+
+```json
+"ears": {
+  "gloss": {
+    "compaction": { "enabled": true, "tmuxTarget": "frond-gloss" }
+  }
+}
+```
+
+`tmuxTarget` is what `tmux -t` takes: a session name, `session:window.pane` or a `%pane_id`, never
+starting with `-`. **A `%pane_id` is recommended** (`tmux display-message -p -t <seat> '#{pane_id}'`
+reads it): it names one pane and nothing else. It has to be updated when the seat's tmux is
+recreated (seat-rez starts a new pane with a new id), and until then the request fails at the pid
+check, never types elsewhere. A name works too, and it is still resolved once per seam to a
+`%pane_id` that every later command uses. `enabled: true` without a target refuses to load,
+because frond-ear never guesses a pane. `tmuxSocket` (an absolute path, passed as `-S`) is for a seat whose tmux isn't on the default
+socket. The daemon runs `tmux` as its own user, so the pane must be on a tmux server that user can
+reach, on the daemon's host.
+
+**Hooks**, beside the `SessionStart` release above:
+
+```json
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node /path/to/frond-ear/src/cli.ts compact-seam --ear <ear> --hook",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "startup|compact|clear|resume",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node /path/to/frond-ear/src/cli.ts release --ear <ear> --hook",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+`compact-seam --hook` reads `session_id` and `hook_event_name` on stdin, prints nothing on stdout
+(a `Stop` hook's stdout can be read as a decision), says any problem on stderr and always exits 0,
+so it can never hold a turn open. It can sit beside `pressure --hook` on `Stop`. If the pressure
+hook's once-per-band nudge continues the turn, the pane reads busy and the seam is skipped.
+
+**What `ear_status` shows**, under `compaction`:
+
+- `enabled` and `state` (`off`, `idle`, `armed`, `firing` or `fired`);
+- `request`: the session, `reason`, `focusChars`, `requestedAt`, `armExpiresAt`, `stopsSeen`,
+  `skips`, `lastSkip`, `reading`, `firedAt` and `precompactAt`;
+- `last`: `done`, `failed` or `cancelled`, with when and why;
+- `cooldownUntil`.
+
+**Never the focus text.** The focus lives in daemon memory only, and the logs carry its length
+(`compaction.elective_armed`, `_skipped`, `_fired`, `_settled`). Like a hold, a request is memory
+only: a daemon restart drops it, and the session isn't told.
+
+**Before turning it on**, capture the seat's own pane while idle, mid-turn, with a one-line draft,
+and with a **border-looking multi-line draft** (an empty first line, then a line such as
+`── keep this`, or one made only of `─`). Also capture a **stale screen**: an empty box with
+output printed under it. Capture the seat's **idle footer** too, and confirm that every line under
+its box matches `FOOTER_SEGMENTS`: the allowlist comes from Claude Code 2.1's known shapes, not
+from that seat's screen. A custom status line needs its own shape added before the seat can
+read as idle. Check that `paneIdle` reads the idle capture as idle and
+every other one as not idle. Run one trial on a throwaway pane, never the seat, to see
+that `Enter` submits `/compact …` while the slash-command menu is drawn. The recognizer matches
+Claude Code 2.1's input box. A TUI change that breaks the match makes it type nothing, never type
+blind.
 
 ### Schedules and wakes: what the daemon keeps for a session (#111)
 
@@ -734,6 +933,137 @@ hook), so a turn is never held open. It keeps its own Stop band, which resets wi
 compaction, and never takes the line a prompt or tool call still owes. It still exits 0, never 2.
 
 `frond-ear pressure --transcript <path>` prints the same reading for a person.
+
+### Quota alerts to the room
+
+The hook's quota line reaches only the seat, on its next tool call or prompt. A seat whose quota is
+exhausted takes no turn, so it never hears it, and to the room it looks the same as a quiet seat.
+The daemon can read the quota itself and tell the room. This supersedes a per-seat timer script
+that reads the quota and posts with `frond-ear send`; turn such a timer off when you turn this on, or
+the room hears both. It is **off by default**, per ear:
+
+```json
+"quotaAlert": {
+  "enabled": true,
+  "chatId": "<one of this ear's channel ids>",
+  "claudeConfigDir": "/home/<seat>/.claude"
+}
+```
+
+- `claudeConfigDir` is the seat's `CLAUDE_CONFIG_DIR`, absolute. The daemon reads the OAuth access
+  token from its `.credentials.json` at each read, as the hook does (`readQuota`), and sends it only
+  to api.anthropic.com. It is never logged, posted, stored or shown. The daemon's user must be able
+  to read that file.
+- `chatId` must be one of the ear's `channels`; a chat another ear serves, or none does, is refused
+  at load. At post time the chat must still route to the ear, as for `reply`.
+- It reads every 10 minutes, every 2 while the last reading was `near` or `exhausted`, one read at a
+  time per ear, each bounded at 2 s.
+- It posts one line, with no mention, only when the level changes to `near` or `exhausted`, or back
+  (to `ok` or `burn`) after one of them. `burn` and a routine `ok` are never posted. `unknown` is
+  posted once, after 3 unknown reads in a row that follow a known level, with the reason (`HTTP 500`,
+  `access token expired; …`), never the response:
+
+  ```text
+  frond-scribe quota exhausted: weekly 100%, 5h 100%; weekly resets 2026-12-05T03:00Z (read 02:58Z)
+  ```
+
+- The line goes out as a reply does: the bot's own send path, the send ledger and the room-output
+  gate. Under `canticle.roomPolicy` `strict-fresh` it is refused, like `frond-ear send`, and logged
+  as `quota_alert.post_failed`; a post that fails is tried again at the next read.
+- What the room was last told is kept in the daemon's store, so a restart doesn't post the same
+  level again. `ear_status` shows
+  `quotaAlert: { enabled, level, lastReadAt, lastPostedLevel, lastPostedAt, problem? }`, and the
+  counter `quota_alerts_posted.<ear>` counts the posts.
+- A config change that points the ear at another `claudeConfigDir` or `chatId` takes effect at
+  once: a read of the old seat still out is dropped, and the new one is read right away. Another
+  directory is another seat's quota, so the readings start again, but what the room was told is
+  kept: a seat with room to spare after an `exhausted` line posts `back`. Another chat has heard
+  nothing yet, so its first `near` or `exhausted` is posted there.
+- A daemon stop waits for an alert being sent, within the same bound as tool calls, so its
+  receipt and state are written before the store closes.
+
+### Account flip, dry run
+
+The quota alert can also say which account an exhausted seat would move to (#181). This version
+only says it: it stops no process, writes no credentials file and resumes no session. It is **off
+by default**, per ear, needs `quotaAlert` enabled, and is refused for an ear that isn't
+`claude-channel`:
+
+```json
+"accounts": [
+  {
+    "label": "main",
+    "credentialsFile": "/path/to/stored-accounts/main.credentials.json",
+    "accountUuid": "00000000-0000-4000-8000-000000000001"
+  },
+  {
+    "label": "spare",
+    "credentialsFile": "/path/to/stored-accounts/spare.credentials.json",
+    "accountUuid": "00000000-0000-4000-8000-000000000002"
+  }
+],
+"accountFlip": { "enabled": true, "dryRun": true, "on": "exhausted" }
+```
+
+- **Which account is in use is established, never assumed.** Each account carries its
+  `accountUuid`, the `oauthAccount.accountUuid` Claude Code records for that login (not a secret;
+  required on every account when the flip is enabled). The account in use is the one whose uuid is
+  in the seat's own `<quotaAlert.claudeConfigDir>/.claude.json`. That is where Claude Code keeps it
+  when `CLAUDE_CONFIG_DIR` is set; a seat on the default directory keeps it at `~/.claude.json`,
+  beside `~/.claude`, which frond-ear doesn't guess, so run a flip seat with `CLAUDE_CONFIG_DIR`.
+  Only that one field is taken from the file. When the file can't be read, has no uuid, or names
+  none of the accounts, nothing is posted and `ear_status` says
+  `reason: "in-use account not established: …"`.
+- The other accounts are tried in config order after the one in use, wrapping round; the one in
+  use is never a target. The account in use is read through `claudeConfigDir` as usual.
+- Each other account is a copy of that account's `.credentials.json`: `0600`, owned by the
+  daemon's user, outside every git checkout, never the seat's live file. A path that is, or
+  resolves to, the live file is refused at load. Every read checks again: the file is opened
+  without following a symlink and compared by device and inode with the live file, so a symlink, a
+  symlinked directory or a hard link to the live file reads `unknown` and its token is never sent.
+- Labels are 1-32 letters, digits, `_ . -`, and are all that a post, log, `ear_status` or stored
+  state ever shows; a file's path stays in the config. `dryRun: false` is refused.
+- When the account in use reads `exhausted` (or `near` too, with `"on": "near"`), the other
+  accounts are read in order with their own token, under the quota alert's rules: the usage
+  endpoint only, the token never stored and never refreshed, each account at most once per 10
+  minutes. A missing file, an alias, one readable by group or others, an expired token or a `401`
+  reads `unknown`, and that account is skipped for the next.
+- The target is the first account below the trigger: under `on: "exhausted"` anything not
+  exhausted (a `near` account is allowed); under `on: "near"` only `ok` or `burn`, never another
+  `near` one. It is posted, once, through the quota alert's path (same chat, send ledger,
+  room-output gate, written before the send and retried with the same text). The reset is the one
+  of the window that put the account in use at its level: the five-hour window's for a five-hour
+  exhaustion, the weekly one's for a weekly one, the later of the two when both, else
+  `reset time unknown`:
+
+  ```text
+  would flip frond-scribe to account spare; main resets 2026-12-08T03:00Z (read 03:08Z)
+  ```
+
+- If every other account reads `exhausted`, that is posted once, with each reset, and nothing
+  else. If the others are only `exhausted`, `near` (under `on: "near"`) or `unknown`, nothing is
+  posted.
+- Once the account in use reads below the trigger, the next exhaustion is said again. A restart
+  doesn't repeat a line. `ear_status` shows
+  `accountFlip: { enabled, dryRun, on, accounts, inUse, level, lastReadAt, wouldFlipTo, allExhausted, reason, readings, lastPosted }`
+  (labels only), and the counter `account_flip_posted.<ear>` counts the posts.
+- A reading is decided against the source it was taken for: the seat directory, chat, accounts
+  and trigger in force when the quota was read. A reload that changes any of them while the
+  quota alert posts, the seat's login is read or another account is read drops that reading,
+  posts nothing, and reads the ear again at once on its new source. Each reload that changes an
+  ear's source moves it to its next epoch, and a reading is judged by its epoch, not only its
+  values: a reload to another seat and back drops a reading taken before both. A reload that
+  changes nothing for the ear keeps its epoch.
+- A reading is also bound to the login it was taken under, which a person can change by hand
+  in the same directory without any reload. Just before and just after the usage request, the
+  daemon notes the account uuid in `.claude.json` and the live `.credentials.json`'s device,
+  inode, size and modification time (never its contents). The account in use for the decision is
+  that uuid. If either moved while the request was out, or moves before the line is posted
+  (during the quota alert's own post, a stored account's read), the reading is dropped, nothing
+  is posted, and the seat is read again at once. Claude Code renewing its own token rewrites the
+  file too, so a renewal during a read costs one more read. The quota alert's own lines don't
+  look at this: a login changed during its read can make it post one line for the old account,
+  and the fresh read that follows corrects it.
 
 ## 7. Survive a reboot
 

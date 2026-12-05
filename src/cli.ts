@@ -62,6 +62,7 @@ import { runSend } from "./send.ts";
 import { runStatus } from "./status-cli.ts";
 import { listenTcp, listenUnix } from "./server.ts";
 import { ancestorPids, ChannelShim, TOOLS } from "./shim.ts";
+import { toolsForTarget } from "./targets.ts";
 import { EventStore } from "./store.ts";
 import { timeText } from "./store-recovery.ts";
 import type { DiscordMessage } from "./types.ts";
@@ -104,6 +105,12 @@ usage:
                                       stdin, prints nothing on any failure and exits 0, except exit 2 when
                                       the session's hold_compaction blocks an auto compaction under
                                       FROND_EAR_HOLD_CEILING tokens (#107; unset: never blocks)
+  frond-ear compact-seam --ear <name> --hook
+                                      for a Stop hook (#176): tells the daemon this session's turn ended, the
+                                      seam an armed request_compaction waits for (it then reads the ear's own
+                                      configured tmux pane and types /compact only when it reads idle). Reads
+                                      session_id and hook_event_name on stdin; prints nothing on stdout;
+                                      always exits 0. Without --hook: --session <id> names the session
   frond-ear pressure --hook [--ear <name>] [--bands 150k,200k,300k,450k,650k]
                                       context pressure for a PostToolUse / UserPromptSubmit / Stop hook: reads
                                       the transcript's latest token usage and adds one line to the session's
@@ -683,6 +690,80 @@ async function runPrecompact(argv: string[]): Promise<void> {
   }
 }
 
+/**
+ * A Stop hook's seam (#176): this session's turn ended. Under --hook it reads the hook's
+ * JSON on stdin, prints nothing on stdout (a Stop hook's stdout could be read as a
+ * decision), says any problem on stderr, and always exits 0, so it can never hold a
+ * turn open or block one. The daemon decides everything else.
+ */
+async function runCompactSeam(argv: string[]): Promise<void> {
+  const hookRequested = argv.includes("--hook");
+  let values: { ear?: string; session?: string; hook?: boolean };
+  try {
+    ({ values } = parseArgs({
+      args: argv,
+      options: {
+        ear: { type: "string" },
+        session: { type: "string" },
+        hook: { type: "boolean" },
+      },
+    }));
+  } catch (error) {
+    process.stderr.write(
+      `frond-ear compact-seam: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+    process.exitCode = hookRequested ? 0 : 1;
+    return;
+  }
+  const hook = values.hook === true;
+  let sessionId = hook ? undefined : values.session;
+  let event = hook ? undefined : "Stop";
+  if (hook && !process.stdin.isTTY) {
+    try {
+      const raw = await readStdin(64 * 1024, SEAM_STDIN_MS);
+      sessionId = hookInput(raw).sessionId;
+      const parsed = JSON.parse(raw) as { hook_event_name?: unknown };
+      event =
+        typeof parsed.hook_event_name === "string"
+          ? parsed.hook_event_name
+          : undefined;
+    } catch {
+      // Unreadable stdin names no session; the daemon takes no seam without one.
+    }
+  }
+  const ear = values.ear ?? process.env.FROND_EAR_EAR;
+  try {
+    if (!ear) {
+      throw new Error("compact-seam needs --ear <name> (or FROND_EAR_EAR)");
+    }
+    const result = await request(
+      {
+        type: "compact_seam",
+        ear,
+        ...(sessionId ? { sessionId } : {}),
+        ...(event ? { event } : {}),
+      },
+      process.env,
+      SEAM_DAEMON_MS,
+    );
+    if (!hook || !result.ok) {
+      process.stderr.write(`frond-ear compact-seam: ${result.text}\n`);
+    }
+    process.exitCode = result.ok || hook ? 0 : 1;
+  } catch (error) {
+    process.stderr.write(
+      `frond-ear compact-seam: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+    process.exitCode = hook ? 0 : 1;
+  }
+  if (hook) {
+    // Our own stdin may never end; nothing else is left to wait for.
+    process.stdin.destroy();
+  }
+}
+const SEAM_STDIN_MS = 1_000;
+const SEAM_DAEMON_MS = 2_000;
+
 /** The PreCompact hook's whole run, its stdin read and its daemon ask (#107). */
 const PRECOMPACT_DEADLINE_MS = 4_000;
 const PRECOMPACT_CHILD = "FROND_EAR_PRECOMPACT_CHILD";
@@ -1028,7 +1109,7 @@ function runCopilotExtension(argv: string[]): void {
   const tcp = tcpTarget(env);
   const config = {
     ear,
-    tools: TOOLS,
+    tools: toolsForTarget("copilot-extension", TOOLS),
     ...(tcp
       ? {
           tcp,
@@ -1105,6 +1186,9 @@ async function main(): Promise<void> {
       return;
     case "precompact":
       await runPrecompact(rest);
+      return;
+    case "compact-seam":
+      await runCompactSeam(rest);
       return;
     case "pressure":
       process.exitCode = await runPressureCommand(rest, {

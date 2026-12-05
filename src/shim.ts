@@ -93,6 +93,12 @@ const REF_SCHEMA = {
   additionalProperties: false,
 };
 
+/**
+ * Tools only a Claude Code session can use (hold_compaction, request_compaction), derived
+ * from the target capability table in targets.ts, which says why for each target (#177).
+ */
+export { CLAUDE_ONLY_TOOLS } from "./targets.ts";
+
 export const TOOLS = [
   {
     name: "reply",
@@ -445,6 +451,31 @@ export const TOOLS = [
         release: {
           type: "boolean",
           description: "true drops this session's hold (no reason or ttl)",
+        },
+      },
+    },
+  },
+  {
+    name: "request_compaction",
+    description:
+      "Ask for your own compaction at a seam you choose, and direct its summary, instead of meeting an automatic one mid-task. Claude Code compacts with /compact, which only its input box takes, so this arms a request and frond-ear types \"/compact <focus>\" into the seat's own tmux pane after your turn ends: only once the seat's Stop hook (frond-ear compact-seam --hook) reports this session's turn ended and the pane reads idle (an empty prompt, nothing running). A pane that isn't idle gets nothing typed and the request waits for the next Stop, up to 30 min. Write the phylactery first: it is refused unless this session left a letter (leave_letter) since its last compaction or start; that letter rides into the summary (PreCompact) and comes back after it (SessionStart). Also refused while your hold_compaction stands (setting a hold cancels an armed request), while one is already in flight, within 10 min of the last one settling, and on ears whose compaction is not enabled in the daemon config (off by default; claude-channel ears only). Done only when the seat's SessionStart hook reports a compact of this same session; otherwise failed, never retried. The outcome comes as a kind=\"elective_compaction\" event. ear_status shows it under compaction (never the focus text). Only the session holding the ear, for itself.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        reason: {
+          type: "string",
+          description:
+            "Why now, one line of at most 200 characters; shown in ear_status and the outcome",
+        },
+        focus: {
+          type: "string",
+          description:
+            "What the summary should keep or drop, typed after /compact: one line, at most 500 characters, no control characters, not starting with /. Optional",
+        },
+        cancel: {
+          type: "boolean",
+          description:
+            "true withdraws this session's armed request (not one already typed)",
         },
       },
     },
