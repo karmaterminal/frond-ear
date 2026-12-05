@@ -16,7 +16,8 @@
  * or `abandoned` (before the write, nothing written: the seat resumes on the old account; after
  * it, a different session or a second Claude Code came up: nothing more is written while a
  * process runs), `rolled_back` (the outgoing login restored), `rollback_due` (a §5 trigger after
- * the resume: restored once no Claude Code runs for the seat), `verified_unlabelled` (the login
+ * the resume: the swap's own rez hold taken first, the resumed Claude Code stopped at an idle
+ * seam, then restored once no Claude Code runs for the seat), `verified_unlabelled` (the login
  * proven, `.claude.json` not yet relabelled), `unconfirmed` (not proven either way within the
  * bound: nothing rolled back), `held_elsewhere` (written, but a hold not the swap's keeps the
  * seat down: parked, no bound runs, nothing rolled back or barred, rez asked again on each poll
@@ -83,11 +84,23 @@
  *   throw.
  * - **Rollback** (§5): the same procedure in reverse from the backup, once per swap. A flip
  *   back to an account with a backup newer than its stored file is refused until #181 q5 says
- *   which copy to use. While a Claude Code runs for the seat it waits, taking and asking
- *   nothing. Only then is the swap's own rez hold proven: one on record must hold its nonce at
- *   its canonical name (gone: taken again; anything else refuses), none on record is taken only
- *   while rez reads the seat as not held, in the hold dir pinned at arm (path and `dev:ino`, kept
- *   in the state across a restart), and rez must read it held; held through the restore. The
+ *   which copy to use. The swap's own rez hold is proven first, before the seat is read or
+ *   touched (open question 1 on #185, 🌿's race: without it rez could relaunch the seat between
+ *   polls): one on record must hold its nonce at its canonical name (gone: taken again; anything
+ *   else waits), none on record is taken only while rez reads the seat as not held (held: a hold
+ *   not the swap's keeps it down; it waits, said once, nothing taken, read or stopped), in the
+ *   hold dir pinned at arm (path and `dev:ino`, kept in the state across a restart), and rez must
+ *   read it held. It is kept through the wait, the stop and the restore. Any other hold (the
+ *   plain file, looked at by lstat only, or another entry in the hold dir) parks it whenever it
+ *   appears, before the stop, after the seam and right before the reverse rename and the reverse
+ *   relabel: nothing stopped or written, the swap's own hold kept, said once, looked at again on
+ *   later polls (🌿 on #186: a person's account move writes a fresh login). A resumed Claude Code
+ *   that still runs is stopped at an idle seam with the forward stop's steps (delivery held from
+ *   the first pane read, the pane read idle twice, the version pin, custody and the hold read
+ *   again right before SIGTERM, `stopMs`), within `rollbackSeamMs` of the hold; none by then, or
+ *   a refusal, halts for a person with the hold kept and nothing written. rez is asked every
+ *   `swap.heldPollMs` while it waits, at once in `recover` and before any write; the hold file
+ *   and the seat are read on every poll. The
  *   target stays the expected label until the reverse rename lands, the outgoing one after;
  *   `recover` finishes a cut-short reverse relabel only with that same hold proven first, never
  *   under a running Claude Code.
@@ -192,6 +205,12 @@ export const SWAP_LIMITS = {
   verifyPollMs: 10_000,
   /** HTTP 401s in a row on the live login's reads that are a rollback trigger (§5). */
   refusals: 3,
+  /**
+   * A due rollback (§5) whose resumed Claude Code still runs: how long, from the swap's own rez
+   * hold taken for it, the seat may take to reach an idle seam to be stopped at. Past it: halted
+   * for a person, the hold kept, nothing written. The forward swap's arm window.
+   */
+  rollbackSeamMs: ELECTIVE_LIMITS.armMs,
 } as const;
 
 const LIVE_NAME = ".credentials.json";
@@ -599,6 +618,26 @@ export interface SwapRecord {
   /** The bound on the pinned session coming back, and on the verify. */
   resumeBy: number | null;
   verifyBy: number | null;
+  /** A due rollback's bound on the resumed seat reaching a seam to stop at; null until it runs. */
+  rollbackBy: number | null;
+  /**
+   * The live credentials file's generation when a due rollback first parked on a hold not the
+   * swap's (🌿 on #186); null when not parked. Changed by the time that hold is lifted: halted.
+   */
+  parkGeneration: string | null;
+  /**
+   * The live credentials file's generation at the rollback stop's last check before SIGTERM
+   * (🪨 on #186); null when no stop is in flight. The reverse write runs only onto that same
+   * generation: changed (or unreadable) by then, halted.
+   */
+  stopGeneration: string | null;
+  /**
+   * The live credentials file's generation since a rollback poll first saw no Claude Code (and
+   * nothing else) running for the seat; null while one runs. Only a running Claude Code
+   * refreshes its own token, so while none does, the login changing between polls is someone
+   * else's write: halted. Kept across a restart.
+   */
+  idleGeneration: string | null;
   /** The resumed Claude Code (from its SessionStart) and the shim's ancestors when it came back. */
   resumedPid: number | null;
   resumedHostPids: number[];
@@ -781,6 +820,10 @@ export function parseSwapState(raw: string | undefined): SwapState {
       relabelTemp: later("relabelTemp", IDENTITY),
       resumeBy: laterTime("resumeBy"),
       verifyBy: laterTime("verifyBy"),
+      rollbackBy: laterTime("rollbackBy"),
+      parkGeneration: later("parkGeneration", GENERATION),
+      stopGeneration: later("stopGeneration", GENERATION),
+      idleGeneration: later("idleGeneration", GENERATION),
       resumedPid: resumedPid as number | null,
       resumedHostPids:
         r.resumedHostPids === undefined ? [] : pids("resumedHostPids"),
@@ -941,6 +984,9 @@ export function rezIsHeld(
 /** Why a step can't go on; thrown inside the swap, caught at its edge. Fixed words only. */
 class Refusal extends Error {}
 
+/** A hold not the swap's, found right before a reverse write that may park. Fixed words only. */
+class Parked extends Error {}
+
 const READ_FLAGS =
   fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK;
 const CREATE_FLAGS =
@@ -1012,6 +1058,16 @@ function holdPaths(
   };
 }
 
+/** Why a login changed under a hold, or during the stop, halts: never explained, never guessed. */
+const PARK_MOVED =
+  "the seat's live login changed (or can't be read) while a hold not the swap's stood: a person or the running seat touched it, and which is not guessed, so nothing is written over it";
+const STOP_MOVED =
+  "the seat's live login changed (or can't be read) during the rollback's stop: a person or the stopping seat touched it, and which is not guessed, so nothing is written over it";
+const IDLE_MOVED =
+  "the seat's live login changed (or can't be read) between two polls while no Claude Code ran for it: a person or a process wrote it, and which is not guessed, so nothing is written over it";
+const POLL_MOVED =
+  "the seat's live login changed (or can't be read) while the rollback checked the seat: a person or a process touched it, and which is not guessed, so nothing is written over it";
+
 const READER_TOO_OLD =
   "the seat's rez reader doesn't support the hold dir (needs frond-fleet >= 0.2.30)";
 
@@ -1030,6 +1086,16 @@ export class AccountSwap {
   private readonly holding = new Set<string>();
   /** When rez was last asked for a parked (`held_elsewhere`) swap: memory only. */
   private readonly heldAsked = new Map<string, number>();
+  /**
+   * When rez was last asked for a rollback's hold, for which swap, and why it waited then (null:
+   * it read the swap's own hold as held): memory only, so recover asks at once.
+   */
+  private readonly rollbackAsked = new Map<
+    string,
+    { id: string; at: number; why: string | null }
+  >();
+  /** Rollbacks (`ear:id`) whose park under a hold not the swap's the room has heard: memory only. */
+  private readonly parkSaid = new Set<string>();
   /**
    * The hold dir's path and the identities (device, inode) of its path components as checked at
    * arm, and the hold dir's own once it exists. Kept in the swap's state too (`holdPin`), so a
@@ -1466,6 +1532,10 @@ export class AccountSwap {
       relabelTemp: null,
       resumeBy: null,
       verifyBy: null,
+      rollbackBy: null,
+      parkGeneration: null,
+      stopGeneration: null,
+      idleGeneration: null,
       resumedPid: null,
       resumedHostPids: [],
       armedAt: now,
@@ -2673,10 +2743,12 @@ export class AccountSwap {
   // ---- rollback (§5) -----------------------------------------------------------------------
 
   /**
-   * Restores the outgoing login after a written swap failed, or once a `rollback_due` swap's
-   * resumed Claude Code is gone (§5's triggers from the resume and verify step). Only while no
-   * Claude Code runs for the seat, under the swap's own rez hold proven (or taken once) for the
-   * restore (`holdForRestore`); once per swap. Never throws.
+   * Restores the outgoing login after a written swap failed, or for a `rollback_due` swap (§5's
+   * triggers from the resume and verify step): under the swap's own rez hold, proven (or taken
+   * once) before anything else (`holdForRestore`) and kept through a stop wait, the stop and the
+   * restore; a resumed Claude Code still running is stopped at an idle seam first
+   * (`stopResumed`). Nothing is written while any Claude Code runs for the seat; once per swap.
+   * One poll per call: a wait returns `rollback_due`, and the caller polls again. Never throws.
    */
   public async rollback(
     ear: string,
@@ -2685,16 +2757,22 @@ export class AccountSwap {
     const state = this.load(ear);
     if ("unreadable" in state) return "unreadable";
     const record = state.swap;
+    const finishing = record?.phase === "rolling_back" && record.rolledBack;
     if (
       !record ||
-      (record.phase !== "written" && record.phase !== "rollback_due")
+      (record.phase !== "written" &&
+        record.phase !== "rollback_due" &&
+        !finishing)
     ) {
       return "none";
     }
     if (this.busy.has(ear)) return record.phase;
     this.busy.add(ear);
     try {
-      return await this.rollbackNow(ear, record, why);
+      // A restore parked between its credentials rename and its reverse relabel (a hold not the
+      // swap's appeared): finished as a restart's recover would, by the same checks.
+      if (finishing) return await this.recoverNow(ear, record, why);
+      return (await this.rollbackNow(ear, record, why)).phase;
     } catch (error) {
       this.unexpected(ear, "rollback", error);
       return record.phase;
@@ -2703,66 +2781,684 @@ export class AccountSwap {
     }
   }
 
+  /**
+   * One poll of a rollback. `waits`: why it did not restore yet (said once by `rollbackDue`);
+   * `seam`: it waits for the resumed seat's idle seam, its own hold kept and delivery held.
+   */
   private async rollbackNow(
     ear: string,
     record: SwapRecord,
     why: string,
-  ): Promise<SwapPhase> {
+  ): Promise<{
+    phase: SwapPhase;
+    waits?: string;
+    seam?: boolean;
+    parked?: boolean;
+  }> {
     const config = this.configOf(ear);
     if (!config?.claudeConfigDir) {
-      return this.halt(ear, record, `${why}; the seat's config is gone`);
+      return {
+        phase: this.halt(ear, record, `${why}; the seat's config is gone`),
+      };
     }
     if (record.rolledBack) {
-      return this.halt(
-        ear,
-        record,
-        `${why}; a rollback already ran for this swap`,
-      );
+      return {
+        phase: this.halt(
+          ear,
+          record,
+          `${why}; a rollback already ran for this swap`,
+        ),
+      };
     }
     const dir = config.claudeConfigDir;
     const resumed = record.phase === "rollback_due";
     const writerNow = () =>
       this.liveWriter(ear, record, dir) ??
       (resumed ? this.resumedWriter(ear, record, dir) : null);
-    const waits = (why: string) => {
-      this.log("warn", "account_swap.rollback_waits", { ear, why });
-      return record.phase;
+    // Whether this call took the swap's own hold. Only a `written` swap's rollback lets go of a
+    // hold it took when it can't run (its seat was stopped by the forward swap and nothing here
+    // stops anything); a due rollback keeps it through its stop wait (open question 1, #185).
+    let took = false;
+    const letGoIfTook = () => {
+      if (took && !resumed) this.letGo(ear, record);
     };
-    // While a Claude Code runs for the seat the restore can't run: nothing is taken or asked
-    // (🌿 on #185). Not consumed: it waits for the seat to stop (§5).
-    const running = writerNow();
-    if (running !== null) return waits(running);
-    if (!this.ready(config)) {
-      return waits("the swap was turned off or its config changed");
+    let pinned: string | undefined;
+    const parks = (other: string) => ({
+      phase: this.parkOther(ear, record, other, pinned),
+      waits: other,
+      parked: true,
+    });
+    // 🌫 on #186: every wait records the live login from its first sight (`noteHold`), unless it
+    // is one of the three kinds that are not about a hold: the seat's seam (`seam`), a process
+    // on the seat's dir (`writer`), the config (`config`). Any other reason, today's hold
+    // refusals (a hold not the swap's, rez held or unknown while the swap holds none, the swap's
+    // own hold gone, not its own or unreadable at its name, its dir not the one pinned at arm, rez
+    // not reading it held, a take that failed) or one added later, records by default, so
+    // lifting whatever it was never writes over a login changed meanwhile (`parkMoved`).
+    const waits = (
+      waiting: string,
+      kind: "hold" | "seam" | "writer" | "config" = "hold",
+    ): { phase: SwapPhase; waits?: string; seam?: boolean } => {
+      const seam = kind === "seam";
+      // A stop wait is bounded from the hold taken for it: past the bound, halted for a person
+      // with the hold kept and nothing written.
+      if (
+        record.rollbackBy !== null &&
+        this.deps.clock.now() >= record.rollbackBy
+      ) {
+        return {
+          phase: this.halt(
+            ear,
+            record,
+            `${why}; no idle seam to stop the seat at within ${SWAP_LIMITS.rollbackSeamMs / 60_000} min (${waiting})`,
+            this.notStopped(record),
+          ),
+        };
+      }
+      // Any wait while a hold not the swap's stands, whatever its own reason (a busy pane read
+      // while a person takes the seat down: 🌫 on #186), is a park: that sighting records.
+      if (record.hold !== null && this.ready(config)) {
+        const other = this.otherHold(ear, config);
+        if (other !== null) return parks(other);
+      }
+      if (kind === "hold") this.noteHold(ear, record, pinned);
+      this.log("warn", "account_swap.rollback_waits", { ear, why: waiting });
+      if (!seam) this.setTyping(ear, false);
+      return { phase: record.phase, waits: waiting, seam };
+    };
+    // 🌿 on #186 R1: the recorded bound first, as #185 does for its own. Past it, nothing is read,
+    // asked, signalled or written: halted for a person, whatever hold the swap has kept.
+    if (
+      record.rollbackBy !== null &&
+      this.deps.clock.now() >= record.rollbackBy
+    ) {
+      return {
+        phase: this.halt(
+          ear,
+          record,
+          `${why}; no idle seam to stop the seat at within ${SWAP_LIMITS.rollbackSeamMs / 60_000} min (its recorded bound passed)`,
+          this.notStopped(record),
+        ),
+      };
     }
-    // The swap's own rez hold, proven now (taken once, if absent), held through the restore.
-    const custody = await this.holdForRestore(ear, record, config);
-    if ("why" in custody) return waits(custody.why);
-    // After those awaits: still nothing on the seat.
-    const writer = writerNow();
+    if (!this.ready(config)) {
+      return waits("the swap was turned off or its config changed", "config");
+    }
+    // 🌫 on #186 (S2): the live login this poll may write over, pinned before its first await
+    // (a stop pins it again right before SIGTERM, `stopGeneration`). A hold seen later in the
+    // poll records this pin, and the write runs only onto it: a login changed during any await
+    // of the poll halts, whatever came and went meanwhile.
+    pinned = record.stopGeneration ?? this.generation(ear, dir);
+    // The swap's own rez hold first, before the seat is read or touched (🌿's race on #185:
+    // without it, rez could relaunch the seat between polls).
+    //
+    // rez itself is asked at most every `swap.heldPollMs` (and at once in recover, whose memory
+    // is empty, and again right before any write, below), not on each poll: a stop wait polls
+    // every few seconds, and each ask spawns the seat's rez reader. That is safe because what
+    // rez's answer rests on is read on every poll without it: the swap's own file still holding
+    // its nonce at its canonical name, in the hold dir pinned at arm (`holdStill`), which rez's
+    // predicate reads as held. What only an ask could show (a rez reader replaced by one that
+    // ignores the hold dir) can't let a write through: every poll still reads the seat's custody
+    // and writers (a relaunched Claude Code holds the ear, runs on the seat's dir), rez is asked
+    // again at once before any write, and both are read again after that answer.
+    const asked = this.rollbackAsked.get(ear);
+    const fresh =
+      asked !== undefined &&
+      asked.id === record.id &&
+      this.deps.clock.now() - asked.at < config.accountFlip.swap.heldPollMs;
+    let rezFresh = false;
+    if (fresh && record.hold === null) {
+      // Waiting for a hold not the swap's (or a reader that can't answer): asked again later.
+      return waits(asked.why ?? "the swap's own rez hold is not taken yet");
+    }
+    if (fresh) {
+      const lost = this.holdStill(ear, record, config);
+      if (lost !== null) return waits(lost);
+    } else {
+      const custody = await this.holdForRestore(ear, record, config);
+      this.rollbackAsked.set(ear, {
+        id: record.id,
+        at: this.deps.clock.now(),
+        why: "why" in custody ? custody.why : null,
+      });
+      if ("why" in custody) {
+        // A hold not the swap's seen before the swap's own could be taken (🌿 on #186 R2), or a
+        // rez reader that can't answer (held, by #185's rule): the live login is recorded from
+        // this first sight, so lifting it never undoes an account move made under it
+        // (`parkMoved`, once the swap's own hold is taken).
+        if (custody.parks === true) this.parkSeen(ear, record, pinned);
+        return waits(custody.why);
+      }
+      took = custody.took;
+      rezFresh = true;
+    }
+    // 🌿 on #186: with the swap's own hold in place rez reads the seat as held whatever else
+    // holds it, so another hold is looked for directly. One means someone keeps the seat down
+    // for their own work (a person's account move: plain hold, session killed, a fresh login
+    // written): nothing is stopped or written, the swap's own hold is kept, and later polls look
+    // again. Here, before the stop, again after the seam and right before every reverse write.
+    const other = this.otherHold(ear, config);
+    if (other !== null) {
+      letGoIfTook();
+      return parks(other);
+    }
+    // That hold lifted: only onto the live login it parked on. Anything else halts for a person,
+    // the swap's own hold kept, nothing written (no credentials, relabel or .failed backup).
+    const moved =
+      this.parkMoved(ear, record, dir) ?? this.stopMoved(ear, record, dir);
+    if (moved !== null) {
+      return {
+        phase: this.halt(
+          ear,
+          record,
+          `${why}; ${moved}`,
+          this.notStopped(record),
+        ),
+      };
+    }
+    let writer = writerNow();
+    if (writer !== null && record.idleGeneration !== null) {
+      // A Claude Code runs for the seat: its own token refreshes change the login legitimately,
+      // so the idle pin starts again once nothing runs (the stop's own pin covers SIGTERM on).
+      record.idleGeneration = null;
+      this.save(ear);
+    }
+    if (writer !== null && resumed) {
+      // The stop wait: bounded from here, its bound kept across a restart.
+      if (record.rollbackBy === null) {
+        record.rollbackBy = this.deps.clock.now() + SWAP_LIMITS.rollbackSeamMs;
+        this.save(ear);
+        this.log("warn", "account_swap.rollback_stop_wait", {
+          ear,
+          id: record.id,
+        });
+      }
+      // Only the resumed Claude Code, holding the ear for the pinned session with nothing else
+      // on the seat's dir, is stopped; anything else is waited out, the hold kept.
+      if (this.custody(ear, record, dir, record.resumedPid) !== null) {
+        return waits(writer, "writer");
+      }
+      const stop = await this.stopResumed(ear, record, config, dir);
+      if (stop !== "stopped" && "park" in stop) return parks(stop.park);
+      if (stop !== "stopped" && "hold" in stop) return waits(stop.hold);
+      if (stop !== "stopped") {
+        return "halt" in stop
+          ? {
+              phase: this.halt(
+                ear,
+                record,
+                `${why}; ${stop.halt}`,
+                this.notStopped(record),
+              ),
+            }
+          : waits(stop.wait, "seam");
+      }
+      rezFresh = false;
+      pinned = record.stopGeneration ?? pinned;
+      writer = writerNow();
+    }
     if (writer !== null) {
-      if (custody.took) this.letGo(ear, record);
-      return waits(writer);
+      letGoIfTook();
+      return waits(writer, "writer");
+    }
+    // Nothing runs for the seat: from the first poll that sees so, the live login is pinned
+    // across polls (`idleGeneration`); changed since, it is someone else's write (an account
+    // move between two polls, no hold ever seen): halted, nothing written.
+    const idle = this.idleMoved(ear, record, dir, pinned);
+    if (idle !== null) {
+      return {
+        phase: this.halt(
+          ear,
+          record,
+          `${why}; ${idle}`,
+          this.notStopped(record),
+        ),
+      };
+    }
+    if (!rezFresh) {
+      // Immediately before any write: rez asked at once, then the hold and the seat read again
+      // after that await.
+      const held = await this.ask(ear, config);
+      this.rollbackAsked.set(ear, {
+        id: record.id,
+        at: this.deps.clock.now(),
+        why: null,
+      });
+      const lateHold =
+        (held === "held"
+          ? null
+          : "with the swap's hold set, the seat's rez does not read it as held") ??
+        this.holdStill(ear, record, config);
+      if (lateHold !== null) {
+        letGoIfTook();
+        return waits(lateHold);
+      }
+      const lateWriter = writerNow();
+      if (lateWriter !== null) {
+        letGoIfTook();
+        return waits(lateWriter, "writer");
+      }
+    }
+    // After the seam and every await: no hold but the swap's own, read again before the lock
+    // (and once more inside the restore, right before each write).
+    const otherNow = this.otherHold(ear, config);
+    if (otherNow !== null) {
+      letGoIfTook();
+      return parks(otherNow);
+    }
+    // 🪨 on #186: the guarantee is the generation, not a sample of holds. A hold that came and
+    // went during an await (the stop's exit wait above all) leaves no hold to see, but the login
+    // written under it is another generation: halted, nothing written. Nothing awaits from here
+    // to the reverse rename.
+    const now = this.generation(ear, dir);
+    if (now !== pinned || now === "unreadable") {
+      return {
+        phase: this.halt(
+          ear,
+          record,
+          `${why}; ${record.stopGeneration !== null ? STOP_MOVED : POLL_MOVED}`,
+          this.notStopped(record),
+        ),
+      };
+    }
+    // The recorded bound again, after this poll's last await (🌫 on #186): crossed during it,
+    // nothing is written.
+    if (
+      record.rollbackBy !== null &&
+      this.deps.clock.now() >= record.rollbackBy
+    ) {
+      return {
+        phase: this.halt(
+          ear,
+          record,
+          `${why}; its recorded bound passed before the write`,
+          this.notStopped(record),
+        ),
+      };
+    }
+    if (record.stopGeneration !== null) {
+      record.stopGeneration = null;
+      this.save(ear);
     }
     const lock = this.lockSeat(ear, dir, "rollback");
     if ("why" in lock) {
-      if (custody.took) this.letGo(ear, record);
-      return record.phase;
+      letGoIfTook();
+      return { phase: record.phase };
     }
     try {
-      return await this.restore(ear, record, why);
+      return { phase: await this.restore(ear, record, why, resumed) };
     } finally {
       this.unlock(ear, lock);
     }
   }
 
-  /** The reverse write, under a lock the caller holds. Never throws. */
+  /**
+   * Null when nothing but the swap's own hold holds the seat; else why. rez's predicate
+   * (frond-fleet 0.2.30 `seat_held`) as the swap can read it without asking: the plain hold file
+   * existing (lstat only: it is never read, renamed or removed), or a non-dot entry in the hold
+   * dir other than the swap's own name (any kind but a directory: wider than rez's regular
+   * files, so it fails closed). A hold dir that can't be listed, or an entry that can't be
+   * looked at, can't rule one out: counted as one. Synchronous; never throws.
+   */
+  private otherHold(ear: string, config: Ready): string | null {
+    const { dir, file, plain } = holdPaths(config, ear);
+    const own = file.slice(dir.length + 1);
+    const why = "a hold not the swap's keeps the seat down";
+    try {
+      if (this.deps.fs.lstat(plain) !== undefined) {
+        return `${why} (the plain hold file)`;
+      }
+      let names: string[];
+      try {
+        names = this.deps.fs.list(dir);
+      } catch (error) {
+        // No hold dir: nothing in it holds (the swap's own hold is proven separately).
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+        throw error;
+      }
+      for (const name of names) {
+        if (name.startsWith(".") || name === own) continue;
+        const stat = this.deps.fs.lstat(join(dir, name));
+        if (stat !== undefined && !stat.isDirectory) {
+          return `${why} (another entry in the rez hold dir)`;
+        }
+      }
+      return null;
+    } catch (error) {
+      this.unexpected(ear, "other_hold", error);
+      return `a hold not the swap's can't be ruled out (${errorCode(error)})`;
+    }
+  }
+
+  /**
+   * The park is over (no hold but the swap's own stands now): null when the live credentials
+   * file is the generation recorded when it began (the record cleared: carry on), else why not.
+   * A generation that changed, or can't be read, is never explained: a person or the running
+   * seat touched it, and nothing is written over it.
+   */
+  /**
+   * A stop in flight (`stopGeneration`, kept across a restart): null while the live credentials
+   * file is still the generation pinned right before its SIGTERM, else why not. Not cleared
+   * here: only right before the reverse write, once it is compared again there.
+   */
+  private stopMoved(
+    ear: string,
+    record: SwapRecord,
+    dir: string,
+  ): string | null {
+    const then = record.stopGeneration;
+    if (then === null) return null;
+    const now = this.generation(ear, dir);
+    return !REAL_GENERATION.test(then) || now !== then ? STOP_MOVED : null;
+  }
+
+  /**
+   * While no Claude Code runs for the seat (the caller saw none): null when the live login is
+   * the generation pinned since the first such poll (pinned now, from this poll's own
+   * pre-await pin, when there is none), else why not.
+   */
+  private idleMoved(
+    ear: string,
+    record: SwapRecord,
+    dir: string,
+    pinned: string | undefined,
+  ): string | null {
+    if (record.idleGeneration === null) {
+      record.idleGeneration = pinned ?? this.generation(ear, dir);
+      this.save(ear);
+      return null;
+    }
+    const now = this.generation(ear, dir);
+    return !REAL_GENERATION.test(record.idleGeneration) ||
+      now !== record.idleGeneration
+      ? IDLE_MOVED
+      : null;
+  }
+
+  /**
+   * A wait on a hold condition not provably the swap's own (🌫 on #186): the live login is
+   * recorded from its first sight, so the same lift check (`parkMoved`) applies whatever the
+   * condition was. No bound is stopped by it (only a hold not the swap's does, `parkSeen`).
+   */
+  private noteHold(ear: string, record: SwapRecord, since?: string): void {
+    if (record.parkGeneration !== null) return;
+    // `since`: the generation pinned before the caller's first await (🌫 on #186, S2), so a
+    // login changed during that await is never what the lift compares against.
+    const dir = this.configOf(ear)?.claudeConfigDir ?? null;
+    record.parkGeneration =
+      since ?? (dir === null ? "unreadable" : this.generation(ear, dir));
+    this.save(ear);
+  }
+
+  private parkMoved(
+    ear: string,
+    record: SwapRecord,
+    dir: string,
+  ): string | null {
+    const then = record.parkGeneration;
+    if (then === null) return null;
+    const now = this.generation(ear, dir);
+    if (!REAL_GENERATION.test(then) || now !== then) return PARK_MOVED;
+    record.parkGeneration = null;
+    this.save(ear);
+    return null;
+  }
+
+  /**
+   * A hold not the swap's is seen, whether the swap's own came first or not (🌿 on #186, R2): no
+   * stop-wait bound runs while it stands, and the live login is recorded from the first sight
+   * (kept across a restart), so lifting it never undoes an account move made under it.
+   */
+  private parkSeen(ear: string, record: SwapRecord, since?: string): void {
+    if (record.rollbackBy !== null) {
+      record.rollbackBy = null;
+      this.save(ear);
+    }
+    // What the live login was when the park began: a person's account move writes a fresh
+    // login under their hold, and lifting the hold must never undo it.
+    this.noteHold(ear, record, since);
+  }
+
+  /**
+   * A hold not the swap's stands (🌿 on #186): parked in the phase it is in, nothing written,
+   * the swap's own hold kept, delivery let go, and no stop-wait bound running (a fresh one
+   * starts if the stop wait resumes). Said once per park; logged on every poll.
+   */
+  private parkOther(
+    ear: string,
+    record: SwapRecord,
+    other: string,
+    since?: string,
+  ): SwapPhase {
+    this.parkSeen(ear, record, since);
+    this.setTyping(ear, false);
+    this.log("warn", "account_swap.rollback_waits", {
+      ear,
+      why: other,
+      parked: true,
+    });
+    const key = `${ear}:${record.id}`;
+    if (!this.parkSaid.has(key)) {
+      this.parkSaid.add(key);
+      this.say(
+        ear,
+        record.phase === "rolling_back"
+          ? `account swap for ${ear} restored ${record.from}'s login, but ${other}, so its .claude.json is not relabelled while that hold stands. The swap's own rez hold is kept; it finishes once that hold is lifted`
+          : `account swap for ${ear} must roll back to ${record.from}, but ${other}: nothing is stopped or written while that hold stands. The swap's own rez hold is kept; it rolls back once that hold is lifted, and ${record.to} is not swapped to again until a person clears it`,
+      );
+    }
+    return record.phase;
+  }
+
+  /**
+   * What a halt during a stop wait leaves, and only what is so: never "left stopped", which the
+   * seat may not be (no seam came, or something else still runs on its dir).
+   */
+  private notStopped(record: SwapRecord): string {
+    return `Nothing was written; whatever runs for the seat is left as it is, and ${record.hold !== null ? "the swap's own rez hold is kept, so rez does not relaunch the seat" : "the swap holds no rez hold of its own"}; left for a person`;
+  }
+
+  /**
+   * The swap's own rez hold, proven again without asking rez: on record at its canonical name,
+   * its nonce still there, the hold dir the one pinned at arm. Null when it holds, else why.
+   * Synchronous: the caller acts on it before its next await.
+   */
+  private holdStill(
+    ear: string,
+    record: SwapRecord,
+    config: Ready,
+  ): string | null {
+    if (
+      record.hold === null ||
+      record.holdPath !== holdPaths(config, ear).file
+    ) {
+      return "the swap's own rez hold is not on record at its name in the hold dir";
+    }
+    const now = this.holdState(ear, record);
+    if (now !== "ours") {
+      return now === "absent"
+        ? "the swap's own rez hold is gone"
+        : now === "not_ours"
+          ? "the file at the swap's own rez hold name is not its own"
+          : "the swap's own rez hold can't be read";
+    }
+    return this.checkHoldDir(ear, holdPaths(config, ear).dir, "stop");
+  }
+
+  /**
+   * A due rollback's stop (§5): the resumed Claude Code, holding the ear for the pinned session
+   * with nothing else on the seat's dir, stopped at an idle seam with the forward stop's own
+   * steps and bounds (`commit`). Delivery is held from the first pane read; the pane resolved to
+   * its %pane_id, its pid among the resumed shim's ancestors, read idle; then the same pane, the
+   * same holder, idle again and the version pin read again, and, with no await between them and
+   * SIGTERM, the swap's own hold and the seat's custody (its tree walked, the seat's dir
+   * scanned). SIGTERM only, waited for within `stopMs`, the hold read again after every wait.
+   * There is no Stop hook to wait for: delivery held, an idle seat never sends one. The caller
+   * holds the swap's own rez hold throughout. `wait`: no seam this poll (polled again, within
+   * the caller's bound). `halt`: a refusal no later poll changes. Never throws.
+   */
+  private async stopResumed(
+    ear: string,
+    record: SwapRecord,
+    config: Ready,
+    dir: string,
+  ): Promise<
+    | "stopped"
+    | { wait: string }
+    | { hold: string }
+    | { halt: string }
+    | { park: string }
+  > {
+    const claude = record.resumedPid;
+    if (claude === null) return { wait: "no resumed Claude Code is on record" };
+    // §8 q3's pin: the resumed Claude Code runs the version recorded when it came back, and it
+    // is one the swap was proved on.
+    const pinned = () => {
+      const version = this.versionNow(ear, () => this.deps.versionOf(claude));
+      return (
+        version !== undefined &&
+        version === record.resumedVersion &&
+        config.accountFlip.swap.provedVersions.includes(version)
+      );
+    };
+    if (!pinned()) {
+      return {
+        halt: "the resumed Claude Code is not a version the swap was proved on, so it is not stopped",
+      };
+    }
+    // 🌿 on #186 R3: the forward stop's own refusals. With no Stop hook behind this seam, they
+    // keep it out of an elective compaction's window: refused, it waits (bounded), never signals.
+    const refused = () =>
+      this.deps.electiveBusy(ear)
+        ? "an elective compaction is in flight"
+        : this.deps.holdActive(ear)
+          ? "a hold_compaction stands"
+          : null;
+    const early = refused();
+    if (early !== null) return { wait: early };
+    const socket = config.tmuxSocket;
+    const argv = (...rest: string[]) =>
+      socket === null ? rest : ["-S", socket, ...rest];
+    // The swap's own hold (a hold condition: `hold`), then the seat's custody (`wait`).
+    const custodyNow = (): { hold: string } | { wait: string } | null => {
+      const lost = this.holdStill(ear, record, config);
+      if (lost !== null) return { hold: lost };
+      const seat = this.custody(ear, record, dir, claude);
+      return seat === null ? null : { wait: seat };
+    };
+    const runsPane = (panePid: number) => {
+      const holder = this.deps.hostPids(ear, record.sessionId ?? "");
+      return (
+        holder !== undefined &&
+        holder.includes(panePid) &&
+        holder.includes(claude)
+      );
+    };
+    // Delivery is held from the first pane read: no event starts a turn in a seat about to stop.
+    this.setTyping(ear, true);
+    const pane = await readPaneIdentity(
+      this.deps.tmux,
+      argv,
+      config.tmuxTarget,
+    );
+    if (pane.kind === "unreadable") {
+      return { wait: "tmux could not resolve the pane" };
+    }
+    let broken = custodyNow();
+    if (broken !== null) return broken;
+    if (!runsPane(pane.panePid)) {
+      return { halt: "the configured pane does not run the resumed session" };
+    }
+    const idle = await this.idle(argv, pane.paneId);
+    if (idle !== null) return { wait: idle };
+    // The commit point: the same pane, the same process, still the holder's, still idle.
+    const same = await readPaneIdentity(this.deps.tmux, argv, pane.paneId);
+    if (
+      same.kind !== "pane" ||
+      same.paneId !== pane.paneId ||
+      same.panePid !== pane.panePid
+    ) {
+      return { wait: "the pane changed before the stop" };
+    }
+    const still = await this.idle(argv, pane.paneId);
+    if (still !== null) return { wait: still };
+    // After the last await: nothing but synchronous reads until SIGTERM.
+    if (!pinned()) {
+      return {
+        halt: "the resumed Claude Code is not a version the swap was proved on, so it is not stopped",
+      };
+    }
+    broken = custodyNow();
+    if (broken !== null) return broken;
+    if (!runsPane(pane.panePid)) {
+      return { halt: "the configured pane does not run the resumed session" };
+    }
+    // A hold not the swap's set meanwhile: someone else is taking the seat down; not signalled.
+    const other = this.otherHold(ear, config);
+    if (other !== null) return { park: other };
+    const late = refused();
+    if (late !== null) return { wait: late };
+    // The recorded bound, right before the signal too (R1).
+    if (
+      record.rollbackBy !== null &&
+      this.deps.clock.now() >= record.rollbackBy
+    ) {
+      return { wait: "the recorded bound passed before the signal" };
+    }
+    // 🪨 on #186: the live login pinned at this last check, with no await between it and the
+    // signal, and kept across a restart. Whatever comes and goes during the exit wait, the
+    // reverse write runs only onto this generation.
+    record.stopGeneration = this.generation(ear, dir);
+    if (!this.save(ear) && !this.save(ear)) {
+      record.stopGeneration = null;
+      return { wait: "the swap's state could not be written ahead" };
+    }
+    try {
+      this.deps.procs.terminate(claude);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ESRCH") {
+        this.unexpected(ear, "terminate", error);
+        return { halt: `SIGTERM could not be sent (${errorCode(error)})` };
+      }
+    }
+    this.log("warn", "account_swap.rollback_stopping", { ear, id: record.id });
+    const deadline = this.deps.clock.now() + SWAP_LIMITS.stopMs;
+    while (this.deps.procs.alive(claude) || this.deps.attached(ear)) {
+      if (this.deps.clock.now() >= deadline) {
+        return {
+          halt: `the resumed Claude Code outlived SIGTERM by ${SWAP_LIMITS.stopMs / 1000} s`,
+        };
+      }
+      await this.deps.sleep(SWAP_LIMITS.stopPollMs);
+      const lost = this.holdStill(ear, record, config);
+      if (lost !== null) return { halt: `${lost}, during the stop` };
+      // Belt and braces (the generation pin is the guarantee): a hold not the swap's seen during
+      // the exit wait parks at once.
+      const other = this.otherHold(ear, config);
+      if (other !== null) return { park: other };
+    }
+    return "stopped";
+  }
+
+  /**
+   * The reverse write, under a lock the caller holds. Right before the credentials rename, and
+   * again right before the reverse relabel, no hold but the swap's own may stand (🌿 on #186).
+   * `parkable` (a due rollback's poll): one that does parks, nothing written: before the rename
+   * back to `rollback_due` (the temp removed, the rollback not spent), before the relabel in
+   * `rolling_back` (the credentials restored; later polls finish it). Otherwise (the forward
+   * write's own failure) it halts, nothing written. Never throws.
+   */
   private async restore(
     ear: string,
     record: SwapRecord,
     why: string,
+    parkable = false,
   ): Promise<SwapPhase> {
     const config = this.configOf(ear);
+    const otherNow = () =>
+      this.ready(config)
+        ? this.otherHold(ear, config)
+        : "the swap's config changed, so a hold not the swap's can't be ruled out";
     const dir = config?.claudeConfigDir ?? null;
     const backups = config?.accountFlip.swap.backupDir ?? null;
     if (record.rolledBack) {
@@ -2828,6 +3524,12 @@ export class AccountSwap {
         record.temp = made;
         return this.save(ear);
       });
+      // Right before the rename: no hold but the swap's own (nothing awaits from here to it).
+      const other = otherNow();
+      if (other !== null) {
+        if (parkable) throw new Parked(other);
+        throw new Refusal(other);
+      }
       try {
         this.deps.fs.rename(tempPath, livePath);
       } catch (error) {
@@ -2854,6 +3556,21 @@ export class AccountSwap {
         throw new Refusal("the restored file did not read back as the backup");
       }
     } catch (error) {
+      if (error instanceof Parked) {
+        // Nothing written to the seat: the rollback is not spent, and waits as it was.
+        this.dropTemp(ear, dir, record);
+        record.rolledBack = false;
+        try {
+          this.enter(ear, record, "rollback_due");
+        } catch {
+          return this.halt(
+            ear,
+            record,
+            `${why}; ${error.message}, and the rollback's wait could not be written ahead`,
+          );
+        }
+        return this.parkOther(ear, record, error.message);
+      }
       if (!(error instanceof Refusal)) this.unexpected(ear, "restore", error);
       this.dropTemp(ear, dir, record);
       return this.halt(
@@ -2863,6 +3580,17 @@ export class AccountSwap {
       );
     }
     if (record.relabel !== null) {
+      // Right before the reverse relabel, the same: parked in `rolling_back`, its own hold kept,
+      // finished by a later poll (or a restart's recover) once that hold is lifted.
+      const other = otherNow();
+      if (other !== null) {
+        if (parkable) return this.parkOther(ear, record, other);
+        return this.halt(
+          ear,
+          record,
+          `${why}; restored to ${record.from}, but the reverse relabel is not written: ${other}`,
+        );
+      }
       // The target's session may have relabelled `.claude.json` to the target: the stamp is
       // removed again, so the outgoing account's session relabels it back at its start, and
       // until it names that account it is not trusted to say which is in use.
@@ -2895,6 +3623,7 @@ export class AccountSwap {
       holdReleased: released !== "failed",
       rez,
     });
+    this.parkSaid.delete(`${ear}:${record.id}`);
     this.say(
       ear,
       `account swap for ${ear} rolled back to ${record.from}: ${why}. ${record.to} is not swapped to again until a person clears it${released === "failed" ? ". Its own rez hold could not be released yet (a restart's recover retries it)" : ""}${this.rezLine(rez, true, record.from)}`,
@@ -2970,9 +3699,15 @@ export class AccountSwap {
 
   /**
    * Left for a person. Said once, and only what is so: after the stop the seat is left stopped
-   * with a hold in place; before it, nothing was stopped or written.
+   * with a hold in place; before it, nothing was stopped or written; `left`, when given, is what
+   * is so instead (a rollback's stop wait, which may not have stopped the seat).
    */
-  private halt(ear: string, record: SwapRecord, why: string): SwapPhase {
+  private halt(
+    ear: string,
+    record: SwapRecord,
+    why: string,
+    left?: string,
+  ): SwapPhase {
     const stopped = record.phase !== "armed";
     record.phase = "halted";
     record.why = why;
@@ -2987,9 +3722,11 @@ export class AccountSwap {
     });
     this.say(
       ear,
-      stopped
-        ? `account swap for ${ear} halted: ${why}. The seat is left stopped, its rez hold kept, for a person`
-        : `account swap for ${ear} halted before the stop: ${why}. Nothing was stopped or written; left for a person`,
+      left !== undefined
+        ? `account swap for ${ear} halted: ${why}. ${left}`
+        : stopped
+          ? `account swap for ${ear} halted: ${why}. The seat is left stopped, its rez hold kept, for a person`
+          : `account swap for ${ear} halted before the stop: ${why}. Nothing was stopped or written; left for a person`,
     );
     return "halted";
   }
@@ -3993,7 +4730,10 @@ export class AccountSwap {
 
   /**
    * A §5 trigger after the resume: written ahead, the target marked ineligible, and the
-   * rollback run at once if no Claude Code runs for the seat; else said once, and it waits.
+   * rollback's first poll run at once: the swap's own rez hold taken (or proven) first, a
+   * resumed Claude Code still running stopped at an idle seam, then the restore. A wait is said
+   * once: for the seat's seam (the hold kept, bounded by `rollbackSeamMs`), or for what keeps
+   * it from starting (a hold not the swap's: nothing taken, read or stopped).
    */
   private async rollbackDue(
     ear: string,
@@ -4021,15 +4761,22 @@ export class AccountSwap {
       to: record.to,
       why,
     });
-    const phase = await this.rollbackNow(ear, record, why);
-    if (phase === "rollback_due") {
-      this.setTyping(ear, false);
+    const step = await this.rollbackNow(ear, record, why);
+    // A park under a hold not the swap's said its own line.
+    if (step.phase === "rollback_due" && step.parked !== true) {
+      // Once the stop wait runs, the swap's own hold keeps the seat down and the wait is bounded.
+      const bounded =
+        record.rollbackBy === null
+          ? `It rolls back once that clears`
+          : `The swap's own rez hold keeps rez from relaunching the seat meanwhile; past ${SWAP_LIMITS.rollbackSeamMs / 60_000} min it halts for a person`;
       this.say(
         ear,
-        `account swap for ${ear} must roll back to ${record.from}: ${why}. Nothing is written while a Claude Code runs for the seat; it rolls back once none does, and ${record.to} is not swapped to again until a person clears it`,
+        step.seam === true
+          ? `account swap for ${ear} must roll back to ${record.from}: ${why}. Nothing is written while a Claude Code runs for the seat: it is stopped at its next idle seam. ${bounded}. ${record.to} is not swapped to again until a person clears it`
+          : `account swap for ${ear} must roll back to ${record.from}: ${why}. It waits, nothing written: ${step.waits ?? "the seat's lock is held"}. ${bounded}. ${record.to} is not swapped to again until a person clears it`,
       );
     }
-    return phase;
+    return step.phase;
   }
 
   /**
@@ -4045,7 +4792,7 @@ export class AccountSwap {
     ear: string,
     record: SwapRecord,
     config: Ready,
-  ): Promise<{ took: boolean } | { why: string }> {
+  ): Promise<{ took: boolean } | { why: string; parks?: boolean }> {
     let took = false;
     // The hold on record must be at the canonical name in the dir pinned at arm (🌿 on #185).
     if (
@@ -4077,12 +4824,11 @@ export class AccountSwap {
     if (record.hold === null) {
       const before = await this.ask(ear, config);
       if (before !== "not-held") {
-        return {
-          why:
-            before === "held"
-              ? "a hold not the swap's keeps the seat down"
-              : `${READER_TOO_OLD} (${before.unsupported})`,
-        };
+        // Held while the swap holds none: a hold not the swap's (🌿 on #186 R2). An answer rez
+        // can't give counts as held (#185's rule), so it too records the live login (`parks`).
+        return before === "held"
+          ? { why: "a hold not the swap's keeps the seat down", parks: true }
+          : { why: `${READER_TOO_OLD} (${before.unsupported})`, parks: true };
       }
       // takeHold checks the hold dir against the arm pin ("take").
       const taken = this.takeHold(ear, record, config);
@@ -4214,11 +4960,14 @@ export class AccountSwap {
     }
   }
 
+  /** `polled`: a rollback poll finishing a parked `rolling_back` (its why), not a restart. */
   private async recoverNow(
     ear: string,
     record: SwapRecord,
+    polled?: string,
   ): Promise<SwapPhase> {
-    const why = `the daemon restarted while the swap was ${record.phase}`;
+    const why =
+      polled ?? `the daemon restarted while the swap was ${record.phase}`;
     if (record.phase === "armed" || record.phase === "stopping") {
       return await this.abandon(ear, record, why);
     }
@@ -4232,18 +4981,40 @@ export class AccountSwap {
     try {
       if (record.phase === "stopped")
         return await this.abandon(ear, record, why);
+      if (record.phase === "rolling_back" && record.parkGeneration !== null) {
+        // A reverse relabel parked under a hold not the swap's: still standing, still parked;
+        // lifted, only onto the live login it parked on (🌿 on #186).
+        if (this.ready(config)) {
+          const other = this.otherHold(ear, config);
+          if (other !== null) return this.parkOther(ear, record, other);
+        }
+        const moved = this.parkMoved(ear, record, dir);
+        if (moved !== null) {
+          return this.halt(
+            ear,
+            record,
+            `${why}; ${moved}`,
+            "Nothing more was written: its .claude.json is not relabelled, and the swap's own rez hold is kept; left for a person",
+          );
+        }
+      }
       const backups = config.accountFlip.swap.backupDir;
       if (record.backup === null || backups === null) {
         return this.halt(ear, record, `${why}; no backup on record`);
       }
       let live: Buffer;
       let old: Buffer;
+      // 🌫 on #186 (S2): the generation of the very bytes read as the outgoing login, so a login
+      // changed during an await before the reverse relabel is never relabelled for main.
+      let liveGeneration: string;
       try {
-        live = this.readChecked(
+        const read = this.readChecked(
           ear,
           join(dir, LIVE_NAME),
           "the seat's live credentials file",
-        ).bytes;
+        );
+        live = read.bytes;
+        liveGeneration = read.stat.generation;
         old = this.readChecked(
           ear,
           join(backups, record.backup),
@@ -4296,6 +5067,27 @@ export class AccountSwap {
                 `${why}; the reverse relabel can't run: ${custody.why}`,
               );
             }
+            // After rez's answer, before anything else: still the login read as the outgoing one.
+            // Only synchronous code from here to the relabel.
+            const nowGeneration = this.generation(ear, dir);
+            if (
+              nowGeneration !== liveGeneration ||
+              nowGeneration === "unreadable"
+            ) {
+              return this.halt(
+                ear,
+                record,
+                `${why}; the seat's live login changed (or can't be read) while rez was asked before the reverse relabel: a person or a process touched it, and which is not guessed, so nothing is relabelled`,
+                "Nothing more was written: its .claude.json is not relabelled, and the swap's own rez hold is kept; left for a person",
+              );
+            }
+            // With the swap's own hold proven, a hold not the swap's: parked, nothing written,
+            // finished by a later poll once it is lifted (🌿 on #186); the login read above is
+            // what the lift compares against.
+            const other = this.otherHold(ear, config);
+            if (other !== null) {
+              return this.parkOther(ear, record, other, liveGeneration);
+            }
             // After rez's answer: still nothing on the seat.
             const after = writer();
             if (after !== null) {
@@ -4324,7 +5116,16 @@ export class AccountSwap {
           if (released === "not_ours") {
             return this.holdLost(ear, record, why);
           }
-          if (released !== "failed") await this.rezNow(ear, record);
+          const rez =
+            released === "failed" ? "unknown" : await this.rezNow(ear, record);
+          // A park the room heard ends: it hears the rollback finish too.
+          if (this.parkSaid.delete(`${ear}:${record.id}`)) {
+            this.setTyping(ear, false);
+            this.say(
+              ear,
+              `account swap for ${ear} rolled back to ${record.from}: ${why}. ${record.to} is not swapped to again until a person clears it${released === "failed" ? ". Its own rez hold could not be released yet (a restart's recover retries it)" : ""}${this.rezLine(rez, true, record.from)}`,
+            );
+          }
           return "rolled_back";
         }
         return await this.abandon(ear, record, why);
