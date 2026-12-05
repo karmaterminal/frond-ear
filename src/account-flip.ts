@@ -48,21 +48,55 @@ export interface AccountConfig {
 
 export type AccountFlipOn = "exhausted" | "near";
 
-/** An ear's `accountFlip` config. This version only ever runs as a dry run. */
+/**
+ * `accountFlip.swap` (#181, second slice): moving the seat's live login to the target at a
+ * seam (`src/account-swap.ts`). Off by default, and refused when on while SWAP_WIRED is false.
+ */
+export interface SwapConfig {
+  enabled: boolean;
+  /**
+   * A 0700 directory, outside every checkout, beside the stored accounts: the outgoing live
+   * `.credentials.json` is copied here before it is replaced. Config only, never shown.
+   */
+  backupDir: string | null;
+  /**
+   * The seat's rez hold file (the seat-survival kit's SEAT_REZ_DISABLED): while it exists the
+   * seat's resume path does not relaunch. The swap sets its own and releases only its own.
+   */
+  rezHoldFile: string | null;
+}
+
+export const SWAP_OFF: SwapConfig = {
+  enabled: false,
+  backupDir: null,
+  rezHoldFile: null,
+};
+
+/**
+ * Whether this build lets a config turn the swap on. The swap stops a seat and replaces its
+ * login; its resume and verify step (#181 §4) and the daemon's wiring are not built yet, so a
+ * seat must not be able to turn it on: `swap.enabled: true` is refused after every other check.
+ */
+export const SWAP_WIRED = false;
+
+/** An ear's `accountFlip` config. Without `swap`, only ever a dry run. */
 export interface AccountFlipConfig {
   enabled: boolean;
   dryRun: boolean;
   /** The level of the account in use that triggers: `exhausted`, or `near` (and exhausted). */
   on: AccountFlipOn;
+  swap: SwapConfig;
 }
 
 export const ACCOUNT_FLIP_OFF: AccountFlipConfig = {
   enabled: false,
   dryRun: true,
   on: "exhausted",
+  swap: SWAP_OFF,
 };
 
-const FLIP_KEYS = ["enabled", "dryRun", "on"];
+const FLIP_KEYS = ["enabled", "dryRun", "on", "swap"];
+const SWAP_KEYS = ["enabled", "backupDir", "rezHoldFile"];
 const ACCOUNT_KEYS = ["label", "credentialsFile", "accountUuid"];
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 
@@ -176,6 +210,49 @@ export function parseAccounts(
   });
 }
 
+/** Whether `child` is `parent` or below it, by spelling (both absolute, no `..`). */
+function within(child: string, parent: string): boolean {
+  const p = parent.replace(/\/+$/u, "");
+  const c = child.replace(/\/+$/u, "");
+  return c === p || c.startsWith(`${p}/`);
+}
+
+/** `ears.<ear>.accountFlip.swap`: its shape only. Errors never name a path. */
+function parseSwap(value: unknown, name: string): SwapConfig {
+  if (value === undefined) return { ...SWAP_OFF };
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error(`ears.${name}.accountFlip.swap must be an object`);
+  }
+  const fields = value as Record<string, unknown>;
+  for (const key of Object.keys(fields)) {
+    if (!SWAP_KEYS.includes(key)) {
+      throw new Error(
+        `ears.${name}.accountFlip.swap.${key}: unknown key (it takes ${SWAP_KEYS.join(", ")})`,
+      );
+    }
+  }
+  const enabled = fields.enabled ?? false;
+  if (typeof enabled !== "boolean") {
+    throw new Error(
+      `ears.${name}.accountFlip.swap.enabled must be true or false`,
+    );
+  }
+  const path = (key: "backupDir" | "rezHoldFile", what: string) => {
+    const raw = fields[key] ?? null;
+    if (raw !== null && !absoluteFile(raw)) {
+      throw new Error(
+        `ears.${name}.accountFlip.swap.${key} must be an absolute ${what} path (no .., no control characters)`,
+      );
+    }
+    return raw as string | null;
+  };
+  return {
+    enabled,
+    backupDir: path("backupDir", "directory"),
+    rezHoldFile: path("rezHoldFile", "file"),
+  };
+}
+
 /** `ears.<ear>.accountFlip`, validated against the ear's target, accounts and quota alert. */
 export function parseAccountFlip(
   value: unknown,
@@ -184,9 +261,13 @@ export function parseAccountFlip(
     target: string;
     accounts: AccountConfig[];
     quotaAlertEnabled: boolean;
+    /** The quota alert's seat directory: the swap's backups and hold stay out of it. */
+    claudeConfigDir?: string | null;
+    /** `compaction.tmuxTarget`: the swap reads the seam in that pane. */
+    tmuxTarget?: string | null;
   },
 ): AccountFlipConfig {
-  if (value === undefined) return { ...ACCOUNT_FLIP_OFF };
+  if (value === undefined) return structuredClone(ACCOUNT_FLIP_OFF);
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     throw new Error(`ears.${name}.accountFlip must be an object`);
   }
@@ -206,14 +287,15 @@ export function parseAccountFlip(
   if (typeof dryRun !== "boolean") {
     throw new Error(`ears.${name}.accountFlip.dryRun must be true or false`);
   }
-  if (!dryRun) {
-    throw new Error(
-      `ears.${name}.accountFlip.dryRun must be true: this version only says what it would do; the flip itself is not built yet`,
-    );
-  }
   const on = fields.on ?? "exhausted";
   if (on !== "exhausted" && on !== "near") {
     throw new Error(`ears.${name}.accountFlip.on must be exhausted or near`);
+  }
+  const swap = parseSwap(fields.swap, name);
+  if (!dryRun && !swap.enabled) {
+    throw new Error(
+      `ears.${name}.accountFlip.dryRun must be true unless accountFlip.swap is enabled: without the swap there is only the dry run`,
+    );
   }
   if (enabled) {
     if (ear.target !== "claude-channel") {
@@ -238,7 +320,53 @@ export function parseAccountFlip(
       );
     }
   }
-  return { enabled, dryRun, on };
+  if (swap.enabled) {
+    const at = `ears.${name}.accountFlip.swap`;
+    if (!enabled) {
+      throw new Error(`${at} needs ears.${name}.accountFlip.enabled`);
+    }
+    if (dryRun) {
+      throw new Error(
+        `${at} needs ears.${name}.accountFlip.dryRun false: a dry run never swaps`,
+      );
+    }
+    if (!ear.tmuxTarget) {
+      throw new Error(
+        `${at} needs ears.${name}.compaction.tmuxTarget: the seam is read in the seat's own pane, never a guessed one`,
+      );
+    }
+    if (swap.backupDir === null) {
+      throw new Error(
+        `${at}.backupDir is required: the outgoing login is copied there before it is replaced`,
+      );
+    }
+    if (swap.rezHoldFile === null) {
+      throw new Error(
+        `${at}.rezHoldFile is required: the seat's resume path must be held down while its login is replaced`,
+      );
+    }
+    const dir = ear.claudeConfigDir ?? null;
+    if (dir !== null && within(swap.backupDir, dir)) {
+      throw new Error(
+        `${at}.backupDir must be outside the seat's config dir: a backup is a stored login, not the live one`,
+      );
+    }
+    if (
+      ear.accounts.some((account) =>
+        within(account.credentialsFile, swap.backupDir as string),
+      )
+    ) {
+      throw new Error(
+        `${at}.backupDir must not hold a stored account's file: backups and stored logins are kept apart`,
+      );
+    }
+    if (!SWAP_WIRED) {
+      throw new Error(
+        `${at}.enabled must be false: the swap is built and tested on fakes, but its resume and verify step (#181 section 4) and the daemon's wiring are not, so no seat can turn it on yet`,
+      );
+    }
+  }
+  return { enabled, dryRun, on, swap };
 }
 
 // ---- the decision ------------------------------------------------------------------------

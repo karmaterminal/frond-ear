@@ -19,6 +19,7 @@ import test from "node:test";
 import {
   ACCOUNT_FLIP_READ_MS,
   AccountFlip,
+  SWAP_OFF,
   accountFlipDecide,
   readLiveAccount,
   resetOf,
@@ -259,6 +260,7 @@ test("config: accounts and accountFlip are off by default and parse an explicit 
     enabled: false,
     dryRun: true,
     on: "exhausted",
+    swap: { enabled: false, backupDir: null, rezHoldFile: null },
   });
   const s = { dir: "/seat/.claude", store: "/stored" };
   const ear = flipConfig(s, { on: "near" }).ears.scribe!;
@@ -295,6 +297,7 @@ test("config: accounts and accountFlip are off by default and parse an explicit 
     enabled: true,
     dryRun: true,
     on: "near",
+    swap: { enabled: false, backupDir: null, rezHoldFile: null },
   });
   // Accounts may be listed with the flip off, and the flip off needs nothing else.
   const listed = testConfig({
@@ -426,7 +429,11 @@ test("config: bad accounts and accountFlip shapes are refused, and no error name
   );
   refuses({ accountFlip: true }, /accountFlip must be an object/u);
   refuses({ accountFlip: [] }, /accountFlip must be an object/u);
-  refuses({ accountFlip: { swap: true } }, /accountFlip\.swap: unknown key/u);
+  refuses(
+    { accountFlip: { swap: true } },
+    /accountFlip\.swap must be an object/u,
+  );
+  refuses({ accountFlip: { stop: true } }, /accountFlip\.stop: unknown key/u);
   refuses(
     { accountFlip: { enabled: "yes" } },
     /enabled must be true or false/u,
@@ -434,7 +441,7 @@ test("config: bad accounts and accountFlip shapes are refused, and no error name
   refuses({ accountFlip: { dryRun: "no" } }, /dryRun must be true or false/u);
   refuses(
     { accountFlip: { dryRun: false } },
-    /dryRun must be true: .*not built yet/u,
+    /dryRun must be true unless accountFlip\.swap is enabled/u,
   );
   refuses({ accountFlip: { on: "burn" } }, /on must be exhausted or near/u);
   refuses(
@@ -1499,7 +1506,12 @@ function component(
         accountUuid: UUIDS.spare,
       },
     ],
-    accountFlip: { enabled: true, dryRun: true, on: "exhausted" },
+    accountFlip: {
+      enabled: true,
+      dryRun: true,
+      on: "exhausted",
+      swap: SWAP_OFF,
+    },
     chatId: CHANNEL,
     claudeConfigDir: "/seat/.claude",
   };
@@ -1727,7 +1739,12 @@ test("🌫 #182: a reload seen after the live .claude.json read drops the readin
         accountUuid: UUIDS.spare,
       },
     ],
-    accountFlip: { enabled: true, dryRun: true, on: "exhausted" },
+    accountFlip: {
+      enabled: true,
+      dryRun: true,
+      on: "exhausted",
+      swap: SWAP_OFF,
+    },
     chatId: CHANNEL,
     claudeConfigDir: dir,
   });

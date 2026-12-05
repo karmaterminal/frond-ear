@@ -269,6 +269,13 @@ These come from the pressure hook, not the daemon, and a seat opts in by install
   the live file by device and inode, never refreshed) and posts once through the same path
   which account it would move to, or that every account is exhausted. It swaps nothing yet; only
   labels leave the config (runbook, "Account flip, dry run").
+- **Account flip, the swap** (built, refused by config until wired, #181). `AccountSwap`
+  (`src/account-swap.ts`) is the per-ear phase machine (armed, stopping, stopped, writing,
+  written; or abandoned, rolled back, halted), written ahead to `runtime_state` and settled by
+  `recover` after a restart. It stops the seat with `SIGTERM` at a seam under the seat's rez
+  hold, replaces the live `.credentials.json` by temp + fsync + rename + dir fsync under a
+  kernel-released lock, and rolls back from its backup once. The daemon does not call it yet
+  (runbook, "Account flip, the swap").
 
 ## What is promised, and what isn't
 

@@ -60,7 +60,7 @@ filename is git-ignored) and fill in the fields below.
 | `ears.<name>.sendFileRoots` | Absolute directories a `reply`'s `files` may come from. Empty (the default): this ear sends no files. See **Sending files** below.                                                                   |
 | `ears.<name>.quotaAlert`    | `{ enabled, chatId, claudeConfigDir }`: the daemon posts the seat's quota level to `chatId` (one of this ear's channels) when it changes. Off by default. See **Quota alerts to the room** below.    |
 | `ears.<name>.accounts`      | `[{ label, credentialsFile, accountUuid }]`: the seat's stored logins, in order; the one in use is recognised by its uuid. Only labels are ever shown. See **Account flip, dry run** below.          |
-| `ears.<name>.accountFlip`   | `{ enabled, dryRun, on }`: says in the quota alert's chat which account an exhausted seat would move to. Dry run only. Off by default. See **Account flip, dry run** below.                          |
+| `ears.<name>.accountFlip`   | `{ enabled, dryRun, on, swap }`: says in the quota alert's chat which account an exhausted seat would move to. Dry run only; `swap` refused. Off by default. See **Account flip, dry run** below.    |
 
 **Modes**
 
@@ -1022,7 +1022,8 @@ by default**, per ear, needs `quotaAlert` enabled, and is refused for an ear tha
   without following a symlink and compared by device and inode with the live file, so a symlink, a
   symlinked directory or a hard link to the live file reads `unknown` and its token is never sent.
 - Labels are 1-32 letters, digits, `_ . -`, and are all that a post, log, `ear_status` or stored
-  state ever shows; a file's path stays in the config. `dryRun: false` is refused.
+  state ever shows; a file's path stays in the config. `dryRun: false` is refused unless
+  `swap.enabled` is on, and `swap.enabled` is itself refused for now (below).
 - When the account in use reads `exhausted` (or `near` too, with `"on": "near"`), the other
   accounts are read in order with their own token, under the quota alert's rules: the usage
   endpoint only, the token never stored and never refreshed, each account at most once per 10
@@ -1064,6 +1065,38 @@ by default**, per ear, needs `quotaAlert` enabled, and is refused for an ear tha
   file too, so a renewal during a read costs one more read. The quota alert's own lines don't
   look at this: a login changed during its read can make it post one line for the old account,
   and the fresh read that follows corrects it.
+
+### Account flip, the swap (built, not on)
+
+The swap moves a seat's live login to the dry run's target at a seam (#181, `src/account-swap.ts`).
+It is built and proven on fakes only: a config with `accountFlip.swap.enabled: true` is refused at
+load until its resume-and-verify step and the daemon's wiring land, so no seat can turn it on.
+Its config shape, checked in this order before that last refusal:
+
+```json
+"accountFlip": {
+  "enabled": true,
+  "dryRun": false,
+  "on": "exhausted",
+  "swap": {
+    "enabled": true,
+    "backupDir": "/path/to/stored-accounts/backups",
+    "rezHoldFile": "/path/to/the/seat/rez.disabled"
+  }
+}
+```
+
+- `dryRun: false`, `compaction.tmuxTarget` (the seat's pane), `backupDir` (a `0700` directory of
+  the daemon's user, outside the seat's config dir, holding no stored account) and `rezHoldFile`
+  (the seat-survival kit's `SEAT_REZ_DISABLED` file) are all required.
+- Order, at a Stop of the session holding the ear with its Claude Code's pid: every dry-run check
+  again, the pane read idle, the target re-read uncached, the rez hold set (one already there:
+  stop, it is held down on purpose), the pane and every check read again, `SIGTERM`, a bounded
+  wait. Then, with no shim on the ear and nothing in the shim's own pid chain at or below Claude
+  Code still running for the seat dir: a lock on the seat dir, the outgoing live file backed up,
+  the target written to `.credentials.json.frond-ear-swap` (`0600`) beside it, fsynced, every
+  check again, renamed over it, the directory fsynced, read back. A failed read-back restores the
+  backup once and marks the target ineligible. `backupDir` and the temp are never sent as files.
 
 ## 7. Survive a reboot
 
