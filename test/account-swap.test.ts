@@ -5205,3 +5205,96 @@ withSeat(
     assert.equal(h.world.rezPolls, parkedAt + 2);
   },
 );
+
+// ---- fix round 3, 🌫 6203057940: only below-trigger usage is kept as proof ----------------------
+
+/** The seat's config with `accountFlip.on` set. */
+function onLevel(h: Rig, on: "near" | "exhausted"): void {
+  const config = earConfig(h.s);
+  config.accountFlip.on = on;
+  h.setConfig(config);
+}
+
+const NEAR_USAGE = {
+  five_hour: { utilization: 95 },
+  seven_day: { utilization: 95 },
+};
+const HEALTHY_USAGE = {
+  five_hour: { utilization: 10 },
+  seven_day: { utilization: 20 },
+};
+
+/** Usage answers `first`, then `rest` from the first verify sleep on. */
+function usageThen(h: Rig, first: unknown, rest: unknown): void {
+  h.world.usage = first;
+  comeback(h, {
+    then: () => {
+      const prior = h.world.onSleep;
+      h.world.onSleep = () => {
+        prior?.();
+        h.world.usage = rest;
+      };
+    },
+  });
+}
+
+withSeat(
+  "r3: on near, a first usage reading of near is not kept: the next, healthy one is asked for and verifies",
+  async (h) => {
+    onLevel(h, "near");
+    await written(h);
+    usageThen(h, NEAR_USAGE, HEALTHY_USAGE);
+    assert.equal(await h.swap.resume(EAR), "verified");
+    assert.equal(usageCalls(h), 2);
+  },
+);
+
+withSeat(
+  "r3: on near, a reading that stays near is asked again each poll and never verifies",
+  async (h) => {
+    onLevel(h, "near");
+    await written(h);
+    usageThen(h, NEAR_USAGE, NEAR_USAGE);
+    assert.equal(await h.swap.resume(EAR), "unconfirmed");
+    assert.ok(usageCalls(h) > 2, "asked again within the bound");
+    assert.ok(!h.said.some((line) => /moved to account spare;/u.test(line)));
+  },
+);
+
+withSeat(
+  "r3 control: on exhausted, a near reading is below the trigger: kept, verified on one request",
+  async (h) => {
+    onLevel(h, "exhausted");
+    await written(h);
+    usageThen(h, NEAR_USAGE, HEALTHY_USAGE);
+    assert.equal(await h.swap.resume(EAR), "verified");
+    assert.equal(usageCalls(h), 1);
+  },
+);
+
+withSeat(
+  "r3 control: on near, a healthy first reading verifies on one request",
+  async (h) => {
+    onLevel(h, "near");
+    await written(h);
+    usageThen(h, HEALTHY_USAGE, HEALTHY_USAGE);
+    assert.equal(await h.swap.resume(EAR), "verified");
+    assert.equal(usageCalls(h), 1);
+  },
+);
+
+withSeat(
+  "r3 control: on near, an exhausted reading is still the rollback trigger at once",
+  async (h) => {
+    onLevel(h, "near");
+    await written(h);
+    usageThen(
+      h,
+      { five_hour: { utilization: 100 }, seven_day: { utilization: 20 } },
+      HEALTHY_USAGE,
+    );
+    assert.equal(await h.swap.resume(EAR), "rollback_due");
+    assert.equal(usageCalls(h), 1);
+    assert.match(state(h).swap?.why ?? "", /reads exhausted after the swap/u);
+  },
+);

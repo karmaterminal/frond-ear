@@ -112,8 +112,8 @@
  * - **Verify** (§8 q3): (a) the live file read through the same checked descriptor, its token
  *   sent only to the profile endpoint by the injected fetch, and only whether `account.uuid` is
  *   the target's kept; (b) `.claude.json` names the target, polled within a bound; (c) a usage
- *   read with that token is a known level below the trigger (only a known level is kept; an
- *   unknown or failed reading is asked again next poll). All three: `verified`, one room
+ *   read with that token is a known level below the trigger (only such a reading is kept; an
+ *   unknown or failed one, or one at the trigger, is asked again next poll). All three: `verified`, one room
  *   line. (a) without (b): `verified_unlabelled`, and `liveTrusted` reads false for the ear
  *   until `.claude.json` names the target. (a) false, `.claude.json` naming neither account, an
  *   exhausted reading or repeated refusals: the rollback (§5), once no process runs.
@@ -3762,12 +3762,16 @@ export class AccountSwap {
                 `the live login was refused (HTTP 401) ${refusals} reads in a row`,
               );
             }
-            // Kept only when decisive (a known level): an unknown or failed reading is asked
-            // again on the next poll, within the same bound.
-            if (reading !== null && reading.level !== "unknown") {
+            // Kept only as proof: a known level below the trigger (🌫 on #185, r3). An unknown
+            // or failed reading, or a known one at the trigger (near under `on: near`), is
+            // asked again on the next poll, within the same bound; exhausted rolled back above.
+            if (
+              reading !== null &&
+              flipViable(config.accountFlip.on, reading.level)
+            ) {
               usage = {
                 generation: live.generation,
-                below: flipViable(config.accountFlip.on, reading.level),
+                below: true,
                 at: this.deps.clock.now(),
               };
             }
