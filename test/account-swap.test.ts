@@ -4259,7 +4259,9 @@ withSeat(
   async (h) => {
     await written(h);
     const fetch = h.deps.fetch;
+    let diedAt = 0;
     h.deps.fetch = async (url, init) => {
+      if (!h.r.dead) diedAt = h.clock.now();
       h.r.dead = true;
       return await fetch(url, init);
     };
@@ -4268,6 +4270,8 @@ withSeat(
     assert.equal(phase(h), "verifying");
     h.r.dead = false;
     h.deps.fetch = fetch;
+    // Restarted within the bound (the dead daemon's own loop ran its clock on in memory).
+    h.clock.value = diedAt;
     assert.equal(await h.restart().recover(EAR), "verified");
     assert.equal(state(h).swap?.resumedPid, NEW_CLAUDE);
   },
@@ -4498,5 +4502,503 @@ withSeat(
           line.includes("changed since arm"),
       ),
     );
+  },
+);
+
+// ---- fix round 1, 🌿 on #185: a hold not the swap's parks the resume; the rollback hold ------
+
+/** A foreign `.d` entry: another tool's hold in the seat's rez hold dir. */
+const foreignHold = (s: Seat) => join(s.holdDir, "another-tool");
+
+for (const [name, hold, unhold] of [
+  [
+    "a person's plain hold file",
+    (s: Seat) => plant(s.plainHold, "held by a person\n"),
+    (s: Seat) => rmSync(s.plainHold),
+  ],
+  [
+    "another tool's entry in the hold dir",
+    (s: Seat) => plant(foreignHold(s), "held by another tool\n"),
+    (s: Seat) => rmSync(foreignHold(s)),
+  ],
+] as Array<[string, (s: Seat) => void, (s: Seat) => void]>) {
+  withSeat(
+    `rez hold: ${name} keeps the seat down after the release: parked, never rolled back or barred`,
+    async (h) => {
+      await written(h);
+      hold(h.s);
+      comeback(h);
+      // 🌿's rig on #185: before the fix this rolled back and barred spare.
+      assert.equal(await h.swap.resume(EAR), "held_elsewhere");
+      assert.equal(state(h).swap?.rezAfter, "held");
+      assert.equal(state(h).swap?.resumeBy, null, "no resume clock while held");
+      assert.deepEqual(state(h).ineligible, [], "the target is not barred");
+      assert.equal(liveText(h.s), target(), "nothing restored");
+      assert.equal(existsSync(h.s.hold), false, "the swap's own hold is gone");
+      assert.equal(h.said.length, 1);
+      assert.match(
+        h.said[0] ?? "",
+        /^account swap for scribe to spare is written, but the seat's rez reads it as held by a hold not the swap's/u,
+      );
+      // Hours held: polls and a restart re-ask, say nothing more, count nothing.
+      h.clock.advance(3 * 60 * 60_000);
+      assert.equal(await h.swap.resume(EAR), "held_elsewhere");
+      assert.equal(await h.restart().recover(EAR), "held_elsewhere");
+      assert.equal(h.said.length, 1);
+      assert.deepEqual(state(h).ineligible, []);
+      // Lifted: the resume bound starts now, and the seat comes back.
+      unhold(h.s);
+      assert.equal(await h.swap.resume(EAR), "verified");
+      assert.equal(liveText(h.s), target());
+      assert.equal(h.said.length, 2);
+      assert.match(h.said[1] ?? "", /^scribe moved to account spare;/u);
+    },
+  );
+}
+
+withSeat(
+  "rez hold: an answer rez can't give counts as held (fail-closed): parked",
+  async (h) => {
+    await written(h);
+    let released = false;
+    h.world.rezAnswer = (plain) =>
+      released || !existsSync(h.s.hold)
+        ? ((released = true), { unsupported: "exit 2" })
+        : rezHeld(plain)
+          ? "held"
+          : "not-held";
+    comeback(h);
+    assert.equal(await h.swap.resume(EAR), "held_elsewhere");
+    assert.equal(state(h).swap?.rezAfter, "unknown");
+    assert.deepEqual(state(h).ineligible, []);
+    assert.equal(liveText(h.s), target());
+  },
+);
+
+withSeat(
+  "rez hold: a hold set by someone while the resume waits parks it at the bound, never a rollback",
+  async (h) => {
+    await written(h);
+    let polls = 0;
+    comeback(h, { never: true });
+    const prior = h.world.onSleep;
+    h.world.onSleep = () => {
+      prior?.();
+      if (++polls === 3) plant(h.s.plainHold, "held by a person\n");
+    };
+    assert.equal(await h.swap.resume(EAR), "held_elsewhere");
+    assert.deepEqual(state(h).ineligible, []);
+    assert.equal(liveText(h.s), target());
+    assert.equal(state(h).swap?.resumeBy, null);
+  },
+);
+
+withSeat(
+  "rollback: a hold not the swap's at restore time: nothing restored, it waits",
+  async (h) => {
+    await written(h);
+    h.world.profiles.set(DUMMY.spare, UUIDS.main);
+    comeback(h);
+    assert.equal(await h.swap.resume(EAR), "rollback_due");
+    resumedExits(h);
+    plant(h.s.plainHold, "held by a person\n");
+    assert.equal(await h.swap.rollback(EAR, "retry"), "rollback_due");
+    assert.equal(liveText(h.s), target(), "never written under someone's hold");
+    rmSync(h.s.plainHold);
+    assert.equal(await h.swap.rollback(EAR, "retry"), "rolled_back");
+    assert.equal(liveText(h.s), h.s.liveBytes);
+  },
+);
+
+withSeat(
+  "rollback: while the seat runs, no hold is taken and rez is not asked; taken once, held through the restore",
+  async (h) => {
+    await written(h);
+    h.world.profiles.set(DUMMY.spare, UUIDS.main);
+    comeback(h);
+    assert.equal(await h.swap.resume(EAR), "rollback_due");
+    const opens = () =>
+      h.r.events.filter((e) => e.op === "open" && e.path === h.s.hold).length;
+    const before = { opens: opens(), asks: h.world.rezPolls };
+    for (let i = 0; i < 5; i += 1) {
+      assert.equal(await h.swap.rollback(EAR, "retry"), "rollback_due");
+    }
+    assert.equal(opens(), before.opens, "no hold file made or read per poll");
+    assert.equal(
+      h.world.rezPolls,
+      before.asks,
+      "no rez reader spawned per poll",
+    );
+    resumedExits(h);
+    const holdAtRename: boolean[] = [];
+    h.r.hooks.beforeRename = (_from, to) => {
+      if (to === h.s.live) holdAtRename.push(existsSync(h.s.hold));
+    };
+    assert.equal(await h.swap.rollback(EAR, "retry"), "rolled_back");
+    assert.deepEqual(holdAtRename, [true]);
+    assert.equal(
+      h.r.events.filter(
+        (e) =>
+          e.op === "open" &&
+          e.path === h.s.hold &&
+          e.flags !== undefined &&
+          (e.flags & fsConstants.O_CREAT) !== 0,
+      ).length,
+      2,
+      "made twice in all: once for the stop, once for the restore",
+    );
+  },
+);
+
+withSeat(
+  "rollback: a hold dir replaced since arm refuses the retake (the arm pin, not a fresh one)",
+  async (h) => {
+    await written(h);
+    comeback(h, {
+      never: true,
+      then: () => undefined,
+    });
+    // After the swap released its own hold and before the retake, the dir is swapped.
+    let swapped = false;
+    const prior = h.world.onSleep;
+    h.world.onSleep = () => {
+      prior?.();
+      if (!swapped && !existsSync(h.s.hold)) {
+        swapped = true;
+        renameSync(h.s.holdDir, `${h.s.holdDir}.moved`);
+        mkdirSync(h.s.holdDir, { mode: 0o700 });
+      }
+    };
+    assert.equal(await h.swap.resume(EAR), "rollback_due");
+    assert.equal(liveText(h.s), target(), "nothing restored");
+    assert.ok(
+      h.logs.some(
+        (line) =>
+          line.includes("account_swap.rollback_waits") &&
+          line.includes("changed since arm"),
+      ),
+    );
+  },
+);
+
+withSeat(
+  "rollback: after a restart the retake still checks the arm pin (kept in state)",
+  async (h) => {
+    await written(h);
+    h.world.profiles.set(DUMMY.spare, UUIDS.main);
+    comeback(h);
+    assert.equal(await h.swap.resume(EAR), "rollback_due");
+    resumedExits(h);
+    renameSync(h.s.holdDir, `${h.s.holdDir}.moved`);
+    mkdirSync(h.s.holdDir, { mode: 0o700 });
+    assert.equal(await h.restart().recover(EAR), "rollback_due");
+    assert.equal(liveText(h.s), target());
+  },
+);
+
+// ---- fix round 1, 🌫 on #185 (c)-(f), and his (a) repro as given -------------------------------
+
+withSeat(
+  "🌫 (a): profile matched, usage 500, another account's token written between polls, then usage ok: never verified",
+  async (h) => {
+    await written(h);
+    h.world.profiles.set(DUMMY.writeBack, UUIDS.main);
+    h.world.usageStatus = 500;
+    let verifyPolls = 0;
+    comeback(h, {
+      then: () => {
+        const prior = h.world.onSleep;
+        h.world.onSleep = () => {
+          prior?.();
+          if (++verifyPolls === 2) {
+            rewriteLive(h, STRANGER);
+            h.world.usageStatus = 200;
+          }
+        };
+      },
+    });
+    const ended = await h.swap.resume(EAR);
+    assert.notEqual(ended, "verified");
+    assert.equal(ended, "rollback_due");
+    assert.equal(
+      h.world.requests.filter((r) => r.url.endsWith("/profile")).length,
+      2,
+      "the new token's identity was read, not assumed",
+    );
+  },
+);
+
+/** rollback_due with spare relabelled into .claude.json, then the resumed seat stops. */
+async function dueThenStopped(h: Rig): Promise<void> {
+  await written(h);
+  h.world.profiles.set(DUMMY.spare, UUIDS.main);
+  comeback(h);
+  assert.equal(await h.swap.resume(EAR), "rollback_due");
+  assert.equal(readJson(h.s).oauthAccount.accountUuid, UUIDS.spare);
+  resumedExits(h);
+}
+
+withSeat(
+  "🌫 (c): a crash right after the reverse credentials rename: recover finishes the reverse relabel and keeps the label untrusted",
+  async (h) => {
+    await dueThenStopped(h);
+    h.r.hooks.afterRename = (_from, to) => {
+      if (to === h.s.live) h.r.dead = true;
+    };
+    await h.swap.rollback(EAR, "retry");
+    assert.equal(phase(h), "rolling_back");
+    h.r.hooks = {};
+    h.r.dead = false;
+    const after = h.restart();
+    assert.equal(await after.recover(EAR), "rolled_back");
+    assert.equal(liveText(h.s), h.s.liveBytes);
+    assert.equal(
+      Object.hasOwn(readJson(h.s).oauthAccount, "profileFetchedAt"),
+      false,
+      "the target's fresh stamp is gone, so main's session relabels",
+    );
+    assert.equal(state(h).expect, UUIDS.main);
+    assert.equal(
+      after.liveTrusted(EAR),
+      false,
+      ".claude.json still names spare",
+    );
+    assert.equal(existsSync(relabelTemp(h.s)), false);
+  },
+);
+
+withSeat(
+  "🌫 (c): a crash after the reverse relabel's temp is written: recover removes it by identity and relabels",
+  async (h) => {
+    await dueThenStopped(h);
+    h.r.hooks.afterWrite = (path) => {
+      if (path === relabelTemp(h.s)) h.r.dead = true;
+    };
+    await h.swap.rollback(EAR, "retry");
+    assert.equal(phase(h), "rolling_back");
+    assert.ok(existsSync(relabelTemp(h.s)));
+    h.r.hooks = {};
+    h.r.dead = false;
+    const after = h.restart();
+    assert.equal(await after.recover(EAR), "rolled_back");
+    assert.equal(existsSync(relabelTemp(h.s)), false);
+    assert.equal(
+      Object.hasOwn(readJson(h.s).oauthAccount, "profileFetchedAt"),
+      false,
+    );
+    assert.equal(after.liveTrusted(EAR), false);
+  },
+);
+
+/** A hold still on record (a release that failed), its nonce and path in the stored state. */
+function holdOnRecord(h: Rig, nonce: string): void {
+  const value = JSON.parse(h.store.get(EAR) ?? "{}") as {
+    swap: Record<string, unknown>;
+  };
+  value.swap.hold = nonce;
+  value.swap.holdPath = h.s.hold;
+  h.store.set(EAR, JSON.stringify(value));
+}
+
+withSeat(
+  "🌫 (d): a hold on record whose file is gone: taken again before the restore, never restored without it",
+  async (h) => {
+    await dueThenStopped(h);
+    holdOnRecord(h, "0123456789abcdef");
+    assert.equal(existsSync(h.s.hold), false);
+    const holdAtRename: boolean[] = [];
+    h.r.hooks.beforeRename = (_from, to) => {
+      if (to === h.s.live) holdAtRename.push(existsSync(h.s.hold));
+    };
+    assert.equal(await h.restart().recover(EAR), "rolled_back");
+    assert.deepEqual(holdAtRename, [true]);
+    assert.equal(existsSync(h.s.hold), false, "released after");
+  },
+);
+
+withSeat(
+  "🌫 (d): a hold on record whose file holds something else: refused before any credentials change",
+  async (h) => {
+    await dueThenStopped(h);
+    holdOnRecord(h, "0123456789abcdef");
+    mkdirSync(h.s.holdDir, { recursive: true, mode: 0o700 });
+    plant(h.s.hold, "someone else's\n");
+    assert.equal(await h.restart().recover(EAR), "rollback_due");
+    assert.equal(liveText(h.s), target(), "nothing restored");
+    assert.equal(readFileSync(h.s.hold, "utf8"), "someone else's\n");
+  },
+);
+
+withSeat(
+  "🌫 (e): a rollback due with the label never relabelled: .claude.json is not trusted while it waits",
+  async (h) => {
+    await written(h);
+    h.world.usage = {
+      five_hour: { utilization: 100 },
+      seven_day: { utilization: 20 },
+    };
+    comeback(h, { relabel: false });
+    assert.equal(await h.swap.resume(EAR), "rollback_due");
+    assert.equal(readJson(h.s).oauthAccount.accountUuid, UUIDS.main);
+    assert.equal(liveText(h.s), target());
+    assert.equal(h.swap.liveTrusted(EAR), false);
+    assert.equal(state(h).expect, UUIDS.spare);
+  },
+);
+
+withSeat(
+  "🌫 (f) A: past the persisted resume bound, a pinned SessionStart and attach that arrive late never verify",
+  async (h) => {
+    await written(h);
+    let polls = 0;
+    let diedAt = 0;
+    h.world.onSleep = () => {
+      if (++polls === 1) {
+        h.r.dead = true;
+        diedAt = h.clock.now();
+      }
+    };
+    await h.swap.resume(EAR);
+    assert.equal(phase(h), "resuming");
+    const by = state(h).swap?.resumeBy as number;
+    h.r.dead = false;
+    h.clock.value = Math.max(diedAt, by + 60_000);
+    const after = h.restart();
+    comeback(h, { swap: () => after });
+    h.world.onSleep?.();
+    assert.equal(h.world.attached, true);
+    const ended = await after.recover(EAR);
+    assert.notEqual(ended, "verified");
+    assert.equal(ended, "abandoned");
+    assert.match(state(h).swap?.why ?? "", /only after the resume bound/u);
+    assert.deepEqual(h.world.requests, [], "no verify read after the bound");
+  },
+);
+
+withSeat(
+  "🌫 (f) B: past the persisted verify bound with no proof, recover makes no new read and never verifies",
+  async (h) => {
+    await written(h);
+    const fetch = h.deps.fetch;
+    h.deps.fetch = async (url, init) => {
+      h.r.dead = true;
+      return await fetch(url, init);
+    };
+    comeback(h);
+    await h.swap.resume(EAR);
+    assert.equal(phase(h), "verifying");
+    h.r.dead = false;
+    h.deps.fetch = fetch;
+    const by = state(h).swap?.verifyBy as number;
+    h.clock.value = Math.max(h.clock.now(), by + 60_000);
+    const asked = h.world.requests.length;
+    const ended = await h.restart().recover(EAR);
+    assert.notEqual(ended, "verified");
+    assert.equal(ended, "unconfirmed");
+    assert.equal(h.world.requests.length, asked, "no read after the bound");
+  },
+);
+
+// ---- fix round 1, continued: the bound never counts held time; the pin's path; the label ------
+
+withSeat(
+  "rez hold: a hold set mid-wait parks at the next poll, not at the bound; lifted later, a fresh bound runs and the seat verifies",
+  async (h) => {
+    await written(h);
+    comeback(h);
+    const rezStarts = h.world.onSleep;
+    let polls = 0;
+    h.world.onSleep = () => {
+      polls += 1;
+      if (polls === 2) plant(h.s.plainHold, "held by a person\n");
+      if (polls >= 2) rezStarts?.();
+    };
+    const start = h.clock.now();
+    assert.equal(await h.swap.resume(EAR), "held_elsewhere");
+    assert.ok(
+      h.clock.now() - start < 60_000,
+      "parked at the next poll, not after waiting out the bound",
+    );
+    assert.equal(state(h).swap?.resumeBy, null);
+    // Held well past where the first bound would have ended: none of it counts.
+    h.clock.advance(16 * 60_000);
+    rmSync(h.s.plainHold);
+    assert.equal(await h.swap.resume(EAR), "verified");
+    assert.deepEqual(state(h).ineligible, []);
+    assert.equal(liveText(h.s), target());
+  },
+);
+
+withSeat(
+  "rollback: the hold dir spelled differently in config since arm refuses the take (the canonical path pinned at arm)",
+  async (h) => {
+    await dueThenStopped(h);
+    const moved = earConfig(h.s);
+    moved.accountFlip.swap.rezHoldDir = join(h.s.root, "elsewhere.d");
+    h.setConfig(moved);
+    assert.equal(await h.swap.rollback(EAR, "retry"), "rollback_due");
+    assert.equal(liveText(h.s), target(), "nothing restored");
+    assert.equal(
+      existsSync(join(h.s.root, "elsewhere.d", "frond-ear-swap.scribe")),
+      false,
+      "no hold taken where rez wasn't pinned",
+    );
+    assert.ok(
+      h.logs.some(
+        (line) =>
+          line.includes("account_swap.rollback_waits") &&
+          line.includes("changed since arm"),
+      ),
+    );
+  },
+);
+
+withSeat(
+  "🌫 (e): a crash just before the reverse credentials rename: the target's login is still live, so the outgoing label is not trusted",
+  async (h) => {
+    await written(h);
+    h.world.usage = {
+      five_hour: { utilization: 100 },
+      seven_day: { utilization: 20 },
+    };
+    comeback(h, { relabel: false });
+    assert.equal(await h.swap.resume(EAR), "rollback_due");
+    resumedExits(h);
+    h.r.hooks.beforeRename = (_from, to) => {
+      if (to === h.s.live) h.r.dead = true;
+    };
+    await h.swap.rollback(EAR, "retry");
+    assert.equal(phase(h), "rolling_back");
+    h.r.hooks = {};
+    const after = h.restart();
+    assert.equal(await after.recover(EAR), "halted");
+    assert.equal(liveText(h.s), target(), "the reverse rename never ran");
+    assert.equal(readJson(h.s).oauthAccount.accountUuid, UUIDS.main);
+    assert.equal(
+      after.liveTrusted(EAR),
+      false,
+      ".claude.json names main while spare's login is live",
+    );
+  },
+);
+
+withSeat(
+  "🌫 (c): a crash right after the reverse rename, and a Claude Code running at recover: the reverse relabel is not written under it; halted, untrusted",
+  async (h) => {
+    await dueThenStopped(h);
+    h.r.hooks.afterRename = (_from, to) => {
+      if (to === h.s.live) h.r.dead = true;
+    };
+    await h.swap.rollback(EAR, "retry");
+    assert.equal(phase(h), "rolling_back");
+    h.r.hooks = {};
+    const before = readFileSync(claudeJsonPath(h.s), "utf8");
+    h.world.attached = true;
+    const after = h.restart();
+    assert.equal(await after.recover(EAR), "halted");
+    assert.equal(readFileSync(claudeJsonPath(h.s), "utf8"), before);
+    assert.equal(liveText(h.s), h.s.liveBytes);
+    assert.equal(after.liveTrusted(EAR), false);
+    assert.equal(existsSync(h.s.hold), true, "the hold kept, for a person");
   },
 );
