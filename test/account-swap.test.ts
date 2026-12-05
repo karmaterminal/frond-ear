@@ -447,6 +447,8 @@ function rig(s: Seat) {
     rezAnswer: undefined as ((plain: string) => RezAnswer) | undefined,
     rezPolls: 0,
     tmuxCalls: [] as string[][],
+    /** Before every tmux call. */
+    onTmux: undefined as ((argv: string[]) => void) | undefined,
     /** The session holding the ear, and its shim's ancestors. */
     holder: SESSION,
     chain: CHAIN as number[],
@@ -494,6 +496,7 @@ function rig(s: Seat) {
   const typing: boolean[] = [];
   let config: SwapEar | undefined = earConfig(s);
   const tmux: TmuxRunner = async (argv) => {
+    world.onTmux?.(argv);
     world.tmuxCalls.push(argv);
     if (argv.includes("display-message")) {
       return { code: 0, stdout: `${world.paneId} ${world.panePid}\n` };
@@ -3420,6 +3423,8 @@ interface Comeback {
   then?: () => void;
   /** What `.claude.json` looked like the moment rez started it (the relabel's result). */
   seen?: { json?: string; mode?: number };
+  /** Its pane reads busy (mid-turn): a due rollback finds no seam to stop it at yet. */
+  busy?: boolean;
 }
 
 /**
@@ -3444,6 +3449,15 @@ function comeback(h: Rig, opts: Comeback = {}): void {
     h.world.chain = [...NEW_CHAIN];
     h.world.holder = opts.session ?? SESSION;
     h.world.attached = true;
+    // The configured pane runs the resumed seat now; SIGTERM stops its Claude Code.
+    h.world.paneId = "%8";
+    h.world.panePid = NEW_PANE;
+    if (opts.busy) h.world.capture = BUSY;
+    const prior = h.procs.onTerm;
+    h.procs.onTerm = (pid) => {
+      prior?.(pid);
+      if (pid === NEW_CLAUDE && !h.procs.stubborn.has(pid)) resumedExits(h);
+    };
     if (opts.session !== null) {
       (opts.swap?.() ?? h.swap).sessionStart(
         EAR,
@@ -3577,6 +3591,14 @@ withSeat(
       ["verified_unlabelled", (x) => comeback(x, { relabel: false })],
       [
         "rollback_due",
+        (x) => {
+          x.world.profiles.set(DUMMY.spare, UUIDS.main);
+          comeback(x, { busy: true });
+        },
+      ],
+      [
+        // Stopped at an idle seam, then restored.
+        "rolled_back",
         (x) => {
           x.world.profiles.set(DUMMY.spare, UUIDS.main);
           comeback(x);
@@ -3800,11 +3822,15 @@ withSeat(
     assert.equal(state(h).swap?.relabel, "refused");
     assert.equal(existsSync(relabelTemp(h.s)), false);
     assert.equal(liveText(h.s), target(), "no rollback while it runs");
-    assert.equal(existsSync(h.s.hold), false, "the retaken hold let go");
+    assert.ok(
+      existsSync(h.s.hold),
+      "the retaken hold kept through the (bounded) stop wait",
+    );
+    assert.deepEqual(h.procs.terms, [CLAUDE], "a stray is never signalled");
     assert.equal(h.said.length, 1);
     assert.match(
       h.said[0] ?? "",
-      /^account swap for scribe must roll back to main: the pinned session did not come back within 15 min\. Nothing is written while a Claude Code runs/u,
+      /^account swap for scribe must roll back to main: the pinned session did not come back within 15 min\. It waits, nothing written: another process runs with the seat's CLAUDE_CONFIG_DIR.*The swap's own rez hold keeps rez from relaunching the seat meanwhile; past 30 min it halts for a person\./u,
     );
     assert.deepEqual(state(h).ineligible, ["spare"]);
   },
@@ -3911,15 +3937,19 @@ withSeat(
   async (h) => {
     await written(h);
     h.world.profiles.set(DUMMY.spare, UUIDS.main);
-    comeback(h);
+    comeback(h, { busy: true });
     assert.equal(await h.swap.resume(EAR), "rollback_due");
     assert.match(
       state(h).swap?.why ?? "",
       /^the live login is not account spare's: its profile names another account$/u,
     );
     assert.equal(liveText(h.s), target(), "nothing written while it runs");
-    assert.equal(existsSync(h.s.hold), false);
+    assert.ok(existsSync(h.s.hold), "the swap's own hold kept while it waits");
     assert.equal(h.said.length, 1);
+    assert.match(
+      h.said[0] ?? "",
+      /^account swap for scribe must roll back to main: .*Nothing is written while a Claude Code runs for the seat: it is stopped at its next idle seam\./u,
+    );
     // Still running: a retry waits again, says nothing more.
     assert.equal(await h.swap.rollback(EAR, "retry"), "rollback_due");
     assert.equal(h.said.length, 1);
@@ -3981,6 +4011,7 @@ withSeat(
   async (h) => {
     await written(h);
     comeback(h, {
+      busy: true,
       relabel: false,
       then: () =>
         plant(
@@ -4001,7 +4032,7 @@ withSeat(
       five_hour: { utilization: 100 },
       seven_day: { utilization: 20 },
     };
-    comeback(h);
+    comeback(h, { busy: true });
     assert.equal(await h.swap.resume(EAR), "rollback_due");
     assert.match(
       state(h).swap?.why ?? "",
@@ -4015,7 +4046,7 @@ withSeat(
   async (h) => {
     await written(h);
     h.world.profileStatus = 401;
-    comeback(h);
+    comeback(h, { busy: true });
     assert.equal(await h.swap.resume(EAR), "rollback_due");
     assert.match(
       state(h).swap?.why ?? "",
@@ -4296,7 +4327,7 @@ withSeat(
   async (h) => {
     await written(h);
     h.world.profiles.set(DUMMY.spare, UUIDS.main);
-    comeback(h);
+    comeback(h, { busy: true });
     assert.equal(await h.swap.resume(EAR), "rollback_due");
     assert.equal(await h.restart().recover(EAR), "rollback_due");
     resumedExits(h);
@@ -4357,6 +4388,7 @@ withSeat(
     h.world.profiles.set(DUMMY.writeBack, UUIDS.main);
     let verifyPolls = 0;
     comeback(h, {
+      busy: true,
       relabel: false,
       then: () => {
         const prior = h.world.onSleep;
@@ -4456,7 +4488,7 @@ withSeat(
     await written(h);
     h.world.profiles.set(DUMMY.writeBack, UUIDS.main);
     const trap = duringFetch(h, "usage", () => rewriteLive(h, STRANGER));
-    comeback(h);
+    comeback(h, { busy: true });
     const ended = await h.swap.resume(EAR);
     assert.ok(trap.fired());
     assert.equal(ended, "rollback_due");
@@ -4611,40 +4643,55 @@ withSeat(
 );
 
 withSeat(
-  "rollback: a hold not the swap's at restore time: nothing restored, it waits",
+  "rollback: a person's hold set after the swap took its own: restored under the swap's hold, the person's never touched",
   async (h) => {
     await written(h);
     h.world.profiles.set(DUMMY.spare, UUIDS.main);
-    comeback(h);
+    comeback(h, { busy: true });
     assert.equal(await h.swap.resume(EAR), "rollback_due");
+    assert.ok(existsSync(h.s.hold), "the swap's own hold, taken first");
     resumedExits(h);
     plant(h.s.plainHold, "held by a person\n");
-    assert.equal(await h.swap.rollback(EAR, "retry"), "rollback_due");
-    assert.equal(liveText(h.s), target(), "never written under someone's hold");
-    rmSync(h.s.plainHold);
+    const holdAtRename: boolean[] = [];
+    h.r.hooks.beforeRename = (_from, to) => {
+      if (to === h.s.live) holdAtRename.push(existsSync(h.s.hold));
+    };
     assert.equal(await h.swap.rollback(EAR, "retry"), "rolled_back");
+    assert.deepEqual(holdAtRename, [true]);
     assert.equal(liveText(h.s), h.s.liveBytes);
+    assert.equal(
+      readFileSync(h.s.plainHold, "utf8"),
+      "held by a person\n",
+      "a person's hold is never read, moved or removed",
+    );
+    assert.match(h.said.at(-1) ?? "", /The seat's rez reads it as held/u);
   },
 );
 
 withSeat(
-  "rollback: while the seat runs, no hold is taken and rez is not asked; taken once, held through the restore",
+  "rollback: while the seat runs, the hold is made once and kept, rez not asked again within the minute; held through the restore",
   async (h) => {
     await written(h);
     h.world.profiles.set(DUMMY.spare, UUIDS.main);
-    comeback(h);
+    comeback(h, { busy: true });
     assert.equal(await h.swap.resume(EAR), "rollback_due");
-    const opens = () =>
-      h.r.events.filter((e) => e.op === "open" && e.path === h.s.hold).length;
-    const before = { opens: opens(), asks: h.world.rezPolls };
+    const made = () =>
+      h.r.events.filter(
+        (e) =>
+          e.op === "open" &&
+          e.path === h.s.hold &&
+          e.flags !== undefined &&
+          (e.flags & fsConstants.O_CREAT) !== 0,
+      ).length;
+    const before = { made: made(), asks: h.world.rezPolls };
     for (let i = 0; i < 5; i += 1) {
       assert.equal(await h.swap.rollback(EAR, "retry"), "rollback_due");
     }
-    assert.equal(opens(), before.opens, "no hold file made or read per poll");
+    assert.equal(made(), before.made, "no hold file made per poll");
     assert.equal(
       h.world.rezPolls,
       before.asks,
-      "no rez reader spawned per poll",
+      "no rez reader spawned per poll within the minute",
     );
     resumedExits(h);
     const holdAtRename: boolean[] = [];
@@ -4653,6 +4700,11 @@ withSeat(
     };
     assert.equal(await h.swap.rollback(EAR, "retry"), "rolled_back");
     assert.deepEqual(holdAtRename, [true]);
+    assert.equal(
+      h.world.rezPolls,
+      before.asks + 2,
+      "asked at once before the write, and after the release",
+    );
     assert.equal(
       h.r.events.filter(
         (e) =>
@@ -4703,7 +4755,7 @@ withSeat(
   async (h) => {
     await written(h);
     h.world.profiles.set(DUMMY.spare, UUIDS.main);
-    comeback(h);
+    comeback(h, { busy: true });
     assert.equal(await h.swap.resume(EAR), "rollback_due");
     resumedExits(h);
     renameSync(h.s.holdDir, `${h.s.holdDir}.moved`);
@@ -4723,6 +4775,7 @@ withSeat(
     h.world.usageStatus = 500;
     let verifyPolls = 0;
     comeback(h, {
+      busy: true,
       then: () => {
         const prior = h.world.onSleep;
         h.world.onSleep = () => {
@@ -4749,7 +4802,7 @@ withSeat(
 async function dueThenStopped(h: Rig): Promise<void> {
   await written(h);
   h.world.profiles.set(DUMMY.spare, UUIDS.main);
-  comeback(h);
+  comeback(h, { busy: true });
   assert.equal(await h.swap.resume(EAR), "rollback_due");
   assert.equal(readJson(h.s).oauthAccount.accountUuid, UUIDS.spare);
   resumedExits(h);
@@ -4807,22 +4860,13 @@ withSeat(
   },
 );
 
-/** A hold still on record (a release that failed), its nonce and path in the stored state. */
-function holdOnRecord(h: Rig, nonce: string): void {
-  const value = JSON.parse(h.store.get(EAR) ?? "{}") as {
-    swap: Record<string, unknown>;
-  };
-  value.swap.hold = nonce;
-  value.swap.holdPath = h.s.hold;
-  h.store.set(EAR, JSON.stringify(value));
-}
-
 withSeat(
   "🌫 (d): a hold on record whose file is gone: taken again before the restore, never restored without it",
   async (h) => {
     await dueThenStopped(h);
-    holdOnRecord(h, "0123456789abcdef");
-    assert.equal(existsSync(h.s.hold), false);
+    // The swap's own hold, kept through the stop wait, is still on record; its file is cleared.
+    rmSync(h.s.hold);
+    assert.ok(state(h).swap?.hold);
     const holdAtRename: boolean[] = [];
     h.r.hooks.beforeRename = (_from, to) => {
       if (to === h.s.live) holdAtRename.push(existsSync(h.s.hold));
@@ -4837,8 +4881,7 @@ withSeat(
   "🌫 (d): a hold on record whose file holds something else: refused before any credentials change",
   async (h) => {
     await dueThenStopped(h);
-    holdOnRecord(h, "0123456789abcdef");
-    mkdirSync(h.s.holdDir, { recursive: true, mode: 0o700 });
+    assert.ok(state(h).swap?.hold);
     plant(h.s.hold, "someone else's\n");
     assert.equal(await h.restart().recover(EAR), "rollback_due");
     assert.equal(liveText(h.s), target(), "nothing restored");
@@ -4854,7 +4897,7 @@ withSeat(
       five_hour: { utilization: 100 },
       seven_day: { utilization: 20 },
     };
-    comeback(h, { relabel: false });
+    comeback(h, { busy: true, relabel: false });
     assert.equal(await h.swap.resume(EAR), "rollback_due");
     assert.equal(readJson(h.s).oauthAccount.accountUuid, UUIDS.main);
     assert.equal(liveText(h.s), target());
@@ -4960,11 +5003,12 @@ withSeat(
       false,
       "no hold taken where rez wasn't pinned",
     );
+    // The swap's own hold, kept since the stop wait began, is not at the new spelling's name.
     assert.ok(
       h.logs.some(
         (line) =>
           line.includes("account_swap.rollback_waits") &&
-          line.includes("changed since arm"),
+          line.includes("not on record at its name in the hold dir"),
       ),
     );
   },
@@ -4978,7 +5022,7 @@ withSeat(
       five_hour: { utilization: 100 },
       seven_day: { utilization: 20 },
     };
-    comeback(h, { relabel: false });
+    comeback(h, { busy: true, relabel: false });
     assert.equal(await h.swap.resume(EAR), "rollback_due");
     resumedExits(h);
     h.r.hooks.beforeRename = (_from, to) => {
@@ -5049,7 +5093,7 @@ withSeat(
   async (h) => {
     await written(h);
     h.world.usageStatus = 401;
-    comeback(h);
+    comeback(h, { busy: true });
     assert.equal(await h.swap.resume(EAR), "rollback_due");
     assert.equal(usageCalls(h), 3);
     assert.match(state(h).swap?.why ?? "", /refused \(HTTP 401\) 3 reads/u);
@@ -5066,6 +5110,7 @@ withSeat(
     h.world.profiles.set(refreshed, UUIDS.spare);
     let verifyPolls = 0;
     comeback(h, {
+      busy: true,
       then: () => {
         const prior = h.world.onSleep;
         h.world.onSleep = () => {
@@ -5094,6 +5139,7 @@ withSeat(
     const answers = [401, 401, 500, 401];
     h.world.usageStatus = answers[0] as number;
     comeback(h, {
+      busy: true,
       then: () => {
         const prior = h.world.onSleep;
         let at = 0;
@@ -5225,9 +5271,10 @@ const HEALTHY_USAGE = {
 };
 
 /** Usage answers `first`, then `rest` from the first verify sleep on. */
-function usageThen(h: Rig, first: unknown, rest: unknown): void {
+function usageThen(h: Rig, first: unknown, rest: unknown, busy = false): void {
   h.world.usage = first;
   comeback(h, {
+    busy,
     then: () => {
       const prior = h.world.onSleep;
       h.world.onSleep = () => {
@@ -5292,9 +5339,339 @@ withSeat(
       h,
       { five_hour: { utilization: 100 }, seven_day: { utilization: 20 } },
       HEALTHY_USAGE,
+      true,
     );
     assert.equal(await h.swap.resume(EAR), "rollback_due");
     assert.equal(usageCalls(h), 1);
     assert.match(state(h).swap?.why ?? "", /reads exhausted after the swap/u);
+  },
+);
+
+// ---- stop at the seam, for a rollback (#181, open question 1 on #185) ---------------------------
+//
+// A due rollback whose resumed Claude Code still runs: the swap's own rez hold is taken (or
+// proven) first and kept through the wait, the stop and the restore, so rez can't relaunch the
+// seat between polls; the resumed Claude Code is stopped at an idle seam by the forward stop's
+// own steps; no seam within the bound halts for a person, the hold kept, nothing written.
+
+/** A Claude Code rez's timer would start on the seat's dir (the pinned session, relaunched). */
+const RELAUNCHED = 6501;
+
+/**
+ * One tick of rez's timer, faked: when rez reads the seat as not held and no Claude Code runs
+ * for it, rez relaunches it. True when it did.
+ */
+function rezTick(h: Rig): boolean {
+  if (rezHeld(h.s.plainHold) || h.world.attached) return false;
+  if (h.procs.alive(NEW_CLAUDE) || h.procs.alive(RELAUNCHED)) return false;
+  h.procs.table.set(RELAUNCHED, h.s.dir);
+  h.world.chain = [NEW_SH, RELAUNCHED, NEW_PANE, TMUX];
+  h.world.holder = SESSION;
+  h.world.attached = true;
+  return true;
+}
+
+/**
+ * Written, the pinned session back (relabelled to spare), then its profile names another
+ * account: a §5 trigger while the resumed Claude Code runs, its pane reading `capture`.
+ */
+async function dueWhileRunning(
+  h: Rig,
+  capture: string = BUSY,
+): Promise<string> {
+  await written(h);
+  h.world.profiles.set(DUMMY.spare, UUIDS.main);
+  comeback(h, { then: () => (h.world.capture = capture) });
+  return await h.swap.resume(EAR);
+}
+
+const creates = (h: Rig) =>
+  h.r.events.filter(
+    (e) =>
+      e.op === "open" &&
+      e.path === h.s.hold &&
+      e.flags !== undefined &&
+      (e.flags & fsConstants.O_CREAT) !== 0,
+  ).length;
+
+withSeat(
+  "seam stop (a): the swap's own hold is taken before the stop wait, so rez can't relaunch the seat between polls",
+  async (h) => {
+    assert.equal(await dueWhileRunning(h), "rollback_due");
+    assert.ok(
+      existsSync(h.s.hold),
+      "the swap's own hold is taken at once and kept while it waits",
+    );
+    assert.deepEqual(h.procs.terms, [CLAUDE], "a busy seat is not signalled");
+    // Between two polls the person stops the resumed Claude Code, and rez's timer runs.
+    resumedExits(h);
+    assert.equal(rezTick(h), false, "rez reads the seat as held: no relaunch");
+    const holdAtRename: boolean[] = [];
+    h.r.hooks.beforeRename = (_from, to) => {
+      if (to === h.s.live) holdAtRename.push(existsSync(h.s.hold));
+    };
+    h.clock.advance(5_000);
+    assert.equal(await h.swap.rollback(EAR, "retry"), "rolled_back");
+    assert.equal(h.procs.alive(RELAUNCHED), false);
+    assert.deepEqual(holdAtRename, [true], "held through the restore");
+    assert.equal(liveText(h.s), h.s.liveBytes, "the outgoing login is back");
+    assert.equal(existsSync(h.s.hold), false, "released after the restore");
+    assert.equal(
+      creates(h),
+      2,
+      "made once for the stop, once for the rollback",
+    );
+    assert.equal(rezTick(h), true, "rez relaunches it only after the release");
+  },
+);
+
+withSeat(
+  "seam stop (b): a due rollback with the resumed Claude Code running stops it at an idle seam, then restores",
+  async (h) => {
+    const atTmux: Array<{ held: boolean; delivery: boolean | undefined }> = [];
+    const atTerm: Array<{ held: boolean; reads: number }> = [];
+    const asksAtTerm: number[] = [];
+    let due = false;
+    h.world.onTmux = (argv) => {
+      if (due) {
+        atTmux.push({
+          held: existsSync(h.s.hold) && rezHeld(h.s.plainHold),
+          delivery: h.typing.at(-1),
+        });
+      }
+      void argv;
+    };
+    const prior = h.procs.onTerm;
+    h.procs.onTerm = (pid) => {
+      if (pid === NEW_CLAUDE) {
+        atTerm.push({ held: existsSync(h.s.hold), reads: atTmux.length });
+        asksAtTerm.push(h.world.rezPolls);
+      }
+      prior?.(pid);
+    };
+    await written(h);
+    h.world.profiles.set(DUMMY.spare, UUIDS.main);
+    comeback(h, { then: () => (due = true) });
+    const asksAtRename: number[] = [];
+    h.r.hooks.beforeRename = (_from, to) => {
+      if (to === h.s.live) asksAtRename.push(h.world.rezPolls);
+    };
+    assert.equal(await h.swap.resume(EAR), "rolled_back");
+    assert.deepEqual(h.procs.terms, [CLAUDE, NEW_CLAUDE]);
+    assert.equal(atTerm.length, 1);
+    assert.equal(atTerm[0]?.held, true, "SIGTERM under the swap's own hold");
+    // The pane resolved, read idle, then resolved and read idle again (the commit point).
+    assert.equal(atTerm[0]?.reads, 4);
+    assert.ok(atTmux.every((one) => one.held && one.delivery === true));
+    assert.ok(
+      h.world.tmuxCalls.some(
+        (argv) => argv.includes("capture-pane") && argv.includes("%8"),
+      ),
+      "the resumed seat's own pane was read",
+    );
+    assert.ok(
+      (asksAtRename[0] ?? 0) > (asksAtTerm[0] ?? 0),
+      "rez asked again after the stop, before the write",
+    );
+    assert.equal(liveText(h.s), h.s.liveBytes);
+    assert.equal(existsSync(h.s.hold), false);
+    assert.deepEqual(state(h).ineligible, ["spare"]);
+    assert.equal(state(h).expect, UUIDS.main);
+    assert.equal(h.typing.at(-1), false, "delivery let go after");
+    assert.equal(h.said.length, 1);
+    assert.match(
+      h.said[0] ?? "",
+      /^account swap for scribe rolled back to main: the live login is not account spare's/u,
+    );
+    leaksNothing(h);
+  },
+);
+
+withSeat(
+  "seam stop (c): no idle seam within the bound: halted for a person, the hold kept, nothing written",
+  async (h) => {
+    assert.equal(await dueWhileRunning(h), "rollback_due");
+    const started = h.clock.now();
+    let ended = "rollback_due";
+    while (ended === "rollback_due" && h.clock.now() - started < 31 * 60_000) {
+      h.clock.advance(5_000);
+      ended = await h.swap.rollback(EAR, "retry");
+    }
+    assert.equal(ended, "halted");
+    assert.ok(
+      h.clock.now() - started >= 30 * 60_000 - 5_000,
+      "halted at the bound, not before",
+    );
+    assert.deepEqual(h.procs.terms, [CLAUDE], "never signalled");
+    assert.equal(liveText(h.s), target(), "nothing restored");
+    assert.deepEqual(
+      backups(h.s).filter((n) => n.includes(".failed.")),
+      [],
+    );
+    assert.match(
+      readFileSync(h.s.hold, "utf8"),
+      /^frond-ear account swap [0-9a-f]{16}\n$/u,
+      "the hold kept",
+    );
+    assert.equal(rezTick(h), false);
+    assert.equal(h.said.length, 2);
+    assert.match(
+      h.said[1] ?? "",
+      /^account swap for scribe halted: retry; no idle seam to stop the seat at within 30 min \(the pane is busy.*\)\. Nothing was written; whatever runs for the seat is left as it is, and the swap's own rez hold is kept, so rez does not relaunch the seat; left for a person$/u,
+    );
+    leaksNothing(h);
+    // A restart never releases a halted swap's hold.
+    assert.equal(await h.restart().recover(EAR), "halted");
+    assert.ok(existsSync(h.s.hold));
+  },
+);
+
+withSeat(
+  "seam stop (d): a hold not the swap's makes it wait, said once: nothing taken, read or stopped; lifted, it stops and restores",
+  async (h) => {
+    await written(h);
+    h.world.profiles.set(DUMMY.spare, UUIDS.main);
+    comeback(h, {
+      then: () => plant(h.s.plainHold, "held by a person\n"),
+    });
+    const reads = () =>
+      h.world.tmuxCalls.filter((argv) => argv.includes("%8")).length;
+    assert.equal(await h.swap.resume(EAR), "rollback_due");
+    assert.equal(existsSync(h.s.hold), false, "the swap took no hold");
+    assert.equal(reads(), 0, "the pane was not read");
+    assert.deepEqual(h.procs.terms, [CLAUDE], "not stopped");
+    assert.equal(liveText(h.s), target());
+    assert.equal(h.said.length, 1);
+    assert.match(
+      h.said[0] ?? "",
+      /^account swap for scribe must roll back to main: .*It waits, nothing written: a hold not the swap's keeps the seat down/u,
+    );
+    // Lifted: rez is asked again only at the minute, then the hold is taken and the seat stopped.
+    rmSync(h.s.plainHold);
+    const asks = h.world.rezPolls;
+    h.clock.advance(5_000);
+    assert.equal(await h.swap.rollback(EAR, "retry"), "rollback_due");
+    assert.equal(h.world.rezPolls, asks, "not asked within the minute");
+    h.clock.advance(60_000);
+    assert.equal(await h.swap.rollback(EAR, "retry"), "rolled_back");
+    assert.deepEqual(h.procs.terms, [CLAUDE, NEW_CLAUDE]);
+    assert.equal(liveText(h.s), h.s.liveBytes);
+    assert.equal(h.said.length, 2, "the wait was said once");
+  },
+);
+
+withSeat(
+  "seam stop (e): a restart re-proves the swap's own hold before anything: retaken before the pane is read",
+  async (h) => {
+    assert.equal(await dueWhileRunning(h), "rollback_due");
+    assert.ok(existsSync(h.s.hold));
+    // The daemon restarts; meanwhile the swap's own hold file is cleared.
+    rmSync(h.s.hold);
+    const after = h.restart();
+    h.world.capture = IDLE_BOX;
+    const asks = h.world.rezPolls;
+    const atFirstRead: Array<{ held: boolean; asked: number }> = [];
+    h.world.onTmux = () => {
+      if (atFirstRead.length === 0) {
+        atFirstRead.push({
+          held: existsSync(h.s.hold),
+          asked: h.world.rezPolls - asks,
+        });
+      }
+    };
+    assert.equal(await after.recover(EAR), "rolled_back");
+    assert.deepEqual(atFirstRead, [{ held: true, asked: 2 }]);
+    assert.deepEqual(h.procs.terms, [CLAUDE, NEW_CLAUDE]);
+    assert.equal(liveText(h.s), h.s.liveBytes);
+  },
+);
+
+withSeat(
+  "seam stop (e): a restart finding the swap's hold name holding something else: no pane read, no stop, nothing written",
+  async (h) => {
+    assert.equal(await dueWhileRunning(h), "rollback_due");
+    assert.ok(existsSync(h.s.hold));
+    plant(h.s.hold, "someone else's\n");
+    const after = h.restart();
+    h.world.capture = IDLE_BOX;
+    const calls = h.world.tmuxCalls.length;
+    assert.equal(await after.recover(EAR), "rollback_due");
+    assert.equal(h.world.tmuxCalls.length, calls, "the pane was not read");
+    assert.deepEqual(h.procs.terms, [CLAUDE]);
+    assert.equal(liveText(h.s), target());
+    assert.equal(readFileSync(h.s.hold, "utf8"), "someone else's\n");
+  },
+);
+
+withSeat(
+  "seam stop (f): during the stop wait rez is asked once a minute, not on every 5 s poll; the hold is still checked on every poll",
+  async (h) => {
+    assert.equal(await dueWhileRunning(h), "rollback_due");
+    const asks = h.world.rezPolls;
+    const made = creates(h);
+    for (let i = 0; i < 120; i += 1) {
+      h.clock.advance(5_000);
+      assert.equal(await h.swap.rollback(EAR, "retry"), "rollback_due");
+    }
+    assert.equal(
+      h.world.rezPolls - asks,
+      10,
+      "ten minutes of polls: rez asked once a minute",
+    );
+    assert.equal(creates(h), made, "the hold file is made once, not per poll");
+    // A poll inside the minute (no rez answer due) still reads the hold itself: replaced, the
+    // seat is not stopped even at an idle seam.
+    plant(h.s.hold, "someone else's\n");
+    h.world.capture = IDLE_BOX;
+    const before = h.world.rezPolls;
+    h.clock.advance(5_000);
+    assert.equal(await h.swap.rollback(EAR, "retry"), "rollback_due");
+    assert.equal(h.world.rezPolls, before, "rez not asked inside the minute");
+    assert.deepEqual(h.procs.terms, [CLAUDE], "not stopped");
+    assert.equal(liveText(h.s), target());
+  },
+);
+
+withSeat(
+  "seam stop: the resumed Claude Code runs a version the swap was not proved on: halted at once, the hold kept, never signalled",
+  async (h) => {
+    await written(h);
+    h.world.profiles.set(DUMMY.spare, UUIDS.main);
+    comeback(h, {
+      then: () => {
+        // Recorded at its SessionStart as proved; the pid now runs another version.
+        h.world.version = "2.1.999";
+      },
+    });
+    assert.equal(await h.swap.resume(EAR), "halted");
+    assert.match(
+      state(h).swap?.why ?? "",
+      /not a version the swap was proved on, so it is not stopped$/u,
+    );
+    assert.deepEqual(h.procs.terms, [CLAUDE]);
+    assert.ok(existsSync(h.s.hold), "the hold kept");
+    assert.equal(liveText(h.s), target(), "nothing written");
+  },
+);
+
+withSeat(
+  "seam stop: the resumed Claude Code outlives SIGTERM: halted after stopMs, the hold kept, nothing written",
+  async (h) => {
+    await written(h);
+    h.world.profiles.set(DUMMY.spare, UUIDS.main);
+    h.procs.stubborn.add(NEW_CLAUDE);
+    comeback(h);
+    assert.equal(await h.swap.resume(EAR), "halted");
+    assert.match(
+      state(h).swap?.why ?? "",
+      /the resumed Claude Code outlived SIGTERM by 30 s$/u,
+    );
+    assert.deepEqual(h.procs.terms, [CLAUDE, NEW_CLAUDE], "SIGTERM only, once");
+    assert.ok(existsSync(h.s.hold), "the hold kept");
+    assert.equal(liveText(h.s), target(), "nothing written");
+    assert.match(
+      h.said.at(-1) ?? "",
+      /^account swap for scribe halted: .*Nothing was written; whatever runs for the seat is left as it is, and the swap's own rez hold is kept/u,
+    );
   },
 );
