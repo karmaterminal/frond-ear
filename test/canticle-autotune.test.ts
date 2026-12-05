@@ -43,19 +43,30 @@ const appeared = (client: ReturnType<Harness["attach"]>) =>
         event.meta.kind === "canticle" && event.meta.delivery === "appeared",
     );
 
+/** What a test lays over the view delivery reads: a link down, or a rejoin incomplete. */
+type ViewOver = Partial<Pick<HearView, "listening" | "joinedLate">>;
+
 /**
  * The host-daemon side on the harness clock, read through the extra patterns the daemon
- * passes (the ear's autoTune rules, as cli.ts wires `canticleViews`).
+ * passes (the ear's autoTune rules, as cli.ts wires `canticleViews`). `over.view` is laid
+ * over each read, for a state this connectionless rig can't reach (a join in progress).
  */
-function rig(canticle: R): { h: Harness; host: Host } {
+function rig(canticle: R): {
+  h: Harness;
+  host: Host;
+  over: { view?: ViewOver };
+} {
   let host: Host | undefined;
+  const over: { view?: ViewOver } = {};
   const h = harness(canticleConfig(undefined, canticle), {
-    canticleHear: (_ear: string, extra: readonly string[] = []): HearView =>
-      host!.consumer.hearView(
+    canticleHear: (_ear: string, extra: readonly string[] = []): HearView => ({
+      ...host!.consumer.hearView(
         [...host!.tune, ...extra],
         host!.now,
         host!.listening,
       ),
+      ...over.view,
+    }),
     canticleGuide: (
       _ear: string,
       extra: readonly string[] = [],
@@ -68,7 +79,7 @@ function rig(canticle: R): { h: Harness; host: Host } {
   });
   host = new Host(h.clock);
   host.start();
-  return { h, host };
+  return { h, host, over };
 }
 
 const EMERGENCY = { match: "*:emergency", ears: ["scribe"], mode: "immediate" };
@@ -705,6 +716,62 @@ test("appeared: a stream that goes off air before its note is due is passed over
     assert.match(note.content, /\[canticle:appeared\] ops:emergency /u);
     assert.doesNotMatch(note.content, /alpha:emergency/u);
     assert.equal(status(h).counts.appeared_expired, 1);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("appeared: a pending note holds while the host is blind (view_incomplete), and goes once a complete view shows its stream on air", () => {
+  const { h, host } = rig({ autoTune: [EMERGENCY] });
+  try {
+    const shim = h.attach("scribe", { sessionId: SESSION });
+    h.timers.advance(1_000);
+    host.sing(1, { station: "alpha", stream: "emergency", ttlMs: 600_000 });
+    h.timers.advance(1_000);
+    assert.equal(status(h).autoTune!.appeared.pending, 1, "found");
+    host.health(["no_datagrams"]); // blind
+    h.timers.advance(20_000);
+    assert.equal(appeared(shim).length, 0, "no note while blind");
+    assert.equal(status(h).autoTune!.appeared.held, "view_incomplete");
+    assert.equal(status(h).autoTune!.appeared.pending, 1, "held, not dropped");
+    host.health([]); // seeing again
+    h.timers.advance(2_000);
+    assert.equal(appeared(shim).length, 1, "on air at a complete pass: sent");
+    assert.match(
+      appeared(shim)[0]!.content,
+      /\[canticle:appeared\] alpha:emergency /u,
+    );
+  } finally {
+    h.dispose();
+  }
+});
+
+test("appeared: through an incomplete rejoin a pending note holds; gone at the next complete view, it is appeared_expired, never sent", () => {
+  const { h, host, over } = rig({ autoTune: [EMERGENCY] });
+  try {
+    const shim = h.attach("scribe", { sessionId: SESSION });
+    h.timers.advance(1_000);
+    host.sing(1, { station: "alpha", stream: "emergency", ttlMs: 20_000 });
+    h.timers.advance(1_000);
+    assert.equal(status(h).autoTune!.appeared.pending, 1, "found");
+    over.view = { listening: false }; // the link went
+    h.timers.advance(5_000);
+    over.view = { joinedLate: { snapshot: "pending" } }; // rejoined, snapshot due
+    h.timers.advance(30_000); // the stream's records go off air meanwhile
+    assert.equal(
+      appeared(shim).length,
+      0,
+      "no note while the view is incomplete",
+    );
+    assert.equal(status(h).autoTune!.appeared.held, "view_incomplete");
+    assert.equal(status(h).autoTune!.appeared.pending, 1, "held, not dropped");
+    assert.equal(status(h).counts.appeared_expired, undefined);
+    delete over.view; // the snapshot completes: the whole air again
+    h.timers.advance(2_000);
+    assert.equal(status(h).counts.appeared_expired, 1);
+    assert.equal(status(h).autoTune!.appeared.pending, 0);
+    h.timers.advance(60_000);
+    assert.equal(appeared(shim).length, 0);
   } finally {
     h.dispose();
   }

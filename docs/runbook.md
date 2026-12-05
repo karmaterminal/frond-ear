@@ -1851,6 +1851,10 @@ The rule already tunes it; the note says so once.
   again just before it goes: one with no record a push could still carry is passed over. One found and gone off air
   before its note goes is passed over (`appeared_expired`); if it comes back on air, it is found anew, as any new
   stream, and waits its own `debounceMs`. One announced already isn't announced again within the hour.
+- A note goes only after a complete pass. While the source can't see the whole air (blind, the link down, a
+  rejoin's join snapshot not complete) what is pending holds, neither sent nor dropped, and `appeared.held` reads
+  `view_incomplete`. The next complete pass sends what is still on air and passes the rest over
+  (`appeared_expired`).
 - It is a push, so it keeps the record push boundary. A stream is announced only for records on it a push could
   carry: the key on `wakeKeys`, hop 0, not wake-derived, a mode that pushes, a class the key (or a grant, or a
   standing wake) lets wake, the manifest's grant of that class, and no mute; the note's `classes` and `items` count

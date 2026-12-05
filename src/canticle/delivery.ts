@@ -1774,7 +1774,9 @@ export class CanticleDelivery {
    * rule first came (at the daemon's start or the reload that added it) is not news. A
    * stream is announced at most once an hour, and the ear gets at most
    * `APPEARED_PER_HOUR` notes; streams found within `debounceMs` of each other, or while
-   * the budget holds, share one note. All of this is in memory: a restart announces nothing
+   * the budget holds, share one note. A note goes only at a complete pass that shows its streams on
+   * air: while the view is incomplete, what is pending holds (`view_incomplete`), and the
+   * next complete pass passes over what went off air meanwhile (`appeared_expired`). All of this is in memory: a restart announces nothing
    * already on air.
    */
   #appeared(
@@ -1801,7 +1803,11 @@ export class CanticleDelivery {
       delete a.held;
       return;
     }
-    if (view.listening && !view.blind && view.joinedLate === undefined) {
+    // A complete pass: the source could see the whole air (listening, not blind, not
+    // joined late). Only such a pass says what is on air, and only after one does a note go.
+    const complete =
+      view.listening && !view.blind && view.joinedLate === undefined;
+    if (complete) {
       const onAir = new Map<string, Appeared>();
       for (const item of liveNow(view)) {
         // Only an auto-tuned stream is news, and the first matching rule decides it,
@@ -1908,6 +1914,13 @@ export class CanticleDelivery {
       return;
     }
     a.since = Math.min(...[...a.pending.values()].map((entry) => entry.found));
+    if (!complete) {
+      // Blind, the link down or a rejoin's snapshot not complete: what is on air can't be
+      // told, so nothing pending is sent or dropped. The next complete pass decides: on
+      // air, it may go; off air, it is appeared_expired.
+      a.held = "view_incomplete";
+      return;
+    }
     if (now < (a.since ?? now) + delivery.debounceMs) return;
     a.sent = a.sent.filter((at) => at > now - HOUR_MS);
     // A push's holds, the shared push budget among them, then the notes' own budget.
