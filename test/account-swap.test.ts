@@ -6162,3 +6162,376 @@ withSeat(
     assert.equal(liveText(h.s), h.s.liveBytes);
   },
 );
+
+// ---- #186 round 3: 🪨, a hold that comes and goes during the stop's exit wait --------------------
+//
+// His repro as he wrote it on the review (offline, the file's own rig): enter the busy-pane stop
+// wait; make the pane idle and keep the resumed pid alive through SIGTERM; on the stop poll's
+// sleep, create the plain hold, terminate the resumed session, write a fresh `auth login`
+// credential, then lift the plain hold. No hold is left to see: the stop's pinned generation is.
+
+/** On the first exit-wait sleep after the resumed Claude Code's SIGTERM, run `during`. */
+function duringExitWait(h: Rig, during: () => void): void {
+  h.procs.stubborn.add(NEW_CLAUDE);
+  let done = false;
+  h.world.onSleep = () => {
+    if (done || !h.procs.terms.includes(NEW_CLAUDE)) return;
+    done = true;
+    during();
+  };
+}
+
+const STOP_MOVED_RE =
+  /the seat's live login changed \(or can't be read\) during the rollback's stop: a person or the stopping seat touched it/u;
+
+withSeat(
+  "review186 independent: a plain hold made and lifted during the stop's exit wait, a fresh login written under it: halted, the fresh login live",
+  async (h) => {
+    await inStopWait(h);
+    duringExitWait(h, () => {
+      plant(h.s.plainHold, "account move in progress\n");
+      resumedExits(h);
+      plant(h.s.live, PERSON_LOGIN);
+      rmSync(h.s.plainHold);
+    });
+    const json = readFileSync(claudeJsonPath(h.s), "utf8");
+    h.clock.advance(5_000);
+    assert.equal(await h.swap.rollback(EAR, "retry"), "halted");
+    assert.match(state(h).swap?.why ?? "", STOP_MOVED_RE);
+    assert.equal(liveText(h.s), PERSON_LOGIN, "the fresh login live");
+    assert.equal(readFileSync(claudeJsonPath(h.s), "utf8"), json, "no relabel");
+    assert.deepEqual(failedBackups(h), [], "no .failed backup");
+    ownHoldKept(h);
+    assert.equal(
+      h.said.filter((line) => STOP_MOVED_RE.test(line)).length,
+      1,
+      "said once",
+    );
+  },
+);
+
+withSeat(
+  "#186 r3: only a fresh login written during the exit wait, no hold ever seen: halted, nothing written",
+  async (h) => {
+    await inStopWait(h);
+    duringExitWait(h, () => {
+      resumedExits(h);
+      plant(h.s.live, PERSON_LOGIN);
+    });
+    h.clock.advance(5_000);
+    assert.equal(await h.swap.rollback(EAR, "retry"), "halted");
+    assert.match(state(h).swap?.why ?? "", STOP_MOVED_RE);
+    assert.equal(liveText(h.s), PERSON_LOGIN);
+    assert.deepEqual(failedBackups(h), []);
+    ownHoldKept(h);
+  },
+);
+
+withSeat(
+  "#186 r3 control: the live file untouched during the exit wait: it restores",
+  async (h) => {
+    await inStopWait(h);
+    duringExitWait(h, () => resumedExits(h));
+    h.clock.advance(5_000);
+    assert.equal(await h.swap.rollback(EAR, "retry"), "rolled_back");
+    assert.equal(liveText(h.s), h.s.liveBytes);
+    assert.equal(state(h).swap?.stopGeneration, null, "the stop's pin cleared");
+  },
+);
+
+withSeat(
+  "#186 r3: a plain hold seen during the exit wait parks at once (belt and braces), nothing written",
+  async (h) => {
+    await inStopWait(h);
+    duringExitWait(h, () => plant(h.s.plainHold, "account move in progress\n"));
+    h.clock.advance(5_000);
+    assert.equal(await h.swap.rollback(EAR, "retry"), "rollback_due");
+    assert.equal(liveText(h.s), target());
+    assert.match(state(h).swap?.parkGeneration ?? "", /^\d+:\d+:\d+:\d+$/u);
+    ownHoldKept(h);
+  },
+);
+
+withSeat(
+  "#186 r3: a restart between SIGTERM and the post-stop check keeps the stop's generation and halts on a changed login",
+  async (h) => {
+    await inStopWait(h);
+    duringExitWait(h, () => {
+      h.r.dead = true;
+    });
+    h.clock.advance(5_000);
+    await h.swap.rollback(EAR, "retry");
+    // The daemon died in the exit wait: what was stored is what was written ahead.
+    assert.equal(phase(h), "rollback_due");
+    assert.match(
+      state(h).swap?.stopGeneration ?? "",
+      /^\d+:\d+:\d+:\d+$/u,
+      "the stop's generation written ahead of SIGTERM",
+    );
+    resumedExits(h);
+    plant(h.s.live, PERSON_LOGIN);
+    const after = h.restart();
+    h.clock.advance(5_000);
+    assert.equal(await after.recover(EAR), "halted");
+    assert.match(state(h).swap?.why ?? "", STOP_MOVED_RE);
+    assert.equal(liveText(h.s), PERSON_LOGIN);
+    assert.deepEqual(failedBackups(h), []);
+    ownHoldKept(h);
+  },
+);
+
+// ---- #186 round 3: 🌫, a foreign nonce at the swap's own hold name -------------------------------
+
+/** Another writer's nonce at the swap's own canonical hold name. */
+const FOREIGN_NONCE = "frond-ear account swap 0000000000000000\n";
+
+/** In the stop wait, the swap's own hold file overwritten by a foreign nonce; one poll waits on it. */
+async function foreignAtOwnName(
+  h: Rig,
+  restart: boolean,
+): Promise<AccountSwap> {
+  assert.equal(await dueWhileRunning(h), "rollback_due");
+  plant(h.s.hold, FOREIGN_NONCE);
+  const swap = restart ? h.restart() : h.swap;
+  if (restart) {
+    assert.equal(await swap.recover(EAR), "rollback_due");
+  } else {
+    h.clock.advance(5_000);
+    assert.equal(await swap.rollback(EAR, "retry"), "rollback_due");
+  }
+  assert.match(
+    state(h).swap?.parkGeneration ?? "",
+    /^\d+:\d+:\d+:\d+$/u,
+    "the live login recorded from the first sight",
+  );
+  return swap;
+}
+
+for (const restart of [false, true]) {
+  const path = restart ? "the restart/recover path" : "the ordinary poll";
+  withSeat(
+    `🌫 #186 r3 (${path}): a foreign nonce at the swap's own name, the seat exits, a fresh login under it, the file removed: halted, the fresh login live`,
+    async (h) => {
+      const swap = await foreignAtOwnName(h, restart);
+      resumedExits(h);
+      plant(h.s.live, PERSON_LOGIN);
+      rmSync(h.s.hold);
+      h.clock.advance(60_000);
+      assert.equal(await swap.rollback(EAR, "retry"), "halted");
+      assert.match(state(h).swap?.why ?? "", MOVED);
+      assert.equal(liveText(h.s), PERSON_LOGIN);
+      assert.deepEqual(failedBackups(h), []);
+    },
+  );
+  withSeat(
+    `🌫 #186 r3 control (${path}): the same with the live file untouched: it proceeds and restores`,
+    async (h) => {
+      const swap = await foreignAtOwnName(h, restart);
+      resumedExits(h);
+      rmSync(h.s.hold);
+      h.clock.advance(60_000);
+      assert.equal(await swap.rollback(EAR, "retry"), "rolled_back");
+      assert.equal(liveText(h.s), h.s.liveBytes);
+    },
+  );
+}
+
+// ---- #186 round 3: every wait on a hold condition records the live login -------------------------
+//
+// One row per hold refusal the rollback can wait on today. A reason added later records too: a
+// wait records unless it names one of three non-hold kinds (seam, writer, config), checked below.
+
+const HOLD_WAITS: Array<[string, (h: Rig) => Promise<string>]> = [
+  [
+    "a person's plain hold, the swap holding none (rez held)",
+    async (h) => {
+      await dueUnderPersonsHold(h);
+      return "rollback_due";
+    },
+  ],
+  [
+    "another tool's entry in the hold dir, the swap holding none",
+    async (h) => {
+      await written(h);
+      h.world.profiles.set(DUMMY.spare, UUIDS.main);
+      comeback(h, {
+        busy: true,
+        then: () => plant(foreignHold(h.s), "held by another tool\n"),
+      });
+      return await h.swap.resume(EAR);
+    },
+  ],
+  [
+    "the rez reader can't answer, the swap holding none",
+    async (h) => {
+      await dueWhileRezBlind(h);
+      return "rollback_due";
+    },
+  ],
+  [
+    "a foreign nonce at the swap's own name (inside the minute)",
+    async (h) => {
+      await dueWhileRunning(h);
+      plant(h.s.hold, FOREIGN_NONCE);
+      h.clock.advance(5_000);
+      return await h.swap.rollback(EAR, "retry");
+    },
+  ],
+  [
+    "a foreign nonce at the swap's own name (a due poll)",
+    async (h) => {
+      await dueWhileRunning(h);
+      plant(h.s.hold, FOREIGN_NONCE);
+      h.clock.advance(60_000);
+      return await h.swap.rollback(EAR, "retry");
+    },
+  ],
+  [
+    "the swap's own hold can't be read",
+    async (h) => {
+      await dueWhileRunning(h);
+      h.r.hooks.fault = (op, path) => op === "open" && path === h.s.hold;
+      h.clock.advance(5_000);
+      return await h.swap.rollback(EAR, "retry");
+    },
+  ],
+  [
+    "the swap's own hold is gone (inside the minute)",
+    async (h) => {
+      await dueWhileRunning(h);
+      rmSync(h.s.hold);
+      h.clock.advance(5_000);
+      return await h.swap.rollback(EAR, "retry");
+    },
+  ],
+  [
+    "the hold dir is not the one pinned at arm (its file copied over)",
+    async (h) => {
+      await dueWhileRunning(h);
+      const text = readFileSync(h.s.hold, "utf8");
+      renameSync(h.s.holdDir, `${h.s.holdDir}.moved`);
+      mkdirSync(h.s.holdDir, { mode: 0o700 });
+      plant(h.s.hold, text);
+      h.clock.advance(5_000);
+      return await h.swap.rollback(EAR, "retry");
+    },
+  ],
+  [
+    "the config's hold dir spelled otherwise than at arm",
+    async (h) => {
+      await dueWhileRunning(h);
+      const moved = earConfig(h.s);
+      moved.accountFlip.swap.rezHoldDir = join(h.s.root, "elsewhere.d");
+      h.setConfig(moved);
+      h.clock.advance(5_000);
+      return await h.swap.rollback(EAR, "retry");
+    },
+  ],
+  [
+    "rez does not read the swap's own hold as held, before the write",
+    async (h) => {
+      await dueWhileRunning(h);
+      resumedExits(h);
+      h.world.rezAnswer = () => "not-held";
+      h.clock.advance(5_000);
+      return await h.swap.rollback(EAR, "retry");
+    },
+  ],
+  [
+    "the take fails (a leftover at the swap's own name)",
+    async (h) => {
+      await written(h);
+      h.world.profiles.set(DUMMY.spare, UUIDS.main);
+      comeback(h, {
+        busy: true,
+        then: () => {
+          plant(h.s.hold, "a leftover\n");
+          h.world.rezAnswer = () => "not-held";
+        },
+      });
+      return await h.swap.resume(EAR);
+    },
+  ],
+  [
+    "rez does not read the hold just taken as held",
+    async (h) => {
+      await written(h);
+      h.world.profiles.set(DUMMY.spare, UUIDS.main);
+      comeback(h, {
+        busy: true,
+        then: () => (h.world.rezAnswer = () => "not-held"),
+      });
+      return await h.swap.resume(EAR);
+    },
+  ],
+];
+
+withSeat(
+  "#186 r3: every wait on a hold condition not provably the swap's own records the live login at its first sight",
+  async () => {
+    const reasons = new Set<string>();
+    for (const [name, reach] of HOLD_WAITS) {
+      const s = seat();
+      try {
+        const x = rig(s);
+        const ended = await reach(x);
+        assert.equal(ended, "rollback_due", `${name}: it waits`);
+        assert.match(
+          state(x).swap?.parkGeneration ?? "",
+          /^\d+:\d+:\d+:\d+$/u,
+          `${name}: the live login recorded`,
+        );
+        assert.equal(liveText(s), target(), `${name}: nothing written`);
+        assert.ok(
+          !x.procs.terms.includes(NEW_CLAUDE),
+          `${name}: not signalled`,
+        );
+        const waited = x.logs
+          .map(
+            (line) =>
+              JSON.parse(line) as { event: string; fields: { why?: string } },
+          )
+          .filter((line) => line.event === "account_swap.rollback_waits")
+          .at(-1)?.fields.why;
+        assert.ok(waited, `${name}: a wait was logged`);
+        reasons.add(waited.replace(/\(.*\)/u, "(…)"));
+      } finally {
+        s.cleanup();
+      }
+    }
+    // The rows reach distinct refusals, not one reason many times.
+    assert.ok(reasons.size >= 9, [...reasons].join("\n"));
+  },
+);
+
+withSeat(
+  "#186 r3: a wait that is not about a hold (a busy seam, a process on the seat's dir) records nothing",
+  async (h) => {
+    assert.equal(await dueWhileRunning(h), "rollback_due");
+    for (let i = 0; i < 3; i += 1) {
+      h.clock.advance(5_000);
+      assert.equal(await h.swap.rollback(EAR, "retry"), "rollback_due");
+    }
+    assert.equal(state(h).swap?.parkGeneration, null);
+  },
+);
+
+test("#186 r3: only the three non-hold kinds of rollback wait are exempt from recording the live login", () => {
+  const source = readFileSync(
+    new URL("../src/account-swap.ts", import.meta.url),
+    "utf8",
+  );
+  const kinds = [
+    ...source.matchAll(/\bwaits\([^;]*?,\s*"([a-z]+)",?\s*\)/gu),
+  ].map((m) => m[1]);
+  assert.deepEqual(
+    [...new Set(kinds)].sort(),
+    ["config", "seam", "writer"],
+    "a new exemption is a review decision: add it here on purpose",
+  );
+  assert.equal(
+    kinds.length,
+    5,
+    "each exempt call site is one this test knows of; a new one is added here on purpose",
+  );
+});

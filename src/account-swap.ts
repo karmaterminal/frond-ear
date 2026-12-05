@@ -625,6 +625,12 @@ export interface SwapRecord {
    * swap's (🌿 on #186); null when not parked. Changed by the time that hold is lifted: halted.
    */
   parkGeneration: string | null;
+  /**
+   * The live credentials file's generation at the rollback stop's last check before SIGTERM
+   * (🪨 on #186); null when no stop is in flight. The reverse write runs only onto that same
+   * generation: changed (or unreadable) by then, halted.
+   */
+  stopGeneration: string | null;
   /** The resumed Claude Code (from its SessionStart) and the shim's ancestors when it came back. */
   resumedPid: number | null;
   resumedHostPids: number[];
@@ -809,6 +815,7 @@ export function parseSwapState(raw: string | undefined): SwapState {
       verifyBy: laterTime("verifyBy"),
       rollbackBy: laterTime("rollbackBy"),
       parkGeneration: later("parkGeneration", GENERATION),
+      stopGeneration: later("stopGeneration", GENERATION),
       resumedPid: resumedPid as number | null,
       resumedHostPids:
         r.resumedHostPids === undefined ? [] : pids("resumedHostPids"),
@@ -1042,6 +1049,14 @@ function holdPaths(
     plain: dir.slice(0, -".d".length),
   };
 }
+
+/** Why a login changed under a hold, or during the stop, halts: never explained, never guessed. */
+const PARK_MOVED =
+  "the seat's live login changed (or can't be read) while a hold not the swap's stood: a person or the running seat touched it, and which is not guessed, so nothing is written over it";
+const STOP_MOVED =
+  "the seat's live login changed (or can't be read) during the rollback's stop: a person or the stopping seat touched it, and which is not guessed, so nothing is written over it";
+const POLL_MOVED =
+  "the seat's live login changed (or can't be read) while the rollback checked the seat: a person or a process touched it, and which is not guessed, so nothing is written over it";
 
 const READER_TOO_OLD =
   "the seat's rez reader doesn't support the hold dir (needs frond-fleet >= 0.2.30)";
@@ -1509,6 +1524,7 @@ export class AccountSwap {
       verifyBy: null,
       rollbackBy: null,
       parkGeneration: null,
+      stopGeneration: null,
       resumedPid: null,
       resumedHostPids: [],
       armedAt: now,
@@ -2800,10 +2816,18 @@ export class AccountSwap {
       waits: other,
       parked: true,
     });
+    // 🌫 on #186: every wait records the live login from its first sight (`noteHold`), unless it
+    // is one of the three kinds that are not about a hold: the seat's seam (`seam`), a process
+    // on the seat's dir (`writer`), the config (`config`). Any other reason, today's hold
+    // refusals (a hold not the swap's, rez held or unknown while the swap holds none, the swap's
+    // own hold gone, not its own or unreadable at its name, its dir not the one pinned at arm, rez
+    // not reading it held, a take that failed) or one added later, records by default, so
+    // lifting whatever it was never writes over a login changed meanwhile (`parkMoved`).
     const waits = (
       waiting: string,
-      seam = false,
+      kind: "hold" | "seam" | "writer" | "config" = "hold",
     ): { phase: SwapPhase; waits?: string; seam?: boolean } => {
+      const seam = kind === "seam";
       // A stop wait is bounded from the hold taken for it: past the bound, halted for a person
       // with the hold kept and nothing written.
       if (
@@ -2819,6 +2843,7 @@ export class AccountSwap {
           ),
         };
       }
+      if (kind === "hold") this.noteHold(ear, record);
       this.log("warn", "account_swap.rollback_waits", { ear, why: waiting });
       if (!seam) this.setTyping(ear, false);
       return { phase: record.phase, waits: waiting, seam };
@@ -2839,7 +2864,7 @@ export class AccountSwap {
       };
     }
     if (!this.ready(config)) {
-      return waits("the swap was turned off or its config changed");
+      return waits("the swap was turned off or its config changed", "config");
     }
     // The swap's own rez hold first, before the seat is read or touched (🌿's race on #185:
     // without it, rez could relaunch the seat between polls).
@@ -2896,7 +2921,8 @@ export class AccountSwap {
     }
     // That hold lifted: only onto the live login it parked on. Anything else halts for a person,
     // the swap's own hold kept, nothing written (no credentials, relabel or .failed backup).
-    const moved = this.parkMoved(ear, record, dir);
+    const moved =
+      this.parkMoved(ear, record, dir) ?? this.stopMoved(ear, record, dir);
     if (moved !== null) {
       return {
         phase: this.halt(
@@ -2907,6 +2933,10 @@ export class AccountSwap {
         ),
       };
     }
+    // The live login this poll may write over, pinned here with no hold but the swap's own
+    // standing; a stop below pins it again right before SIGTERM (`stopGeneration`). The write
+    // runs only onto that generation, whatever came and went during the awaits between (🪨).
+    let pinned = record.stopGeneration ?? this.generation(ear, dir);
     let writer = writerNow();
     if (writer !== null && resumed) {
       // The stop wait: bounded from here, its bound kept across a restart.
@@ -2921,10 +2951,11 @@ export class AccountSwap {
       // Only the resumed Claude Code, holding the ear for the pinned session with nothing else
       // on the seat's dir, is stopped; anything else is waited out, the hold kept.
       if (this.custody(ear, record, dir, record.resumedPid) !== null) {
-        return waits(writer);
+        return waits(writer, "writer");
       }
       const stop = await this.stopResumed(ear, record, config, dir);
       if (stop !== "stopped" && "park" in stop) return parks(stop.park);
+      if (stop !== "stopped" && "hold" in stop) return waits(stop.hold);
       if (stop !== "stopped") {
         return "halt" in stop
           ? {
@@ -2935,14 +2966,15 @@ export class AccountSwap {
                 this.notStopped(record),
               ),
             }
-          : waits(stop.wait, true);
+          : waits(stop.wait, "seam");
       }
       rezFresh = false;
+      pinned = record.stopGeneration ?? pinned;
       writer = writerNow();
     }
     if (writer !== null) {
       letGoIfTook();
-      return waits(writer);
+      return waits(writer, "writer");
     }
     if (!rezFresh) {
       // Immediately before any write: rez asked at once, then the hold and the seat read again
@@ -2953,15 +2985,19 @@ export class AccountSwap {
         at: this.deps.clock.now(),
         why: null,
       });
-      const late =
+      const lateHold =
         (held === "held"
           ? null
           : "with the swap's hold set, the seat's rez does not read it as held") ??
-        this.holdStill(ear, record, config) ??
-        writerNow();
-      if (late !== null) {
+        this.holdStill(ear, record, config);
+      if (lateHold !== null) {
         letGoIfTook();
-        return waits(late);
+        return waits(lateHold);
+      }
+      const lateWriter = writerNow();
+      if (lateWriter !== null) {
+        letGoIfTook();
+        return waits(lateWriter, "writer");
       }
     }
     // After the seam and every await: no hold but the swap's own, read again before the lock
@@ -2970,6 +3006,25 @@ export class AccountSwap {
     if (otherNow !== null) {
       letGoIfTook();
       return parks(otherNow);
+    }
+    // 🪨 on #186: the guarantee is the generation, not a sample of holds. A hold that came and
+    // went during an await (the stop's exit wait above all) leaves no hold to see, but the login
+    // written under it is another generation: halted, nothing written. Nothing awaits from here
+    // to the reverse rename.
+    const now = this.generation(ear, dir);
+    if (now !== pinned || now === "unreadable") {
+      return {
+        phase: this.halt(
+          ear,
+          record,
+          `${why}; ${record.stopGeneration !== null ? STOP_MOVED : POLL_MOVED}`,
+          this.notStopped(record),
+        ),
+      };
+    }
+    if (record.stopGeneration !== null) {
+      record.stopGeneration = null;
+      this.save(ear);
     }
     const lock = this.lockSeat(ear, dir, "rollback");
     if ("why" in lock) {
@@ -3027,6 +3082,35 @@ export class AccountSwap {
    * A generation that changed, or can't be read, is never explained: a person or the running
    * seat touched it, and nothing is written over it.
    */
+  /**
+   * A stop in flight (`stopGeneration`, kept across a restart): null while the live credentials
+   * file is still the generation pinned right before its SIGTERM, else why not. Not cleared
+   * here: only right before the reverse write, once it is compared again there.
+   */
+  private stopMoved(
+    ear: string,
+    record: SwapRecord,
+    dir: string,
+  ): string | null {
+    const then = record.stopGeneration;
+    if (then === null) return null;
+    const now = this.generation(ear, dir);
+    return !REAL_GENERATION.test(then) || now !== then ? STOP_MOVED : null;
+  }
+
+  /**
+   * A wait on a hold condition not provably the swap's own (🌫 on #186): the live login is
+   * recorded from its first sight, so the same lift check (`parkMoved`) applies whatever the
+   * condition was. No bound is stopped by it (only a hold not the swap's does, `parkSeen`).
+   */
+  private noteHold(ear: string, record: SwapRecord): void {
+    if (record.parkGeneration !== null) return;
+    const dir = this.configOf(ear)?.claudeConfigDir ?? null;
+    record.parkGeneration =
+      dir === null ? "unreadable" : this.generation(ear, dir);
+    this.save(ear);
+  }
+
   private parkMoved(
     ear: string,
     record: SwapRecord,
@@ -3035,9 +3119,7 @@ export class AccountSwap {
     const then = record.parkGeneration;
     if (then === null) return null;
     const now = this.generation(ear, dir);
-    if (!REAL_GENERATION.test(then) || now !== then) {
-      return "the seat's live login changed (or can't be read) while a hold not the swap's stood: a person or the running seat touched it, and which is not guessed, so nothing is written over it";
-    }
+    if (!REAL_GENERATION.test(then) || now !== then) return PARK_MOVED;
     record.parkGeneration = null;
     this.save(ear);
     return null;
@@ -3053,14 +3135,9 @@ export class AccountSwap {
       record.rollbackBy = null;
       this.save(ear);
     }
-    if (record.parkGeneration === null) {
-      // What the live login was when the park began: a person's account move writes a fresh
-      // login under their hold, and lifting the hold must never undo it.
-      const dir = this.configOf(ear)?.claudeConfigDir ?? null;
-      record.parkGeneration =
-        dir === null ? "unreadable" : this.generation(ear, dir);
-      this.save(ear);
-    }
+    // What the live login was when the park began: a person's account move writes a fresh
+    // login under their hold, and lifting the hold must never undo it.
+    this.noteHold(ear, record);
   }
 
   /**
@@ -3142,7 +3219,11 @@ export class AccountSwap {
     config: Ready,
     dir: string,
   ): Promise<
-    "stopped" | { wait: string } | { halt: string } | { park: string }
+    | "stopped"
+    | { wait: string }
+    | { hold: string }
+    | { halt: string }
+    | { park: string }
   > {
     const claude = record.resumedPid;
     if (claude === null) return { wait: "no resumed Claude Code is on record" };
@@ -3174,9 +3255,13 @@ export class AccountSwap {
     const socket = config.tmuxSocket;
     const argv = (...rest: string[]) =>
       socket === null ? rest : ["-S", socket, ...rest];
-    const custodyNow = () =>
-      this.holdStill(ear, record, config) ??
-      this.custody(ear, record, dir, claude);
+    // The swap's own hold (a hold condition: `hold`), then the seat's custody (`wait`).
+    const custodyNow = (): { hold: string } | { wait: string } | null => {
+      const lost = this.holdStill(ear, record, config);
+      if (lost !== null) return { hold: lost };
+      const seat = this.custody(ear, record, dir, claude);
+      return seat === null ? null : { wait: seat };
+    };
     const runsPane = (panePid: number) => {
       const holder = this.deps.hostPids(ear, record.sessionId ?? "");
       return (
@@ -3196,7 +3281,7 @@ export class AccountSwap {
       return { wait: "tmux could not resolve the pane" };
     }
     let broken = custodyNow();
-    if (broken !== null) return { wait: broken };
+    if (broken !== null) return broken;
     if (!runsPane(pane.panePid)) {
       return { halt: "the configured pane does not run the resumed session" };
     }
@@ -3220,7 +3305,7 @@ export class AccountSwap {
       };
     }
     broken = custodyNow();
-    if (broken !== null) return { wait: broken };
+    if (broken !== null) return broken;
     if (!runsPane(pane.panePid)) {
       return { halt: "the configured pane does not run the resumed session" };
     }
@@ -3235,6 +3320,14 @@ export class AccountSwap {
       this.deps.clock.now() >= record.rollbackBy
     ) {
       return { wait: "the recorded bound passed before the signal" };
+    }
+    // 🪨 on #186: the live login pinned at this last check, with no await between it and the
+    // signal, and kept across a restart. Whatever comes and goes during the exit wait, the
+    // reverse write runs only onto this generation.
+    record.stopGeneration = this.generation(ear, dir);
+    if (!this.save(ear) && !this.save(ear)) {
+      record.stopGeneration = null;
+      return { wait: "the swap's state could not be written ahead" };
     }
     try {
       this.deps.procs.terminate(claude);
@@ -3255,6 +3348,10 @@ export class AccountSwap {
       await this.deps.sleep(SWAP_LIMITS.stopPollMs);
       const lost = this.holdStill(ear, record, config);
       if (lost !== null) return { halt: `${lost}, during the stop` };
+      // Belt and braces (the generation pin is the guarantee): a hold not the swap's seen during
+      // the exit wait parks at once.
+      const other = this.otherHold(ear, config);
+      if (other !== null) return { park: other };
     }
     return "stopped";
   }
