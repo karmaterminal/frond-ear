@@ -267,6 +267,7 @@ test("config: accounts and accountFlip are off by default and parse an explicit 
       rezScript: null,
       provedVersions: [],
       resumeMs: 900_000,
+      heldPollMs: 60_000,
     },
   });
   const s = { dir: "/seat/.claude", store: "/stored" };
@@ -311,6 +312,7 @@ test("config: accounts and accountFlip are off by default and parse an explicit 
       rezScript: null,
       provedVersions: [],
       resumeMs: 900_000,
+      heldPollMs: 60_000,
     },
   });
   // Accounts may be listed with the flip off, and the flip off needs nothing else.

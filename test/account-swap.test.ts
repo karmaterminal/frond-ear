@@ -215,6 +215,7 @@ function earConfig(s: Seat): SwapEar {
         rezScript: "/fake/seat-rez.sh",
         provedVersions: [PROVED],
         resumeMs: 15 * 60_000,
+        heldPollMs: 60_000,
       },
     },
     claudeConfigDir: s.dir,
@@ -1750,6 +1751,7 @@ test("config: the swap is off by default, refused when on (each missing piece na
     enabled: false,
     provedVersions: [],
     resumeMs: 900_000,
+    heldPollMs: 60_000,
   });
   assert.equal(ear?.accountFlip.dryRun, true);
   const guarded = seatCredentialPaths(config);
@@ -4134,7 +4136,7 @@ withSeat(
   },
 );
 
-test("config: provedVersions and resumeMs are checked", () => {
+test("config: provedVersions, resumeMs and heldPollMs are checked", () => {
   const root = mkdtempSync(join(tmpdir(), "account-swap-cfg-"));
   try {
     const ear = (swap: Record<string, unknown>) => ({
@@ -4159,16 +4161,28 @@ test("config: provedVersions and resumeMs are checked", () => {
       () => testConfig({ ears: { scribe: ear({ resumeMs: 5 }) } }),
       /resumeMs must be whole milliseconds/u,
     );
+    assert.throws(
+      () => testConfig({ ears: { scribe: ear({ heldPollMs: 1_000 }) } }),
+      /heldPollMs must be whole milliseconds/u,
+    );
+    assert.equal(
+      testConfig({ ears: { scribe: ear({}) } }).ears.scribe?.accountFlip.swap
+        .heldPollMs,
+      60_000,
+      "a minute by default",
+    );
     const ok = testConfig({
       ears: {
         scribe: ear({
           provedVersions: ["2.1.316", "2.1.316"],
           resumeMs: 600_000,
+          heldPollMs: 120_000,
         }),
       },
     }).ears.scribe?.accountFlip.swap;
     assert.deepEqual(ok?.provedVersions, ["2.1.316"]);
     assert.equal(ok?.resumeMs, 600_000);
+    assert.equal(ok?.heldPollMs, 120_000);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -4546,8 +4560,11 @@ for (const [name, hold, unhold] of [
       assert.equal(await h.restart().recover(EAR), "held_elsewhere");
       assert.equal(h.said.length, 1);
       assert.deepEqual(state(h).ineligible, []);
-      // Lifted: the resume bound starts now, and the seat comes back.
+      // Lifted: seen at the next parked ask (a minute on), then the resume bound starts and the
+      // seat comes back.
       unhold(h.s);
+      assert.equal(await h.swap.resume(EAR), "held_elsewhere");
+      h.clock.advance(60_000);
       assert.equal(await h.swap.resume(EAR), "verified");
       assert.equal(liveText(h.s), target());
       assert.equal(h.said.length, 2);
@@ -5000,5 +5017,191 @@ withSeat(
     assert.equal(liveText(h.s), h.s.liveBytes);
     assert.equal(after.liveTrusted(EAR), false);
     assert.equal(existsSync(h.s.hold), true, "the hold kept, for a person");
+  },
+);
+
+// ---- fix round 2, 🌫 6202999113 and 🌿 6202949050 ----------------------------------------------
+
+const usageCalls = (h: Rig) =>
+  h.world.requests.filter((r) => r.url.endsWith("/usage")).length;
+
+withSeat(
+  "r2 (A): a usage 500 is not kept as an answer: the next poll asks again and verifies",
+  async (h) => {
+    await written(h);
+    h.world.usageStatus = 500;
+    comeback(h, {
+      then: () => {
+        const prior = h.world.onSleep;
+        h.world.onSleep = () => {
+          prior?.();
+          h.world.usageStatus = 200;
+        };
+      },
+    });
+    assert.equal(await h.swap.resume(EAR), "verified");
+    assert.equal(usageCalls(h), 2, "the healthy second answer was asked for");
+  },
+);
+
+withSeat(
+  "r2 (A): every usage read refused (401): three in a row is the rollback trigger, nothing restored under the live seat",
+  async (h) => {
+    await written(h);
+    h.world.usageStatus = 401;
+    comeback(h);
+    assert.equal(await h.swap.resume(EAR), "rollback_due");
+    assert.equal(usageCalls(h), 3);
+    assert.match(state(h).swap?.why ?? "", /refused \(HTTP 401\) 3 reads/u);
+    assert.equal(liveText(h.s), target(), "the resumed seat still runs");
+  },
+);
+
+withSeat(
+  "r2 (A): the refusal count starts again on a new live generation (a refresh of the same account)",
+  async (h) => {
+    await written(h);
+    h.world.usageStatus = 401;
+    const refreshed = "dummy-swap-spare-refreshed-access";
+    h.world.profiles.set(refreshed, UUIDS.spare);
+    let verifyPolls = 0;
+    comeback(h, {
+      then: () => {
+        const prior = h.world.onSleep;
+        h.world.onSleep = () => {
+          prior?.();
+          // Two refusals on spare's first token, then a refresh: a new generation.
+          if (++verifyPolls === 2) {
+            rewriteLive(h, creds(refreshed, DUMMY.spareRefresh));
+          }
+        };
+      },
+    });
+    assert.equal(await h.swap.resume(EAR), "rollback_due");
+    assert.equal(usageCalls(h), 5, "two on the old bytes, three on the new");
+    assert.equal(
+      h.world.requests.filter((r) => r.url.endsWith("/profile")).length,
+      2,
+      "the identity re-proved on the new bytes",
+    );
+  },
+);
+
+withSeat(
+  "r2 (A): a 500 between refusals neither counts nor resets them",
+  async (h) => {
+    await written(h);
+    const answers = [401, 401, 500, 401];
+    h.world.usageStatus = answers[0] as number;
+    comeback(h, {
+      then: () => {
+        const prior = h.world.onSleep;
+        let at = 0;
+        h.world.onSleep = () => {
+          prior?.();
+          at += 1;
+          h.world.usageStatus =
+            answers[Math.min(at, answers.length - 1)] ?? 401;
+        };
+      },
+    });
+    assert.equal(await h.swap.resume(EAR), "rollback_due");
+    assert.equal(usageCalls(h), 4);
+  },
+);
+
+/** rolling_back persisted: the crash came right after the reverse credentials rename. */
+async function crashAfterReverseRename(h: Rig): Promise<void> {
+  await dueThenStopped(h);
+  h.r.hooks.afterRename = (_from, to) => {
+    if (to === h.s.live) h.r.dead = true;
+  };
+  await h.swap.rollback(EAR, "retry");
+  assert.equal(phase(h), "rolling_back");
+  h.r.hooks = {};
+}
+
+withSeat(
+  "r2 (B): recover's reverse relabel under a foreign hold: halted with nothing written, the foreign hold intact, untrusted",
+  async (h) => {
+    await crashAfterReverseRename(h);
+    const json = readFileSync(claudeJsonPath(h.s), "utf8");
+    plant(h.s.hold, "foreign owner\n");
+    const after = h.restart();
+    assert.equal(await after.recover(EAR), "halted");
+    assert.equal(
+      readFileSync(claudeJsonPath(h.s), "utf8"),
+      json,
+      "no relabel written",
+    );
+    assert.equal(existsSync(relabelTemp(h.s)), false);
+    assert.equal(readFileSync(h.s.hold, "utf8"), "foreign owner\n");
+    assert.equal(after.liveTrusted(EAR), false);
+  },
+);
+
+withSeat(
+  "r2 (B): recover's reverse relabel with a hold not the swap's in the plain file: halted, nothing written",
+  async (h) => {
+    await crashAfterReverseRename(h);
+    const json = readFileSync(claudeJsonPath(h.s), "utf8");
+    // The swap's own file is gone; a person holds the seat.
+    rmSync(h.s.hold);
+    plant(h.s.plainHold, "held by a person\n");
+    const after = h.restart();
+    assert.equal(await after.recover(EAR), "halted");
+    assert.equal(readFileSync(claudeJsonPath(h.s), "utf8"), json);
+    assert.equal(existsSync(h.s.plainHold), true);
+    assert.equal(after.liveTrusted(EAR), false);
+  },
+);
+
+withSeat(
+  "r2 (B): recover's reverse relabel runs only with the swap's own hold proven at the write",
+  async (h) => {
+    await crashAfterReverseRename(h);
+    const asked = h.world.rezPolls;
+    const atRelabel: Array<{ held: boolean; askedBefore: boolean }> = [];
+    h.r.hooks.beforeRename = (_from, to) => {
+      if (to === claudeJsonPath(h.s)) {
+        atRelabel.push({
+          held: rezHeld(h.s.plainHold) && existsSync(h.s.hold),
+          askedBefore: h.world.rezPolls > asked,
+        });
+      }
+    };
+    const after = h.restart();
+    assert.equal(await after.recover(EAR), "rolled_back");
+    assert.deepEqual(atRelabel, [{ held: true, askedBefore: true }]);
+    assert.equal(
+      Object.hasOwn(readJson(h.s).oauthAccount, "profileFetchedAt"),
+      false,
+    );
+  },
+);
+
+withSeat(
+  "r2 (C): parked, rez is asked about once a minute, not on every poll",
+  async (h) => {
+    await written(h);
+    plant(h.s.plainHold, "held by a person\n");
+    comeback(h);
+    assert.equal(await h.swap.resume(EAR), "held_elsewhere");
+    const parkedAt = h.world.rezPolls;
+    for (let i = 0; i < 11; i += 1) {
+      h.clock.advance(5_000);
+      assert.equal(await h.swap.resume(EAR), "held_elsewhere");
+    }
+    assert.equal(
+      h.world.rezPolls,
+      parkedAt,
+      "nothing spawned within the minute",
+    );
+    h.clock.advance(5_000);
+    assert.equal(await h.swap.resume(EAR), "held_elsewhere");
+    assert.equal(h.world.rezPolls, parkedAt + 1, "asked once at the minute");
+    // A restart's recover asks at once.
+    assert.equal(await h.restart().recover(EAR), "held_elsewhere");
+    assert.equal(h.world.rezPolls, parkedAt + 2);
   },
 );

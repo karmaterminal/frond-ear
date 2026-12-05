@@ -89,7 +89,8 @@
  *   while rez reads the seat as not held, in the hold dir pinned at arm (path and `dev:ino`, kept
  *   in the state across a restart), and rez must read it held; held through the restore. The
  *   target stays the expected label until the reverse rename lands, the outgoing one after;
- *   `recover` finishes a cut-short reverse relabel, never under a running Claude Code.
+ *   `recover` finishes a cut-short reverse relabel only with that same hold proven first, never
+ *   under a running Claude Code.
  * - **Relabel** (§8 q3): Claude Code 2.1.316 keeps `.claude.json`'s `oauthAccount` on the old
  *   account after a byte swap while its `profileFetchedAt` is fresh. So, still stopped, after the
  *   rename and its read-back, only `oauthAccount.profileFetchedAt` is removed: the file opened
@@ -105,12 +106,14 @@
  *   pinned session's SessionStart (with its Claude Code's pid) and the shim re-attaching for it.
  *   The bound starts only once rez reads the seat as not held, and rez is asked on each poll
  *   until the seat is back: held (or no answer) parks the swap (`held_elsewhere`), with no
- *   bound running and nothing rolled back or barred. Another session, or a second process on
+ *   bound running and nothing rolled back or barred; parked, rez is asked again only every
+ *   `swap.heldPollMs` (a minute by default), and at once by `recover`. Another session, or a second process on
  *   the seat's dir, abandons: said once, nothing written while a process runs.
  * - **Verify** (§8 q3): (a) the live file read through the same checked descriptor, its token
  *   sent only to the profile endpoint by the injected fetch, and only whether `account.uuid` is
  *   the target's kept; (b) `.claude.json` names the target, polled within a bound; (c) a usage
- *   read with that token is a known level below the trigger. All three: `verified`, one room
+ *   read with that token is a known level below the trigger (only a known level is kept; an
+ *   unknown or failed reading is asked again next poll). All three: `verified`, one room
  *   line. (a) without (b): `verified_unlabelled`, and `liveTrusted` reads false for the ear
  *   until `.claude.json` names the target. (a) false, `.claude.json` naming neither account, an
  *   exhausted reading or repeated refusals: the rollback (§5), once no process runs.
@@ -1025,6 +1028,8 @@ export class AccountSwap {
    */
   private readonly heard = new Map<string, { why: string }>();
   private readonly holding = new Set<string>();
+  /** When rez was last asked for a parked (`held_elsewhere`) swap: memory only. */
+  private readonly heldAsked = new Map<string, number>();
   /**
    * The hold dir's path and the identities (device, inode) of its path components as checked at
    * arm, and the hold dir's own once it exists. Kept in the swap's state too (`holdPin`), so a
@@ -3147,14 +3152,28 @@ export class AccountSwap {
       if (record.resumeBy === null) {
         // 🌿 on #185: rez reading the seat as held now means a hold not the swap's keeps it
         // down by someone's choice (an answer rez can't give counts as held, as seat_held
-        // does). Parked: no bound runs, nothing is rolled back or barred, asked again on each
-        // poll and in recover.
+        // does). Parked: no bound runs, nothing is rolled back or barred, asked again every
+        // `swap.heldPollMs` (not on every call) and at once in recover (memory is empty).
+        if (record.phase === "held_elsewhere") {
+          const heard = this.heard.get(ear);
+          if (heard !== undefined) {
+            return this.abandonAfterWrite(ear, record, heard.why);
+          }
+          const last = this.heldAsked.get(ear);
+          if (
+            last !== undefined &&
+            this.deps.clock.now() - last < config.accountFlip.swap.heldPollMs
+          ) {
+            return "held_elsewhere";
+          }
+        }
         const rez = await this.rezNow(ear, record);
         const heard = this.heard.get(ear);
         if (heard !== undefined) {
           return this.abandonAfterWrite(ear, record, heard.why);
         }
         if (rez !== "not-held") return this.parkHeld(ear, record, rez);
+        this.heldAsked.delete(ear);
         record.resumeBy =
           this.deps.clock.now() + config.accountFlip.swap.resumeMs;
         try {
@@ -3638,7 +3657,9 @@ export class AccountSwap {
     let profile: { generation: string; at: number } | null = null;
     let usage: { generation: string; below: boolean; at: number } | null = null;
     let labelledInTime = false;
+    // 401s in a row, counted on one live generation: a new generation starts the count again.
     let refusals = 0;
+    let refusalsOn: string | null = null;
     for (;;) {
       let broken = this.custody(ear, record, dir, pid);
       if (broken !== null) return this.abandonAfterWrite(ear, record, broken);
@@ -3705,9 +3726,21 @@ export class AccountSwap {
                 at: this.deps.clock.now(),
               };
             }
+            // 🌫 on #185 (r2): every 401 counts, a success (a profile match, a known usage
+            // level) resets, and an answer that is neither (a 500, a timeout) does neither.
+            if (refusalsOn !== live.generation) {
+              refusalsOn = live.generation;
+              refusals = 0;
+            }
             const refused =
               asked === "refused" || reading?.problem === LIVE_TOKEN_REFUSED;
-            refusals = refused ? refusals + 1 : 0;
+            if (refused) refusals += 1;
+            else if (
+              asked === "match" ||
+              (reading !== null && reading.level !== "unknown")
+            ) {
+              refusals = 0;
+            }
             if (asked === "mismatch") {
               return await this.rollbackDue(
                 ear,
@@ -3729,7 +3762,9 @@ export class AccountSwap {
                 `the live login was refused (HTTP 401) ${refusals} reads in a row`,
               );
             }
-            if (reading !== null) {
+            // Kept only when decisive (a known level): an unknown or failed reading is asked
+            // again on the next poll, within the same bound.
+            if (reading !== null && reading.level !== "unknown") {
               usage = {
                 generation: live.generation,
                 below: flipViable(config.accountFlip.on, reading.level),
@@ -3820,6 +3855,7 @@ export class AccountSwap {
     rez: "held" | "unknown",
   ): SwapPhase {
     const first = record.phase !== "held_elsewhere";
+    this.heldAsked.set(ear, this.deps.clock.now());
     record.resumeBy = null;
     record.rezAfter = rez;
     record.why =
@@ -4224,18 +4260,45 @@ export class AccountSwap {
           // (its leftover temp removed by identity first), the outgoing label expected.
           this.expectLabel(ear, record.fromUuid);
           if (record.relabel !== null) {
-            // Never under a running Claude Code: the swap's hold should have kept the seat
-            // down; if something runs anyway, left for a person, the label untrusted.
-            const writer =
+            // Never under a running Claude Code, and never without the swap's own hold proven
+            // now, as before a reverse credentials write (🌫 on #185, r2): its nonce at its
+            // canonical name, the dir pinned at arm before and after rez is asked, rez reading
+            // it held. Anything else: halted with nothing written, the label untrusted.
+            const writer = () =>
               this.liveWriter(ear, record, dir) ??
               (record.resumedPid !== null
                 ? this.resumedWriter(ear, record, dir)
                 : null);
-            if (writer !== null) {
+            const running = writer();
+            if (running !== null) {
               return this.halt(
                 ear,
                 record,
-                `${why}; the reverse relabel can't run: ${writer}`,
+                `${why}; the reverse relabel can't run: ${running}`,
+              );
+            }
+            if (!this.ready(config)) {
+              return this.halt(
+                ear,
+                record,
+                `${why}; the reverse relabel can't run: the swap was turned off or its config changed`,
+              );
+            }
+            const custody = await this.holdForRestore(ear, record, config);
+            if ("why" in custody) {
+              return this.halt(
+                ear,
+                record,
+                `${why}; the reverse relabel can't run: ${custody.why}`,
+              );
+            }
+            // After rez's answer: still nothing on the seat.
+            const after = writer();
+            if (after !== null) {
+              return this.halt(
+                ear,
+                record,
+                `${why}; the reverse relabel can't run: ${after}`,
               );
             }
             this.dropRelabelTemp(ear, dir, record);

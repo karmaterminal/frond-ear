@@ -79,11 +79,23 @@ export interface SwapConfig {
   provedVersions: string[];
   /** How long, after the rez hold is released, the pinned session may take to come back. */
   resumeMs: number;
+  /**
+   * While a written swap is parked because a hold not the swap's keeps the seat down
+   * (`held_elsewhere`), how often the seat's rez is asked again. A person's hold lasts minutes
+   * or hours, so slower than the resume wait's own poll.
+   */
+  heldPollMs: number;
 }
 
 export const SWAP_RESUME_MS = {
   default: 15 * 60_000,
   min: 60_000,
+  max: 60 * 60_000,
+};
+
+export const SWAP_HELD_POLL_MS = {
+  default: 60_000,
+  min: 5_000,
   max: 60 * 60_000,
 };
 
@@ -94,6 +106,7 @@ export const SWAP_OFF: SwapConfig = {
   rezScript: null,
   provedVersions: [],
   resumeMs: SWAP_RESUME_MS.default,
+  heldPollMs: SWAP_HELD_POLL_MS.default,
 };
 
 /**
@@ -128,6 +141,7 @@ const SWAP_KEYS = [
   "rezScript",
   "provedVersions",
   "resumeMs",
+  "heldPollMs",
 ];
 /** A Claude Code version as the swap pins it. */
 export const CLAUDE_VERSION = /^\d{1,4}\.\d{1,4}\.\d{1,6}$/u;
@@ -371,6 +385,17 @@ function parseSwap(value: unknown, name: string): SwapConfig {
       `ears.${name}.accountFlip.swap.resumeMs must be whole milliseconds from ${SWAP_RESUME_MS.min} to ${SWAP_RESUME_MS.max}`,
     );
   }
+  const heldPollMs = fields.heldPollMs ?? SWAP_HELD_POLL_MS.default;
+  if (
+    typeof heldPollMs !== "number" ||
+    !Number.isSafeInteger(heldPollMs) ||
+    heldPollMs < SWAP_HELD_POLL_MS.min ||
+    heldPollMs > SWAP_HELD_POLL_MS.max
+  ) {
+    throw new Error(
+      `ears.${name}.accountFlip.swap.heldPollMs must be whole milliseconds from ${SWAP_HELD_POLL_MS.min} to ${SWAP_HELD_POLL_MS.max}`,
+    );
+  }
   return {
     enabled,
     backupDir: path("backupDir", "directory"),
@@ -378,6 +403,7 @@ function parseSwap(value: unknown, name: string): SwapConfig {
     rezScript: path("rezScript", "file"),
     provedVersions: [...new Set(versions as string[])],
     resumeMs,
+    heldPollMs,
   };
 }
 
