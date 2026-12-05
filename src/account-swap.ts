@@ -28,8 +28,9 @@
  * - **The rez hold** (q2, 🌿 on #181), in a file of its own. rez (frond-fleet >= 0.2.30) holds
  *   a seat while its plain SEAT_REZ_DISABLED file exists or `${SEAT_REZ_DISABLED}.d/` holds a
  *   regular non-dot file. The dir must be a 0700 directory of the daemon's user, every ancestor of
- *   it one no one else can rename it out of (checked at arm, at the take and right before the
- *   stop, by real path). The
+ *   it one no one else can rename it out of, its path canonical and alias-free (no symlink in
+ *   it: rez and the swap use that spelling), each component's identity unchanged since arm
+ *   (checked at arm, at the take and right before the stop). The
  *   swap writes only `frond-ear-swap.<ear>` in that dir (config
  *   `rezHoldDir`) and removes only that name, after checking its nonce: it never reads, renames
  *   or removes the plain file a person uses, so it can never remove a person's hold. The seat's
@@ -102,6 +103,7 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 import {
+  canonicalPath,
   flipViable,
   readLiveAccount,
   type AccountConfig,
@@ -761,8 +763,14 @@ export class AccountSwap {
   private readonly origins = new Map<string, string>();
   private readonly busy = new Set<string>();
   private readonly holding = new Set<string>();
-  /** The hold dir's parent, by real path, as checked at arm: memory only, like the epoch. */
-  private readonly holdParents = new Map<string, string>();
+  /**
+   * The identities (device, inode) of the hold dir's path components as checked at arm, and the
+   * hold dir's own once it exists: memory only, like the epoch.
+   */
+  private readonly holdIds = new Map<
+    string,
+    { ancestors: string[]; dir: string | null }
+  >();
 
   public constructor(deps: AccountSwapDeps) {
     this.deps = deps;
@@ -1752,15 +1760,17 @@ export class AccountSwap {
   // ---- the rez hold (q2) -------------------------------------------------------------------
 
   /**
-   * Null when nobody but the daemon's user can remove the swap's hold, else why. The rez hold
-   * dir must be a real directory (not a symlink) of the daemon's user with no group or other
-   * permission bits. Every ancestor from / down to its parent (by real path) must be the
-   * daemon's user's or root's and not writable by group or others, unless it is sticky and
-   * root's (like /tmp): otherwise someone could rename a dir on the way and the hold would leave
-   * rez's path. After arm, that parent's real path must still be the one checked at arm.
-   * `when`: at arm an absent dir is fine (only its parent is checked); at the take it is made
-   * 0700 (its parent fsynced) and then checked the same way; right before the stop it must be
-   * there, since the swap's hold is in it. Never throws.
+   * Null when nobody but the daemon's user can remove the swap's hold, else why. The configured
+   * rez hold dir is walked as spelled, component by component from `/` with lstat, because that
+   * spelling is what rez and the swap use (a realpath would drop the entries used to reach a
+   * symlink, and those could be renamed). So it must be canonical and alias-free: every
+   * component a real directory, never a symlink (one is named), and realpath of it is itself.
+   * Every ancestor must be the daemon's user's or root's and not writable by group or others,
+   * unless it is sticky and root's (like /tmp); the hold dir itself the daemon's user's with no
+   * group or other permissions. Each component's identity (device, inode) is recorded at arm and
+   * must be the same at the take and right before the stop (the hold dir's from when it exists).
+   * `when`: at arm an absent hold dir is fine; at the take it is made 0700 (its parent fsynced)
+   * and checked the same way; right before the stop it must be there. Never throws.
    */
   private checkHoldDir(
     ear: string,
@@ -1769,58 +1779,82 @@ export class AccountSwap {
   ): string | null {
     const { fs } = this.deps;
     const uid = this.deps.procs.uid();
+    if (!canonicalPath(dir)) {
+      return "the rez hold dir's path is not canonical (no ., .., repeated or trailing slashes)";
+    }
     try {
-      // Every ancestor of the hold dir, by real path (a symlink on the configured path is
-      // resolved, and the resolved chain is what is checked), from / down to its parent.
-      const parentPath = fs.realpath(dirname(dir));
-      if (when === "arm") {
-        this.holdParents.set(ear, parentPath);
-      } else if (this.holdParents.get(ear) !== parentPath) {
-        return "the rez hold dir's parent moved since arm (its real path is not the one checked then)";
-      }
-      let walked = "";
-      const chain = [
+      const parts = dir.split("/").slice(1);
+      const ancestors = [
         "/",
-        ...parentPath
-          .split("/")
-          .filter((part) => part !== "")
-          .map((part) => (walked = `${walked}/${part}`)),
+        ...parts
+          .slice(0, -1)
+          .map((_, i) => `/${parts.slice(0, i + 1).join("/")}`),
       ];
-      for (const ancestor of chain) {
+      const ids: string[] = [];
+      for (const ancestor of ancestors) {
         const stat = fs.lstat(ancestor);
-        const writable = stat !== undefined && (stat.mode & 0o022) !== 0;
-        const sticky = stat !== undefined && (stat.mode & 0o1000) !== 0;
+        if (stat === undefined) {
+          return `the rez hold dir's ancestor ${ancestor} is missing`;
+        }
+        if (stat.isSymbolicLink) {
+          return `the rez hold dir's path has a symlink at ${ancestor}: rezHoldDir and SEAT_REZ_DISABLED must be spelled without one`;
+        }
+        const writable = (stat.mode & 0o022) !== 0;
+        const sticky = (stat.mode & 0o1000) !== 0;
         if (
-          stat === undefined ||
           !stat.isDirectory ||
           (stat.uid !== uid && stat.uid !== 0) ||
           (writable && !(sticky && stat.uid === 0))
         ) {
           return `the rez hold dir's ancestor ${ancestor} lets another user rename it away (each must be the daemon's user's or root's, and not writable by group or others unless sticky and root's)`;
         }
+        ids.push(stat.identity);
       }
       let stat = fs.lstat(dir);
       if (stat === undefined) {
-        if (when === "arm") return null;
         if (when === "stop") {
           return "the rez hold dir is gone (renamed or removed), so the swap's hold is not where rez reads it";
         }
-        try {
-          fs.mkdir(dir, 0o700);
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        if (when === "take") {
+          try {
+            fs.mkdir(dir, 0o700);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+          }
+          this.fsyncDir(dirname(dir));
+          stat = fs.lstat(dir);
         }
-        this.fsyncDir(dirname(dir));
-        stat = fs.lstat(dir);
       }
-      if (
-        stat === undefined ||
-        !stat.isDirectory ||
-        stat.isSymbolicLink ||
-        stat.uid !== uid ||
-        (stat.mode & 0o077) !== 0
+      if (stat !== undefined) {
+        if (stat.isSymbolicLink) {
+          return `the rez hold dir's path has a symlink at ${dir}: rezHoldDir and SEAT_REZ_DISABLED must be spelled without one`;
+        }
+        if (
+          !stat.isDirectory ||
+          stat.uid !== uid ||
+          (stat.mode & 0o077) !== 0
+        ) {
+          return "the rez hold dir must be a 0700 directory of the daemon's user (not a symlink, no group or other permissions)";
+        }
+      }
+      // A cross-check: an alias-free path is its own real path.
+      const resolved = stat === undefined ? dirname(dir) : dir;
+      if (fs.realpath(resolved) !== resolved) {
+        return "the rez hold dir's path is not its own real path: rezHoldDir and SEAT_REZ_DISABLED must be spelled without an alias";
+      }
+      const seen = { ancestors: ids, dir: stat?.identity ?? null };
+      const armed = this.holdIds.get(ear);
+      if (when === "arm") {
+        this.holdIds.set(ear, seen);
+      } else if (
+        armed === undefined ||
+        armed.ancestors.join(",") !== ids.join(",") ||
+        (armed.dir !== null && armed.dir !== seen.dir)
       ) {
-        return "the rez hold dir must be a 0700 directory of the daemon's user (not a symlink, no group or other permissions)";
+        return "the rez hold dir's path changed since arm (a component was replaced)";
+      } else if (armed.dir === null) {
+        // Made (or first seen) at the take: from here it must stay the same dir.
+        armed.dir = seen.dir;
       }
       return null;
     } catch (error) {

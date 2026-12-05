@@ -139,7 +139,10 @@ interface Seat {
 
 /** A throwaway seat: config dir, stored accounts, backup dir, rez hold path. */
 function seat(): Seat {
-  const root = mkdtempSync(join(tmpdir(), "account-swap-secret-dir-"));
+  // By real path: the hold dir's path must have no symlink in it, a temp dir's included.
+  const root = realpathSync(
+    mkdtempSync(join(tmpdir(), "account-swap-secret-dir-")),
+  );
   const dir = join(root, "seat");
   const store = join(root, "stored");
   const backups = join(root, "backups");
@@ -229,6 +232,8 @@ interface Hooks {
   fault?: (op: string, path: string, creating: boolean) => boolean;
   /** After every call that succeeded. */
   afterOp?: (op: string, path: string) => void;
+  /** Replaces what realpath answers for a path (a symlink appearing after an lstat). */
+  realpathOf?: (path: string) => string | undefined;
   /** Before a write's bytes go in: may throw (a failed write) or crash the daemon. */
   beforeWrite?: (path: string) => void;
   afterWrite?: (path: string) => void;
@@ -334,7 +339,7 @@ function recordingFs(r: {
     },
     realpath(path) {
       alive();
-      return systemSwapFs.realpath(path);
+      return r.hooks.realpathOf?.(path) ?? systemSwapFs.realpath(path);
     },
     list(dir) {
       alive();
@@ -1597,7 +1602,7 @@ test("config: the swap is off by default, refused when on (each missing piece na
   );
   refuses(
     { accountFlip: { swap: { rezHoldDir: "/a/../b.d" } } },
-    /swap\.rezHoldDir must be an absolute directory path/u,
+    /swap\.rezHoldDir must be a canonical absolute path/u,
   );
   refuses(
     { accountFlip: { swap: { rezHoldDir: "/state/rez.disabled" } } },
@@ -2871,7 +2876,7 @@ const holdDirRefusals: Array<[string, (h: Rig) => void, RegExp]> = [
       mkdirSync(real, { mode: 0o700 });
       symlinkSync(real, h.s.holdDir);
     },
-    /rez hold dir must be a 0700 directory/u,
+    /rez hold dir's path has a symlink at .*rez\.disabled\.d/u,
   ],
   [
     "a hold dir another user owns",
@@ -3130,14 +3135,80 @@ withSeat(
 );
 
 withSeat(
-  "ancestors: the hold dir's parent moved after arm (a symlink in the configured path repointed): refused before any stop",
+  "ancestors: a component replaced after arm (renamed away, a new dir at its name) refuses before any stop",
   async (h) => {
-    const a = join(h.s.root, "a");
-    const b = join(h.s.root, "b");
-    mkdirSync(a, { mode: 0o700 });
-    mkdirSync(b, { mode: 0o700 });
+    const [, parent] = deepHold(h, ["gp", "parent"]);
+    assert.match(await arm(h), /^armed/u);
+    h.world.onSleep = () => {
+      h.world.onSleep = undefined;
+      renameSync(parent as string, `${parent as string}-old`);
+      mkdirSync(parent as string, { mode: 0o700 });
+    };
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.match(state(h).swap?.why ?? "", /path changed since arm/u);
+    assert.deepEqual(h.procs.terms, []);
+  },
+);
+
+withSeat(
+  "aliases: a symlink put in place of a component after arm refuses before any stop, naming it",
+  async (h) => {
+    const [, parent] = deepHold(h, ["gp", "parent"]);
+    assert.match(await arm(h), /^armed/u);
+    h.world.onSleep = () => {
+      h.world.onSleep = undefined;
+      renameSync(parent as string, `${parent as string}-real`);
+      symlinkSync(`${parent as string}-real`, parent as string);
+    };
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.match(
+      state(h).swap?.why ?? "",
+      new RegExp(
+        `path has a symlink at ${(parent as string).replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")}:`,
+        "u",
+      ),
+    );
+    assert.deepEqual(h.procs.terms, []);
+  },
+);
+
+withSeat(
+  "aliases: Silas's fixture (a protected dir reached through a symlink in a non-sticky 0777 dir) refuses at arm, never stops",
+  async (h) => {
+    const physical = join(h.s.root, "physical");
+    mkdirSync(physical, { mode: 0o700 });
+    const shared = join(h.s.root, "shared");
+    mkdirSync(shared);
+    chmodSync(shared, 0o777);
+    symlinkSync(physical, join(shared, "link"));
+    const config = earConfig(h.s);
+    h.setConfig({
+      ...config,
+      accountFlip: {
+        ...config.accountFlip,
+        swap: {
+          ...config.accountFlip.swap,
+          rezHoldDir: join(shared, "link", "rez.disabled.d"),
+        },
+      },
+    });
+    try {
+      assert.match(await arm(h), ancestorWhy(shared));
+      assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "none");
+      assert.deepEqual(h.procs.terms, []);
+    } finally {
+      chmodSync(shared, 0o700);
+    }
+  },
+);
+
+withSeat(
+  "aliases: a symlink in an otherwise safe path refuses at arm, naming it",
+  async (h) => {
+    const physical = join(h.s.root, "physical");
+    mkdirSync(physical, { mode: 0o700 });
     const link = join(h.s.root, "link");
-    symlinkSync(a, link);
+    symlinkSync(physical, link);
     const config = earConfig(h.s);
     h.setConfig({
       ...config,
@@ -3149,14 +3220,56 @@ withSeat(
         },
       },
     });
-    assert.match(await arm(h), /^armed/u);
-    h.world.onSleep = () => {
-      h.world.onSleep = undefined;
-      rmSync(link);
-      symlinkSync(b, link);
-    };
-    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
-    assert.match(state(h).swap?.why ?? "", /parent moved since arm/u);
-    assert.deepEqual(h.procs.terms, []);
+    assert.match(
+      await arm(h),
+      new RegExp(
+        `path has a symlink at ${link.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")}:`,
+        "u",
+      ),
+    );
+  },
+);
+
+withSeat("aliases: the direct protected path passes", async (h) => {
+  deepHold(h, ["physical"]);
+  assert.match(await arm(h), /^armed/u);
+  assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "written");
+});
+
+test("config: a non-canonical rezHoldDir spelling refuses", () => {
+  for (const spelling of [
+    "/state/../rez.disabled.d",
+    "/state//rez.disabled.d",
+    "/state/./rez.disabled.d",
+    "/state/rez.disabled.d/.",
+    "/state/rez.disabled.d/",
+  ]) {
+    assert.throws(
+      () =>
+        testConfig({
+          ears: {
+            scribe: {
+              target: "claude-channel",
+              channels: { [CHANNEL]: { mode: "mentions" } },
+              accountFlip: { swap: { rezHoldDir: spelling } },
+            },
+          },
+        }),
+      /rezHoldDir must be a canonical absolute path/u,
+      spelling,
+    );
+  }
+});
+
+withSeat(
+  "aliases: a path that resolves elsewhere after the lstat walk (a symlink raced in) refuses by the realpath cross-check",
+  async (h) => {
+    mkdirSync(h.s.holdDir, { mode: 0o700 });
+    h.r.hooks.realpathOf = (path) =>
+      path === h.s.holdDir ? join(h.s.root, "somewhere-else") : undefined;
+    assert.match(
+      await arm(h),
+      /^not armed: the rez hold dir's path is not its own real path/u,
+    );
   },
 );

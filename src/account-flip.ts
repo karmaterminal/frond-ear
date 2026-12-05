@@ -226,9 +226,28 @@ function within(child: string, parent: string): boolean {
 }
 
 /** The rez hold dir is the hold file's name with `.d`: the plain file is that, without it. */
+/**
+ * Absolute, with no `.` or `..` segment, no repeated or trailing slash: the one spelling rez and
+ * the swap both use (a symlink in it is refused where the swap acts, since it can't be seen
+ * here).
+ */
+export function canonicalPath(path: string): boolean {
+  return (
+    path.startsWith("/") &&
+    path !== "/" &&
+    !path.endsWith("/") &&
+    !path.includes("//") &&
+    path
+      .split("/")
+      .slice(1)
+      .every((part) => part !== "." && part !== "..") &&
+    !/[\u0000-\u001f\u007f]/u.test(path)
+  );
+}
+
 function holdDir(dir: string | null, name: string): string | null {
   if (dir === null) return null;
-  const trimmed = dir.replace(/\/+$/u, "");
+  const trimmed = dir;
   if (!trimmed.endsWith(".d") || trimmed.length <= "/.d".length) {
     throw new Error(
       `ears.${name}.accountFlip.swap.rezHoldDir must be the seat's SEAT_REZ_DISABLED path with .d appended`,
@@ -296,10 +315,19 @@ function parseSwap(value: unknown, name: string): SwapConfig {
     }
     return raw as string | null;
   };
+  const canonical = (key: "rezHoldDir") => {
+    const raw = fields[key] ?? null;
+    if (raw !== null && (typeof raw !== "string" || !canonicalPath(raw))) {
+      throw new Error(
+        `ears.${name}.accountFlip.swap.${key} must be a canonical absolute path (no ., .., repeated or trailing slashes), spelled as SEAT_REZ_DISABLED is with .d appended`,
+      );
+    }
+    return raw as string | null;
+  };
   return {
     enabled,
     backupDir: path("backupDir", "directory"),
-    rezHoldDir: holdDir(path("rezHoldDir", "directory"), name),
+    rezHoldDir: holdDir(canonical("rezHoldDir"), name),
     rezScript: path("rezScript", "file"),
   };
 }

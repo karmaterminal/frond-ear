@@ -1115,13 +1115,16 @@ Its config shape, checked in this order before that last refusal:
   to `.credentials.json.frond-ear-swap` (`0600`) beside it, fsynced, every check again, renamed
   over it, the directory fsynced, read back. A failed read-back restores the backup once and
   marks the target ineligible. `backupDir` and the temp are never sent as files.
-- Nobody but the daemon's user may be able to remove the swap's hold: at arm, at the take and
-  right before the stop, the hold dir must be a real directory (not a symlink) of the daemon's
-  user with no group or other permissions, and every ancestor of it from `/` down, by real path,
-  the daemon's user's or root's and not writable by group or others (unless sticky and root's,
-  like `/tmp`); the parent's real path must not change after arm. The swap makes the dir `0700`
-  when it is absent; rez's own `.d` should be `0700` too. Anything else refuses, naming the
-  ancestor, and nothing is stopped.
+- Nobody but the daemon's user may be able to remove the swap's hold. `rezHoldDir` and the
+  seat's `SEAT_REZ_DISABLED` must use the same canonical, alias-free spelling: absolute, no `.`,
+  `..`, repeated or trailing slash (config refuses one), and no symlink anywhere in it (the
+  swap refuses one, naming it), since rez and the swap both use that spelling. At arm, at the
+  take and right before the stop, every component of it is walked from `/` with lstat: each
+  ancestor a real directory, the daemon's user's or root's and not writable by group or
+  others (unless sticky and root's, like `/tmp`); the hold dir a real directory of the
+  daemon's user with no group or other permissions; each component's identity the one seen
+  at arm. The swap makes the dir `0700` when it is absent; rez's own `.d` should be `0700`
+  too. Anything else refuses, naming the component, and nothing is stopped.
 - A release that fails keeps the hold on record, says so, and is retried after a restart. A
   file at the swap's own hold name that isn't its own is left in place, and the swap halts.
 - A seat whose config dir is `~/.claude` by real path (a symlink alias included) is refused: a
