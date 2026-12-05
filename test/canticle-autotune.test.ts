@@ -391,7 +391,186 @@ test("autoTune: a rule tunes a matching stream in its mode and leaves the rest a
   }
 });
 
+/** `ops:emergency` off, then every other station's `emergency` immediate: first match decides. */
+const OPS_OFF_FIRST = [
+  { match: "ops:emergency", ears: ["scribe"], mode: "off" },
+  EMERGENCY,
+];
+
+test("autoTune: the first matching rule decides, whatever its mode; a later rule never overrides an earlier off", async () => {
+  const { h, host } = rig({ autoTune: OPS_OFF_FIRST });
+  try {
+    const shim = h.attach("scribe", { sessionId: SESSION });
+    h.timers.advance(1_000);
+    host.sing(1, { stream: "emergency", text: "ops says hear only" });
+    host.sing(2, { station: "alpha", stream: "emergency", text: "alpha" });
+    h.timers.advance(10_000);
+    const heard = (await h.call(shim, "hear", {})).text;
+    assert.match(heard, /> ops says hear only/u, "the off rule still tunes");
+    assert.deepEqual(
+      records(shim).flatMap((push) => order(push.content)),
+      ["alpha:emergency/2"],
+      "ops:emergency is decided by its first (off) rule: nothing pushed",
+    );
+    const guide = JSON.parse(
+      (await h.call(shim, "canticle_guide", {})).text,
+    ) as {
+      rows: Array<{ station: string; stream: string; delivery: string }>;
+    };
+    assert.deepEqual(
+      guide.rows
+        .map((row) => `${row.station}:${row.stream}:${row.delivery}`)
+        .sort(),
+      ["alpha:emergency:immediate", "ops:emergency:off"],
+    );
+  } finally {
+    h.dispose();
+  }
+  // The same two rules the other way round: the pushing rule is first, and decides both.
+  {
+    const { h, host } = rig({ autoTune: [...OPS_OFF_FIRST].reverse() });
+    try {
+      const shim = h.attach("scribe", { sessionId: SESSION });
+      h.timers.advance(1_000);
+      host.sing(1, { stream: "emergency" });
+      host.sing(2, { station: "alpha", stream: "emergency" });
+      h.timers.advance(10_000);
+      assert.deepEqual(
+        records(shim)
+          .flatMap((push) => order(push.content))
+          .sort(),
+        ["alpha:emergency/2", "ops:emergency/1"],
+      );
+    } finally {
+      h.dispose();
+    }
+  }
+});
+
 // --- the appeared note -----------------------------------------------------------------
+
+test("appeared: the first matching rule decides; a stream an earlier off rule takes in is never announced", () => {
+  const { h, host } = rig({ autoTune: OPS_OFF_FIRST });
+  try {
+    const shim = h.attach("scribe", { sessionId: SESSION });
+    h.timers.advance(1_000);
+    host.sing(1, { stream: "emergency" });
+    host.sing(2, { station: "alpha", stream: "emergency" });
+    h.timers.advance(10_000);
+    assert.equal(appeared(shim).length, 1);
+    const note = appeared(shim)[0]!;
+    assert.equal(note.meta.count, "1", "only alpha:emergency is news");
+    assert.match(note.content, /\[canticle:appeared\] alpha:emergency /u);
+    assert.doesNotMatch(note.content, /ops:emergency/u);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("appeared: notes and record pushes share maxPushesPerHour, whichever goes first", () => {
+  // A note spends the hour's one push: a second stream's note and the digest report wait.
+  {
+    const { h, host } = rig({
+      autoTune: [{ ...EMERGENCY, mode: "digest" }],
+      delivery: { scribe: { mode: "off", maxPushesPerHour: 1 } },
+    });
+    try {
+      const shim = h.attach("scribe", { sessionId: SESSION });
+      h.timers.advance(1_000);
+      host.sing(1, { stream: "emergency", ttlMs: 3_600_000 });
+      h.timers.advance(10_000);
+      assert.equal(appeared(shim).length, 1, "the first note goes");
+      assert.equal(status(h).pushesLastHour, 1, "and spends a push");
+      host.sing(2, {
+        station: "alpha",
+        stream: "emergency",
+        ttlMs: 3_600_000,
+      });
+      h.timers.advance(120_000);
+      assert.equal(appeared(shim).length, 1, "the second note waits");
+      assert.equal(records(shim).length, 0, "the report waits");
+      assert.equal(status(h).autoTune!.appeared.held, "push_budget");
+      assert.equal(status(h).pushesLastHour, 1);
+    } finally {
+      h.dispose();
+    }
+  }
+  // A record push spends it: the note for its stream waits.
+  {
+    const { h, host } = rig({
+      autoTune: [EMERGENCY],
+      delivery: { scribe: { mode: "off", maxPushesPerHour: 1 } },
+    });
+    try {
+      const shim = h.attach("scribe", { sessionId: SESSION });
+      h.timers.advance(1_000);
+      host.sing(1, { station: "alpha", stream: "emergency" });
+      h.timers.advance(10_000);
+      assert.equal(records(shim).length, 1);
+      assert.equal(appeared(shim).length, 0, "no push left for the note");
+      assert.equal(status(h).autoTune!.appeared.held, "push_budget");
+      host.sing(2, { stream: "emergency" });
+      h.timers.advance(60_000);
+      assert.equal(records(shim).length + appeared(shim).length, 1);
+    } finally {
+      h.dispose();
+    }
+  }
+});
+
+test("appeared: a revert gives back the record push it reverts, never a note's spend", () => {
+  const { h, host } = rig({
+    autoTune: [EMERGENCY],
+    delivery: { scribe: { mode: "off", maxPushesPerHour: 2 } },
+  });
+  try {
+    const first = h.attach("scribe", { sessionId: SESSION });
+    h.timers.advance(1_000);
+    host.sing(1, { station: "alpha", stream: "emergency", ttlMs: 600_000 });
+    h.timers.advance(10_000);
+    assert.equal(records(first).length, 1, "pushed, never confirmed");
+    assert.equal(appeared(first).length, 1);
+    assert.equal(status(h).pushesLastHour, 2);
+    first.close(); // the unconfirmed record push is reverted
+    const again = h.attach("scribe", { sessionId: SESSION });
+    h.timers.advance(10_000);
+    assert.equal(records(again).length, 1, "the reverted record goes again");
+    assert.equal(status(h).pushesLastHour, 2, "the note's push stays spent");
+    host.sing(2, { stream: "emergency" });
+    h.timers.advance(60_000);
+    assert.equal(records(again).length + appeared(again).length, 1);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("appeared: a stream no record of which could be pushed (relayed, wake-derived, a class that may not wake) is never announced", () => {
+  const { h, host } = rig({
+    autoTune: [{ match: "*:*", ears: ["scribe"], mode: "immediate" }],
+  });
+  try {
+    const shim = h.attach("scribe", { sessionId: SESSION });
+    h.timers.advance(1_000);
+    host.sing(1, { stream: "relayed", hop: 1 });
+    host.sing(2, { stream: "derived", flags: { wake_derived: true } });
+    host.sing(3, { stream: "ambient", class: "ambient" });
+    host.sing(4, { stream: "ok" });
+    h.timers.advance(10_000);
+    assert.equal(appeared(shim).length, 1);
+    const note = appeared(shim)[0]!;
+    assert.equal(note.meta.count, "1", "only the stream a push could carry");
+    assert.match(note.content, /\[canticle:appeared\] ops:ok /u);
+    for (const stream of ["relayed", "derived", "ambient"]) {
+      assert.doesNotMatch(note.content, new RegExp(`ops:${stream}`, "u"));
+    }
+    const { counts } = status(h);
+    assert.equal(counts.appeared_relayed, 1);
+    assert.equal(counts.appeared_wake_derived, 1);
+    assert.equal(counts["appeared_wake_withheld:ambient"], 1);
+  } finally {
+    h.dispose();
+  }
+});
 
 test("appeared: one metadata-only note per new matching stream, coalesced, never for a stream already on air when the rule came", async () => {
   const { h, host } = rig({ autoTune: [EMERGENCY] });

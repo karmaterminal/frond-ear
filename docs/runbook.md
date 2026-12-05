@@ -1821,8 +1821,9 @@ It is slice 1 of Mirari's Wake (binary-canticle#119): a summons will sing on str
 - **`ears`** names the ears it tunes for (each must exist). **`mode`** is a delivery mode (`immediate`, `digest`
   or `off`) and is required. A stream a rule takes in is delivered in the rule's mode instead of the ear's own
   `mode`, but never above a `stations` entry naming its station: a pattern doesn't widen what the config says of a
-  station by name or key. The first rule in order that matches decides. An `off` rule tunes for `hear` and the
-  guide only, and never lowers a mode. An ear a rule names with no `delivery` entry gets the default one (`off`).
+  station by name or key. The first rule in config order that matches decides, whatever its mode: a stream whose
+  first matching rule is `off` is tuned for `hear` and the guide and pushes nothing, and a later rule that pushes
+  doesn't override it. An ear a rule names with no `delivery` entry gets the default one (`off`).
 - It **never widens the push boundary.** A record on an auto-tuned stream is pushed only as any record is: its
   key on `wakeKeys`, a class that key may wake with (or a grant, or a standing wake below), hop 0, not
   wake-derived, no mute. Whether a pattern may ever wake on keys that aren't on `wakeKeys` is open (#119 Q4).
@@ -1842,10 +1843,15 @@ The rule already tunes it; the note says so once.
 - "Before" means the last pass at which the source could see the whole air (listening, not blind, not joined
   late). A stream already on air when its rule first came, at the daemon's start or at the reload that added it,
   is not news. All of this is in memory: a restart announces nothing already on air.
-- It is a push, so it keeps the push boundary: the station's key on `wakeKeys`, a mode for the stream that pushes,
-  and every hold (paused, no session, breaker). A mute passes it over for good, as it does a record
-  (`counts.appeared_muted`); one under an `off` mode, or from a key not on `wakeKeys`, is counted
-  (`appeared_off`, `appeared_not_allowlisted`) and not sent.
+- It is a push, so it keeps the record push boundary. A stream is announced only for records on it a push could
+  carry: the key on `wakeKeys`, hop 0, not wake-derived, a mode that pushes, a class the key (or a grant, or a
+  standing wake) lets wake, the manifest's grant of that class, and no mute; the note's `classes` and `items` count
+  only those. A stream with none is passed over for good, counted by why, as a record is: `appeared_relayed`,
+  `appeared_wake_derived`, `appeared_wake_withheld:<class>`, `appeared_not_capable`, `appeared_not_allowlisted`,
+  `appeared_off`, `appeared_muted`. A stream whose first matching rule is `off` is never announced.
+- It goes under every hold a record push does (paused, no session, breaker, and the push budget) and spends one
+  push of `maxPushesPerHour`, shared with records: a note can hold a record back, and a record a note
+  (`appeared.held: "push_budget"`). A revert that gives back a record push never gives back a note's.
 - Rate limits: a stream is announced at most once an hour (`appeared_repeat`); an ear gets at most 12 notes an
   hour, and what the budget holds waits and goes together when it frees; streams found within the ear's
   `debounceMs` of each other share one note; a note names 10 streams and counts the rest. At most 256 wait

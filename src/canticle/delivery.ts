@@ -190,16 +190,15 @@ const APPEARED_NAMED = 10;
 
 /**
  * The `canticle.autoTune` rule that decides a stream for an ear: the first, in config
- * order, that matches it and pushes (an `off` rule only tunes, for `hear`).
+ * order, that matches it, whatever its mode. An `off` rule that decides a stream tunes it
+ * for `hear` and the guide and pushes nothing from it: a later rule never overrides it.
  */
 function ruleFor(
   rules: readonly AutoTuneRule[],
   station: string,
   stream: string,
 ): AutoTuneRule | undefined {
-  return rules.find(
-    (rule) => rule.mode !== "off" && globTunes(rule.match, station, stream),
-  );
+  return rules.find((rule) => globTunes(rule.match, station, stream));
 }
 
 /** The longest a `wake_grant` may last (binary-canticle#176 decision 1): a visit, not a habit. */
@@ -894,8 +893,11 @@ interface Appeared {
   rule: string;
   mode: DeliveryMode;
   classes: Set<string>;
+  /** Its items on air that a push could carry (`#passOver` admits them). */
   items: number;
   first: number;
+  /** With no such item: why the first one on air is passed over (`#passOver`). */
+  passed?: string;
 }
 
 /** One stream's missed records as `canticle.withheld.<ear>` saves them. */
@@ -1723,9 +1725,16 @@ export class CanticleDelivery {
    *
    * Metadata only: station, stream, the rule, the stream's mode here, its classes, how
    * many items, when first heard and the key. No payload, no batch_id, nothing to ack; a
-   * notice, as a withdrawn note is. It is a push, so it keeps the push boundary: the
-   * station's key on `wakeKeys`, a mode for the stream that pushes, no mute (a mute passes
-   * it over for good, as it does a record), and every hold (pause, no session, breaker).
+   * notice, as a withdrawn note is. It is a push, so it keeps the record push boundary: a
+   * stream is announced only for items on it that `#passOver` admits (the key on
+   * `wakeKeys`, hop 0, not wake-derived, a mode that pushes, a class that may wake, no
+   * mute), and its classes and items count only those. A stream with none is passed over
+   * for good, counted by why (`appeared_<reason>`), as a mute passes over a record. The
+   * note goes under every hold a record push does (`#hold`: pause, no session, breaker,
+   * the push budget) and spends a push of `maxPushesPerHour`, shared with records.
+   *
+   * Only a rule that pushes announces: a stream whose first matching rule is `off` is
+   * tuned for `hear` only, and never news.
    *
    * What counts as new: a stream on air now that wasn't at the last pass the source could
    * see the whole air (listening, not blind, not joined late). A stream on air when its
@@ -1746,9 +1755,8 @@ export class CanticleDelivery {
     now: number,
   ): void {
     const a = state.appear;
-    const rules = autoTuneRules(config.canticle, ear).filter(
-      (rule) => rule.mode !== "off",
-    );
+    const all = autoTuneRules(config.canticle, ear);
+    const rules = all.filter((rule) => rule.mode !== "off");
     for (const [stream, at] of a.announced) {
       if (at <= now - APPEARED_STREAM_QUIET_MS) a.announced.delete(stream);
     }
@@ -1763,8 +1771,9 @@ export class CanticleDelivery {
     if (view.listening && !view.blind && view.joinedLate === undefined) {
       const onAir = new Map<string, Appeared>();
       for (const item of liveNow(view)) {
-        const rule = ruleFor(rules, item.station, item.stream);
-        if (rule === undefined) continue;
+        // The first matching rule decides, whatever its mode: an `off` one announces nothing.
+        const rule = ruleFor(all, item.station, item.stream);
+        if (rule === undefined || rule.mode === "off") continue;
         const stream = streamOf(item);
         let entry = onAir.get(stream);
         if (entry === undefined) {
@@ -1776,10 +1785,16 @@ export class CanticleDelivery {
             mode: modes.of(item),
             classes: new Set(),
             items: 0,
-            first: item.heardAt,
+            first: Infinity,
           };
           onAir.set(stream, entry);
         }
+        const passed = this.#passOver(item, keys, modes);
+        if (passed !== undefined) {
+          entry.passed ??= passed;
+          continue;
+        }
+        entry.mode = modes.of(item);
         entry.classes.add(classToken(item.class));
         entry.items += 1;
         entry.first = Math.min(entry.first, item.heardAt);
@@ -1791,13 +1806,9 @@ export class CanticleDelivery {
         if (a.pending.has(stream)) continue;
         if (a.announced.has(stream)) {
           this.#count(state, "appeared_repeat");
-        } else if (!keys.has(entry.key)) {
-          this.#count(state, "appeared_not_allowlisted");
-        } else if (entry.mode === "off" || entry.mode === "mute") {
-          this.#count(
-            state,
-            `appeared_${entry.mode === "mute" ? "muted" : "off"}`,
-          );
+        } else if (entry.items === 0) {
+          // No record on it a push could carry: passed over for good, as a record is.
+          this.#count(state, `appeared_${entry.passed ?? "off"}`);
         } else if (a.pending.size >= MAX_APPEARED_PENDING) {
           this.#count(state, "appeared_dropped");
         } else {
@@ -1810,21 +1821,33 @@ export class CanticleDelivery {
       }
       for (const [stream, entry] of a.pending) {
         const live = onAir.get(stream);
-        if (live !== undefined)
-          a.pending.set(stream, { ...live, first: entry.first });
+        if (live === undefined) continue;
+        if (live.items === 0) {
+          // What could be pushed on it is gone; what is left can't be: passed over.
+          a.pending.delete(stream);
+          this.#count(state, `appeared_${live.passed ?? "off"}`);
+        } else a.pending.set(stream, { ...live, first: entry.first });
       }
       a.rules = new Set(rules.map((rule) => rule.match));
     }
-    // A mute, or a mode gone off, since it was found passes it over for good.
+    // A reload that took the key off wakeKeys, a mute, or a mode gone off, since it was
+    // found passes it over for good.
     for (const [stream, entry] of a.pending) {
       const mode = modes.of({
         key: entry.key,
         station: entry.station,
         stream: entry.stream,
       });
-      if (mode === "off" || mode === "mute") {
+      const passed = !keys.has(entry.key)
+        ? "not_allowlisted"
+        : mode === "off" || mode === "mute"
+          ? mode === "mute"
+            ? "muted"
+            : "off"
+          : undefined;
+      if (passed !== undefined) {
         a.pending.delete(stream);
-        this.#count(state, `appeared_${mode === "mute" ? "muted" : "off"}`);
+        this.#count(state, `appeared_${passed}`);
       }
     }
     if (a.pending.size === 0) {
@@ -1834,8 +1857,9 @@ export class CanticleDelivery {
     }
     if (now < (a.since ?? now) + delivery.debounceMs) return;
     a.sent = a.sent.filter((at) => at > now - HOUR_MS);
+    // A push's holds, the shared push budget among them, then the notes' own budget.
     const held =
-      this.#gate(ear, view) ??
+      this.#hold(ear, view, delivery, state, now) ??
       (a.sent.length >= APPEARED_PER_HOUR ? "appeared_budget" : undefined);
     if (held !== undefined) {
       a.held = held;
@@ -1846,6 +1870,13 @@ export class CanticleDelivery {
       entries,
       config.limits.maxNotificationChars,
     );
+    // Spent before it goes, and saved with the cursor, as a record push's claim is: a
+    // restart keeps it in maxPushesPerHour. Given back if no connection takes it.
+    const before = state.cursor.pushes;
+    this.#spendPush(ear, state, [
+      ...before.filter((at) => at > now - HOUR_MS),
+      now,
+    ]);
     let taken: boolean;
     try {
       taken = this.#deps.notice(ear, notification);
@@ -1857,7 +1888,8 @@ export class CanticleDelivery {
       });
     }
     if (!taken) {
-      // No session's connection took it: it waits for the next pass, budget unspent.
+      // No session's connection took it: it waits for the next pass, budgets unspent.
+      this.#spendPush(ear, state, before);
       a.held = "not_taken";
       this.#count(state, "appeared_unsent");
       return;
@@ -1876,6 +1908,15 @@ export class CanticleDelivery {
       ear,
       streams: entries.length,
     });
+  }
+
+  /** Sets the push budget's spends (`cursor.pushes`) and saves them with the cursor. */
+  #spendPush(ear: string, state: EarState, pushes: number[]): void {
+    state.cursor = { ...state.cursor, pushes };
+    this.#deps.store.setRuntimeState(
+      `canticle.cursor.${ear}`,
+      JSON.stringify(state.cursor),
+    );
   }
 
   /**
@@ -2726,6 +2767,20 @@ export class CanticleDelivery {
     const now = this.#deps.clock.now();
     const state = this.#state(ear);
     state.cursor = this.#loadCursor(ear);
+    // The cursor given back is from before the reverted push; an appeared note sent since
+    // spent a push that no revert gives back, so it stays in the hour's budget.
+    const have = new Map<number, number>();
+    for (const at of state.cursor.pushes) have.set(at, (have.get(at) ?? 0) + 1);
+    const spent = state.appear.sent.filter((at) => {
+      const n = have.get(at) ?? 0;
+      if (n > 0) have.set(at, n - 1);
+      return n === 0 && at > now - HOUR_MS;
+    });
+    if (spent.length > 0) {
+      state.cursor.pushes = [...state.cursor.pushes, ...spent].sort(
+        (x, y) => x - y,
+      );
+    }
     this.#load(now, ear);
     const config = this.#deps.config();
     const delivery = canticleDelivers(config.canticle, ear)
