@@ -14,6 +14,8 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   utimesSync,
@@ -271,7 +273,9 @@ function recordingFs(r: {
     },
     lstat(path) {
       alive();
-      return systemSwapFs.lstat(path);
+      const stat = systemSwapFs.lstat(path);
+      const uid = stat === undefined ? undefined : r.hooks.uid?.(path);
+      return stat === undefined || uid === undefined ? stat : { ...stat, uid };
     },
     readAll(fd) {
       alive("read", paths.get(fd) ?? "");
@@ -2840,3 +2844,159 @@ test("config: a home with no .claude passes the default-dir check; EACCES on it 
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+// ---- fe#184 round 4: nobody else may remove the swap's hold ------------------------------------
+
+/** A hold dir made before arming, at `mode`. */
+function holdDirAt(h: Rig, mode: number): void {
+  mkdirSync(h.s.holdDir, { mode: 0o700 });
+  chmodSync(h.s.holdDir, mode);
+}
+
+const holdDirRefusals: Array<[string, (h: Rig) => void, RegExp]> = [
+  [
+    "a pre-existing 0777 hold dir",
+    (h) => holdDirAt(h, 0o777),
+    /rez hold dir must be a 0700 directory/u,
+  ],
+  [
+    "a 0750 hold dir",
+    (h) => holdDirAt(h, 0o750),
+    /rez hold dir must be a 0700 directory/u,
+  ],
+  [
+    "a symlinked hold dir",
+    (h) => {
+      const real = join(h.s.root, "real-hold-dir");
+      mkdirSync(real, { mode: 0o700 });
+      symlinkSync(real, h.s.holdDir);
+    },
+    /rez hold dir must be a 0700 directory/u,
+  ],
+  [
+    "a hold dir another user owns",
+    (h) => {
+      holdDirAt(h, 0o700);
+      h.r.hooks.uid = (path) => (path === h.s.holdDir ? 12345 : undefined);
+    },
+    /rez hold dir must be a 0700 directory/u,
+  ],
+  [
+    "a group-writable parent",
+    (h) => chmodSync(h.s.root, 0o770),
+    /parent lets another user rename it away/u,
+  ],
+  [
+    "a sticky parent the daemon's user owns, writable by others",
+    (h) => chmodSync(h.s.root, 0o1777),
+    /parent lets another user rename it away/u,
+  ],
+  [
+    "a parent another user owns",
+    (h) => {
+      const parent = realpathSync(h.s.root);
+      h.r.hooks.uid = (path) => (path === parent ? 12345 : undefined);
+    },
+    /parent lets another user rename it away/u,
+  ],
+];
+for (const [name, setup, why] of holdDirRefusals) {
+  withSeat(
+    `hold dir: ${name} refuses at arm, and nothing is stopped`,
+    async (h) => {
+      try {
+        setup(h);
+        assert.match(
+          await arm(h),
+          new RegExp(`^not armed: .*${why.source}`, "u"),
+        );
+        assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "none");
+        assert.deepEqual(h.procs.terms, []);
+      } finally {
+        chmodSync(h.s.root, 0o700);
+      }
+    },
+  );
+}
+
+withSeat(
+  "hold dir: a 0777 hold dir made after arming refuses at the take: never reaches SIGTERM",
+  async (h) => {
+    await arm(h);
+    h.world.onSleep = () => {
+      h.world.onSleep = undefined;
+      holdDirAt(h, 0o777);
+    };
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.match(
+      state(h).swap?.why ?? "",
+      /rez hold dir must be a 0700 directory/u,
+    );
+    assert.deepEqual(h.procs.terms, []);
+    assert.equal(existsSync(h.s.hold), false, "nothing written into it");
+  },
+);
+
+withSeat(
+  "hold dir: loosened to 0777 between the take and SIGTERM: refused before the stop, its own hold released",
+  async (h) => {
+    await arm(h);
+    h.r.hooks.afterWrite = (path) => {
+      if (path === h.s.hold) chmodSync(h.s.holdDir, 0o777);
+    };
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.match(
+      state(h).swap?.why ?? "",
+      /rez hold dir must be a 0700 directory/u,
+    );
+    assert.deepEqual(h.procs.terms, [], "never signalled");
+    assert.equal(existsSync(h.s.hold), false, "its own hold released");
+    assert.equal(state(h).swap?.hold, null);
+  },
+);
+
+withSeat("hold dir: a pre-existing 0700 hold dir passes", async (h) => {
+  holdDirAt(h, 0o700);
+  assert.match(await arm(h), /^armed/u);
+  assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "written");
+});
+
+withSeat(
+  "hold dir: a sticky parent root owns, writable by others (like /tmp), passes",
+  async (h) => {
+    const parent = realpathSync(h.s.root);
+    chmodSync(h.s.root, 0o1777);
+    h.r.hooks.uid = (path) => (path === parent ? 0 : undefined);
+    try {
+      assert.match(await arm(h), /^armed/u);
+    } finally {
+      chmodSync(h.s.root, 0o700);
+    }
+  },
+);
+
+withSeat("hold dir: the swap makes it 0700 and checks it after", async (h) => {
+  await arm(h);
+  h.world.captures = [IDLE_BOX, BUSY];
+  await h.swap.seam(EAR, SESSION, CLAUDE);
+  assert.equal(lstatSync(h.s.holdDir).mode & 0o777, 0o700);
+});
+
+withSeat(
+  "hold dir: gone (renamed away) between the take and SIGTERM: refused before the stop",
+  async (h) => {
+    await arm(h);
+    let reads = 0;
+    const tmux = h.deps.tmux;
+    h.deps.tmux = async (argv) => {
+      // The commit-point pane read comes after the take and its rez check.
+      if (argv.includes("display-message") && ++reads === 2) {
+        renameSync(h.s.holdDir, join(h.s.root, "moved-away"));
+      }
+      return tmux(argv);
+    };
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.match(state(h).swap?.why ?? "", /rez hold dir is gone/u);
+    assert.deepEqual(h.procs.terms, []);
+  },
+);

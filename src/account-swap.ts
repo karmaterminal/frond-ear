@@ -27,7 +27,9 @@
  *   SIGTERM. Delivery is held from the first pane read. SIGTERM only, waited for, bounded.
  * - **The rez hold** (q2, 🌿 on #181), in a file of its own. rez (frond-fleet >= 0.2.30) holds
  *   a seat while its plain SEAT_REZ_DISABLED file exists or `${SEAT_REZ_DISABLED}.d/` holds a
- *   regular non-dot file. The swap writes only `frond-ear-swap.<ear>` in that dir (config
+ *   regular non-dot file. The dir must be a 0700 directory of the daemon's user, in a parent no
+ *   one else can rename it out of (checked at arm, at the take and right before the stop). The
+ *   swap writes only `frond-ear-swap.<ear>` in that dir (config
  *   `rezHoldDir`) and removes only that name, after checking its nonce: it never reads, renames
  *   or removes the plain file a person uses, so it can never remove a person's hold. The seat's
  *   own `seat-rez.sh --is-held` (config `rezScript`) is asked, never assumed: at arm (a reader
@@ -1101,6 +1103,8 @@ export class AccountSwap {
     if (current && current.hold !== null) {
       return "not armed: the last swap's rez hold is not released yet (a restart's recover retries it)";
     }
+    const dirWhy = this.checkHoldDir(ear, holdPaths(config, ear).dir, "arm");
+    if (dirWhy !== null) return `not armed: ${dirWhy}`;
     // The seat's own rez, asked: an older one that ignores the hold dir can't be armed against.
     const answer = await this.ask(ear, config);
     if (answer === "held") {
@@ -1371,6 +1375,10 @@ export class AccountSwap {
       ...tree,
     ]);
     if (others !== null) return await this.abandon(ear, record, others);
+    // The hold dir again, right before the stop: loosened since the take, the swap's hold could
+    // be removed by someone else before rez reads it.
+    const dirNow = this.checkHoldDir(ear, holdPaths(config, ear).dir, "stop");
+    if (dirNow !== null) return await this.abandon(ear, record, dirNow);
 
     record.sessionId = sessionId;
     record.claudePid = claudePid;
@@ -1740,6 +1748,65 @@ export class AccountSwap {
 
   // ---- the rez hold (q2) -------------------------------------------------------------------
 
+  /**
+   * Null when nobody but the daemon's user can remove the swap's hold, else why. The rez hold
+   * dir must be a real directory (not a symlink) of the daemon's user with no group or other
+   * permission bits; its parent must be the daemon's user's or root's and not writable by group
+   * or others, unless it is sticky and root's (like /tmp), or someone could rename the dir away.
+   * `when`: at arm an absent dir is fine (only its parent is checked); at the take it is made
+   * 0700 (its parent fsynced) and then checked the same way; right before the stop it must be
+   * there, since the swap's hold is in it. Never throws.
+   */
+  private checkHoldDir(
+    ear: string,
+    dir: string,
+    when: "arm" | "take" | "stop",
+  ): string | null {
+    const { fs } = this.deps;
+    const uid = this.deps.procs.uid();
+    try {
+      const parentPath = fs.realpath(dirname(dir));
+      const parent = fs.lstat(parentPath);
+      const writable = parent !== undefined && (parent.mode & 0o022) !== 0;
+      const sticky = parent !== undefined && (parent.mode & 0o1000) !== 0;
+      if (
+        parent === undefined ||
+        !parent.isDirectory ||
+        (parent.uid !== uid && parent.uid !== 0) ||
+        (writable && !(sticky && parent.uid === 0))
+      ) {
+        return "the rez hold dir's parent lets another user rename it away (it must be the daemon's user's or root's, and not writable by group or others unless sticky and root's)";
+      }
+      let stat = fs.lstat(dir);
+      if (stat === undefined) {
+        if (when === "arm") return null;
+        if (when === "stop") {
+          return "the rez hold dir is gone (renamed or removed), so the swap's hold is not where rez reads it";
+        }
+        try {
+          fs.mkdir(dir, 0o700);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        }
+        this.fsyncDir(dirname(dir));
+        stat = fs.lstat(dir);
+      }
+      if (
+        stat === undefined ||
+        !stat.isDirectory ||
+        stat.isSymbolicLink ||
+        stat.uid !== uid ||
+        (stat.mode & 0o077) !== 0
+      ) {
+        return "the rez hold dir must be a 0700 directory of the daemon's user (not a symlink, no group or other permissions)";
+      }
+      return null;
+    } catch (error) {
+      this.unexpected(ear, "hold_dir", error);
+      return `the rez hold dir can't be checked (${errorCode(error)})`;
+    }
+  }
+
   private holdText(nonce: string): Buffer {
     return Buffer.from(`frond-ear account swap ${nonce}\n`);
   }
@@ -1772,30 +1839,10 @@ export class AccountSwap {
       this.save(ear);
     };
     const { fs } = this.deps;
-    try {
-      let stat = fs.lstat(dir);
-      if (stat === undefined) {
-        try {
-          fs.mkdir(dir, 0o700);
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-        }
-        this.fsyncDir(dirname(dir));
-        stat = fs.lstat(dir);
-      }
-      if (
-        stat === undefined ||
-        !stat.isDirectory ||
-        stat.isSymbolicLink ||
-        stat.uid !== this.deps.procs.uid()
-      ) {
-        forget();
-        return "the rez hold dir is not a plain directory of the daemon's user";
-      }
-    } catch (error) {
-      this.unexpected(ear, "hold_dir", error);
+    const ready = this.checkHoldDir(ear, dir, "take");
+    if (ready !== null) {
       forget();
-      return `the rez hold dir could not be made ready (${errorCode(error)})`;
+      return ready;
     }
     let fd: number;
     try {

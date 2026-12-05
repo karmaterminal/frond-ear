@@ -1115,6 +1115,12 @@ Its config shape, checked in this order before that last refusal:
   to `.credentials.json.frond-ear-swap` (`0600`) beside it, fsynced, every check again, renamed
   over it, the directory fsynced, read back. A failed read-back restores the backup once and
   marks the target ineligible. `backupDir` and the temp are never sent as files.
+- Nobody but the daemon's user may be able to remove the swap's hold: at arm, at the take and
+  right before the stop, the hold dir must be a real directory (not a symlink) of the daemon's
+  user with no group or other permissions, and its parent the daemon's user's or root's and not
+  writable by group or others (unless sticky and root's, like `/tmp`). The swap makes it `0700`
+  when it is absent; rez's own `.d` should be `0700` too. Anything else refuses, and nothing is
+  stopped.
 - A release that fails keeps the hold on record, says so, and is retried after a restart. A
   file at the swap's own hold name that isn't its own is left in place, and the swap halts.
 - A seat whose config dir is `~/.claude` by real path (a symlink alias included) is refused: a
