@@ -1819,11 +1819,15 @@ It is slice 1 of Mirari's Wake (binary-canticle#119): a summons will sing on str
   characters (lowercase letters, digits, `-`, a letter first) plus `*`. A dot in the station, an empty segment,
   `**`, more than four stream segments or any other character fails config load.
 - **`ears`** names the ears it tunes for (each must exist). **`mode`** is a delivery mode (`immediate`, `digest`
-  or `off`) and is required. A stream a rule takes in is delivered in the rule's mode instead of the ear's own
-  `mode`, but never above a `stations` entry naming its station: a pattern doesn't widen what the config says of a
-  station by name or key. The first rule in config order that matches decides, whatever its mode: a stream whose
-  first matching rule is `off` is tuned for `hear` and the guide and pushes nothing, and a later rule that pushes
-  doesn't override it. An ear a rule names with no `delivery` entry gets the default one (`off`).
+  or `off`) and is required.
+- **Which rule decides.** Rules govern only auto-tuned streams: ones a rule takes in that the ear's own
+  `canticle.tune` doesn't name. A stream `canticle.tune` names is the ear's explicit choice and keeps the ear's own
+  mode and delivery; no rule widens or lowers it, an `off` rule included, and it is never announced. For an
+  auto-tuned stream, the first rule in config order that matches decides, whatever its mode, and it is delivered in
+  that rule's mode instead of the ear's own `mode`, but never above a `stations` entry naming its station: a
+  pattern doesn't widen what the config says of a station by name or key. A stream whose first matching rule is
+  `off` is tuned for `hear` and the guide only, and pushes nothing (no record, no appeared note); a later rule that
+  pushes doesn't override it. An ear a rule names with no `delivery` entry gets the default one (`off`).
 - It **never widens the push boundary.** A record on an auto-tuned stream is pushed only as any record is: its
   key on `wakeKeys`, a class that key may wake with (or a grant, or a standing wake below), hop 0, not
   wake-derived, no mute. Whether a pattern may ever wake on keys that aren't on `wakeKeys` is open (#119 Q4).
@@ -1851,7 +1855,9 @@ The rule already tunes it; the note says so once.
   `appeared_off`, `appeared_muted`. A stream whose first matching rule is `off` is never announced.
 - It goes under every hold a record push does (paused, no session, breaker, and the push budget) and spends one
   push of `maxPushesPerHour`, shared with records: a note can hold a record back, and a record a note
-  (`appeared.held: "push_budget"`). A revert that gives back a record push never gives back a note's.
+  (`appeared.held: "push_budget"`). A revert that gives back a record push never gives back a note's, with one
+  limit: which pushes were notes is kept in memory, so a revert at the first attach after a crash can give back
+  the spend of a note sent before the crash, at most once (one push of the hour's budget).
 - Rate limits: a stream is announced at most once an hour (`appeared_repeat`); an ear gets at most 12 notes an
   hour, and what the budget holds waits and goes together when it frees; streams found within the ear's
   `debounceMs` of each other share one note; a note names 10 streams and counts the rest. At most 256 wait
@@ -1860,8 +1866,8 @@ The rule already tunes it; the note says so once.
   (`notes`, `pending`, `held`, `notesLastHour`, `maxPerHour`).
 
 **Standing wake allowance (off; decision pending).** A rule may carry
-`"wake": { "classes": ["ambient"], "collapseSeconds": 60 }`: those classes may wake the ear from what the rule
-takes in, as a `wake_grant` would, without a session asking and without a TTL. That goes past binary-canticle#176
+`"wake": { "classes": ["ambient"], "collapseSeconds": 60 }`: those classes may wake the ear from the auto-tuned
+streams the rule decides (never a stream `canticle.tune` names), as a `wake_grant` would, without a session asking and without a TTL. That goes past binary-canticle#176
 decision 1, which holds a grant to a visit, at most 24 h ("a visit, not a habit"), and figs hasn't decided whether
 a standing allowance may exist (#119 Q4). So it ships off:
 

@@ -114,7 +114,7 @@ import { iso, joinedLate, onAir, renderItem, secs, token } from "./hear.ts";
 import { CLASS_BY_NAME } from "./ids.ts";
 import type { HearView, LiveItem } from "./receptor.ts";
 import type { LiveDrop, LiveOmission } from "./records.ts";
-import { globTunes } from "./tune.ts";
+import { globTunes, tunes } from "./tune.ts";
 
 /** How often each delivering ear's view is read. */
 export const POLL_MS = 1_000;
@@ -189,16 +189,43 @@ const MAX_APPEARED_PENDING = 256;
 const APPEARED_NAMED = 10;
 
 /**
- * The `canticle.autoTune` rule that decides a stream for an ear: the first, in config
- * order, that matches it, whatever its mode. An `off` rule that decides a stream tunes it
- * for `hear` and the guide and pushes nothing from it: a later rule never overrides it.
+ * An ear's `canticle.autoTune` rules, with its own `canticle.tune`: a stream that names is
+ * the ear's explicit choice, and no rule decides it.
+ */
+interface EarAutoTune {
+  rules: readonly AutoTuneRule[];
+  tune: readonly string[];
+}
+
+const NO_AUTO_TUNE: EarAutoTune = { rules: [], tune: [] };
+
+/** The ear's rules and tune, as the config has them now. */
+function earAutoTune(
+  canticle: CanticleConfig | undefined,
+  ear: string,
+): EarAutoTune {
+  return {
+    rules: autoTuneRules(canticle, ear),
+    tune: canticle?.tune[ear] ?? [],
+  };
+}
+
+/**
+ * The `canticle.autoTune` rule that decides a stream for an ear, or undefined. Rules decide
+ * only auto-tuned streams: one the ear's own `canticle.tune` names keeps the ear's mode and
+ * delivery, and no rule widens or lowers it, an `off` rule included. Of the rest, the first
+ * rule in config order that matches decides, whatever its mode: an `off` rule tunes it for
+ * `hear` and the guide and pushes nothing from it, and a later rule never overrides it.
  */
 function ruleFor(
-  rules: readonly AutoTuneRule[],
+  auto: EarAutoTune,
   station: string,
   stream: string,
 ): AutoTuneRule | undefined {
-  return rules.find((rule) => globTunes(rule.match, station, stream));
+  if (auto.rules.length === 0 || tunes(auto.tune, station, stream)) {
+    return undefined;
+  }
+  return auto.rules.find((rule) => globTunes(rule.match, station, stream));
 }
 
 /** The longest a `wake_grant` may last (binary-canticle#176 decision 1): a visit, not a habit. */
@@ -1069,14 +1096,14 @@ const scopesOf = (target: Target): string[] =>
 class Modes {
   readonly #delivery: CanticleEarDelivery;
   readonly #choices: readonly CanticleChoice[];
-  readonly #rules: readonly AutoTuneRule[];
+  readonly #rules: EarAutoTune;
   readonly muted: string | undefined;
 
   constructor(
     delivery: CanticleEarDelivery,
     choices: readonly CanticleChoice[],
     muted: string | undefined,
-    rules: readonly AutoTuneRule[] = [],
+    rules: EarAutoTune = NO_AUTO_TUNE,
   ) {
     this.#delivery = delivery;
     this.#choices = choices;
@@ -1087,8 +1114,9 @@ class Modes {
   /**
    * A station's ceiling: its entry in `stations`, by key id or by name (the narrower,
    * when both have one), else the ear's `mode`. A stream a `canticle.autoTune` rule
-   * decides takes the rule's mode in place of the ear's, never above a `stations` entry:
-   * a pattern never widens what the config says of a station by name or key.
+   * decides (an auto-tuned one: not named in the ear's `canticle.tune`) takes the rule's
+   * mode in place of the ear's, never above a `stations` entry: a pattern never widens
+   * what the config says of a station by name or key.
    */
   ceiling(target: Target): CanticleMode {
     let ceiling: CanticleMode | undefined;
@@ -1147,7 +1175,7 @@ class Modes {
     return [
       this.#delivery.mode,
       ...Object.values(this.#delivery.stations),
-      ...this.#rules.map((rule) => rule.mode),
+      ...this.#rules.rules.map((rule) => rule.mode),
     ].some((mode) => RANK[mode] > 0);
   }
 
@@ -1173,18 +1201,18 @@ class Boundary {
   readonly #grants: readonly CanticleWakeGrant[];
   readonly #capability: HearView["capability"];
   /** The ear's autoTune rules, read for their standing wakes only when the config allows. */
-  readonly #rules: readonly AutoTuneRule[];
+  readonly #rules: EarAutoTune;
 
   constructor(
     canticle: CanticleConfig,
     grants: readonly CanticleWakeGrant[] = [],
     capability?: HearView["capability"],
-    rules: readonly AutoTuneRule[] = [],
+    rules: EarAutoTune = NO_AUTO_TUNE,
   ) {
     this.#classes = configuredClasses(canticle);
     this.#grants = grants;
     this.#capability = capability;
-    this.#rules = canticle.allowStandingWake ? rules : [];
+    this.#rules = canticle.allowStandingWake ? rules : NO_AUTO_TUNE;
   }
 
   /**
@@ -1505,7 +1533,7 @@ export class CanticleDelivery {
       canticle,
       this.#grants(ear, state, now),
       view.capability,
-      autoTuneRules(canticle, ear),
+      earAutoTune(canticle, ear),
     );
     // Before anything heard this pass is judged: a refresh of a record withdrawn in the
     // same pass is then news, not a collapse.
@@ -1733,8 +1761,9 @@ export class CanticleDelivery {
    * note goes under every hold a record push does (`#hold`: pause, no session, breaker,
    * the push budget) and spends a push of `maxPushesPerHour`, shared with records.
    *
-   * Only a rule that pushes announces: a stream whose first matching rule is `off` is
-   * tuned for `hear` only, and never news.
+   * Only an auto-tuned stream is news (one the ear's `canticle.tune` names is its own
+   * choice, never announced), and only under a rule that pushes: a stream whose first
+   * matching rule is `off` is tuned for `hear` only.
    *
    * What counts as new: a stream on air now that wasn't at the last pass the source could
    * see the whole air (listening, not blind, not joined late). A stream on air when its
@@ -1755,8 +1784,8 @@ export class CanticleDelivery {
     now: number,
   ): void {
     const a = state.appear;
-    const all = autoTuneRules(config.canticle, ear);
-    const rules = all.filter((rule) => rule.mode !== "off");
+    const auto = earAutoTune(config.canticle, ear);
+    const rules = auto.rules.filter((rule) => rule.mode !== "off");
     for (const [stream, at] of a.announced) {
       if (at <= now - APPEARED_STREAM_QUIET_MS) a.announced.delete(stream);
     }
@@ -1771,8 +1800,9 @@ export class CanticleDelivery {
     if (view.listening && !view.blind && view.joinedLate === undefined) {
       const onAir = new Map<string, Appeared>();
       for (const item of liveNow(view)) {
-        // The first matching rule decides, whatever its mode: an `off` one announces nothing.
-        const rule = ruleFor(all, item.station, item.stream);
+        // Only an auto-tuned stream is news, and the first matching rule decides it,
+        // whatever its mode: an `off` one announces nothing.
+        const rule = ruleFor(auto, item.station, item.stream);
         if (rule === undefined || rule.mode === "off") continue;
         const stream = streamOf(item);
         let entry = onAir.get(stream);
@@ -3005,7 +3035,7 @@ export class CanticleDelivery {
       canticle.delivery[ear]!,
       this.#deps.store.canticleAttention(ear, now),
       muted,
-      autoTuneRules(canticle, ear),
+      earAutoTune(canticle, ear),
     );
   }
 

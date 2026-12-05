@@ -447,6 +447,92 @@ test("autoTune: the first matching rule decides, whatever its mode; a later rule
   }
 });
 
+test("autoTune: a stream the ear names in canticle.tune keeps the ear's own mode; no rule lowers or widens it, nor announces it", async () => {
+  // The rig's canticle.tune is TUNE: `*:ops.fleet` and `*:ops.deploy`.
+  {
+    const { h, host } = rig({
+      autoTune: [
+        { match: "ops:ops.fleet", ears: ["scribe"], mode: "off" },
+        { match: "*:ops.*", ears: ["scribe"], mode: "immediate" },
+      ],
+      delivery: { scribe: { mode: "immediate" } },
+    });
+    try {
+      const shim = h.attach("scribe", { sessionId: SESSION });
+      h.timers.advance(1_000);
+      host.sing(1, { stream: "ops.fleet" });
+      host.sing(2, { stream: "ops.deploy" });
+      h.timers.advance(10_000);
+      assert.deepEqual(
+        records(shim)
+          .flatMap((push) => order(push.content))
+          .sort(),
+        ["ops:ops.deploy/2", "ops:ops.fleet/1"],
+        "an off rule matching first doesn't lower a tuned stream",
+      );
+      assert.equal(appeared(shim).length, 0, "a tuned stream is never news");
+      const guide = JSON.parse(
+        (await h.call(shim, "canticle_guide", {})).text,
+      ) as {
+        rows: Array<{ station: string; stream: string; delivery: string }>;
+      };
+      assert.deepEqual(
+        guide.rows
+          .map((row) => `${row.station}:${row.stream}:${row.delivery}`)
+          .sort(),
+        ["ops:ops.deploy:immediate", "ops:ops.fleet:immediate"],
+      );
+    } finally {
+      h.dispose();
+    }
+  }
+  // Nor does a pushing rule widen it: the ear's `off` stands for its own tuned streams.
+  {
+    const { h, host } = rig({
+      autoTune: [{ match: "*:ops.*", ears: ["scribe"], mode: "immediate" }],
+      delivery: { scribe: { mode: "off" } },
+    });
+    try {
+      const shim = h.attach("scribe", { sessionId: SESSION });
+      h.timers.advance(1_000);
+      host.sing(1, { stream: "ops.deploy" });
+      host.sing(2, { stream: "ops.other" });
+      h.timers.advance(10_000);
+      assert.deepEqual(
+        records(shim).flatMap((push) => order(push.content)),
+        ["ops:ops.other/2"],
+        "only the auto-tuned stream goes in the rule's mode",
+      );
+      assert.equal(appeared(shim).length, 1);
+      assert.match(appeared(shim)[0]!.content, /ops:ops\.other /u);
+      assert.doesNotMatch(appeared(shim)[0]!.content, /ops:ops\.deploy/u);
+    } finally {
+      h.dispose();
+    }
+  }
+});
+
+test("autoTune: the same off-first stream not in canticle.tune is hear-only: no push, no appeared note, whatever the ear's mode", async () => {
+  const { h, host } = rig({
+    autoTune: [
+      { match: "ops:quiet", ears: ["scribe"], mode: "off" },
+      { match: "*:quiet", ears: ["scribe"], mode: "immediate" },
+    ],
+    delivery: { scribe: { mode: "immediate" } },
+  });
+  try {
+    const shim = h.attach("scribe", { sessionId: SESSION });
+    h.timers.advance(1_000);
+    host.sing(1, { stream: "quiet", text: "ops quiet: hear only" });
+    h.timers.advance(10_000);
+    assert.match((await h.call(shim, "hear", {})).text, /> ops quiet/u);
+    assert.equal(records(shim).length, 0);
+    assert.equal(appeared(shim).length, 0);
+  } finally {
+    h.dispose();
+  }
+});
+
 // --- the appeared note -----------------------------------------------------------------
 
 test("appeared: the first matching rule decides; a stream an earlier off rule takes in is never announced", () => {
