@@ -1847,6 +1847,10 @@ The rule already tunes it; the note says so once.
 - "Before" means the last pass at which the source could see the whole air (listening, not blind, not joined
   late). A stream already on air when its rule first came, at the daemon's start or at the reload that added it,
   is not news. All of this is in memory: a restart announces nothing already on air.
+- A note names only streams still on air at the last such pass, and checks each against the push boundary below
+  again just before it goes: one with no record a push could still carry is passed over. One found and gone off air
+  before its note goes is passed over (`appeared_expired`); if it comes back on air, it is found anew, as any new
+  stream, and waits its own `debounceMs`. One announced already isn't announced again within the hour.
 - It is a push, so it keeps the record push boundary. A stream is announced only for records on it a push could
   carry: the key on `wakeKeys`, hop 0, not wake-derived, a mode that pushes, a class the key (or a grant, or a
   standing wake) lets wake, the manifest's grant of that class, and no mute; the note's `classes` and `items` count

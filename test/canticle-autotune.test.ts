@@ -689,6 +689,52 @@ test("appeared: one metadata-only note per new matching stream, coalesced, never
   }
 });
 
+test("appeared: a stream that goes off air before its note is due is passed over (appeared_expired); one still on air is announced", () => {
+  const { h, host } = rig({ autoTune: [EMERGENCY] });
+  try {
+    const shim = h.attach("scribe", { sessionId: SESSION });
+    h.timers.advance(1_000);
+    host.sing(1, { station: "alpha", stream: "emergency", ttlMs: 2_000 });
+    host.sing(2, { stream: "emergency", ttlMs: 600_000 });
+    h.timers.advance(1_000);
+    assert.equal(status(h).autoTune!.appeared.pending, 2, "both found");
+    h.timers.advance(10_000);
+    assert.equal(appeared(shim).length, 1);
+    const note = appeared(shim)[0]!;
+    assert.equal(note.meta.count, "1", "only the stream still on air");
+    assert.match(note.content, /\[canticle:appeared\] ops:emergency /u);
+    assert.doesNotMatch(note.content, /alpha:emergency/u);
+    assert.equal(status(h).counts.appeared_expired, 1);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("appeared: a stream off air and back before its note is new again, with its own debounce", () => {
+  const { h, host } = rig({ autoTune: [EMERGENCY] });
+  try {
+    const shim = h.attach("scribe", { sessionId: SESSION });
+    h.timers.advance(1_000);
+    host.sing(1, { station: "alpha", stream: "emergency", ttlMs: 2_000 });
+    h.timers.advance(4_000);
+    assert.equal(status(h).counts.appeared_expired, 1, "gone: passed over");
+    assert.equal(status(h).autoTune!.appeared.pending, 0);
+    host.sing(2, { station: "alpha", stream: "emergency", ttlMs: 600_000 });
+    h.timers.advance(3_000);
+    assert.equal(appeared(shim).length, 0, "back: its debounce starts again");
+    h.timers.advance(5_000);
+    assert.equal(appeared(shim).length, 1, "then one note");
+    assert.match(
+      appeared(shim)[0]!.content,
+      /\[canticle:appeared\] alpha:emergency /u,
+    );
+    h.timers.advance(60_000);
+    assert.equal(appeared(shim).length, 1, "once");
+  } finally {
+    h.dispose();
+  }
+});
+
 test("appeared: rate-limited per ear and per stream; a burst is one note naming each stream", () => {
   const { h, host } = rig({
     autoTune: [{ match: "ops:wake.*", ears: ["scribe"], mode: "digest" }],
@@ -707,9 +753,10 @@ test("appeared: rate-limited per ear and per stream; a burst is one note naming 
     host.sing(10, { stream: "wake.s1" });
     h.timers.advance(10_000);
     assert.equal(appeared(shim).length, 1, "a stream once an hour at most");
-    // A new stream every 10 s: the ear's hourly budget of notes holds the rest.
+    // A new stream every 10 s: the ear's hourly budget of notes holds the rest. They stay
+    // on air through the hour: one gone off air before its note is never announced.
     for (let n = 20; n < 40; n++) {
-      host.sing(n, { stream: `wake.t${n}` });
+      host.sing(n, { stream: `wake.t${n}`, ttlMs: 7_200_000 });
       h.timers.advance(10_000);
     }
     const cap = status(h).autoTune!.appeared.maxPerHour;

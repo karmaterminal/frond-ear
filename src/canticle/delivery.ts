@@ -903,7 +903,7 @@ interface EarState {
     announced: Map<string, number>;
     /** Streams found and not yet announced, oldest first. */
     pending: Map<string, Appeared>;
-    /** When the oldest pending stream was found. */
+    /** When the oldest stream still pending was found. */
     since?: number;
     held?: string;
     /** When each note of the last hour went out. */
@@ -925,6 +925,10 @@ interface Appeared {
   first: number;
   /** With no such item: why the first one on air is passed over (`#passOver`). */
   passed?: string;
+  /** Those items, as the last complete pass saw them: read again before every send. */
+  records: LiveItem[];
+  /** When it was found (pending since), for the debounce. */
+  found: number;
 }
 
 /** One stream's missed records as `canticle.withheld.<ear>` saves them. */
@@ -1816,6 +1820,8 @@ export class CanticleDelivery {
             classes: new Set(),
             items: 0,
             first: Infinity,
+            records: [],
+            found: now,
           };
           onAir.set(stream, entry);
         }
@@ -1828,6 +1834,7 @@ export class CanticleDelivery {
         entry.classes.add(classToken(item.class));
         entry.items += 1;
         entry.first = Math.min(entry.first, item.heardAt);
+        entry.records.push(item);
       }
       for (const [stream, entry] of onAir) {
         const known = a.known.has(stream);
@@ -1843,7 +1850,6 @@ export class CanticleDelivery {
           this.#count(state, "appeared_dropped");
         } else {
           a.pending.set(stream, entry);
-          a.since ??= now;
         }
       }
       for (const stream of [...a.known.keys()]) {
@@ -1851,33 +1857,49 @@ export class CanticleDelivery {
       }
       for (const [stream, entry] of a.pending) {
         const live = onAir.get(stream);
-        if (live === undefined) continue;
-        if (live.items === 0) {
+        if (live === undefined) {
+          // Off air before its note went: not on air now, so nothing to announce. If it
+          // comes back it is news again, found anew, with its own debounce.
+          a.pending.delete(stream);
+          this.#count(state, "appeared_expired");
+        } else if (live.items === 0) {
           // What could be pushed on it is gone; what is left can't be: passed over.
           a.pending.delete(stream);
           this.#count(state, `appeared_${live.passed ?? "off"}`);
-        } else a.pending.set(stream, { ...live, first: entry.first });
+        } else {
+          a.pending.set(stream, {
+            ...live,
+            first: entry.first,
+            found: entry.found,
+          });
+        }
       }
       a.rules = new Set(rules.map((rule) => rule.match));
     }
-    // A reload that took the key off wakeKeys, a mute, or a mode gone off, since it was
-    // found passes it over for good.
+    // Before any send, on every pass: a stream goes only while it was on air at the last
+    // complete pass, and only while `#passOver` still admits one of its records then (a
+    // reload that took the key off wakeKeys, a mute, a mode gone off or a grant lapsed
+    // since passes it over for good).
     for (const [stream, entry] of a.pending) {
-      const mode = modes.of({
-        key: entry.key,
-        station: entry.station,
-        stream: entry.stream,
-      });
-      const passed = !keys.has(entry.key)
-        ? "not_allowlisted"
-        : mode === "off" || mode === "mute"
-          ? mode === "mute"
-            ? "muted"
-            : "off"
-          : undefined;
-      if (passed !== undefined) {
+      if (!a.known.has(stream)) {
         a.pending.delete(stream);
-        this.#count(state, `appeared_${passed}`);
+        this.#count(state, "appeared_expired");
+        continue;
+      }
+      let passed: string | undefined;
+      const admitted = entry.records.filter((item) => {
+        const why = this.#passOver(item, keys, modes);
+        passed ??= why;
+        return why === undefined;
+      });
+      if (admitted.length === 0) {
+        a.pending.delete(stream);
+        this.#count(state, `appeared_${passed ?? "off"}`);
+      } else if (admitted.length < entry.records.length) {
+        entry.records = admitted;
+        entry.items = admitted.length;
+        entry.classes = new Set(admitted.map((item) => classToken(item.class)));
+        entry.first = Math.min(...admitted.map((item) => item.heardAt));
       }
     }
     if (a.pending.size === 0) {
@@ -1885,6 +1907,7 @@ export class CanticleDelivery {
       delete a.held;
       return;
     }
+    a.since = Math.min(...[...a.pending.values()].map((entry) => entry.found));
     if (now < (a.since ?? now) + delivery.debounceMs) return;
     a.sent = a.sent.filter((at) => at > now - HOUR_MS);
     // A push's holds, the shared push budget among them, then the notes' own budget.
