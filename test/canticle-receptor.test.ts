@@ -142,6 +142,8 @@ const config = (over: Partial<CanticleConfig> = {}): CanticleConfig => ({
   port: 0, // tests bind an ephemeral port
   binding: "lan",
   tune: { gloss: ["*:chatter"], other: ["test2:chatter"] },
+  autoTune: [],
+  allowStandingWake: false,
   source: "embedded",
   hostSocket: "/nonexistent/canticle.sock",
   wakeKeys: [],
@@ -284,6 +286,9 @@ test("config: canticle defaults and validation", () => {
     port: 9999,
     binding: "lan",
     tune: { gloss: ["*:ops.fleet"] },
+    // binary-canticle#119 slice 1: no rules, and no standing wake allowance, unless set.
+    autoTune: [],
+    allowStandingWake: false,
     source: "embedded",
     hostSocket: c.canticle!.hostSocket,
     wakeKeys: [],

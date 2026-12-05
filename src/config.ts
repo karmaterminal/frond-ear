@@ -156,6 +156,20 @@ export interface CanticleConfig {
   /** Per ear, the `station:stream` pairs it hears; `*` matches any station. */
   tune: Record<string, string[]>;
   /**
+   * Rules that tune streams by pattern (binary-canticle#119 slice 1), read again on every
+   * config reload, unlike `tune`. Each takes in what its glob `match` matches, for its
+   * `ears`, delivered in its `mode`; a stream that first comes on air under one gets one
+   * metadata-only "appeared" note. Empty by default.
+   */
+  autoTune: AutoTuneRule[];
+  /**
+   * Whether an `autoTune` rule may carry a standing `wake` allowance. Off by default: the
+   * room hasn't decided whether a standing allowance may exist at all (binary-canticle#176
+   * decision 1 holds a session's `wake_grant` to a visit, at most 24 h), so a rule with a
+   * `wake` is refused unless this is true.
+   */
+  allowStandingWake: boolean;
+  /**
    * `embedded` (default): frond-ear runs its own listener, only where it is the host's
    * one listener (RFC-0001 §14). `host-daemon`: frond-ear binds nothing and reads
    * record v1 from the host daemon's socket (§11.1, §14.18; binary-canticle#65).
@@ -304,10 +318,92 @@ export interface CanticleEarDelivery {
 /** RFC-0001 §14.10: wakes are coalesced over at least 5 s. */
 export const CANTICLE_MIN_COALESCE_MS = 5_000;
 
+/** One `canticle.autoTune` rule (binary-canticle#119 slice 1). */
+export interface AutoTuneRule {
+  /** `station:stream`, globbed one segment at a time (canticle/tune.ts). */
+  match: string;
+  /** The ears it tunes for. */
+  ears: string[];
+  /** The delivery mode of what it takes in, as a `canticle.delivery` mode. */
+  mode: CanticleMode;
+  /**
+   * A standing wake allowance: these classes may wake the ear from what the rule takes in,
+   * as a `wake_grant` would, with no TTL, and at most once per `collapseMs` (at least 60 s).
+   * Only with `canticle.allowStandingWake`. Never widens `wakeKeys` or any other gate.
+   */
+  wake?: { classes: string[]; collapseMs: number };
+}
+
+/** The shortest a standing wake allowance may collapse its wakes to. */
+export const STANDING_WAKE_MIN_COLLAPSE_S = 60;
+
+/** The most `canticle.autoTune` rules a config may hold. */
+const MAX_AUTO_TUNE_RULES = 64;
+
+/** The `canticle.autoTune` rules that name this ear, in config order. */
+export function autoTuneRules(
+  canticle: CanticleConfig | undefined,
+  ear: string,
+): AutoTuneRule[] {
+  return (canticle?.autoTune ?? []).filter((rule) => rule.ears.includes(ear));
+}
+
+/**
+ * The patterns this ear's `canticle.autoTune` rules add to its `canticle.tune`, whatever
+ * their mode (an `off` rule tunes for `hear` only). None while canticle is off.
+ */
+export function autoTunePatterns(
+  canticle: CanticleConfig | undefined,
+  ear: string,
+): string[] {
+  if (canticle?.enabled !== true) return [];
+  return [...new Set(autoTuneRules(canticle, ear).map((rule) => rule.match))];
+}
+
+/**
+ * Why a `canticle.autoTune` match is malformed, or undefined. Each segment is a station or
+ * stream name segment (a lowercase letter first, then lowercase letters, digits and -, at
+ * most 31 characters) in which `*` may stand for any run of those characters; the station
+ * is one segment (station names take no dots), the stream one to four.
+ */
+export function autoTuneMatchProblem(match: string): string | undefined {
+  const parts = match.split(":");
+  if (parts.length !== 2) {
+    return "must be station:stream, with one :";
+  }
+  const [station, stream] = parts as [string, string];
+  if (station.includes(".")) {
+    return "has a dot in the station: station names take no dots (one segment)";
+  }
+  const streamSegments = stream.split(".");
+  if (streamSegments.length > 4) {
+    return "has more than 4 segments in the stream";
+  }
+  for (const seg of [station, ...streamSegments]) {
+    if (seg === "") return "has an empty segment";
+    if (seg.includes("**")) {
+      return "has **: there is no globstar; * matches inside one segment";
+    }
+    if (!/^[a-z0-9*-]+$/u.test(seg)) {
+      return `segment ${JSON.stringify(seg)} must be lowercase letters, digits, - and *`;
+    }
+    if (!/^[a-z*]/u.test(seg)) {
+      return `segment ${JSON.stringify(seg)} must start with a letter (or *)`;
+    }
+    if (seg.replace(/\*/gu, "").length > 31) {
+      return `segment ${JSON.stringify(seg)} is longer than 31 characters`;
+    }
+  }
+  return undefined;
+}
+
 /** The most pushes an ear may get in an hour, from `immediate` and reports together. */
 const CANTICLE_MAX_PUSHES_PER_HOUR = 360;
 
-/** Whether this ear has any canticle delivery other than `off` in its config. */
+/**
+ * Whether this ear has any canticle delivery other than `off` in its config: its
+ * `canticle.delivery` entry, or a `canticle.autoTune` rule for it in a mode that pushes.
+ */
 export function canticleDelivers(
   canticle: CanticleConfig | undefined,
   ear: string,
@@ -319,7 +415,8 @@ export function canticleDelivers(
   return (
     delivery !== undefined &&
     (delivery.mode !== "off" ||
-      Object.values(delivery.stations).some((mode) => mode !== "off"))
+      Object.values(delivery.stations).some((mode) => mode !== "off") ||
+      autoTuneRules(canticle, ear).some((rule) => rule.mode !== "off"))
   );
 }
 
@@ -481,6 +578,25 @@ function parseCanticle(
     }
     delivery[ear] = parseDelivery(input, `canticle.delivery.${ear}`);
   }
+  if (
+    value.allowStandingWake !== undefined &&
+    typeof value.allowStandingWake !== "boolean"
+  ) {
+    throw new Error("canticle.allowStandingWake must be true or false");
+  }
+  const allowStandingWake = value.allowStandingWake === true;
+  const autoTune = parseAutoTune(value.autoTune, ears, allowStandingWake);
+  if (autoTune.length > 0 && source !== "host-daemon") {
+    throw new Error(
+      "canticle.autoTune needs canticle.source host-daemon: the embedded listener surfaces only the streams canticle.tune names at its start",
+    );
+  }
+  // An ear only a rule names gets the default entry (mode off): the rule is its ceiling.
+  for (const rule of autoTune) {
+    for (const ear of rule.ears) {
+      delivery[ear] ??= parseDelivery("off", `canticle.delivery.${ear}`);
+    }
+  }
   return {
     enabled,
     manifestPath:
@@ -489,6 +605,8 @@ function parseCanticle(
     port,
     binding,
     tune,
+    autoTune,
+    allowStandingWake,
     source,
     hostSocket,
     wakeKeys,
@@ -501,6 +619,131 @@ function parseCanticle(
     ...(value.coverage !== undefined
       ? { coverage: parseCoverage(value.coverage) }
       : {}),
+  };
+}
+
+const AUTO_TUNE_KEYS = ["match", "ears", "mode", "wake"];
+
+/** `canticle.autoTune`: an array of `{ match, ears, mode, wake? }` (binary-canticle#119). */
+function parseAutoTune(
+  value: unknown,
+  ears: Record<string, EarConfig>,
+  allowStandingWake: boolean,
+): AutoTuneRule[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) {
+    throw new Error(
+      "canticle.autoTune must be an array of { match, ears, mode, wake? } rules",
+    );
+  }
+  if (value.length > MAX_AUTO_TUNE_RULES) {
+    throw new Error(
+      `canticle.autoTune holds at most ${MAX_AUTO_TUNE_RULES} rules`,
+    );
+  }
+  return (value as unknown[]).map((input, i) => {
+    const name = `canticle.autoTune[${i}]`;
+    if (!isObject(input)) {
+      throw new Error(`${name} must be an object { match, ears, mode, wake? }`);
+    }
+    for (const key of Object.keys(input)) {
+      if (!AUTO_TUNE_KEYS.includes(key)) {
+        throw new Error(
+          `${name}: unknown key ${key} (a rule takes ${AUTO_TUNE_KEYS.join(", ")})`,
+        );
+      }
+    }
+    if (typeof input.match !== "string") {
+      throw new Error(`${name}.match must be a station:stream pattern`);
+    }
+    const problem = autoTuneMatchProblem(input.match);
+    if (problem !== undefined) {
+      throw new Error(
+        `${name}.match ${JSON.stringify(input.match)} ${problem}`,
+      );
+    }
+    const earList = stringArray(input.ears, `${name}.ears`);
+    if (earList.length === 0) {
+      throw new Error(`${name}.ears must name at least one ear`);
+    }
+    for (const ear of earList) {
+      if (!Object.hasOwn(ears, ear)) {
+        throw new Error(`${name}.ears: no such ear ${JSON.stringify(ear)}`);
+      }
+    }
+    if (input.mode === undefined) {
+      throw new Error(`${name}.mode is required (off, digest or immediate)`);
+    }
+    const mode = canticleMode(input.mode, `${name}.mode`);
+    const rule: AutoTuneRule = {
+      match: input.match,
+      ears: [...new Set(earList)],
+      mode,
+    };
+    if (input.wake !== undefined) {
+      if (!allowStandingWake) {
+        throw new Error(
+          `${name}.wake needs canticle.allowStandingWake: true. A standing wake allowance is off by default: whether one may exist is undecided (binary-canticle#176 decision 1 holds a wake_grant to a visit, at most 24 h)`,
+        );
+      }
+      if (mode === "off") {
+        throw new Error(
+          `${name}.wake needs a mode that pushes (digest or immediate)`,
+        );
+      }
+      rule.wake = parseStandingWake(input.wake, `${name}.wake`);
+    }
+    return rule;
+  });
+}
+
+function parseStandingWake(
+  value: unknown,
+  name: string,
+): { classes: string[]; collapseMs: number } {
+  if (!isObject(value)) {
+    throw new Error(`${name} must be an object { classes?, collapseSeconds }`);
+  }
+  for (const key of Object.keys(value)) {
+    if (key !== "classes" && key !== "collapseSeconds") {
+      throw new Error(
+        `${name}: unknown key ${key} (it takes classes and collapseSeconds)`,
+      );
+    }
+  }
+  if (value.collapseSeconds === undefined) {
+    throw new Error(
+      `${name}.collapseSeconds is required (at least ${STANDING_WAKE_MIN_COLLAPSE_S})`,
+    );
+  }
+  const collapseSeconds = integer(
+    value.collapseSeconds,
+    STANDING_WAKE_MIN_COLLAPSE_S,
+    `${name}.collapseSeconds`,
+    STANDING_WAKE_MIN_COLLAPSE_S,
+  );
+  if (collapseSeconds > 86_400) {
+    throw new Error(`${name}.collapseSeconds must be at most 86400`);
+  }
+  const classes =
+    value.classes === undefined
+      ? [...WAKE_DEFAULT_CLASSES]
+      : stringArray(value.classes, `${name}.classes`);
+  if (classes.length === 0) {
+    throw new Error(
+      `${name}.classes must name at least one class (left out: alarm only)`,
+    );
+  }
+  for (const cls of classes) {
+    if (!CLASS_BY_NAME.has(cls)) {
+      throw new Error(
+        `${name}.classes: unknown class ${JSON.stringify(cls)} (one of ${[...CLASS_BY_NAME.keys()].join(", ")})`,
+      );
+    }
+  }
+  return {
+    classes: [...new Set(classes)].sort(),
+    collapseMs: collapseSeconds * 1_000,
   };
 }
 

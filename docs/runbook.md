@@ -1538,7 +1538,8 @@ By default nothing heard reaches a session unasked (frond-ear#65). An ear opts i
 entry, and even then only records from station keys on `canticle.wakeKeys`, sung at hop 0 and not wake-derived
 (RFC §14.8.1), of a class that key may wake with ([Which classes wake](#which-classes-wake-binary-canticle176-decision-1)),
 are pushed. Every other record stays `hear`-only, and its station still shows on the on-air line,
-so a station calling CQ is seen whether or not it may wake anyone. These fields reload with the config; `tune`
+so a station calling CQ is seen whether or not it may wake anyone. These fields reload with the config, and so do
+`autoTune` and `allowStandingWake` ([Auto-tune by pattern](#auto-tune-by-pattern-binary-canticle119-slice-1)); `tune`
 and `source` still need a restart.
 
 ```json
@@ -1565,6 +1566,8 @@ and `source` still need a restart.
 | `….bufferPerStream`     | `32`                 | Records waiting per `station:stream`, 1 to 256. When it is full the oldest is dropped, and the next push says so.                                                                                                                                                                                                                                                                                                                   |
 | `….maxPushesPerHour`    | `60` or more         | Pushes to the ear per hour, from `immediate` and reports together, 1 to 360: 60 by default, or one per window when `windowMs` is under a minute, so a busy band's reports fit the hour. `ear_status` warns when it is less than one per window. Past it, records wait. The count survives a restart.                                                                                                                                |
 | `….maxWithdrawnPerHour` | `30`                 | Withdrawn notes to the ear per hour, 1 to 360 (#67; see Withdrawn notes). A budget of their own, apart from `maxPushesPerHour`: a burst of plucks can't hold back a push, nor a busy band a note. Past it, notes wait while their records' tombstones hold. The count survives a restart.                                                                                                                                           |
+| `autoTune`              | `[]`                 | Rules that tune streams by pattern and deliver them in their own mode, reloaded with the config: `[{ "match": "*:emergency", "ears": ["my-ear"], "mode": "immediate" }]`. `match` is `station:stream` globbed one segment at a time; `mode` is required. A new matching stream gets one appeared note. Needs `source: "host-daemon"`. See [Auto-tune by pattern](#auto-tune-by-pattern-binary-canticle119-slice-1).                 |
+| `allowStandingWake`     | `false`              | Whether an `autoTune` rule may carry a standing `wake` allowance. **Off by default, and a rule with `wake` fails config load while it is off:** whether a standing allowance may exist at all is undecided (binary-canticle#176 decision 1 holds a `wake_grant` to a visit, at most 24 h).                                                                                                                                          |
 | `derivedPublication`    | `false`              | Whether derived publication may open at all ([Derived publication](#derived-publication-binary-canticle161-item-4)). Off: no station call, `derivedQuery` and the capability probe included.                                                                                                                                                                                                                                        |
 | `roomPolicy`            | `observe`            | What the egress gate does at every room output ([Room output](#room-output-and-source-use-frond-ear-scope)): `observe` records and refuses nothing; `strict-fresh` refuses unless the speaker's canticle history is complete. It is a freshness-of-attention gate, not an output-content check; no seat should select it until the frond's source-use rule is settled. Anything else fails config load. It reloads with the config. |
 | `exposure`              | `{"enabled": false}` | The exposure ledger ([Exposure ledger](#exposure-ledger-frond-ear117)): `enabled` (default `false`; off, no rows are written, though its empty table and index are in the schema), `maxAgeMs` (default 7 days) and `maxRecords` (per ear, default 10000) bound the offered and echoed records it keeps.                                                                                                                             |
@@ -1860,6 +1863,102 @@ the RFC hasn't been amended to match yet (binary-canticle#100 tracks the amendme
 | §14.16 item 3 (A11)       | Chatter, ambient and advisory items land after a random per-session delay.                                                                                                                                         | No delay beyond the debounce or window. This is agreed for frond-ear hosts; revisit it before an agent on another harness opts in.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | §14.18.3 (D36)            | Join-snapshot entries and `resurfaced` records never wake a session.                                                                                                                                               | One already pushed is never pushed again (unless the host never confirmed it and frond-ear reverted it; see Exactly once); one never pushed goes out once, so each record is heard once across a dropped link (#65). It is marked `late: … (snapshot)` or `(resurfaced)`, and goes `immediate` only within `maxAgeMs`; an older one goes into the next report.                                                                                                                                                                                                                                                                                                        |
 | §14.18.4                  | A half-open breaker allows a wake within its allowance.                                                                                                                                                            | Half-open holds, as open does.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+
+### Auto-tune by pattern (binary-canticle#119 slice 1)
+
+`canticle.tune` names exact streams and is read only at the daemon's start. `canticle.autoTune` rules tune by
+pattern instead, and reload with the config: a rule added takes effect at the next read, one removed stops at once.
+It is slice 1 of Mirari's Wake (binary-canticle#119): a summons will sing on streams nobody tuned in advance.
+
+```json
+"canticle": {
+  "source": "host-daemon",
+  "autoTune": [
+    { "match": "*:emergency", "ears": ["my-ear"], "mode": "immediate" },
+    { "match": "mirari:wake.*", "ears": ["my-ear"], "mode": "digest" }
+  ]
+}
+```
+
+- **`match`** is `station:stream`, globbed one segment at a time. The station is one segment (station names take
+  no dots), the stream one to four joined by `.`, and a record must have as many stream segments as the pattern.
+  `*` matches any run of characters inside its own segment and never reaches over `:` or `.`: `mirari:wake.*`
+  takes in `mirari:wake.cael`, not `mirari:wake` or `mirari:wake.cael.prior`; `dandelion-cult-*:emergency` takes
+  in every station whose name starts `dandelion-cult-`. There is no globstar. Segments use the stream-name
+  characters (lowercase letters, digits, `-`, a letter first) plus `*`. A dot in the station, an empty segment,
+  `**`, more than four stream segments or any other character fails config load.
+- **`ears`** names the ears it tunes for (each must exist). **`mode`** is a delivery mode (`immediate`, `digest`
+  or `off`) and is required.
+- **Which rule decides.** Rules govern only auto-tuned streams: ones a rule takes in that the ear's own
+  `canticle.tune` doesn't name. A stream `canticle.tune` names is the ear's explicit choice and keeps the ear's own
+  mode and delivery; no rule widens or lowers it, an `off` rule included, and it is never announced. For an
+  auto-tuned stream, the first rule in config order that matches decides, whatever its mode, and it is delivered in
+  that rule's mode instead of the ear's own `mode`, but never above a `stations` entry naming its station: a
+  pattern doesn't widen what the config says of a station by name or key. A stream whose first matching rule is
+  `off` is tuned for `hear` and the guide only, and pushes nothing (no record, no appeared note); a later rule that
+  pushes doesn't override it. An ear a rule names with no `delivery` entry gets the default one (`off`).
+- It **never widens the push boundary.** A record on an auto-tuned stream is pushed only as any record is: its
+  key on `wakeKeys`, a class that key may wake with (or a grant, or a standing wake below), hop 0, not
+  wake-derived, no mute. Whether a pattern may ever wake on keys that aren't on `wakeKeys` is open (#119 Q4).
+- `hear`, `canticle_guide` and delivery read the rules as the config has them now. Two things still read only
+  the start's `tune`: the host-daemon client's live set admits an auto-tuned stream in the untuned share (the
+  share that gives way first in a flood), and coverage intervals (#150) and `house-export`'s applied tune don't
+  include it. A restart with the stream in `tune` gives both.
+- **Embedded listener:** `autoTune` needs `source: "host-daemon"`. The embedded listener surfaces only the streams
+  `tune` names at its start, so a rule there could never hear anything; the config refuses it.
+
+**The appeared note.** When a stream a rule takes in comes on air and wasn't on air before, the ear's session
+gets one `kind="canticle"` event with `delivery="appeared"`: a notice, like a withdrawn note, with no payload,
+no `batch_id` and nothing to ack.
+`[canticle:appeared] alpha:emergency rule=*:emergency mode=immediate classes=advisory items=1 first=… key=…`.
+The rule already tunes it; the note says so once.
+
+- "Before" means the last pass at which the source could see the whole air (listening, not blind, not joined
+  late). A stream already on air when its rule first came, at the daemon's start or at the reload that added it,
+  is not news. All of this is in memory: a restart announces nothing already on air.
+- A note names only streams still on air at the last such pass, and checks each against the push boundary below
+  again just before it goes: one with no record a push could still carry is passed over. One found and gone off air
+  before its note goes is passed over (`appeared_expired`); if it comes back on air, it is found anew, as any new
+  stream, and waits its own `debounceMs`. One announced already isn't announced again within the hour.
+- A note goes only after a complete pass. While the source can't see the whole air (blind, the link down, a
+  rejoin's join snapshot not complete) what is pending holds, neither sent nor dropped, and `appeared.held` reads
+  `view_incomplete`. The next complete pass sends what is still on air and passes the rest over
+  (`appeared_expired`).
+- It is a push, so it keeps the record push boundary. A stream is announced only for records on it a push could
+  carry: the key on `wakeKeys`, hop 0, not wake-derived, a mode that pushes, a class the key (or a grant, or a
+  standing wake) lets wake, the manifest's grant of that class, and no mute; the note's `classes` and `items` count
+  only those. A stream with none is passed over for good, counted by why, as a record is: `appeared_relayed`,
+  `appeared_wake_derived`, `appeared_wake_withheld:<class>`, `appeared_not_capable`, `appeared_not_allowlisted`,
+  `appeared_off`, `appeared_muted`. A stream whose first matching rule is `off` is never announced.
+- It goes under every hold a record push does (paused, no session, breaker, and the push budget) and spends one
+  push of `maxPushesPerHour`, shared with records: a note can hold a record back, and a record a note
+  (`appeared.held: "push_budget"`). A revert that gives back a record push never gives back a note's, with one
+  limit: which pushes were notes is kept in memory, so a revert at the first attach after a crash can give back
+  the spend of a note sent before the crash, at most once (one push of the hour's budget).
+- Rate limits: a stream is announced at most once an hour (`appeared_repeat`); an ear gets at most 12 notes an
+  hour, and what the budget holds waits and goes together when it frees; streams found within the ear's
+  `debounceMs` of each other share one note; a note names 10 streams and counts the rest. At most 256 wait
+  (`appeared_dropped` past that).
+- `ear_status` shows `canticleDelivery.autoTune`: the ear's rules, `allowStandingWake`, and `appeared`
+  (`notes`, `pending`, `held`, `notesLastHour`, `maxPerHour`). `held` is read afresh on every pass, from what
+  holds the pending notes then: `view_incomplete` only while the view is, `debounce` while the oldest waits its
+  `debounceMs`, a push hold (`paused`, `no_session`, `breaker_*`, `push_budget`), `appeared_budget`, or
+  `not_taken` after a send no connection took; `null` with nothing pending or once a note has gone.
+
+**Standing wake allowance (off; decision pending).** A rule may carry
+`"wake": { "classes": ["ambient"], "collapseSeconds": 60 }`: those classes may wake the ear from the auto-tuned
+streams the rule decides (never a stream `canticle.tune` names), as a `wake_grant` would, without a session asking and without a TTL. That goes past binary-canticle#176
+decision 1, which holds a grant to a visit, at most 24 h ("a visit, not a habit"), and figs hasn't decided whether
+a standing allowance may exist (#119 Q4). So it ships off:
+
+- A rule with `wake` **fails config load** unless `canticle.allowStandingWake` is `true` (default `false`). A
+  reload that adds one without the flag is rejected and the old config stays.
+- `collapseSeconds` is required, 60 to 86400. Wakes a standing allowance alone lets through collapse to one per
+  window per rule: what comes during the window waits and goes in one push when it ends. Past `maxAgeMs` a record
+  is too old for `immediate` and goes into the next report, marked late, as any record does. `classes` left out
+  means `alarm` only, as for a bare `wakeKeys` key. A rule with `wake` must have a mode that pushes.
+- It only widens the class gate. `wakeKeys`, the manifest's grant of the class, hop 0, `wake_derived`, mutes,
+  holds and the push budget all still apply, and what only it let wake never owes a push of its own (as a grant).
 
 ### Custody and confirmation (binary-canticle#161)
 

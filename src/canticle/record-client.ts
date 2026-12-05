@@ -242,20 +242,29 @@ export class RecordClient {
     }
   }
 
-  hearView(ear: string): HearView {
+  /**
+   * `extra`: patterns the ear's `canticle.autoTune` rules add (binary-canticle#119), read
+   * from the config as it is now; the live set still admits against the start's tune.
+   */
+  hearView(ear: string, extra: readonly string[] = []): HearView {
     return this.consumer.hearView(
-      this.#options.tune[ear] ?? [],
+      this.#patterns(ear, extra),
       this.#clock.now(),
       this.#state === "connected",
     );
   }
 
-  guideView(ear: string): GuideSourceView {
+  guideView(ear: string, extra: readonly string[] = []): GuideSourceView {
     return this.consumer.guideView(
-      this.#options.tune[ear] ?? [],
+      this.#patterns(ear, extra),
       this.#clock.now(),
       this.#state === "connected",
     );
+  }
+
+  #patterns(ear: string, extra: readonly string[]): readonly string[] {
+    const tune = this.#options.tune[ear] ?? [];
+    return extra.length === 0 ? tune : [...new Set([...tune, ...extra])];
   }
 
   status(): object {

@@ -47,6 +47,7 @@ import {
 import { canticleStatusFor } from "./canticle/ear-scope.ts";
 import { messageText } from "./components.ts";
 import {
+  autoTunePatterns,
   CANTICLE_KEY_ID,
   CANTICLE_STATION,
   seatCredentialPaths,
@@ -195,12 +196,15 @@ export interface DaemonOptions {
    * What an ear hears on its tuned canticle streams, when a receptor runs: the `hear`
    * tool reads it, and so do the delivery modes that push to a session (frond-ear#65).
    */
-  canticleHear?: (ear: string) => HearView;
+  canticleHear?: (ear: string, autoTune?: readonly string[]) => HearView;
   /**
    * The same records as `canticleHear`, metadata only (binary-canticle RFC-0002 §3.3):
    * `canticle_guide` reads this, so a guide call touches no payload in any source.
    */
-  canticleGuide?: (ear: string) => GuideSourceView;
+  canticleGuide?: (
+    ear: string,
+    autoTune?: readonly string[],
+  ) => GuideSourceView;
   /**
    * One page of coverage-export/0 (#150), when the daemon records coverage. It changes no
    * evidence and serves pages from an in-memory view, but capturing a view (a first page)
@@ -800,7 +804,24 @@ export class Daemon {
 
   public constructor(options: DaemonOptions) {
     const { rest, ...kept } = options;
-    this.options = kept;
+    // Every read of an ear's canticle view takes in what its `canticle.autoTune` rules
+    // match as the config has them now, so a reload retunes at once (binary-canticle#119).
+    const { canticleHear, canticleGuide } = kept;
+    this.options = {
+      ...kept,
+      ...(canticleHear
+        ? {
+            canticleHear: (ear: string) =>
+              canticleHear(ear, autoTunePatterns(this.config.canticle, ear)),
+          }
+        : {}),
+      ...(canticleGuide
+        ? {
+            canticleGuide: (ear: string) =>
+              canticleGuide(ear, autoTunePatterns(this.config.canticle, ear)),
+          }
+        : {}),
+    };
     this.config = options.config;
     this.store = options.store;
     this.rest = rest;
@@ -927,7 +948,7 @@ export class Daemon {
     // can attach and flush.
     this.reconcileRouting();
     this.sweepAttachments();
-    const hear = options.canticleHear;
+    const hear = this.options.canticleHear;
     this.canticle = hear
       ? new CanticleDelivery({
           config: () => this.config,
