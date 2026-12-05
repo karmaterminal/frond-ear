@@ -28,7 +28,9 @@ import test, { after } from "node:test";
 import type { AccountConfig } from "../src/account-flip.ts";
 import {
   AccountSwap,
+  claudeVersionOf,
   lockSeatSwap,
+  RELABEL_TEMP_NAME,
   rezIsHeld,
   scanSameUser,
   parseSwapState,
@@ -87,6 +89,9 @@ const UUIDS = {
   main: "00000000-0000-4000-8000-000000000001",
   spare: "00000000-0000-4000-8000-000000000002",
 };
+
+/** The Claude Code version the fake seat runs, and the one the config lists as proved. */
+const PROVED = "2.1.316";
 
 const IDLE_BOX = [
   "⏺ Done. The PR is open.",
@@ -208,6 +213,8 @@ function earConfig(s: Seat): SwapEar {
         backupDir: s.backups,
         rezHoldDir: s.holdDir,
         rezScript: "/fake/seat-rez.sh",
+        provedVersions: [PROVED],
+        resumeMs: 15 * 60_000,
       },
     },
     claudeConfigDir: s.dir,
@@ -439,6 +446,26 @@ function rig(s: Seat) {
     rezAnswer: undefined as ((plain: string) => RezAnswer) | undefined,
     rezPolls: 0,
     tmuxCalls: [] as string[][],
+    /** The session holding the ear, and its shim's ancestors. */
+    holder: SESSION,
+    chain: CHAIN as number[],
+    /** What the fake Claude Code reports as its version, by pid (and for the seat). */
+    version: PROVED as string | undefined,
+    /** The fake profile endpoint: whose account each token is (by token). */
+    profiles: new Map<string, string>([
+      [DUMMY.spare, UUIDS.spare],
+      [DUMMY.main, UUIDS.main],
+      [DUMMY.live, UUIDS.main],
+    ]),
+    /** The fake endpoints' answers, overridable per test. */
+    profileStatus: 200,
+    usage: {
+      five_hour: { utilization: 10 },
+      seven_day: { utilization: 20 },
+    } as unknown,
+    usageStatus: 200,
+    /** Every request: its url and whether its Authorization was a bearer token. */
+    requests: [] as Array<{ url: string; bearer: boolean }>,
   };
   const r = { dead: false, hooks: {} as Hooks, events: [] as FsEvent[] };
   const procs = new FakeProcs();
@@ -459,6 +486,8 @@ function rig(s: Seat) {
     }
   };
   const store = new Map<string, string>();
+  /** Every state ever saved, in order: a value written and later overwritten still counts. */
+  const saves: string[] = [];
   const logs: string[] = [];
   const said: string[] = [];
   const typing: boolean[] = [];
@@ -487,7 +516,7 @@ function rig(s: Seat) {
     origin: () => world.origin,
     readTarget: async () => world.reading,
     hostPids: (_ear, session) =>
-      world.attached && session === SESSION ? [...CHAIN] : undefined,
+      world.attached && session === world.holder ? [...world.chain] : undefined,
     attached: () => world.attached,
     electiveBusy: () => world.elective,
     holdActive: () => world.hold,
@@ -499,7 +528,10 @@ function rig(s: Seat) {
     },
     load: (ear) => store.get(ear),
     save: (ear, value) => {
-      if (!r.dead) store.set(ear, value);
+      if (!r.dead) {
+        store.set(ear, value);
+        saves.push(value);
+      }
     },
     log: (level, event, fields) => {
       logs.push(JSON.stringify({ level, event, fields }));
@@ -510,6 +542,36 @@ function rig(s: Seat) {
       return world.rezAnswer?.(plain) ?? (rezHeld(plain) ? "held" : "not-held");
     },
     home: () => s.home,
+    fetch: async (url, init) => {
+      const auth = new Headers(init.headers).get("Authorization") ?? "";
+      const bearer = auth.startsWith("Bearer ");
+      world.requests.push({ url, bearer });
+      const token = auth.slice("Bearer ".length);
+      if (url.endsWith("/api/oauth/profile")) {
+        if (world.profileStatus !== 200) {
+          return new Response("{}", { status: world.profileStatus });
+        }
+        return Response.json({
+          account: {
+            uuid:
+              world.profiles.get(token) ??
+              "ffffffff-0000-4000-8000-00000000000f",
+            email_address: DUMMY.email,
+            full_name: DUMMY.email,
+          },
+          organization: { name: DUMMY.email },
+        });
+      }
+      if (url.endsWith("/api/oauth/usage")) {
+        if (world.usageStatus !== 200) {
+          return new Response("{}", { status: world.usageStatus });
+        }
+        return Response.json(world.usage);
+      }
+      throw new Error("no such fake endpoint");
+    },
+    seatVersion: () => world.version,
+    versionOf: () => world.version,
   };
   return {
     s,
@@ -518,6 +580,7 @@ function rig(s: Seat) {
     r,
     procs,
     store,
+    saves,
     logs,
     said,
     typing,
@@ -1515,7 +1578,23 @@ withSeat(
 // ---- the state is labels only ------------------------------------------------------------------
 
 test("state: nothing stored is a fresh state; anything malformed is refused, never repaired", () => {
-  assert.deepEqual(parseSwapState(undefined), { swap: null, ineligible: [] });
+  assert.deepEqual(parseSwapState(undefined), {
+    swap: null,
+    ineligible: [],
+    expect: null,
+  });
+  // A state from before the resume slice (no `expect`) reads as trusted.
+  assert.deepEqual(
+    parseSwapState(JSON.stringify({ swap: null, ineligible: [] })),
+    { swap: null, ineligible: [], expect: null },
+  );
+  assert.throws(
+    () =>
+      parseSwapState(
+        JSON.stringify({ swap: null, ineligible: [], expect: "a@b" }),
+      ),
+    /expected account/u,
+  );
   assert.throws(() => parseSwapState("{"), /not JSON/u);
   assert.throws(() => parseSwapState("[]"), /not an object/u);
   assert.throws(
@@ -1666,7 +1745,12 @@ test("config: the swap is off by default, refused when on (each missing piece na
     },
   });
   const ear = config.ears.scribe;
-  assert.deepEqual(ear?.accountFlip.swap, { ...swapOn, enabled: false });
+  assert.deepEqual(ear?.accountFlip.swap, {
+    ...swapOn,
+    enabled: false,
+    provedVersions: [],
+    resumeMs: 900_000,
+  });
   assert.equal(ear?.accountFlip.dryRun, true);
   const guarded = seatCredentialPaths(config);
   assert.ok(guarded.includes(swapOn.backupDir));
@@ -3271,5 +3355,947 @@ withSeat(
       await arm(h),
       /^not armed: the rez hold dir's path is not its own real path/u,
     );
+  },
+);
+
+// ---- §4 resume and verify, with §8 q3's relabel ------------------------------------------------
+//
+// After `written`: the relabel of `.claude.json` (still stopped), the rez hold released, the
+// pinned session waited for, and the new account proven by its profile, its label and its usage.
+// rez is a fake that brings back a fake Claude Code once the hold file is gone; the profile and
+// usage endpoints are a fake fetch keyed by the dummy tokens.
+
+/** The resumed seat's processes: a new Claude Code, its shell, its shim, a new pane. */
+const NEW_CLAUDE = 6001;
+const NEW_SH = 6002;
+const NEW_SHIM = 6003;
+const NEW_PANE = 6242;
+const NEW_CHAIN = [NEW_SH, NEW_CLAUDE, NEW_PANE, TMUX];
+/** A second Claude Code on the seat's dir (a lane, a person's). */
+const STRAY = 7001;
+const STAMP = NOW - 60_000;
+
+/** A `.claude.json` as Claude Code writes it: two-space indent, a trailing newline. */
+function stampedJson(
+  uuid: string,
+  extra: Record<string, unknown> = {},
+): string {
+  return `${JSON.stringify(
+    {
+      numStartups: 12,
+      oauthAccount: {
+        accountUuid: uuid,
+        emailAddress: DUMMY.email,
+        displayName: DUMMY.email,
+        profileFetchedAt: STAMP,
+        ...extra,
+      },
+      other: "the rest of the file",
+      projects: { "/a": { allowedTools: [] } },
+    },
+    null,
+    2,
+  )}\n`;
+}
+
+const claudeJsonPath = (s: Seat) => join(s.dir, ".claude.json");
+const readJson = (s: Seat) =>
+  JSON.parse(readFileSync(claudeJsonPath(s), "utf8")) as {
+    oauthAccount: Record<string, unknown>;
+  } & Record<string, unknown>;
+const relabelTemp = (s: Seat) => join(s.dir, RELABEL_TEMP_NAME);
+
+interface Comeback {
+  /** The SessionStart's session (default: the pinned one); null: none is heard. */
+  session?: string | null;
+  /** Whether the fake Claude Code relabels `.claude.json` at start (when its stamp is gone). */
+  relabel?: boolean;
+  /** Never comes back. */
+  never?: boolean;
+  /** The swap instance its SessionStart goes to (after a restart, the new one). */
+  swap?: () => AccountSwap;
+  /** Runs when it has come back. */
+  then?: () => void;
+  /** What `.claude.json` looked like the moment rez started it (the relabel's result). */
+  seen?: { json?: string; mode?: number };
+}
+
+/**
+ * rez, faked: on a poll after the swap's hold is gone, a new Claude Code starts on the seat's
+ * dir, its shim attaches for the pinned session, its SessionStart is heard and, if `relabel`,
+ * it relabels `.claude.json` from the profile as Claude Code 2.1.316 does when the stamp is gone.
+ */
+function comeback(h: Rig, opts: Comeback = {}): void {
+  let started = false;
+  h.world.onSleep = () => {
+    if (started || opts.never || rezHeld(h.s.plainHold)) return;
+    started = true;
+    if (opts.seen) {
+      opts.seen.json = readFileSync(claudeJsonPath(h.s), "utf8");
+      opts.seen.mode = lstatSync(claudeJsonPath(h.s)).mode & 0o777;
+    }
+    for (const pid of [NEW_CLAUDE, NEW_SH, NEW_SHIM, NEW_PANE]) {
+      h.procs.table.set(pid, h.s.dir);
+    }
+    h.procs.kids.set(NEW_CLAUDE, [NEW_SH]);
+    h.procs.kids.set(NEW_SH, [NEW_SHIM]);
+    h.world.chain = [...NEW_CHAIN];
+    h.world.holder = opts.session ?? SESSION;
+    h.world.attached = true;
+    if (opts.session !== null) {
+      (opts.swap?.() ?? h.swap).sessionStart(
+        EAR,
+        opts.session ?? SESSION,
+        NEW_CLAUDE,
+      );
+    }
+    if (opts.relabel !== false) {
+      const json = readJson(h.s);
+      if (!Object.hasOwn(json.oauthAccount, "profileFetchedAt")) {
+        json.oauthAccount.accountUuid = UUIDS.spare;
+        json.oauthAccount.profileFetchedAt = NOW;
+        plant(claudeJsonPath(h.s), `${JSON.stringify(json, null, 2)}\n`);
+      }
+    }
+    opts.then?.();
+  };
+}
+
+/** The resumed Claude Code exits (a person stops it): its tree and shim go, the ear is let go. */
+function resumedExits(h: Rig): void {
+  for (const pid of [NEW_CLAUDE, NEW_SH, NEW_SHIM]) h.procs.table.delete(pid);
+  h.world.attached = false;
+}
+
+/** Armed (with the dry run's reset time), the seam, written: the seat stopped, its hold set. */
+async function written(h: Rig, json = stampedJson(UUIDS.main)): Promise<void> {
+  plant(claudeJsonPath(h.s), json);
+  assert.match(
+    await h.swap.arm(EAR, {
+      target: "spare",
+      origin: h.world.origin,
+      resetsAt: Date.parse("2026-12-05T08:00:00Z"),
+    }),
+    /^armed: /u,
+  );
+  assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "written");
+  assert.ok(existsSync(h.s.hold));
+}
+
+const target = () => creds(DUMMY.spare, DUMMY.spareRefresh);
+
+/** Everything the swap could show, grepped for every dummy credential and the dummy email. */
+function capturesOf(h: Rig): string {
+  return [
+    ...h.logs,
+    ...h.said,
+    ...h.saves,
+    ...h.store.values(),
+    JSON.stringify(h.swap.view(EAR)),
+  ].join("\n");
+}
+
+withSeat(
+  "resume: relabel, release, the pinned session back, (a)+(b)+(c): verified, one room line",
+  async (h) => {
+    await written(h);
+    const seen: { json?: string } = {};
+    comeback(h, { seen });
+    assert.equal(await h.swap.resume(EAR), "verified");
+    // The relabel: the old object minus the stamp, every other value kept, mode kept.
+    const before = JSON.parse(stampedJson(UUIDS.main)) as {
+      oauthAccount: Record<string, unknown>;
+    };
+    delete before.oauthAccount.profileFetchedAt;
+    assert.deepEqual(JSON.parse(seen.json ?? ""), before);
+    assert.equal(
+      seen.json,
+      `${JSON.stringify(before, null, 2)}\n`,
+      "indent and trailing newline kept",
+    );
+    assert.equal(lstatSync(claudeJsonPath(h.s)).mode & 0o777, 0o600);
+    assert.equal(existsSync(relabelTemp(h.s)), false);
+    // Resumed on the target, the hold released, delivery let go, one line said.
+    assert.equal(liveText(h.s), target());
+    assert.equal(existsSync(h.s.hold), false);
+    assert.deepEqual(h.typing, [true, false]);
+    assert.deepEqual(h.said, [
+      "scribe moved to account spare; main resets 2026-12-05T08:00Z",
+    ]);
+    const record = state(h).swap;
+    assert.equal(record?.relabel, "removed");
+    assert.equal(record?.resumedPid, NEW_CLAUDE);
+    assert.equal(record?.claudeVersion, PROVED);
+    assert.equal(record?.resumedVersion, PROVED);
+    assert.equal(state(h).expect, null);
+    assert.equal(h.swap.liveTrusted(EAR), true);
+    // The token went only to the profile and usage endpoints, as a bearer.
+    assert.deepEqual([...new Set(h.world.requests.map((r) => r.url))].sort(), [
+      "https://api.anthropic.com/api/oauth/profile",
+      "https://api.anthropic.com/api/oauth/usage",
+    ]);
+    assert.ok(h.world.requests.every((r) => r.bearer));
+    // The relabel's temp was beside the file, created exclusively, its identity kept first.
+    const opened = h.r.events.find(
+      (e) => e.op === "open" && e.path === relabelTemp(h.s),
+    );
+    assert.ok(
+      opened?.flags !== undefined &&
+        (opened.flags & fsConstants.O_EXCL) !== 0 &&
+        (opened.flags & fsConstants.O_NOFOLLOW) !== 0,
+    );
+    const ev = h.r.events;
+    const write = ev.findIndex(
+      (e) => e.op === "write" && e.path === relabelTemp(h.s),
+    );
+    const sync = ev.findIndex(
+      (e) => e.op === "fsync" && e.path === relabelTemp(h.s),
+    );
+    const rename = ev.findIndex(
+      (e) =>
+        e.op === "rename" &&
+        e.path === relabelTemp(h.s) &&
+        e.to === claudeJsonPath(h.s),
+    );
+    const dirSync = ev.findIndex(
+      (e, i) => i > rename && e.op === "fsync" && e.path === h.s.dir,
+    );
+    assert.ok(write >= 0 && sync > write && rename > sync && dirSync > rename);
+    // Rez was asked after the release (what the room would hear is recorded).
+    assert.equal(record?.rezAfter, "not-held");
+    leaksNothing(h);
+  },
+);
+
+withSeat(
+  "leaks: no dummy token, refresh token or email in any log, post, state or ear_status, on every ending",
+  async (h) => {
+    const endings: Array<[string, (x: Rig) => void]> = [
+      ["verified", (x) => comeback(x)],
+      ["verified_unlabelled", (x) => comeback(x, { relabel: false })],
+      [
+        "rollback_due",
+        (x) => {
+          x.world.profiles.set(DUMMY.spare, UUIDS.main);
+          comeback(x);
+        },
+      ],
+      ["abandoned", (x) => comeback(x, { session: OTHER_SESSION })],
+      ["rolled_back", (x) => comeback(x, { never: true })],
+      [
+        "unconfirmed",
+        (x) => {
+          x.world.usageStatus = 500;
+          comeback(x);
+        },
+      ],
+    ];
+    assert.ok(h.s.dir);
+    for (const [ending, setup] of endings) {
+      const s = seat();
+      try {
+        const x = rig(s);
+        await written(x);
+        setup(x);
+        assert.equal(await x.swap.resume(EAR), ending);
+        const captured = capturesOf(x);
+        for (const dummy of [...ALL_DUMMIES, "test-only-a"]) {
+          assert.ok(!captured.includes(dummy), `${ending}: ${dummy} leaked`);
+        }
+        assert.ok(!captured.includes("displayName"), ending);
+        assert.ok(!captured.includes("the rest of the file"), ending);
+        leaksNothing(x);
+      } finally {
+        s.cleanup();
+      }
+    }
+  },
+);
+
+withSeat(
+  "leaks: a credentials file with a test-only token is never in any capture",
+  async (h) => {
+    // The brief's dummy shape, as the stored target.
+    plant(
+      join(h.s.store, "spare.json"),
+      JSON.stringify({
+        claudeAiOauth: {
+          accessToken: "test-only-a",
+          refreshToken: "test-only-a-refresh",
+          expiresAt: NOW + 3_600_000,
+        },
+      }),
+    );
+    h.world.profiles.set("test-only-a", UUIDS.spare);
+    await written(h);
+    comeback(h);
+    assert.equal(await h.swap.resume(EAR), "verified");
+    const captured = capturesOf(h);
+    assert.ok(!captured.includes("test-only-a"));
+    assert.ok(!captured.includes(DUMMY.email));
+  },
+);
+
+withSeat(
+  "relabel: no oauthAccount, or no stamp: skipped and recorded, the file untouched",
+  async (h) => {
+    const none = `${JSON.stringify({ other: "the rest of the file" }, null, 2)}\n`;
+    await written(h);
+    // Armed on a labelled file; by the resume it names no account at all.
+    plant(claudeJsonPath(h.s), none);
+    comeback(h, { relabel: false });
+    // .claude.json names no account at all: never relabelled, not mislabelled either.
+    assert.equal(await h.swap.resume(EAR), "verified_unlabelled");
+    assert.equal(state(h).swap?.relabel, "no_account");
+    assert.equal(readFileSync(claudeJsonPath(h.s), "utf8"), none);
+    assert.ok(!h.r.events.some((e) => e.path === relabelTemp(h.s)));
+    const s2 = seat();
+    try {
+      const x = rig(s2);
+      const plain = claudeJson(UUIDS.main);
+      await written(x, plain);
+      comeback(x, { relabel: false });
+      assert.equal(await x.swap.resume(EAR), "verified_unlabelled");
+      assert.equal(state(x).swap?.relabel, "no_stamp");
+      assert.equal(readFileSync(claudeJsonPath(s2), "utf8"), plain);
+    } finally {
+      s2.cleanup();
+    }
+  },
+);
+
+for (const [name, setup, why] of [
+  [
+    "a symlink",
+    (h: Rig) => {
+      const real = join(h.s.root, "elsewhere.json");
+      plant(real, stampedJson(UUIDS.main));
+      rmSync(claudeJsonPath(h.s));
+      symlinkSync(real, claudeJsonPath(h.s));
+    },
+    /symlink/u,
+  ],
+  [
+    "another user's",
+    (h: Rig) => {
+      const other = h.r.hooks.uid;
+      h.r.hooks.uid = (path) =>
+        path === claudeJsonPath(h.s) ? 4242 : other?.(path);
+    },
+    /not owned by the daemon's user/u,
+  ],
+  [
+    "hard-linked",
+    (h: Rig) => linkSync(claudeJsonPath(h.s), join(h.s.root, "second-name")),
+    /another name/u,
+  ],
+  [
+    "holding a number JSON can't rewrite exactly",
+    (h: Rig) =>
+      plant(
+        claudeJsonPath(h.s),
+        stampedJson(UUIDS.main).replace(
+          '"numStartups": 12',
+          '"numStartups": 12345678901234567890',
+        ),
+      ),
+    /would not be rewritten exactly/u,
+  ],
+  [
+    "not JSON",
+    (h: Rig) => plant(claudeJsonPath(h.s), "{ not json"),
+    /not a JSON object/u,
+  ],
+] as Array<[string, (h: Rig) => void, RegExp]>) {
+  withSeat(
+    `relabel: a .claude.json that is ${name}: refused, nothing written, the seat still resumes`,
+    async (h) => {
+      await written(h);
+      setup(h);
+      const before = readFileSync(claudeJsonPath(h.s));
+      comeback(h, { relabel: false });
+      const ended = await h.swap.resume(EAR);
+      assert.equal(state(h).swap?.relabel, "refused");
+      assert.ok(
+        h.logs.some(
+          (line) => line.includes("account_swap.relabel") && why.test(line),
+        ),
+        JSON.stringify(h.logs.filter((l) => l.includes("relabel"))),
+      );
+      assert.ok(readFileSync(claudeJsonPath(h.s)).equals(before));
+      assert.ok(
+        !h.r.events.some(
+          (e) => e.op === "rename" && e.to === claudeJsonPath(h.s),
+        ),
+      );
+      assert.equal(existsSync(relabelTemp(h.s)), false);
+      // Resumed: the login is still proven by its profile, only not by its label.
+      assert.notEqual(ended, "halted");
+      assert.equal(existsSync(h.s.hold), false);
+    },
+  );
+}
+
+withSeat("relabel: the file keeps its mode (0644 stays 0644)", async (h) => {
+  await written(h);
+  chmodSync(claudeJsonPath(h.s), 0o644);
+  const seen: { json?: string; mode?: number } = {};
+  comeback(h, { seen });
+  assert.equal(await h.swap.resume(EAR), "verified");
+  assert.equal(seen.mode, 0o644, "relabelled, still 0644");
+  const tempWrite = h.r.events.find(
+    (e) => e.op === "write" && e.path === relabelTemp(h.s),
+  );
+  assert.equal(tempWrite?.mode, 0o644, "the temp had the mode before any byte");
+});
+
+withSeat(
+  "relabel: the re-parse differs from the old object minus the stamp: old bytes back, halted",
+  async (h) => {
+    await written(h);
+    const original = readFileSync(claudeJsonPath(h.s));
+    let once = true;
+    h.r.hooks.afterRename = (_from, to) => {
+      // Something rewrote the file between the rename and the read-back.
+      if (to === claudeJsonPath(h.s) && once) {
+        once = false;
+        plant(to, stampedJson(UUIDS.main, { displayName: "changed" }));
+      }
+    };
+    comeback(h);
+    assert.equal(await h.swap.resume(EAR), "halted");
+    assert.ok(readFileSync(claudeJsonPath(h.s)).equals(original));
+    assert.match(
+      state(h).swap?.why ?? "",
+      /did not read back as the old one without profileFetchedAt; its old bytes were put back/u,
+    );
+    // Still stopped: the hold kept, nothing resumed, nothing verified.
+    assert.ok(existsSync(h.s.hold));
+    assert.equal(h.procs.table.has(NEW_CLAUDE), false);
+    assert.deepEqual(h.world.requests, []);
+    assert.equal(h.said.length, 1);
+    assert.match(
+      h.said[0] ?? "",
+      /^account swap for scribe halted: .*left stopped/u,
+    );
+    assert.equal(existsSync(relabelTemp(h.s)), false);
+    leaksNothing(h);
+  },
+);
+
+withSeat(
+  "relabel: a Claude Code appearing on the seat's dir before its rename: nothing relabelled",
+  async (h) => {
+    await written(h);
+    const original = readFileSync(claudeJsonPath(h.s));
+    h.r.hooks.afterWrite = (path) => {
+      if (path === relabelTemp(h.s)) h.procs.table.set(STRAY, h.s.dir);
+    };
+    // It never attaches; the resume's bound passes; it still runs: no rollback is written.
+    comeback(h, { never: true });
+    assert.equal(await h.swap.resume(EAR), "rollback_due");
+    assert.ok(readFileSync(claudeJsonPath(h.s)).equals(original));
+    assert.equal(state(h).swap?.relabel, "refused");
+    assert.equal(existsSync(relabelTemp(h.s)), false);
+    assert.equal(liveText(h.s), target(), "no rollback while it runs");
+    assert.equal(existsSync(h.s.hold), false, "the retaken hold let go");
+    assert.equal(h.said.length, 1);
+    assert.match(
+      h.said[0] ?? "",
+      /^account swap for scribe must roll back to main: the pinned session did not come back within 15 min\. Nothing is written while a Claude Code runs/u,
+    );
+    assert.deepEqual(state(h).ineligible, ["spare"]);
+  },
+);
+
+withSeat(
+  "resume: a SessionStart for another session: abandoned after the write, said once, nothing rolled back",
+  async (h) => {
+    await written(h);
+    comeback(h, { session: OTHER_SESSION, relabel: false });
+    assert.equal(await h.swap.resume(EAR), "abandoned");
+    assert.match(
+      state(h).swap?.why ?? "",
+      /^a SessionStart came for another session \(bbbbbbbb\), not the pinned one$/u,
+    );
+    assert.equal(liveText(h.s), target());
+    assert.deepEqual(
+      backups(h.s).filter((n) => n.includes(".failed.")),
+      [],
+    );
+    assert.equal(h.said.length, 1);
+    assert.match(
+      h.said[0] ?? "",
+      /^account swap for scribe abandoned after the write: .*live login is spare's; nothing is rolled back while a Claude Code runs/u,
+    );
+    // Its label is not trusted until it names spare; no new swap arms meanwhile.
+    assert.equal(state(h).expect, UUIDS.spare);
+    assert.equal(h.swap.liveTrusted(EAR), false);
+    assert.match(await arm(h), /has not relabelled since the last swap/u);
+  },
+);
+
+withSeat("resume: another session holds the ear: abandoned", async (h) => {
+  await written(h);
+  comeback(h, {
+    session: null,
+    then: () => {
+      h.world.holder = OTHER_SESSION;
+    },
+  });
+  assert.equal(await h.swap.resume(EAR), "abandoned");
+  assert.match(state(h).swap?.why ?? "", /another session holds the ear/u);
+  assert.equal(liveText(h.s), target());
+});
+
+withSeat(
+  "resume: a second Claude Code on the seat's dir beside the resumed one: abandoned, nothing written",
+  async (h) => {
+    await written(h);
+    comeback(h, { then: () => h.procs.table.set(STRAY, h.s.dir) });
+    assert.equal(await h.swap.resume(EAR), "abandoned");
+    assert.match(
+      state(h).swap?.why ?? "",
+      /^a second process on the seat's dir: another process runs with the seat's CLAUDE_CONFIG_DIR/u,
+    );
+    assert.equal(liveText(h.s), target());
+    assert.deepEqual(h.world.requests, [], "nothing verified with it there");
+    assert.equal(h.said.length, 1);
+  },
+);
+
+withSeat(
+  "resume: the pinned session's own SessionStart, with an invalid pid, is not the resume",
+  async (h) => {
+    await written(h);
+    h.swap.sessionStart(EAR, SESSION, 1);
+    h.swap.sessionStart(EAR, SESSION, Number.NaN);
+    assert.equal(state(h).swap?.resumedPid, null);
+  },
+);
+
+withSeat(
+  "resume: nothing comes back within the bound and nothing runs: the hold retaken, rolled back",
+  async (h) => {
+    await written(h);
+    const holdSeen: boolean[] = [];
+    h.r.hooks.beforeRename = (_from, to) => {
+      if (to === h.s.live) holdSeen.push(existsSync(h.s.hold));
+    };
+    comeback(h, { never: true });
+    assert.equal(await h.swap.resume(EAR), "rolled_back");
+    assert.deepEqual(holdSeen, [true], "the restore ran under the swap's hold");
+    assert.equal(liveText(h.s), h.s.liveBytes, "the outgoing login is back");
+    assert.equal(existsSync(h.s.hold), false);
+    assert.deepEqual(state(h).ineligible, ["spare"]);
+    // The stamp is removed again, so the outgoing account's session relabels; until then,
+    // .claude.json is not trusted (it still names main here: trusted at once).
+    assert.equal(
+      Object.hasOwn(readJson(h.s).oauthAccount, "profileFetchedAt"),
+      false,
+    );
+    assert.equal(h.swap.liveTrusted(EAR), true);
+    assert.equal(h.said.length, 1);
+    assert.match(
+      h.said[0] ?? "",
+      /^account swap for scribe rolled back to main: the pinned session did not come back within 15 min/u,
+    );
+    leaksNothing(h);
+  },
+);
+
+withSeat(
+  "rollback after the resume waits while the resumed Claude Code runs, then runs once it stops",
+  async (h) => {
+    await written(h);
+    h.world.profiles.set(DUMMY.spare, UUIDS.main);
+    comeback(h);
+    assert.equal(await h.swap.resume(EAR), "rollback_due");
+    assert.match(
+      state(h).swap?.why ?? "",
+      /^the live login is not account spare's: its profile names another account$/u,
+    );
+    assert.equal(liveText(h.s), target(), "nothing written while it runs");
+    assert.equal(existsSync(h.s.hold), false);
+    assert.equal(h.said.length, 1);
+    // Still running: a retry waits again, says nothing more.
+    assert.equal(await h.swap.rollback(EAR, "retry"), "rollback_due");
+    assert.equal(h.said.length, 1);
+    // It stops (and .claude.json had relabelled to spare): rolled back, labelled for main.
+    resumedExits(h);
+    assert.equal(await h.swap.rollback(EAR, "retry"), "rolled_back");
+    assert.equal(liveText(h.s), h.s.liveBytes);
+    assert.equal(existsSync(h.s.hold), false);
+    // The spare session's fresh stamp is removed again (its pane's shell, still on the seat's
+    // dir, is not a Claude Code), so main's session relabels at its start.
+    assert.equal(readJson(h.s).oauthAccount.accountUuid, UUIDS.spare);
+    assert.equal(
+      Object.hasOwn(readJson(h.s).oauthAccount, "profileFetchedAt"),
+      false,
+    );
+    assert.ok(!h.logs.some((line) => line.includes("relabel_on_rollback")));
+    assert.equal(state(h).expect, UUIDS.main);
+    assert.equal(
+      h.swap.liveTrusted(EAR),
+      false,
+      ".claude.json still names spare",
+    );
+    plant(claudeJsonPath(h.s), stampedJson(UUIDS.main));
+    assert.equal(h.swap.liveTrusted(EAR), true);
+    assert.equal(state(h).expect, null);
+    assert.equal(h.said.length, 2);
+    assert.equal(h.swap.clearUnlabelled(EAR), false, "nothing to clear");
+  },
+);
+
+withSeat(
+  "verify (b): never relabelled by the bound: verified_unlabelled, said once, no rollback, the label untrusted",
+  async (h) => {
+    await written(h);
+    comeback(h, { relabel: false });
+    assert.equal(await h.swap.resume(EAR), "verified_unlabelled");
+    assert.equal(liveText(h.s), target());
+    assert.equal(h.said.length, 1);
+    assert.match(
+      h.said[0] ?? "",
+      /^scribe moved to account spare: its live login is proven spare's, but its \.claude\.json does not name it yet/u,
+    );
+    assert.equal(state(h).expect, UUIDS.spare);
+    assert.equal(h.swap.liveTrusted(EAR), false);
+    assert.equal(
+      (h.swap.view(EAR) as { unlabelled: boolean }).unlabelled,
+      true,
+    );
+    assert.match(await arm(h), /has not relabelled/u);
+    // Claude Code relabels later: trusted again, the mark cleared.
+    plant(claudeJsonPath(h.s), stampedJson(UUIDS.spare));
+    assert.equal(h.swap.liveTrusted(EAR), true);
+    assert.equal(state(h).expect, null);
+  },
+);
+
+withSeat(
+  "verify (b): .claude.json names neither account (a mislabelled stored login): rollback",
+  async (h) => {
+    await written(h);
+    comeback(h, {
+      relabel: false,
+      then: () =>
+        plant(
+          claudeJsonPath(h.s),
+          stampedJson("00000000-0000-4000-8000-000000000009"),
+        ),
+    });
+    assert.equal(await h.swap.resume(EAR), "rollback_due");
+    assert.match(state(h).swap?.why ?? "", /names neither account/u);
+  },
+);
+
+withSeat(
+  "verify (c): the target reads exhausted after the swap: rollback",
+  async (h) => {
+    await written(h);
+    h.world.usage = {
+      five_hour: { utilization: 100 },
+      seven_day: { utilization: 20 },
+    };
+    comeback(h);
+    assert.equal(await h.swap.resume(EAR), "rollback_due");
+    assert.match(
+      state(h).swap?.why ?? "",
+      /^account spare reads exhausted after the swap$/u,
+    );
+  },
+);
+
+withSeat(
+  "verify: HTTP 401 three reads in a row is a trigger; one is not",
+  async (h) => {
+    await written(h);
+    h.world.profileStatus = 401;
+    comeback(h);
+    assert.equal(await h.swap.resume(EAR), "rollback_due");
+    assert.match(
+      state(h).swap?.why ?? "",
+      /refused \(HTTP 401\) 3 reads in a row/u,
+    );
+    const s2 = seat();
+    try {
+      const x = rig(s2);
+      await written(x);
+      x.world.profileStatus = 401;
+      let polls = 0;
+      comeback(x, {
+        then: () => {
+          const prior = x.world.onSleep;
+          x.world.onSleep = () => {
+            prior?.();
+            if (++polls === 1) x.world.profileStatus = 200;
+          };
+        },
+      });
+      assert.equal(await x.swap.resume(EAR), "verified");
+    } finally {
+      s2.cleanup();
+    }
+  },
+);
+
+withSeat(
+  "verify (c): usage never read below the trigger: unconfirmed, nothing rolled back",
+  async (h) => {
+    await written(h);
+    h.world.usageStatus = 500;
+    comeback(h);
+    assert.equal(await h.swap.resume(EAR), "unconfirmed");
+    assert.equal(liveText(h.s), target());
+    assert.equal(state(h).expect, null, "labelled: trusted");
+    assert.equal(h.said.length, 1);
+    assert.match(
+      h.said[0] ?? "",
+      /is unconfirmed: its usage was not read below the trigger/u,
+    );
+  },
+);
+
+withSeat(
+  "verify: the resumed Claude Code exits before it is proven: abandoned, nothing written",
+  async (h) => {
+    await written(h);
+    h.world.profileStatus = 500;
+    let polls = 0;
+    comeback(h, {
+      then: () => {
+        const prior = h.world.onSleep;
+        h.world.onSleep = () => {
+          prior?.();
+          if (++polls === 2) resumedExits(h);
+        };
+      },
+    });
+    assert.equal(await h.swap.resume(EAR), "abandoned");
+    assert.match(
+      state(h).swap?.why ?? "",
+      /exited before the swap was verified|let go of the ear/u,
+    );
+    assert.equal(liveText(h.s), target());
+  },
+);
+
+// ---- the version pin -----------------------------------------------------------------------
+
+withSeat(
+  "version: no proved version listed (the default), or the seat's not listed: not armed, nothing touched",
+  async (h) => {
+    const off = earConfig(h.s);
+    off.accountFlip.swap.provedVersions = [];
+    h.setConfig(off);
+    assert.match(
+      await arm(h),
+      /^not armed: no Claude Code version is listed as proved/u,
+    );
+    h.setConfig(earConfig(h.s));
+    h.world.version = "2.1.317";
+    assert.match(
+      await arm(h),
+      /^not armed: the seat's Claude Code version \(2\.1\.317\) is not one the swap was proved on$/u,
+    );
+    h.world.version = undefined;
+    assert.match(await arm(h), /version \(unreadable\)/u);
+    assert.equal(phase(h), null);
+    untouched(h);
+  },
+);
+
+withSeat(
+  "version: the Claude Code at the seam runs another version than at arm: abandoned before the stop",
+  async (h) => {
+    await arm(h);
+    h.world.version = "2.1.400";
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.match(
+      state(h).swap?.why ?? "",
+      /not the version the swap was armed on/u,
+    );
+    untouched(h);
+  },
+);
+
+withSeat(
+  "version: the list changed after arm (the version dropped): abandoned at the recheck",
+  async (h) => {
+    await arm(h);
+    const next = earConfig(h.s);
+    next.accountFlip.swap.provedVersions = ["9.9.9"];
+    h.setConfig(next);
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.match(state(h).swap?.why ?? "", /no longer listed as proved/u);
+    untouched(h);
+  },
+);
+
+test("config: provedVersions and resumeMs are checked", () => {
+  const root = mkdtempSync(join(tmpdir(), "account-swap-cfg-"));
+  try {
+    const ear = (swap: Record<string, unknown>) => ({
+      target: "claude-channel",
+      dms: true,
+      attachCanary: false,
+      channels: { [CHANNEL]: { mode: "mentions" } },
+      quotaAlert: { enabled: true, chatId: CHANNEL, claudeConfigDir: root },
+      accountFlip: { swap },
+    });
+    assert.throws(
+      () =>
+        testConfig({ ears: { scribe: ear({ provedVersions: ["latest"] }) } }),
+      /provedVersions must be a list of Claude Code versions/u,
+    );
+    assert.throws(
+      () =>
+        testConfig({ ears: { scribe: ear({ provedVersions: "2.1.316" }) } }),
+      /provedVersions must be a list/u,
+    );
+    assert.throws(
+      () => testConfig({ ears: { scribe: ear({ resumeMs: 5 }) } }),
+      /resumeMs must be whole milliseconds/u,
+    );
+    const ok = testConfig({
+      ears: {
+        scribe: ear({
+          provedVersions: ["2.1.316", "2.1.316"],
+          resumeMs: 600_000,
+        }),
+      },
+    }).ears.scribe?.accountFlip.swap;
+    assert.deepEqual(ok?.provedVersions, ["2.1.316"]);
+    assert.equal(ok?.resumeMs, 600_000);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("claudeVersionOf: a pid that can't be read is undefined, never a throw", () => {
+  assert.equal(claudeVersionOf(2 ** 30), undefined);
+});
+
+// ---- a daemon restart in each new phase ------------------------------------------------------
+
+withSeat(
+  "restart while relabelling (its temp written): the leftover removed by identity, the relabel redone",
+  async (h) => {
+    await written(h);
+    h.r.hooks.afterWrite = (path) => {
+      if (path === relabelTemp(h.s)) h.r.dead = true;
+    };
+    await h.swap.resume(EAR);
+    assert.equal(phase(h), "relabelling");
+    assert.ok(state(h).swap?.relabelTemp, "its identity was recorded first");
+    assert.ok(existsSync(relabelTemp(h.s)));
+    h.r.hooks = {};
+    const after = h.restart();
+    comeback(h, { swap: () => after });
+    assert.equal(await after.recover(EAR), "verified");
+    assert.equal(existsSync(relabelTemp(h.s)), false);
+    assert.equal(state(h).swap?.relabel, "removed");
+  },
+);
+
+withSeat(
+  "restart while resuming (the hold released): the wait carries on to its recorded bound",
+  async (h) => {
+    await written(h);
+    let polls = 0;
+    let diedAt = 0;
+    h.world.onSleep = () => {
+      if (++polls === 1) {
+        h.r.dead = true;
+        diedAt = h.clock.now();
+      }
+    };
+    await h.swap.resume(EAR);
+    assert.equal(phase(h), "resuming");
+    const by = state(h).swap?.resumeBy;
+    assert.equal(typeof by, "number");
+    h.r.dead = false;
+    // The dead daemon's own loop ran on in memory; the world's time is when it died.
+    h.clock.value = diedAt;
+    const after = h.restart();
+    comeback(h, { swap: () => after });
+    assert.equal(await after.recover(EAR), "verified");
+    assert.equal(state(h).swap?.resumeBy, by);
+  },
+);
+
+withSeat(
+  "restart while resuming: the pinned session back but its SessionStart unheard: abandoned, never rolled back",
+  async (h) => {
+    await written(h);
+    let polls = 0;
+    let diedAt = 0;
+    h.world.onSleep = () => {
+      if (++polls === 1) {
+        h.r.dead = true;
+        diedAt = h.clock.now();
+      }
+    };
+    await h.swap.resume(EAR);
+    assert.equal(phase(h), "resuming");
+    h.r.dead = false;
+    h.clock.value = diedAt;
+    const after = h.restart();
+    // Came back while the daemon was down: attached, but no SessionStart reached it.
+    comeback(h, { session: null });
+    assert.equal(await after.recover(EAR), "abandoned");
+    assert.match(
+      state(h).swap?.why ?? "",
+      /SessionStart with its Claude Code's pid was not heard/u,
+    );
+    assert.equal(liveText(h.s), target());
+  },
+);
+
+withSeat(
+  "restart while verifying: verified again from the files",
+  async (h) => {
+    await written(h);
+    const fetch = h.deps.fetch;
+    h.deps.fetch = async (url, init) => {
+      h.r.dead = true;
+      return await fetch(url, init);
+    };
+    comeback(h);
+    await h.swap.resume(EAR);
+    assert.equal(phase(h), "verifying");
+    h.r.dead = false;
+    h.deps.fetch = fetch;
+    assert.equal(await h.restart().recover(EAR), "verified");
+    assert.equal(state(h).swap?.resumedPid, NEW_CLAUDE);
+  },
+);
+
+withSeat(
+  "restart while a rollback is due: tried again; it runs once no Claude Code does",
+  async (h) => {
+    await written(h);
+    h.world.profiles.set(DUMMY.spare, UUIDS.main);
+    comeback(h);
+    assert.equal(await h.swap.resume(EAR), "rollback_due");
+    assert.equal(await h.restart().recover(EAR), "rollback_due");
+    resumedExits(h);
+    assert.equal(await h.restart().recover(EAR), "rolled_back");
+    assert.equal(liveText(h.s), h.s.liveBytes);
+  },
+);
+
+withSeat(
+  "resume: only after written; one at a time; an unreadable state refuses",
+  async (h) => {
+    assert.equal(await h.swap.resume(EAR), "none");
+    await arm(h);
+    assert.equal(await h.swap.resume(EAR), "none", "armed is not written");
+    h.store.set(EAR, "{");
+    const x = h.restart();
+    assert.equal(await x.resume(EAR), "unreadable");
+    assert.equal(x.liveTrusted(EAR), false);
   },
 );

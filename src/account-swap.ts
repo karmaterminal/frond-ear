@@ -1,18 +1,24 @@
 /**
  * Account flip, the swap (#181, second slice): move an exhausted Claude Code seat's live login
  * to the account the dry run chose, at a seam, never mid-turn. The design is the #181 swap
- * comment, sections 1, 2, 3, 5 and 6; this module is those, proven on a fake process table
- * and planted dummy credentials in temp dirs. Not here: resuming the seat and proving the new
- * account (section 4), and the daemon's wiring. `accountFlip.swap.enabled` is refused by config
- * until both land (`SWAP_WIRED`), so nothing in a running daemon reaches this code yet.
+ * comment, sections 1 to 6, with section 4's verification as the "§8 q3" comment changed it;
+ * this module is those, proven on a fake process table, a fake fetch and planted dummy
+ * credentials in temp dirs. Not here: the daemon's wiring. `accountFlip.swap.enabled` is
+ * refused by config until it lands (`SWAP_WIRED`), so nothing in a running daemon reaches this
+ * code yet.
  *
  * One swap, per ear, one phase at a time, written ahead to the ear's runtime state before each
  * step that touches anything:
  *
- *   armed → stopping → stopped → writing → written
+ *   armed → stopping → stopped → writing → written                       (`seam`)
+ *         → relabelling → resuming → verifying → verified                (`resume`)
  *
- * or `abandoned` (nothing written: the seat resumes on the old account), `rolled_back` (the
- * outgoing login restored), or `halted` (left stopped, the rez hold kept, for a person). A
+ * or `abandoned` (before the write, nothing written: the seat resumes on the old account; after
+ * it, a different session or a second Claude Code came up: nothing more is written while a
+ * process runs), `rolled_back` (the outgoing login restored), `rollback_due` (a §5 trigger after
+ * the resume: restored once no Claude Code runs for the seat), `verified_unlabelled` (the login
+ * proven, `.claude.json` not yet relabelled), `unconfirmed` (not proven either way within the
+ * bound: nothing rolled back), or `halted` (left stopped, the rez hold kept, for a person). A
  * daemon restart mid-swap is settled by `recover`, never forgotten. A stored state that can't be
  * read is never acted on and never overwritten: every entry point refuses until a person repairs
  * it.
@@ -74,6 +80,31 @@
  * - **Rollback** (§5): the same procedure in reverse from the backup, once per swap. A flip
  *   back to an account with a backup newer than its stored file is refused until #181 q5 says
  *   which copy to use.
+ * - **Relabel** (§8 q3): Claude Code 2.1.316 keeps `.claude.json`'s `oauthAccount` on the old
+ *   account after a byte swap while its `profileFetchedAt` is fresh. So, still stopped, after the
+ *   rename and its read-back, only `oauthAccount.profileFetchedAt` is removed: the file opened
+ *   O_NOFOLLOW (regular, the daemon's own, one name), parsed (a number that would not be
+ *   rewritten exactly refuses), written to a temp beside it (O_CREAT|O_EXCL|O_NOFOLLOW, its
+ *   mode kept, its identity recorded first), fsynced, the no-writer scan run again, renamed
+ *   over, the dir fsynced, re-parsed and compared with the old object minus that one key; any
+ *   difference restores the old bytes and halts. Nothing missing (no `oauthAccount`, no stamp)
+ *   is skipped and recorded. On its next start Claude Code fetches the profile with the new
+ *   token and relabels itself; frond-ear never writes an account field or an email.
+ * - **Resume** (§4, 🌿's hold contract): the swap's own rez hold released (`--is-held` asked
+ *   after), and frond-ear never starts a session: it waits, bounded (`swap.resumeMs`), for the
+ *   pinned session's SessionStart (with its Claude Code's pid) and the shim re-attaching for it.
+ *   Another session, or a second process on the seat's dir, abandons: said once, nothing
+ *   written while a process runs.
+ * - **Verify** (§8 q3): (a) the live file read through the same checked descriptor, its token
+ *   sent only to the profile endpoint by the injected fetch, and only whether `account.uuid` is
+ *   the target's kept; (b) `.claude.json` names the target, polled within a bound; (c) a usage
+ *   read with that token is a known level below the trigger. All three: `verified`, one room
+ *   line. (a) without (b): `verified_unlabelled`, and `liveTrusted` reads false for the ear
+ *   until `.claude.json` names the target. (a) false, `.claude.json` naming neither account, an
+ *   exhausted reading or repeated refusals: the rollback (§5), once no process runs.
+ * - **Version pin** (§8 q3): the relabel holds for the Claude Code versions it was proved on.
+ *   `swap.provedVersions` names them (empty by default: nothing arms); the seat's version is
+ *   read at arm and must be the stopped process's at the seam.
  * - **Never** (§6): a token, a digest of one, a stored file's path or any `.claude.json` field
  *   but the uuid is logged, said, stored or shown. Labels, phases, pids, file generations
  *   (device, inode, size, mtime), errno codes and the rez hold's own path only. Nothing here
@@ -92,6 +123,7 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   renameSync,
   unlinkSync,
@@ -101,9 +133,11 @@ import {
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { isDeepStrictEqual } from "node:util";
 
 import {
   canonicalPath,
+  CLAUDE_VERSION,
   flipViable,
   readLiveAccount,
   type AccountConfig,
@@ -116,7 +150,13 @@ import {
   readPaneIdentity,
   type TmuxRunner,
 } from "./elective.ts";
-import type { QuotaReading } from "./quota.ts";
+import {
+  LIVE_TOKEN_REFUSED,
+  readProfileMatches,
+  readUsageWithToken,
+  type QuotaFetch,
+  type QuotaReading,
+} from "./quota.ts";
 import type { Clock } from "./types.ts";
 
 export const SWAP_LIMITS = {
@@ -129,6 +169,13 @@ export const SWAP_LIMITS = {
   stopPollMs: 250,
   /** A descendant tree larger than this is not walked to its end: refused. */
   maxTree: 4096,
+  /** While waiting for the pinned session to come back, how often to look. */
+  resumePollMs: 5_000,
+  /** After it is back, how long the verify may take (Claude Code relabels itself at start). */
+  verifyMs: 3 * 60_000,
+  verifyPollMs: 10_000,
+  /** HTTP 401s in a row on the live login's reads that are a rollback trigger (§5). */
+  refusals: 3,
 } as const;
 
 const LIVE_NAME = ".credentials.json";
@@ -139,6 +186,26 @@ const LIVE_NAME = ".credentials.json";
 export const SWAP_TEMP_NAME = ".credentials.json.frond-ear-swap";
 /** The sidecar locked for one swap per seat dir across daemons (the `db-lock.ts` pattern). */
 export const SWAP_LOCK_NAME = ".frond-ear-swap.lock";
+const CLAUDE_JSON = ".claude.json";
+/** The temp the relabelled `.claude.json` is written to, beside it. Protected like the other. */
+export const RELABEL_TEMP_NAME = ".claude.json.frond-ear-relabel";
+
+/**
+ * The Claude Code version a pid runs, from its executable's path: the native install keeps each
+ * version at `…/versions/<x.y.z>`. Undefined when that can't be read or isn't that shape (an
+ * npm install runs as node): the swap then refuses. Never throws.
+ */
+export function claudeVersionOf(pid: number): string | undefined {
+  try {
+    const exe = readlinkSync(`/proc/${pid}/exe`);
+    const version = /\/versions\/([^/]+)$/u.exec(exe)?.[1];
+    return version !== undefined && CLAUDE_VERSION.test(version)
+      ? version
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 // ---- the syscalls, injectable --------------------------------------------------------------
 
@@ -409,6 +476,13 @@ export type SwapPhase =
   | "stopped"
   | "writing"
   | "written"
+  | "relabelling"
+  | "resuming"
+  | "verifying"
+  | "verified"
+  | "verified_unlabelled"
+  | "unconfirmed"
+  | "rollback_due"
   | "rolling_back"
   | "rolled_back"
   | "halted"
@@ -420,12 +494,41 @@ const PHASES: readonly string[] = [
   "stopped",
   "writing",
   "written",
+  "relabelling",
+  "resuming",
+  "verifying",
+  "verified",
+  "verified_unlabelled",
+  "unconfirmed",
+  "rollback_due",
   "rolling_back",
   "rolled_back",
   "halted",
   "abandoned",
 ];
-const SETTLED: readonly SwapPhase[] = ["rolled_back", "halted", "abandoned"];
+const SETTLED: readonly SwapPhase[] = [
+  "rolled_back",
+  "halted",
+  "abandoned",
+  "verified",
+  "verified_unlabelled",
+  "unconfirmed",
+];
+/** After the write, before it settles: what `resume` carries on. */
+const RESUMING: readonly SwapPhase[] = [
+  "written",
+  "relabelling",
+  "resuming",
+  "verifying",
+];
+/** What the relabel did: removed the stamp, found none to remove, or refused (nothing written). */
+export type RelabelOutcome = "removed" | "no_account" | "no_stamp" | "refused";
+const RELABELS: readonly string[] = [
+  "removed",
+  "no_account",
+  "no_stamp",
+  "refused",
+];
 
 /** One swap, as written ahead to runtime state. Labels, uuids, pids, generations, the hold's path. */
 export interface SwapRecord {
@@ -457,6 +560,22 @@ export interface SwapRecord {
   /** What the seat's rez answered `--is-held` after the hold was last released. */
   rezAfter: "held" | "not-held" | "unknown" | null;
   rolledBack: boolean;
+  /** The Claude Code version the seat ran at arm (one of `swap.provedVersions`). */
+  claudeVersion: string | null;
+  /** The resumed Claude Code's version, as read when it came back. */
+  resumedVersion: string | null;
+  /** When the outgoing account's exhausted window resets (from the dry run's reading). */
+  fromResetsAt: number | null;
+  /** What the relabel of `.claude.json` did (§8 q3); null until it ran. */
+  relabel: RelabelOutcome | null;
+  /** The relabel temp's `dev:ino`, recorded before any byte. */
+  relabelTemp: string | null;
+  /** The bound on the pinned session coming back, and on the verify. */
+  resumeBy: number | null;
+  verifyBy: number | null;
+  /** The resumed Claude Code (from its SessionStart) and the shim's ancestors when it came back. */
+  resumedPid: number | null;
+  resumedHostPids: number[];
   armedAt: number;
   armExpiresAt: number;
   updatedAt: number;
@@ -467,6 +586,11 @@ export interface SwapState {
   swap: SwapRecord | null;
   /** Targets a rollback marked: never swapped to again until a person clears them. */
   ineligible: string[];
+  /**
+   * The account uuid the seat's `.claude.json` must name before it is trusted again to say
+   * which account is in use (a swap whose relabel had not landed); null: trusted.
+   */
+  expect: string | null;
 }
 
 /** A stored state that can't be read: refused, never repaired or overwritten. Fixed words. */
@@ -492,7 +616,7 @@ const PATH = (x: unknown): x is string =>
  * exactly a state, field by field, throws a SwapStateError (fixed words, no value in them).
  */
 export function parseSwapState(raw: string | undefined): SwapState {
-  if (raw === undefined) return { swap: null, ineligible: [] };
+  if (raw === undefined) return { swap: null, ineligible: [], expect: null };
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
@@ -512,7 +636,18 @@ export function parseSwapState(raw: string | undefined): SwapState {
     );
   }
   const ineligible = [...(v.ineligible as string[])];
-  if (v.swap === null) return { swap: null, ineligible };
+  // Fields this slice added read as null when absent (a state from before it).
+  const expectRaw = v.expect ?? null;
+  if (
+    expectRaw !== null &&
+    (typeof expectRaw !== "string" || !UUID.test(expectRaw))
+  ) {
+    throw new SwapStateError(
+      "the swap's stored state has a malformed expected account",
+    );
+  }
+  const expect = expectRaw as string | null;
+  if (v.swap === null) return { swap: null, ineligible, expect };
   const r = v.swap as Record<string, unknown>;
   const bad = (field: string) =>
     new SwapStateError(
@@ -542,6 +677,19 @@ export function parseSwapState(raw: string | undefined): SwapState {
     throw bad("phase");
   }
   if (r.claudePid !== null && !pidOk(r.claudePid)) throw bad("claudePid");
+  const later = (field: string, re: RegExp): string | null =>
+    (r[field] ?? null) === null ? null : str(field, re);
+  const laterTime = (field: string): number | null =>
+    (r[field] ?? null) === null ? null : time(field);
+  const resumedPid = r.resumedPid ?? null;
+  if (resumedPid !== null && !pidOk(resumedPid)) throw bad("resumedPid");
+  const relabel = r.relabel ?? null;
+  if (
+    relabel !== null &&
+    (typeof relabel !== "string" || !RELABELS.includes(relabel))
+  ) {
+    throw bad("relabel");
+  }
   if (r.holdPath !== null && !PATH(r.holdPath)) throw bad("holdPath");
   if (typeof r.rolledBack !== "boolean") throw bad("rolledBack");
   if (r.why !== null && typeof r.why !== "string") throw bad("why");
@@ -555,6 +703,7 @@ export function parseSwapState(raw: string | undefined): SwapState {
   }
   return {
     ineligible,
+    expect,
     swap: {
       id: str("id", HEX),
       phase: r.phase as SwapPhase,
@@ -575,12 +724,55 @@ export function parseSwapState(raw: string | undefined): SwapState {
       holdPath: r.holdPath as string | null,
       rezAfter: r.rezAfter as SwapRecord["rezAfter"],
       rolledBack: r.rolledBack,
+      claudeVersion: later("claudeVersion", CLAUDE_VERSION),
+      resumedVersion: later("resumedVersion", CLAUDE_VERSION),
+      fromResetsAt: laterTime("fromResetsAt"),
+      relabel: relabel as RelabelOutcome | null,
+      relabelTemp: later("relabelTemp", IDENTITY),
+      resumeBy: laterTime("resumeBy"),
+      verifyBy: laterTime("verifyBy"),
+      resumedPid: resumedPid as number | null,
+      resumedHostPids:
+        r.resumedHostPids === undefined ? [] : pids("resumedHostPids"),
       armedAt: time("armedAt"),
       armExpiresAt: time("armExpiresAt"),
       updatedAt: time("updatedAt"),
       why: r.why as string | null,
     },
   };
+}
+
+/**
+ * A JSON object, parsed so that a rewrite keeps every value: "inexact" when any number's text
+ * would not come back the same from JSON.stringify (a value past 2^53, `1.0`, `1e3`), and the
+ * caller then writes nothing. Never throws.
+ */
+function parseExact(
+  bytes: Buffer,
+): Record<string, unknown> | "not_object" | "inexact" {
+  let exact = true;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(
+      bytes.toString("utf8"),
+      (_key: string, value: unknown, context?: { source?: string }) => {
+        if (
+          typeof value === "number" &&
+          (context?.source === undefined ||
+            JSON.stringify(value) !== context.source)
+        ) {
+          exact = false;
+        }
+        return value;
+      },
+    );
+  } catch {
+    return "not_object";
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return "not_object";
+  }
+  return exact ? (parsed as Record<string, unknown>) : "inexact";
 }
 
 // ---- the component -----------------------------------------------------------------------
@@ -635,6 +827,12 @@ export interface AccountSwapDeps {
   isHeld(rezScript: string, plainHold: string): Promise<RezAnswer>;
   /** The home dir whose `.claude` is Claude Code's default config dir (`os.homedir`). */
   home?(): string;
+  /** The verify's reads (profile, usage): injected, like the quota alert's. */
+  fetch: QuotaFetch;
+  /** The Claude Code version the seat runs now (the attached shim's Claude Code), or undefined. */
+  seatVersion(ear: string): string | undefined;
+  /** The Claude Code version a pid runs (`claudeVersionOf`), or undefined. */
+  versionOf(pid: number): string | undefined;
 }
 
 /** What the seat's rez reader says: `held`, `not-held`, or why it gave no such answer. */
@@ -762,6 +960,8 @@ export class AccountSwap {
   /** The epoch each armed swap was planned under: memory only (it holds config). */
   private readonly origins = new Map<string, string>();
   private readonly busy = new Set<string>();
+  /** A SessionStart for another session than the pinned one, heard while resuming. */
+  private readonly heard = new Map<string, { other: string }>();
   private readonly holding = new Set<string>();
   /**
    * The identities (device, inode) of the hold dir's path components as checked at arm, and the
@@ -956,6 +1156,22 @@ export class AccountSwap {
     return said;
   }
 
+  /** A version reader's answer, only when it is a version: never throws. */
+  private versionNow(
+    ear: string,
+    read: () => string | undefined,
+  ): string | undefined {
+    try {
+      const version = read();
+      return typeof version === "string" && CLAUDE_VERSION.test(version)
+        ? version
+        : undefined;
+    } catch (error) {
+      this.unexpected(ear, "version", error);
+      return undefined;
+    }
+  }
+
   private live(dir: string): LiveAccount {
     try {
       return (this.deps.liveAccount ?? readLiveAccount)(dir);
@@ -1052,6 +1268,12 @@ export class AccountSwap {
     if (state?.ineligible.includes(record.to)) {
       return `account ${record.to} is marked ineligible`;
     }
+    if (
+      record.claudeVersion === null ||
+      !config.accountFlip.swap.provedVersions.includes(record.claudeVersion)
+    ) {
+      return "the seat's Claude Code version is no longer listed as proved";
+    }
     if (this.deps.electiveBusy(ear))
       return "an elective compaction is in flight";
     if (this.deps.holdActive(ear)) return "a hold_compaction stands";
@@ -1066,7 +1288,7 @@ export class AccountSwap {
    */
   public async arm(
     ear: string,
-    input: { target: string; origin: string },
+    input: { target: string; origin: string; resetsAt?: number },
   ): Promise<string> {
     const state = this.load(ear);
     if ("unreadable" in state) {
@@ -1091,6 +1313,18 @@ export class AccountSwap {
     if (this.deps.holdActive(ear)) return "not armed: a hold_compaction stands";
     if (state.ineligible.includes(input.target)) {
       return `not armed: account ${input.target} is marked ineligible until a person clears it`;
+    }
+    if (!this.liveTrusted(ear)) {
+      return "not armed: the seat's .claude.json has not relabelled since the last swap, so the account in use is not established";
+    }
+    // §8 q3: the relabel was read from one Claude Code version; it holds only where proved.
+    const proved = config.accountFlip.swap.provedVersions;
+    if (proved.length === 0) {
+      return "not armed: no Claude Code version is listed as proved for the swap (accountFlip.swap.provedVersions)";
+    }
+    const version = this.versionNow(ear, () => this.deps.seatVersion(ear));
+    if (version === undefined || !proved.includes(version)) {
+      return `not armed: the seat's Claude Code version (${version ?? "unreadable"}) is not one the swap was proved on`;
     }
     if (this.deps.origin(ear) !== input.origin) {
       return "not armed: the reading is stale (the ear's config changed since)";
@@ -1148,6 +1382,18 @@ export class AccountSwap {
       holdPath: null,
       rezAfter: null,
       rolledBack: false,
+      claudeVersion: version,
+      resumedVersion: null,
+      fromResetsAt:
+        typeof input.resetsAt === "number" && Number.isFinite(input.resetsAt)
+          ? input.resetsAt
+          : null,
+      relabel: null,
+      relabelTemp: null,
+      resumeBy: null,
+      verifyBy: null,
+      resumedPid: null,
+      resumedHostPids: [],
       armedAt: now,
       armExpiresAt: now + SWAP_LIMITS.armMs,
       updatedAt: now,
@@ -1272,6 +1518,14 @@ export class AccountSwap {
     await this.deps.sleep(SWAP_LIMITS.settleMs);
     const first = this.recheck(ear, record, record.armedGeneration);
     if (first !== null) return await this.abandon(ear, record, first);
+    const running = this.versionNow(ear, () => this.deps.versionOf(claudePid));
+    if (running !== record.claudeVersion) {
+      return await this.abandon(
+        ear,
+        record,
+        "the Claude Code at the seam is not the version the swap was armed on",
+      );
+    }
     const config = this.configOf(ear) as Ready;
     const socket = config.tmuxSocket;
     const argv = (...rest: string[]) =>
@@ -1518,11 +1772,12 @@ export class AccountSwap {
     path: string,
     bytes: Uint8Array,
     record?: (identity: string) => boolean,
+    mode = 0o600,
   ): string {
     const { fs } = this.deps;
     let fd: number;
     try {
-      fd = fs.open(path, CREATE_FLAGS, 0o600);
+      fd = fs.open(path, CREATE_FLAGS, mode);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "EEXIST") {
         throw new Refusal(
@@ -1541,10 +1796,12 @@ export class AccountSwap {
       if (
         !stat.isFile ||
         stat.uid !== this.deps.procs.uid() ||
-        (stat.mode & 0o777) !== 0o600
+        (stat.mode & 0o777) !== mode
       ) {
         throw new Refusal(
-          "a file the swap created is not the daemon's own 0600 file",
+          mode === 0o600
+            ? "a file the swap created is not the daemon's own 0600 file"
+            : "a file the swap created is not the daemon's own, with the mode it replaces",
         );
       }
       if (record && !record(identity)) {
@@ -2286,9 +2543,10 @@ export class AccountSwap {
   // ---- rollback (§5) -----------------------------------------------------------------------
 
   /**
-   * Restores the outgoing login after a written swap failed (§5's triggers that come later,
-   * from the resume and verify step, call this too). Only while no Claude Code runs for the
-   * seat; once per swap. Never throws.
+   * Restores the outgoing login after a written swap failed, or once a `rollback_due` swap's
+   * resumed Claude Code is gone (§5's triggers from the resume and verify step). Only while no
+   * Claude Code runs for the seat, after the resume under the swap's rez hold taken again;
+   * once per swap. Never throws.
    */
   public async rollback(
     ear: string,
@@ -2297,12 +2555,21 @@ export class AccountSwap {
     const state = this.load(ear);
     if ("unreadable" in state) return "unreadable";
     const record = state.swap;
-    if (!record || record.phase !== "written") return "none";
+    if (
+      !record ||
+      (record.phase !== "written" && record.phase !== "rollback_due")
+    ) {
+      return "none";
+    }
+    if (this.busy.has(ear)) return record.phase;
+    this.busy.add(ear);
     try {
       return await this.rollbackNow(ear, record, why);
     } catch (error) {
       this.unexpected(ear, "rollback", error);
       return record.phase;
+    } finally {
+      this.busy.delete(ear);
     }
   }
 
@@ -2322,14 +2589,31 @@ export class AccountSwap {
         `${why}; a rollback already ran for this swap`,
       );
     }
-    const writer = this.liveWriter(ear, record, config.claudeConfigDir);
+    const dir = config.claudeConfigDir;
+    // After the resume the swap's rez hold was released: it is taken again before anything
+    // else, so rez can't relaunch the seat between the writer check and the restore.
+    const resumed = record.phase === "rollback_due";
+    if (resumed && record.hold === null) {
+      const held = await this.retakeHold(ear, record);
+      if (held !== null) {
+        this.log("warn", "account_swap.rollback_waits", { ear, why: held });
+        return record.phase;
+      }
+    }
+    const writer =
+      this.liveWriter(ear, record, dir) ??
+      (resumed ? this.resumedWriter(ear, record, dir) : null);
     if (writer !== null) {
-      // Not consumed: a rollback while a Claude Code runs waits for a seam (§5).
+      // Not consumed: a rollback while a Claude Code runs waits for it to stop (§5).
+      if (resumed) this.letGo(ear, record);
       this.log("warn", "account_swap.rollback_waits", { ear, why: writer });
       return record.phase;
     }
-    const lock = this.lockSeat(ear, config.claudeConfigDir, "rollback");
-    if ("why" in lock) return record.phase;
+    const lock = this.lockSeat(ear, dir, "rollback");
+    if ("why" in lock) {
+      if (resumed) this.letGo(ear, record);
+      return record.phase;
+    }
     try {
       return await this.restore(ear, record, why);
     } finally {
@@ -2436,6 +2720,21 @@ export class AccountSwap {
         record,
         `${why}; the rollback failed: ${reason(error, "an unexpected failure")}`,
       );
+    }
+    if (record.relabel !== null) {
+      // The target's session may have relabelled `.claude.json` to the target: the stamp is
+      // removed again, so the outgoing account's session relabels it back at its start, and
+      // until it names that account it is not trusted to say which is in use.
+      const again = this.relabelFile(ear, dir, record);
+      if (typeof again !== "string") {
+        this.log("warn", "account_swap.relabel_on_rollback", {
+          ear,
+          id: record.id,
+          why: "refused" in again ? again.refused : again.failed,
+        });
+      }
+      const state = this.states.get(ear);
+      if (state) state.expect = record.fromUuid;
     }
     record.phase = "rolled_back";
     const released = this.releaseHold(ear, record);
@@ -2556,14 +2855,878 @@ export class AccountSwap {
     return "halted";
   }
 
+  // ---- relabel, resume and verify (§4, §8 q3) ----------------------------------------------
+
+  /**
+   * After `written`: relabel `.claude.json` while the seat is still stopped, release the swap's
+   * rez hold, wait (bounded) for the pinned session to come back, then verify the new account.
+   * frond-ear never starts a session: the seat's own rez does. Carries on from whichever of
+   * these phases is recorded (a restart's `recover` calls it too). Returns the phase it left.
+   * Never throws.
+   */
+  public async resume(ear: string): Promise<SwapPhase | "none" | "unreadable"> {
+    const state = this.load(ear);
+    if ("unreadable" in state) return "unreadable";
+    const record = state.swap;
+    if (!record || !RESUMING.includes(record.phase)) return "none";
+    if (this.busy.has(ear)) return record.phase;
+    this.busy.add(ear);
+    // Only SessionStarts heard after this swap was written count.
+    if (record.phase === "written") this.heard.delete(ear);
+    try {
+      return await this.resumeNow(ear, record);
+    } catch (error) {
+      this.unexpected(ear, "resume", error);
+      const why = reason(error, "an unexpected failure");
+      if (record.phase === "written" || record.phase === "relabelling") {
+        return this.halt(ear, record, why);
+      }
+      if (record.phase === "resuming" || record.phase === "verifying") {
+        return this.abandonAfterWrite(ear, record, why);
+      }
+      return record.phase;
+    } finally {
+      this.busy.delete(ear);
+      if (!RESUMING.includes(record.phase)) this.heard.delete(ear);
+    }
+  }
+
+  /**
+   * The seat's SessionStart hook (`release --hook`, with its Claude Code's pid), for the resume
+   * wait: the pinned session's records its pid; any other session's is remembered, and the
+   * wait abandons on it. Anything else is ignored. Never throws.
+   */
+  public sessionStart(ear: string, sessionId: string, claudePid: number): void {
+    try {
+      const state = this.load(ear);
+      if ("unreadable" in state) return;
+      const record = state.swap;
+      if (!record || !RESUMING.includes(record.phase) || !record.sessionId) {
+        return;
+      }
+      if (sessionId !== record.sessionId) {
+        this.heard.set(ear, {
+          other: SESSION.test(sessionId) ? sessionId.slice(0, 8) : "unnamed",
+        });
+        return;
+      }
+      if (!Number.isSafeInteger(claudePid) || claudePid <= 1) return;
+      record.resumedPid = claudePid;
+      this.save(ear);
+    } catch (error) {
+      this.unexpected(ear, "session_start", error);
+    }
+  }
+
+  /**
+   * Whether the seat's `.claude.json` can be trusted to say which account is in use: false
+   * while a swap left it short of naming the account it should (`verified_unlabelled`, an
+   * abandon after the write, a rollback after a relabel), until it names that account; then the
+   * mark is cleared. A state that can't be read: false. Never throws.
+   */
+  public liveTrusted(ear: string): boolean {
+    try {
+      const state = this.load(ear);
+      if ("unreadable" in state) return false;
+      if (state.expect === null) return true;
+      const dir = this.configOf(ear)?.claudeConfigDir ?? null;
+      if (dir === null) return false;
+      const live = this.live(dir);
+      if (!("uuid" in live) || live.uuid !== state.expect) return false;
+      state.expect = null;
+      this.save(ear);
+      this.log("info", "account_swap.relabelled", { ear });
+      return true;
+    } catch (error) {
+      this.unexpected(ear, "live_trusted", error);
+      return false;
+    }
+  }
+
+  private async resumeNow(ear: string, record: SwapRecord): Promise<SwapPhase> {
+    const config = this.configOf(ear);
+    const dir = config?.claudeConfigDir ?? null;
+    if (config === undefined || dir === null) {
+      return record.phase === "written" || record.phase === "relabelling"
+        ? this.halt(ear, record, "the seat's config is gone")
+        : this.abandonAfterWrite(ear, record, "the seat's config is gone");
+    }
+    if (record.phase === "written" || record.phase === "relabelling") {
+      if (record.phase === "written") {
+        try {
+          this.enter(ear, record, "relabelling");
+        } catch (error) {
+          return this.halt(ear, record, reason(error, "an unexpected failure"));
+        }
+      } else {
+        // A restart's leftover temp: removed only if it is the one this swap made.
+        this.dropRelabelTemp(ear, dir, record);
+      }
+      if (record.relabel === null) {
+        const outcome = this.relabelFile(ear, dir, record);
+        if (typeof outcome !== "string" && "failed" in outcome) {
+          return this.halt(ear, record, outcome.failed);
+        }
+        record.relabel = typeof outcome === "string" ? outcome : "refused";
+        this.save(ear);
+        this.log("info", "account_swap.relabel", {
+          ear,
+          id: record.id,
+          relabel: record.relabel,
+          ...(typeof outcome === "string" ? {} : { why: outcome.refused }),
+        });
+      }
+      record.resumeBy =
+        this.deps.clock.now() + config.accountFlip.swap.resumeMs;
+      try {
+        this.enter(ear, record, "resuming");
+      } catch (error) {
+        return this.halt(ear, record, reason(error, "an unexpected failure"));
+      }
+    }
+    if (record.phase === "resuming") {
+      if (record.hold !== null) {
+        const released = this.releaseHold(ear, record);
+        if (released === "not_ours") {
+          return this.holdLost(ear, record, "the swap was written");
+        }
+        if (released === "failed") {
+          return this.halt(
+            ear,
+            record,
+            "the swap was written, but its own rez hold could not be released, so the seat can't resume",
+          );
+        }
+        const rez = await this.rezNow(ear, record);
+        this.log("info", "account_swap.hold_released", {
+          ear,
+          id: record.id,
+          rez,
+        });
+      }
+      const back = await this.waitResumed(ear, record, dir, config);
+      if (back !== "resumed") return back;
+      record.verifyBy = this.deps.clock.now() + SWAP_LIMITS.verifyMs;
+      try {
+        this.enter(ear, record, "verifying");
+      } catch (error) {
+        return this.abandonAfterWrite(
+          ear,
+          record,
+          reason(error, "an unexpected failure"),
+        );
+      }
+    }
+    if (record.phase === "verifying") {
+      return await this.verify(ear, record, config);
+    }
+    return record.phase;
+  }
+
+  /** Removes this swap's relabel temp, found by its fixed name, only if it is the one it made. */
+  private dropRelabelTemp(ear: string, dir: string, record: SwapRecord): void {
+    if (record.relabelTemp === null) return;
+    if (
+      this.removeIfSame(ear, join(dir, RELABEL_TEMP_NAME), record.relabelTemp)
+    ) {
+      record.relabelTemp = null;
+      this.save(ear);
+    } else {
+      this.log("warn", "account_swap.relabel_temp_left", {
+        ear,
+        id: record.id,
+      });
+    }
+  }
+
+  /**
+   * Removes only `oauthAccount.profileFetchedAt` from the seat's `.claude.json` (§8 q3), while
+   * no Claude Code runs for the seat. A string: what was done (`removed`) or why nothing needed
+   * doing. `refused`: nothing was written (or what was, was removed). `failed`: the file was
+   * replaced and did not check out, so its old bytes were put back (or could not be): halt.
+   * No field of the file but the stamp's presence is ever logged, stored or said: every reason
+   * is fixed words and an errno code.
+   */
+  private relabelFile(
+    ear: string,
+    dir: string,
+    record: SwapRecord,
+  ):
+    | "removed"
+    | "no_account"
+    | "no_stamp"
+    | { refused: string }
+    | { failed: string } {
+    const { fs } = this.deps;
+    const path = join(dir, CLAUDE_JSON);
+    const tempPath = join(dir, RELABEL_TEMP_NAME);
+    let fd: number;
+    try {
+      fd = fs.open(path, READ_FLAGS);
+    } catch (error) {
+      return {
+        refused:
+          (error as NodeJS.ErrnoException).code === "ELOOP"
+            ? "the seat's .claude.json is a symlink"
+            : `the seat's .claude.json can't be opened (${errorCode(error)})`,
+      };
+    }
+    let old: Buffer;
+    let stat: SwapStat;
+    try {
+      stat = fs.fstat(fd);
+      if (!stat.isFile) {
+        return { refused: "the seat's .claude.json is not a regular file" };
+      }
+      if (stat.uid !== this.deps.procs.uid()) {
+        return {
+          refused: "the seat's .claude.json is not owned by the daemon's user",
+        };
+      }
+      if (stat.nlink !== 1) {
+        return {
+          refused: "the seat's .claude.json has another name (a hard link)",
+        };
+      }
+      old = fs.readAll(fd);
+    } catch (error) {
+      this.unexpected(ear, "relabel", error);
+      return {
+        refused: `the seat's .claude.json can't be read (${errorCode(error)})`,
+      };
+    } finally {
+      this.closeQuietly(ear, fd);
+    }
+    const parsed = parseExact(old);
+    if (typeof parsed === "string") {
+      return {
+        refused:
+          parsed === "inexact"
+            ? "the seat's .claude.json holds a number that would not be rewritten exactly"
+            : "the seat's .claude.json is not a JSON object",
+      };
+    }
+    const account = parsed.oauthAccount;
+    if (!account || typeof account !== "object" || Array.isArray(account)) {
+      return "no_account";
+    }
+    if (!Object.hasOwn(account, "profileFetchedAt")) return "no_stamp";
+    const next = structuredClone(parsed);
+    delete (next.oauthAccount as Record<string, unknown>).profileFetchedAt;
+    const text = old.toString("utf8");
+    const indent = /^\{\r?\n( +|\t)/u.exec(text)?.[1] ?? "";
+    const bytes = Buffer.from(
+      `${JSON.stringify(next, null, indent)}${text.endsWith("\n") ? "\n" : ""}`,
+    );
+    const mode = stat.mode & 0o777;
+    const keep = (made: string) => {
+      record.relabelTemp = made;
+      return this.save(ear);
+    };
+    let identity: string;
+    try {
+      identity = this.createFile(ear, tempPath, bytes, keep, mode);
+    } catch (error) {
+      if (record.relabelTemp !== null) this.dropRelabelTemp(ear, dir, record);
+      return { refused: reason(error, "the relabel could not be written") };
+    }
+    // Immediately before the rename: still no writer, and the file still the one read.
+    let late: string | null;
+    try {
+      late =
+        this.liveWriter(ear, record, dir) ??
+        (record.resumedPid !== null
+          ? this.resumedWriter(ear, record, dir)
+          : this.othersOnSeat(ear, dir, this.ownPids(record))) ??
+        (fs.lstat(path)?.generation === stat.generation
+          ? null
+          : "the seat's .claude.json changed while it was relabelled");
+    } catch (error) {
+      this.unexpected(ear, "relabel", error);
+      late = `the seat's .claude.json can't be looked at (${errorCode(error)})`;
+    }
+    if (late !== null) {
+      this.dropRelabelTemp(ear, dir, record);
+      return { refused: late };
+    }
+    const renamed = this.renameChecked(ear, tempPath, path, identity);
+    if (renamed !== null) {
+      if (renamed.happened === "no") {
+        this.dropRelabelTemp(ear, dir, record);
+        return { refused: renamed.why };
+      }
+      return { failed: renamed.why };
+    }
+    record.relabelTemp = null;
+    this.save(ear);
+    let why: string | null = null;
+    try {
+      this.fsyncDir(dir);
+      const back = this.readBack(path);
+      let again: unknown;
+      try {
+        again = JSON.parse(back.toString("utf8"));
+      } catch {
+        again = undefined;
+      }
+      if (!isDeepStrictEqual(again, next)) {
+        why =
+          "the relabelled .claude.json did not read back as the old one without profileFetchedAt";
+      }
+    } catch (error) {
+      this.unexpected(ear, "relabel", error);
+      why = `the relabelled .claude.json could not be checked (${errorCode(error)})`;
+    }
+    if (why === null) return "removed";
+    // Its old bytes back, the same way: temp, fsync, rename, dir fsync, read back.
+    try {
+      const made = this.createFile(ear, tempPath, old, keep, mode);
+      const back = this.renameChecked(ear, tempPath, path, made);
+      if (back !== null) throw new Refusal(back.why);
+      record.relabelTemp = null;
+      this.save(ear);
+      this.fsyncDir(dir);
+      if (!sameBytes(this.readBack(path), old)) {
+        throw new Refusal("it did not read back as the old bytes");
+      }
+      return { failed: `${why}; its old bytes were put back` };
+    } catch (error) {
+      if (!(error instanceof Refusal)) this.unexpected(ear, "relabel", error);
+      if (record.relabelTemp !== null) this.dropRelabelTemp(ear, dir, record);
+      return {
+        failed: `${why}; putting its old bytes back failed: ${reason(error, "an unexpected failure")}`,
+      };
+    }
+  }
+
+  /**
+   * `from` renamed over `to`. Null when it happened; else whether it did (read from the files,
+   * never inferred from a throw) and why it is in doubt.
+   */
+  private renameChecked(
+    ear: string,
+    from: string,
+    to: string,
+    identity: string,
+  ): { happened: "no" | "unknown"; why: string } | null {
+    try {
+      this.deps.fs.rename(from, to);
+      return null;
+    } catch (error) {
+      this.unexpected(ear, "rename", error);
+      const code = errorCode(error);
+      try {
+        const temp = this.deps.fs.lstat(from);
+        const now = this.deps.fs.lstat(to);
+        if (temp?.identity === identity) {
+          return { happened: "no", why: `a rename failed (${code})` };
+        }
+        if (temp === undefined && now?.identity === identity) return null;
+      } catch (again) {
+        this.unexpected(ear, "renamed", again);
+      }
+      return {
+        happened: "unknown",
+        why: `a rename failed (${code}) and the files can't tell whether it happened`,
+      };
+    }
+  }
+
+  /** A file read back on an O_NOFOLLOW descriptor. Throws. */
+  private readBack(path: string): Buffer {
+    const fd = this.deps.fs.open(path, READ_FLAGS);
+    try {
+      return this.deps.fs.readAll(fd);
+    } finally {
+      this.closeQuietly("", fd);
+    }
+  }
+
+  /**
+   * Waits, bounded by `resumeBy`, for the pinned session to come back: its SessionStart heard
+   * with its Claude Code's pid, the shim holding the ear for it with that pid among its
+   * ancestors, and no other process on the seat's dir. Another session (by SessionStart or by
+   * the shim), or a second process, abandons. Nothing back by the bound is a §5 trigger.
+   */
+  private async waitResumed(
+    ear: string,
+    record: SwapRecord,
+    dir: string,
+    config: SwapEar,
+  ): Promise<"resumed" | SwapPhase> {
+    const by = record.resumeBy ?? this.deps.clock.now();
+    const pinned = record.sessionId ?? "";
+    for (;;) {
+      const heard = this.heard.get(ear);
+      if (heard !== undefined) {
+        return this.abandonAfterWrite(
+          ear,
+          record,
+          `a SessionStart came for another session (${heard.other}), not the pinned one`,
+        );
+      }
+      if (this.deps.attached(ear)) {
+        const pids = this.deps.hostPids(ear, pinned);
+        if (pids === undefined) {
+          return this.abandonAfterWrite(
+            ear,
+            record,
+            "another session holds the ear, not the pinned one",
+          );
+        }
+        const claude = record.resumedPid;
+        if (claude !== null && pids.includes(claude)) {
+          const second = this.secondClaude(ear, record, dir);
+          if (second !== null) {
+            return this.abandonAfterWrite(ear, record, second);
+          }
+          record.resumedHostPids = [...pids];
+          record.resumedVersion =
+            this.versionNow(ear, () => this.deps.versionOf(claude)) ?? null;
+          this.save(ear);
+          if (
+            record.resumedVersion === null ||
+            !config.accountFlip.swap.provedVersions.includes(
+              record.resumedVersion,
+            )
+          ) {
+            this.log("warn", "account_swap.version_unproved", {
+              ear,
+              id: record.id,
+              version: record.resumedVersion,
+            });
+          }
+          this.log("info", "account_swap.resumed", { ear, id: record.id });
+          return "resumed";
+        }
+      }
+      if (this.deps.clock.now() >= by) {
+        if (
+          this.deps.attached(ear) &&
+          this.deps.hostPids(ear, pinned) !== undefined
+        ) {
+          return this.abandonAfterWrite(
+            ear,
+            record,
+            "the pinned session came back, but its SessionStart with its Claude Code's pid was not heard, so a second Claude Code on the seat's dir can't be ruled out",
+          );
+        }
+        return await this.rollbackDue(
+          ear,
+          record,
+          `the pinned session did not come back within ${Math.round(config.accountFlip.swap.resumeMs / 60_000)} min`,
+        );
+      }
+      await this.deps.sleep(SWAP_LIMITS.resumePollMs);
+    }
+  }
+
+  /**
+   * Null when the resumed Claude Code runs, holds the ear for the pinned session, and nothing
+   * else of the daemon's user runs on the seat's dir; else why not.
+   */
+  private secondClaude(
+    ear: string,
+    record: SwapRecord,
+    dir: string,
+  ): string | null {
+    const claude = record.resumedPid;
+    if (claude === null) return "no resumed Claude Code is on record";
+    if (!this.deps.procs.alive(claude)) {
+      return "the resumed Claude Code exited before the swap was verified";
+    }
+    const pids = this.deps.hostPids(ear, record.sessionId ?? "");
+    if (pids === undefined) {
+      return this.deps.attached(ear)
+        ? "another session holds the ear, not the pinned one"
+        : "the resumed session let go of the ear before the swap was verified";
+    }
+    if (!pids.includes(claude)) {
+      return "the resumed Claude Code is not among the holder shim's ancestors";
+    }
+    const tree = this.walk(claude);
+    if (tree === null) {
+      return "the resumed Claude Code's process tree can't be read, so a second one on the seat's dir can't be ruled out";
+    }
+    const others = this.othersOnSeat(ear, dir, [
+      ...pids,
+      claude,
+      ...tree,
+      ...this.stoppedAbove(record),
+    ]);
+    return others === null
+      ? null
+      : `a second process on the seat's dir: ${others}`;
+  }
+
+  /** The live access token, read through the checked descriptor; the bytes zeroed after. */
+  private liveToken(
+    ear: string,
+    dir: string,
+  ): { token: string } | { why: string } {
+    let bytes: Buffer;
+    try {
+      bytes = this.readChecked(
+        ear,
+        join(dir, LIVE_NAME),
+        "the seat's live credentials file",
+      ).bytes;
+    } catch (error) {
+      return {
+        why: reason(error, "the seat's live credentials file can't be read"),
+      };
+    }
+    try {
+      const token = (
+        JSON.parse(bytes.toString("utf8")) as {
+          claudeAiOauth?: { accessToken?: unknown };
+        }
+      ).claudeAiOauth?.accessToken;
+      return typeof token === "string" && token !== ""
+        ? { token }
+        : { why: "the seat's live credentials file has no OAuth access token" };
+    } catch {
+      return {
+        why: "the seat's live credentials file is not readable credentials",
+      };
+    } finally {
+      bytes.fill(0);
+    }
+  }
+
+  /**
+   * (a) the live login's profile names the target, (b) `.claude.json` names the target,
+   * (c) a usage read with that login is a known level below the trigger; polled until
+   * `verifyBy`. Every step re-checks that the resumed Claude Code is the only one on the seat.
+   */
+  private async verify(
+    ear: string,
+    record: SwapRecord,
+    config: SwapEar,
+  ): Promise<SwapPhase> {
+    const dir = config.claudeConfigDir as string;
+    const by = record.verifyBy ?? this.deps.clock.now();
+    let profile: "match" | "mismatch" | "refused" | "unknown" = "unknown";
+    let below = false;
+    let labelled = false;
+    let refusals = 0;
+    for (;;) {
+      const second = this.secondClaude(ear, record, dir);
+      if (second !== null) return this.abandonAfterWrite(ear, record, second);
+      if (profile !== "match" || !below) {
+        const live = this.liveToken(ear, dir);
+        if ("why" in live) {
+          this.log("warn", "account_swap.verify_unread", {
+            ear,
+            id: record.id,
+            why: live.why,
+          });
+        } else {
+          let refused = false;
+          if (profile !== "match") {
+            profile = await readProfileMatches(
+              live.token,
+              record.toUuid,
+              this.deps.fetch,
+            );
+            refused = profile === "refused";
+          }
+          if (profile === "match" && !below) {
+            const reading = await readUsageWithToken(
+              live.token,
+              this.deps.clock.now(),
+              this.deps.fetch,
+            );
+            if (reading.level === "exhausted") {
+              return await this.rollbackDue(
+                ear,
+                record,
+                `account ${record.to} reads exhausted after the swap`,
+              );
+            }
+            refused ||= reading.problem === LIVE_TOKEN_REFUSED;
+            below = flipViable(config.accountFlip.on, reading.level);
+          }
+          refusals = refused ? refusals + 1 : 0;
+          if (profile === "mismatch") {
+            return await this.rollbackDue(
+              ear,
+              record,
+              `the live login is not account ${record.to}'s: its profile names another account`,
+            );
+          }
+          if (refusals >= SWAP_LIMITS.refusals) {
+            return await this.rollbackDue(
+              ear,
+              record,
+              `the live login was refused (HTTP 401) ${refusals} reads in a row`,
+            );
+          }
+        }
+      }
+      const named = this.live(dir);
+      labelled = "uuid" in named && named.uuid === record.toUuid;
+      if (
+        "uuid" in named &&
+        named.uuid !== record.toUuid &&
+        named.uuid !== record.fromUuid
+      ) {
+        return await this.rollbackDue(
+          ear,
+          record,
+          "the seat's .claude.json names neither account (a mislabelled stored login)",
+        );
+      }
+      if (profile === "match" && labelled && below) {
+        return this.verified(ear, record);
+      }
+      if (this.deps.clock.now() >= by) {
+        if (profile === "match" && !labelled) {
+          return this.verifiedUnlabelled(ear, record, below);
+        }
+        return this.unconfirmed(
+          ear,
+          record,
+          labelled,
+          profile === "match"
+            ? "its usage was not read below the trigger"
+            : "whose account the live login is could not be read",
+        );
+      }
+      await this.deps.sleep(SWAP_LIMITS.verifyPollMs);
+    }
+  }
+
+  /** `<old> resets <time>`, from the reading the swap was armed on. */
+  private resetsLine(record: SwapRecord): string {
+    return record.fromResetsAt === null
+      ? `${record.from} reset time unknown`
+      : `${record.from} resets ${new Date(record.fromResetsAt).toISOString().slice(0, 16)}Z`;
+  }
+
+  /** A settled phase after the resume: recorded, delivery let go, nothing more to write ahead. */
+  private settleAs(
+    ear: string,
+    record: SwapRecord,
+    phase: SwapPhase,
+    expect: string | null,
+  ): void {
+    record.phase = phase;
+    const state = this.states.get(ear);
+    if (state) state.expect = expect;
+    this.setTyping(ear, false);
+    this.origins.delete(ear);
+    this.save(ear);
+  }
+
+  private verified(ear: string, record: SwapRecord): SwapPhase {
+    record.why = null;
+    this.settleAs(ear, record, "verified", null);
+    this.log("info", "account_swap.verified", {
+      ear,
+      from: record.from,
+      to: record.to,
+    });
+    this.say(
+      ear,
+      `${ear} moved to account ${record.to}; ${this.resetsLine(record)}`,
+    );
+    return "verified";
+  }
+
+  private verifiedUnlabelled(
+    ear: string,
+    record: SwapRecord,
+    below: boolean,
+  ): SwapPhase {
+    record.why =
+      "the live login is proven, but .claude.json has not relabelled";
+    this.settleAs(ear, record, "verified_unlabelled", record.toUuid);
+    this.log("warn", "account_swap.verified_unlabelled", {
+      ear,
+      from: record.from,
+      to: record.to,
+      below,
+    });
+    this.say(
+      ear,
+      `${ear} moved to account ${record.to}: its live login is proven ${record.to}'s, but its .claude.json does not name it yet, so the account in use is not read from there until it does${below ? "" : "; its usage was not read below the trigger"}; ${this.resetsLine(record)}`,
+    );
+    return "verified_unlabelled";
+  }
+
+  private unconfirmed(
+    ear: string,
+    record: SwapRecord,
+    labelled: boolean,
+    why: string,
+  ): SwapPhase {
+    record.why = why;
+    this.settleAs(ear, record, "unconfirmed", labelled ? null : record.toUuid);
+    this.log("warn", "account_swap.unconfirmed", {
+      ear,
+      from: record.from,
+      to: record.to,
+      why,
+    });
+    this.say(
+      ear,
+      `account swap for ${ear} to ${record.to} is unconfirmed: ${why} within ${SWAP_LIMITS.verifyMs / 60_000} min. Nothing is rolled back; left for a person`,
+    );
+    return "unconfirmed";
+  }
+
+  /**
+   * After the write, something else came up on the seat: said once, the seat's `.claude.json`
+   * no longer trusted until it names the target, and nothing written while a process runs.
+   */
+  private abandonAfterWrite(
+    ear: string,
+    record: SwapRecord,
+    why: string,
+  ): SwapPhase {
+    if (record.hold !== null) {
+      const released = this.releaseHold(ear, record);
+      if (released === "not_ours") return this.holdLost(ear, record, why);
+    }
+    record.why = why;
+    this.settleAs(ear, record, "abandoned", record.toUuid);
+    this.log("warn", "account_swap.abandoned", {
+      ear,
+      from: record.from,
+      to: record.to,
+      why,
+      after: "write",
+    });
+    this.say(
+      ear,
+      `account swap for ${ear} abandoned after the write: ${why}. The seat's live login is ${record.to}'s; nothing is rolled back while a Claude Code runs for the seat; left for a person`,
+    );
+    return "abandoned";
+  }
+
+  /**
+   * A §5 trigger after the resume: written ahead, the target marked ineligible, and the
+   * rollback run at once if no Claude Code runs for the seat; else said once, and it waits.
+   */
+  private async rollbackDue(
+    ear: string,
+    record: SwapRecord,
+    why: string,
+  ): Promise<SwapPhase> {
+    record.why = why;
+    try {
+      this.enter(ear, record, "rollback_due");
+    } catch {
+      return this.abandonAfterWrite(
+        ear,
+        record,
+        `${why}; its rollback could not be written ahead`,
+      );
+    }
+    const state = this.states.get(ear);
+    if (state && !state.ineligible.includes(record.to)) {
+      state.ineligible.push(record.to);
+      this.save(ear);
+    }
+    this.log("warn", "account_swap.rollback_due", {
+      ear,
+      from: record.from,
+      to: record.to,
+      why,
+    });
+    const phase = await this.rollbackNow(ear, record, why);
+    if (phase === "rollback_due") {
+      this.setTyping(ear, false);
+      this.say(
+        ear,
+        `account swap for ${ear} must roll back to ${record.from}: ${why}. Nothing is written while a Claude Code runs for the seat; it rolls back once none does, and ${record.to} is not swapped to again until a person clears it`,
+      );
+    }
+    return phase;
+  }
+
+  /** The swap's rez hold, taken again for a rollback after the resume; null when held. */
+  private async retakeHold(
+    ear: string,
+    record: SwapRecord,
+  ): Promise<string | null> {
+    const config = this.configOf(ear);
+    if (!this.ready(config)) {
+      return "the swap was turned off or its config changed";
+    }
+    // Checked afresh: its identities are recorded now, as at arm.
+    const dirWhy = this.checkHoldDir(ear, holdPaths(config, ear).dir, "arm");
+    if (dirWhy !== null) return dirWhy;
+    const taken = this.takeHold(ear, record, config);
+    if (taken !== null) {
+      if (record.hold !== null) this.letGo(ear, record);
+      return taken;
+    }
+    if ((await this.ask(ear, config)) !== "held") {
+      this.letGo(ear, record);
+      return "with the swap's hold set again, the seat's rez does not read it as held";
+    }
+    return null;
+  }
+
+  /** Releases a hold taken for a rollback that waits; a failure stays on record for recover. */
+  private letGo(ear: string, record: SwapRecord): void {
+    const released = this.releaseHold(ear, record);
+    if (released === "not_ours" || released === "failed") {
+      this.log("warn", "account_swap.hold_left", {
+        ear,
+        id: record.id,
+        released,
+      });
+    }
+  }
+
+  /**
+   * After the resume, for a rollback: null when the resumed Claude Code is gone and no process
+   * of the daemon's user but the seat's recorded own runs on the seat's dir; else why.
+   */
+  private resumedWriter(
+    ear: string,
+    record: SwapRecord,
+    dir: string,
+  ): string | null {
+    const claude = record.resumedPid;
+    if (claude !== null && this.deps.procs.alive(claude)) {
+      return "the resumed Claude Code's pid is alive";
+    }
+    // The resumed shim's chain above its Claude Code (its pane, tmux) writes nothing.
+    const at = claude === null ? -1 : record.resumedHostPids.indexOf(claude);
+    const above = at < 0 ? [] : record.resumedHostPids.slice(at + 1);
+    return this.othersOnSeat(ear, dir, [
+      ...this.stoppedAbove(record),
+      ...above,
+    ]);
+  }
+
+  /**
+   * The stopped seat's shim chain above its Claude Code (the pane's shell, tmux): they may
+   * outlive it with the seat's CLAUDE_CONFIG_DIR, and are not a Claude Code. The stopped one's
+   * own tree is never excused after the resume: alive there now, it is a second process.
+   */
+  private stoppedAbove(record: SwapRecord): number[] {
+    const at =
+      record.claudePid === null
+        ? -1
+        : record.hostPids.indexOf(record.claudePid);
+    return at < 0 ? [] : record.hostPids.slice(at + 1);
+  }
+
   // ---- after a daemon restart --------------------------------------------------------------
 
   /**
    * Settles a swap a daemon restart left mid-way (its seam and epoch were memory only). Never
    * resumes a stop: everything before the rename is abandoned; a rename that happened is kept
    * (`written`) only when the live file is the target's stored bytes (compared as bytes: a
-   * token that expired since doesn't change what was written). Returns the phase it left.
-   * Never throws.
+   * token that expired since doesn't change what was written), and `resume` is the caller's
+   * next step from there. After the write the resume carries on from its recorded phase and
+   * bounds (`relabelling`, `resuming`, `verifying`), and a due rollback is tried again. Returns
+   * the phase it left. Never throws.
    */
   public async recover(
     ear: string,
@@ -2595,6 +3758,12 @@ export class AccountSwap {
       record.phase === "written"
     ) {
       return record?.phase ?? "none";
+    }
+    // After the write: the resume carries on from its recorded phase, with its recorded bounds;
+    // a due rollback is tried again.
+    if (RESUMING.includes(record.phase)) return await this.resume(ear);
+    if (record.phase === "rollback_due") {
+      return await this.rollback(ear, record.why ?? "a rollback was due");
     }
     try {
       return await this.recoverNow(ear, record);
@@ -2699,6 +3868,14 @@ export class AccountSwap {
     }
   }
 
+  /** A person says the seat's `.claude.json` names the account in use again: trusted. */
+  public clearUnlabelled(ear: string): boolean {
+    const state = this.load(ear);
+    if ("unreadable" in state || state.expect === null) return false;
+    state.expect = null;
+    return this.save(ear);
+  }
+
   /** A person clears a target a rollback marked. */
   public clearIneligible(ear: string, label: string): boolean {
     const state = this.load(ear);
@@ -2729,6 +3906,9 @@ export class AccountSwap {
       updatedAt: record?.updatedAt ?? null,
       rolledBack: record?.rolledBack ?? false,
       why: record?.why ?? null,
+      claudeVersion: record?.claudeVersion ?? null,
+      relabel: record?.relabel ?? null,
+      unlabelled: state.expect !== null,
       ineligible: [...state.ineligible],
     };
   }

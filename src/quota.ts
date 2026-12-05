@@ -472,6 +472,64 @@ export async function readAccountQuota(
   return readUsage(token, now, fetchImpl, "stored");
 }
 
+/**
+ * One usage read with a live token the caller already holds in memory, read from a descriptor
+ * it checked (the swap's verify step, #181 §4): the same request and rules as `readQuota`.
+ * Never throws; the token goes only to QUOTA_URL.
+ */
+export function readUsageWithToken(
+  token: string,
+  now: number,
+  fetchImpl: QuotaFetch,
+): Promise<QuotaReading> {
+  return readUsage(token, now, fetchImpl, "live");
+}
+
+/** The OAuth profile endpoint Claude Code itself reads at start (#181 §8 q3). */
+export const PROFILE_URL = "https://api.anthropic.com/api/oauth/profile";
+
+/**
+ * Whose account a token is (#181 §8 q3): `match` when the profile's `account.uuid` is `uuid`,
+ * `mismatch` when it names another, `refused` on HTTP 401, `unknown` on anything else. Only
+ * that one field is looked at, compared, and dropped: the email, names and the rest of the
+ * response are never read into anything kept. The token goes only to PROFILE_URL. Never throws.
+ */
+export async function readProfileMatches(
+  token: string,
+  uuid: string,
+  fetchImpl: QuotaFetch,
+): Promise<"match" | "mismatch" | "refused" | "unknown"> {
+  try {
+    const response = await fetchImpl(PROFILE_URL, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "anthropic-beta": "oauth-2025-04-20",
+        "User-Agent": "frond-ear-quota",
+      },
+      signal: AbortSignal.timeout(QUOTA_FETCH_TIMEOUT_MS),
+    });
+    if (response.status === 401) return "refused";
+    if (!response.ok) return "unknown";
+    const body = (await response.json()) as unknown;
+    const account =
+      body && typeof body === "object"
+        ? (body as { account?: unknown }).account
+        : undefined;
+    const found =
+      account && typeof account === "object"
+        ? (account as { uuid?: unknown }).uuid
+        : undefined;
+    if (typeof found !== "string" || found === "") return "unknown";
+    return found.toLowerCase() === uuid.toLowerCase() ? "match" : "mismatch";
+  } catch {
+    return "unknown";
+  }
+}
+
+/** A live token the usage endpoint refused (HTTP 401): its reading's `problem`, exactly. */
+export const LIVE_TOKEN_REFUSED =
+  "access token expired; Claude Code renews it on its next request";
+
 /** The request itself: the token goes only to QUOTA_URL, and never into a reason. */
 async function readUsage(
   token: string,
@@ -493,7 +551,7 @@ async function readUsage(
         level: "unknown",
         problem:
           source === "live"
-            ? "access token expired; Claude Code renews it on its next request"
+            ? LIVE_TOKEN_REFUSED
             : "stored access token refused (HTTP 401); frond-ear never refreshes it",
       };
     }
