@@ -10,7 +10,7 @@ import {
   type AccountConfig,
   type AccountFlipConfig,
 } from "./account-flip.ts";
-import { SWAP_TEMP_NAME } from "./account-swap.ts";
+import { RELABEL_TEMP_NAME, SWAP_TEMP_NAME } from "./account-swap.ts";
 import { parseCompaction, type CompactionConfig } from "./elective.ts";
 import { parseQuotaAlert, type QuotaAlertConfig } from "./quota-alert.ts";
 import type { Mode } from "./types.ts";
@@ -79,6 +79,7 @@ export function seatCredentialPaths(config: Config): string[] {
       paths.add(join(dir, ".credentials.json"));
       paths.add(join(dir, ".claude.json"));
       paths.add(join(dir, SWAP_TEMP_NAME));
+      paths.add(join(dir, RELABEL_TEMP_NAME));
     }
     const backups = ear.accountFlip.swap.backupDir;
     if (backups !== null) paths.add(backups);

@@ -71,19 +71,49 @@ export interface SwapConfig {
    * assuming what rez reads. An older one answers with a usage error, and the swap refuses.
    */
   rezScript: string | null;
+  /**
+   * The Claude Code versions the swap's resume and relabel (#181 §8 q3) were proved on, as
+   * `x.y.z`. The swap refuses to arm on a seat running any other version. Empty by default: no
+   * version is proved until the attended trial (§7.3) names one.
+   */
+  provedVersions: string[];
+  /** How long, after the rez hold is released, the pinned session may take to come back. */
+  resumeMs: number;
+  /**
+   * While a written swap is parked because a hold not the swap's keeps the seat down
+   * (`held_elsewhere`), how often the seat's rez is asked again. A person's hold lasts minutes
+   * or hours, so slower than the resume wait's own poll.
+   */
+  heldPollMs: number;
 }
+
+export const SWAP_RESUME_MS = {
+  default: 15 * 60_000,
+  min: 60_000,
+  max: 60 * 60_000,
+};
+
+export const SWAP_HELD_POLL_MS = {
+  default: 60_000,
+  min: 5_000,
+  max: 60 * 60_000,
+};
 
 export const SWAP_OFF: SwapConfig = {
   enabled: false,
   backupDir: null,
   rezHoldDir: null,
   rezScript: null,
+  provedVersions: [],
+  resumeMs: SWAP_RESUME_MS.default,
+  heldPollMs: SWAP_HELD_POLL_MS.default,
 };
 
 /**
  * Whether this build lets a config turn the swap on. The swap stops a seat and replaces its
- * login; its resume and verify step (#181 §4) and the daemon's wiring are not built yet, so a
- * seat must not be able to turn it on: `swap.enabled: true` is refused after every other check.
+ * login; its resume and verify step (#181 §4) is built on fakes, but the daemon's wiring is
+ * not, so a seat must not be able to turn it on: `swap.enabled: true` is refused after every
+ * other check.
  */
 export const SWAP_WIRED = false;
 
@@ -104,7 +134,17 @@ export const ACCOUNT_FLIP_OFF: AccountFlipConfig = {
 };
 
 const FLIP_KEYS = ["enabled", "dryRun", "on", "swap"];
-const SWAP_KEYS = ["enabled", "backupDir", "rezHoldDir", "rezScript"];
+const SWAP_KEYS = [
+  "enabled",
+  "backupDir",
+  "rezHoldDir",
+  "rezScript",
+  "provedVersions",
+  "resumeMs",
+  "heldPollMs",
+];
+/** A Claude Code version as the swap pins it. */
+export const CLAUDE_VERSION = /^\d{1,4}\.\d{1,4}\.\d{1,6}$/u;
 const ACCOUNT_KEYS = ["label", "credentialsFile", "accountUuid"];
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 
@@ -324,11 +364,46 @@ function parseSwap(value: unknown, name: string): SwapConfig {
     }
     return raw as string | null;
   };
+  const versions = fields.provedVersions ?? [];
+  if (
+    !Array.isArray(versions) ||
+    versions.length > 32 ||
+    !versions.every((v) => typeof v === "string" && CLAUDE_VERSION.test(v))
+  ) {
+    throw new Error(
+      `ears.${name}.accountFlip.swap.provedVersions must be a list of Claude Code versions (x.y.z), at most 32`,
+    );
+  }
+  const resumeMs = fields.resumeMs ?? SWAP_RESUME_MS.default;
+  if (
+    typeof resumeMs !== "number" ||
+    !Number.isSafeInteger(resumeMs) ||
+    resumeMs < SWAP_RESUME_MS.min ||
+    resumeMs > SWAP_RESUME_MS.max
+  ) {
+    throw new Error(
+      `ears.${name}.accountFlip.swap.resumeMs must be whole milliseconds from ${SWAP_RESUME_MS.min} to ${SWAP_RESUME_MS.max}`,
+    );
+  }
+  const heldPollMs = fields.heldPollMs ?? SWAP_HELD_POLL_MS.default;
+  if (
+    typeof heldPollMs !== "number" ||
+    !Number.isSafeInteger(heldPollMs) ||
+    heldPollMs < SWAP_HELD_POLL_MS.min ||
+    heldPollMs > SWAP_HELD_POLL_MS.max
+  ) {
+    throw new Error(
+      `ears.${name}.accountFlip.swap.heldPollMs must be whole milliseconds from ${SWAP_HELD_POLL_MS.min} to ${SWAP_HELD_POLL_MS.max}`,
+    );
+  }
   return {
     enabled,
     backupDir: path("backupDir", "directory"),
     rezHoldDir: holdDir(canonical("rezHoldDir"), name),
     rezScript: path("rezScript", "file"),
+    provedVersions: [...new Set(versions as string[])],
+    resumeMs,
+    heldPollMs,
   };
 }
 
@@ -460,7 +535,7 @@ export function parseAccountFlip(
     }
     if (!SWAP_WIRED) {
       throw new Error(
-        `${at}.enabled must be false: the swap is built and tested on fakes, but its resume and verify step (#181 section 4) and the daemon's wiring are not, so no seat can turn it on yet`,
+        `${at}.enabled must be false: the swap and its resume and verify step (#181 section 4) are built and tested on fakes, but the daemon's wiring is not, so no seat can turn it on yet`,
       );
     }
   }
@@ -806,6 +881,12 @@ export interface AccountFlipDeps {
    * after a reading was dropped because its source changed under it.
    */
   reread?: (ear: string) => void;
+  /**
+   * False while an account swap left the seat's `.claude.json` naming an account it may not be
+   * on (#181 §8 q3: Claude Code relabels itself at start, or doesn't): then `.claude.json` is
+   * not trusted to say which account is in use (`AccountSwap.liveTrusted`). Absent: trusted.
+   */
+  liveTrusted?: (ear: string) => boolean;
   /** Posts one line through the daemon's own outbound path. Throws when nothing was posted. */
   post: (ear: string, chatId: string, text: string) => Promise<void>;
   load: (ear: string) => string | undefined;
@@ -1086,7 +1167,18 @@ export class AccountFlip {
     state.lastReadAt = at;
 
     // Which account the seat is on: the one the reading was taken under, or nothing is said.
-    const live = AccountFlip.liveOf(taken);
+    let trusted = true;
+    try {
+      trusted = this.deps.liveTrusted?.(ear) ?? true;
+    } catch {
+      trusted = false;
+    }
+    const live: LiveAccount = trusted
+      ? AccountFlip.liveOf(taken)
+      : {
+          problem:
+            "the seat's .claude.json has not relabelled since an account swap",
+        };
     const index =
       "uuid" in live
         ? config.accounts.findIndex((a) => a.accountUuid === live.uuid)

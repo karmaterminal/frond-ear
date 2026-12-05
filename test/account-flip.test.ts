@@ -265,6 +265,9 @@ test("config: accounts and accountFlip are off by default and parse an explicit 
       backupDir: null,
       rezHoldDir: null,
       rezScript: null,
+      provedVersions: [],
+      resumeMs: 900_000,
+      heldPollMs: 60_000,
     },
   });
   const s = { dir: "/seat/.claude", store: "/stored" };
@@ -307,6 +310,9 @@ test("config: accounts and accountFlip are off by default and parse an explicit 
       backupDir: null,
       rezHoldDir: null,
       rezScript: null,
+      provedVersions: [],
+      resumeMs: 900_000,
+      heldPollMs: 60_000,
     },
   });
   // Accounts may be listed with the flip off, and the flip off needs nothing else.
@@ -1498,6 +1504,7 @@ function component(
     target?: string;
     read?: (file: string) => QuotaReading;
     post?: (text: string) => void;
+    liveTrusted?: () => boolean;
   } = {},
 ) {
   const clock = options.clock ?? new FakeClock(NOW);
@@ -1538,6 +1545,7 @@ function component(
         return options.read?.(file) ?? { level: "ok", weeklyPercent: 1 };
       },
       liveAccount: () => ({ uuid: UUIDS.main }),
+      ...(options.liveTrusted ? { liveTrusted: options.liveTrusted } : {}),
       post: async (_ear, _chat, text) => options.post?.(text),
       load: (key) => saved.get(key),
       save: (key, value) => saved.set(key, value),
@@ -1831,4 +1839,39 @@ test("rereadSoon moves the next read up to now; it never sets a second timer", a
   await alert.settled();
   assert.equal(reads, 2, "read at once");
   alert.shutdown();
+});
+
+test("a seat whose .claude.json a swap left unrelabelled is not established, and nothing is said", async () => {
+  const posted: string[] = [];
+  let trusted = false;
+  const one = component({
+    post: (text) => posted.push(text),
+    liveTrusted: () => trusted,
+  });
+  const exhausted: QuotaReading = {
+    level: "exhausted",
+    weeklyPercent: 100,
+    weeklyResetsAt: RESET,
+  };
+  await one.flip.afterRead("seat", exhausted, NOW);
+  assert.equal(posted.length, 0);
+  const view = one.flip.view("seat") as { inUse: unknown; reason: string };
+  assert.equal(view.inUse, null);
+  assert.match(view.reason, /has not relabelled since an account swap/u);
+  // A throwing reader is untrusted too.
+  const throwing = component({
+    post: (text: string) => {
+      posted.push(text);
+    },
+    liveTrusted: (): boolean => {
+      throw new Error("state gone");
+    },
+  });
+  await throwing.flip.afterRead("seat", exhausted, NOW);
+  assert.equal(posted.length, 0);
+  // Relabelled: read as before.
+  trusted = true;
+  await one.flip.afterRead("seat", exhausted, NOW + 60_000);
+  assert.equal(posted.length, 1);
+  assert.match(posted[0] ?? "", /^would flip seat to account spare/u);
 });
