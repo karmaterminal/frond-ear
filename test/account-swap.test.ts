@@ -1,0 +1,3275 @@
+// Account flip, the swap (#181, second slice): at a seam, stop the seat, back up its live login,
+// write the target's bytes beside it, rename, read back; roll back from the backup when that
+// fails. Every file here is a planted dummy in a temp dir, every process a fake pid in a fake
+// table, every pane a fake tmux, every usage read a fake reading. Nothing reaches a real seat,
+// a real credentials file, a real process or a real pane.
+import assert from "node:assert/strict";
+import {
+  chmodSync,
+  constants as fsConstants,
+  lstatSync,
+  existsSync,
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
+import test, { after } from "node:test";
+
+import type { AccountConfig } from "../src/account-flip.ts";
+import {
+  AccountSwap,
+  lockSeatSwap,
+  rezIsHeld,
+  scanSameUser,
+  parseSwapState,
+  SWAP_LIMITS,
+  SWAP_TEMP_NAME,
+  systemSwapFs,
+  type AccountSwapDeps,
+  type RezAnswer,
+  type SwapEar,
+  type SwapFs,
+  type SwapProcs,
+} from "../src/account-swap.ts";
+import { seatCredentialPaths } from "../src/config.ts";
+import type { TmuxRunner } from "../src/elective.ts";
+import type { QuotaReading } from "../src/quota.ts";
+import { CHANNEL, FakeClock, testConfig } from "./helpers.ts";
+
+// Config parsing resolves ~/.claude (the default config dir): a fake home, never the real one.
+const FAKE_HOME = mkdtempSync(join(tmpdir(), "account-swap-home-"));
+mkdirSync(join(FAKE_HOME, ".claude"));
+process.env.HOME = FAKE_HOME;
+after(() => rmSync(FAKE_HOME, { recursive: true, force: true }));
+
+const NOW = Date.parse("2026-12-05T03:00:00Z");
+const EAR = "scribe";
+const SESSION = "aaaaaaaa-1111-2222-3333-444444444444";
+const OTHER_SESSION = "bbbbbbbb-1111-2222-3333-444444444444";
+
+// The holder shim's ancestors, nearest first: a shell between the shim and Claude Code, Claude
+// Code itself, the pane's shell (which exported CLAUDE_CONFIG_DIR), tmux.
+const SH = 5002;
+const CLAUDE = 5001;
+const PANE_PID = 4242;
+const TMUX = 4000;
+const CHAIN = [SH, CLAUDE, PANE_PID, TMUX];
+/** The shim itself: Claude Code's grandchild, with the seat's environment. */
+const SHIM = 5003;
+/** A `claude -p` lane Claude Code started under setsid: its child, in its own session. */
+const LANE = 5010;
+
+/** Dummy values only: every one of them is grepped for in every capture. */
+const DUMMY = {
+  /** The seat's live login: the main account, with a refresh token rotated since it was stored. */
+  live: "dummy-swap-live-access",
+  liveRefresh: "dummy-swap-live-rotated-refresh",
+  main: "dummy-swap-main-access",
+  mainRefresh: "dummy-swap-main-refresh",
+  spare: "dummy-swap-spare-access",
+  spareRefresh: "dummy-swap-spare-refresh",
+  writeBack: "dummy-swap-writeback-access",
+  email: "dummy-private-email-placeholder",
+};
+const ALL_DUMMIES = Object.values(DUMMY);
+
+const UUIDS = {
+  main: "00000000-0000-4000-8000-000000000001",
+  spare: "00000000-0000-4000-8000-000000000002",
+};
+
+const IDLE_BOX = [
+  "⏺ Done. The PR is open.",
+  "",
+  "╭──────────────────────────────────────────╮",
+  "│ >                                        │",
+  "╰──────────────────────────────────────────╯",
+  "  ? for shortcuts",
+].join("\n");
+
+const BUSY = [
+  "✻ Pondering… (12s · ↑ 1.2k tokens · esc to interrupt)",
+  "",
+  "╭──────────────╮",
+  "│ >            │",
+  "╰──────────────╯",
+].join("\n");
+
+function creds(access: string, refresh: string, expiresAt = NOW + 3_600_000) {
+  return JSON.stringify({
+    claudeAiOauth: {
+      accessToken: access,
+      refreshToken: refresh,
+      expiresAt,
+      scopes: ["user:inference"],
+    },
+  });
+}
+
+function plant(path: string, text: string, mode = 0o600): void {
+  writeFileSync(path, text, { mode });
+  chmodSync(path, mode);
+}
+
+interface Seat {
+  root: string;
+  /** The seat's rez hold dir (`${SEAT_REZ_DISABLED}.d`) and the plain hold file a person uses. */
+  holdDir: string;
+  plainHold: string;
+  /** The home whose `.claude` is the default config dir. */
+  home: string;
+  dir: string;
+  store: string;
+  backups: string;
+  hold: string;
+  live: string;
+  liveBytes: string;
+  cleanup(): void;
+}
+
+/** A throwaway seat: config dir, stored accounts, backup dir, rez hold path. */
+function seat(): Seat {
+  // By real path: the hold dir's path must have no symlink in it, a temp dir's included.
+  const root = realpathSync(
+    mkdtempSync(join(tmpdir(), "account-swap-secret-dir-")),
+  );
+  const dir = join(root, "seat");
+  const store = join(root, "stored");
+  const backups = join(root, "backups");
+  const home = join(root, "home");
+  mkdirSync(join(home, ".claude"), { recursive: true });
+  for (const d of [dir, store, backups]) {
+    mkdirSync(d, { mode: 0o700 });
+    chmodSync(d, 0o700);
+  }
+  const live = join(dir, ".credentials.json");
+  const liveBytes = creds(DUMMY.live, DUMMY.liveRefresh);
+  plant(live, liveBytes);
+  plant(join(dir, ".claude.json"), claudeJson(UUIDS.main));
+  plant(join(store, "main.json"), creds(DUMMY.main, DUMMY.mainRefresh));
+  plant(join(store, "spare.json"), creds(DUMMY.spare, DUMMY.spareRefresh));
+  return {
+    root,
+    dir,
+    store,
+    backups,
+    holdDir: join(root, "rez.disabled.d"),
+    plainHold: join(root, "rez.disabled"),
+    home,
+    hold: join(root, "rez.disabled.d", "frond-ear-swap.scribe"),
+    live,
+    liveBytes,
+    cleanup: () => rmSync(root, { recursive: true, force: true }),
+  };
+}
+
+function claudeJson(uuid: string): string {
+  return JSON.stringify({
+    oauthAccount: { accountUuid: uuid, emailAddress: DUMMY.email },
+    other: "the rest of the file",
+  });
+}
+
+function accounts(s: Seat): AccountConfig[] {
+  return [
+    {
+      label: "main",
+      credentialsFile: join(s.store, "main.json"),
+      accountUuid: UUIDS.main,
+    },
+    {
+      label: "spare",
+      credentialsFile: join(s.store, "spare.json"),
+      accountUuid: UUIDS.spare,
+    },
+  ];
+}
+
+function earConfig(s: Seat): SwapEar {
+  return {
+    target: "claude-channel",
+    accounts: accounts(s),
+    accountFlip: {
+      enabled: true,
+      dryRun: false,
+      on: "exhausted",
+      swap: {
+        enabled: true,
+        backupDir: s.backups,
+        rezHoldDir: s.holdDir,
+        rezScript: "/fake/seat-rez.sh",
+      },
+    },
+    claudeConfigDir: s.dir,
+    tmuxTarget: "seat-scribe",
+    tmuxSocket: null,
+  };
+}
+
+// ---- the fakes -------------------------------------------------------------------------------
+
+interface FsEvent {
+  op: "open" | "write" | "fsync" | "rename" | "unlink" | "mkdir";
+  path: string;
+  to?: string;
+  /** For a write: the file's mode on its descriptor when the first byte went in. */
+  mode?: number;
+  flags?: number;
+}
+
+interface Hooks {
+  /** Fails one call with EIO when it returns true (op, path, O_CREAT for an open). */
+  fault?: (op: string, path: string, creating: boolean) => boolean;
+  /** After every call that succeeded. */
+  afterOp?: (op: string, path: string) => void;
+  /** Replaces what realpath answers for a path (a symlink appearing after an lstat). */
+  realpathOf?: (path: string) => string | undefined;
+  /** Before a write's bytes go in: may throw (a failed write) or crash the daemon. */
+  beforeWrite?: (path: string) => void;
+  afterWrite?: (path: string) => void;
+  beforeFsync?: (path: string) => void;
+  beforeUnlink?: (path: string) => void;
+  beforeRename?: (from: string, to: string) => void;
+  afterRename?: (from: string, to: string) => void;
+  /** Reports another owner for a path's descriptor. */
+  uid?: (path: string) => number | undefined;
+}
+
+/** The real calls in a temp dir, each recorded, with hooks to fault them and a crash switch. */
+function recordingFs(r: {
+  dead: boolean;
+  hooks: Hooks;
+  events: FsEvent[];
+}): SwapFs {
+  const paths = new Map<number, string>();
+  const alive = (op = "", path = "", creating = false) => {
+    if (r.dead) {
+      throw Object.assign(new Error("this daemon is gone"), { code: "EDEAD" });
+    }
+    if (r.hooks.fault?.(op, path, creating)) {
+      throw Object.assign(new Error("injected"), { code: "EIO" });
+    }
+  };
+  const done = (op: string, path: string) => r.hooks.afterOp?.(op, path);
+  return {
+    open(path, flags, mode) {
+      alive("open", path, (flags & fsConstants.O_CREAT) !== 0);
+      const fd = systemSwapFs.open(path, flags, mode);
+      paths.set(fd, path);
+      r.events.push({ op: "open", path, flags });
+      done("open", path);
+      return fd;
+    },
+    fstat(fd) {
+      alive();
+      const stat = systemSwapFs.fstat(fd);
+      const uid = r.hooks.uid?.(paths.get(fd) ?? "");
+      return uid === undefined ? stat : { ...stat, uid };
+    },
+    lstat(path) {
+      alive();
+      const stat = systemSwapFs.lstat(path);
+      const uid = stat === undefined ? undefined : r.hooks.uid?.(path);
+      return stat === undefined || uid === undefined ? stat : { ...stat, uid };
+    },
+    readAll(fd) {
+      alive("read", paths.get(fd) ?? "");
+      const bytes = systemSwapFs.readAll(fd);
+      done("read", paths.get(fd) ?? "");
+      return bytes;
+    },
+    writeAll(fd, bytes) {
+      const path = paths.get(fd) ?? "";
+      r.hooks.beforeWrite?.(path);
+      alive("write", path);
+      r.events.push({
+        op: "write",
+        path,
+        mode: systemSwapFs.fstat(fd).mode & 0o777,
+      });
+      systemSwapFs.writeAll(fd, bytes);
+      done("write", path);
+      r.hooks.afterWrite?.(path);
+    },
+    fsync(fd) {
+      r.hooks.beforeFsync?.(paths.get(fd) ?? "");
+      alive("fsync", paths.get(fd) ?? "");
+      r.events.push({ op: "fsync", path: paths.get(fd) ?? "" });
+      systemSwapFs.fsync(fd);
+      done("fsync", paths.get(fd) ?? "");
+    },
+    close(fd) {
+      // Always: a test never leaks a descriptor, crashed or not.
+      const path = paths.get(fd) ?? "";
+      paths.delete(fd);
+      systemSwapFs.close(fd);
+      done("close", path);
+    },
+    rename(from, to) {
+      alive();
+      r.hooks.beforeRename?.(from, to);
+      alive("rename", from);
+      systemSwapFs.rename(from, to);
+      r.events.push({ op: "rename", path: from, to });
+      done("rename", from);
+      r.hooks.afterRename?.(from, to);
+    },
+    unlink(path) {
+      r.hooks.beforeUnlink?.(path);
+      alive("unlink", path);
+      r.events.push({ op: "unlink", path });
+      systemSwapFs.unlink(path);
+      done("unlink", path);
+    },
+    mkdir(path, mode) {
+      alive("mkdir", path);
+      systemSwapFs.mkdir(path, mode);
+      r.events.push({ op: "mkdir", path });
+      done("mkdir", path);
+    },
+    realpath(path) {
+      alive();
+      return r.hooks.realpathOf?.(path) ?? systemSwapFs.realpath(path);
+    },
+    list(dir) {
+      alive();
+      return systemSwapFs.list(dir);
+    },
+  };
+}
+
+/** A process table: pid → its CLAUDE_CONFIG_DIR (null unset, undefined unreadable). */
+class FakeProcs implements SwapProcs {
+  public readonly table = new Map<number, string | null | undefined>();
+  public readonly terms: number[] = [];
+  public readonly asked: number[] = [];
+  public readonly stubborn = new Set<number>();
+  public uidValue = process.getuid?.() ?? 0;
+  public onTerm: ((pid: number) => void) | undefined;
+  /** pid → its children; a pid listed in `unreadable` reads as undefined. */
+  public readonly kids = new Map<number, number[]>();
+  public readonly unreadable = new Set<number>();
+  public readonly walked: number[] = [];
+  /** Every process of the daemon's user is in `table` (the fake has one user); off: unlistable. */
+  public listable = true;
+  public sameUser():
+    | Array<{ pid: number; configDir: string | null | undefined }>
+    | undefined {
+    if (!this.listable) return undefined;
+    return [...this.table.entries()].map(([pid, configDir]) => ({
+      pid,
+      configDir,
+    }));
+  }
+  public children(pid: number): number[] | undefined {
+    this.walked.push(pid);
+    if (this.unreadable.has(pid) || !this.table.has(pid)) return undefined;
+    return this.kids.get(pid) ?? [];
+  }
+  public alive(pid: number): boolean {
+    return this.table.has(pid);
+  }
+  public terminate(pid: number): void {
+    this.terms.push(pid);
+    this.onTerm?.(pid);
+  }
+  public configDir(pid: number): string | null | undefined {
+    this.asked.push(pid);
+    return this.table.get(pid);
+  }
+  public uid(): number {
+    return this.uidValue;
+  }
+}
+
+/**
+ * rez's hold predicate (frond-fleet 0.2.30 `seat_held`): the plain file exists, or its `.d`
+ * holds a regular non-dot file; a `.d` that can't be read, or isn't a directory, holds.
+ */
+function rezHeld(plain: string): boolean {
+  if (existsSync(plain)) return true;
+  const dir = `${plain}.d`;
+  let stat;
+  try {
+    stat = lstatSync(dir);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ENOENT";
+  }
+  if (!stat.isDirectory()) return true;
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return true;
+  }
+  return names.some(
+    (name) => !name.startsWith(".") && lstatSync(join(dir, name)).isFile(),
+  );
+}
+
+/** What the injected rez reader (the swap's own seam) says about the seat now. */
+const rezSays = (h: Rig) => h.deps.isHeld("/fake/seat-rez.sh", h.s.plainHold);
+
+type Rig = ReturnType<typeof rig>;
+
+function rig(s: Seat) {
+  const clock = new FakeClock(NOW);
+  const world = {
+    attached: true,
+    origin: "epoch-0",
+    reading: { level: "ok" } as QuotaReading,
+    capture: IDLE_BOX,
+    captures: [] as string[],
+    paneId: "%7",
+    panePid: PANE_PID,
+    elective: false,
+    hold: false,
+    onSleep: undefined as (() => void) | undefined,
+    /** Replaces the fake rez reader's answer (an older rez, or one that ignores .d). */
+    rezAnswer: undefined as ((plain: string) => RezAnswer) | undefined,
+    rezPolls: 0,
+    tmuxCalls: [] as string[][],
+  };
+  const r = { dead: false, hooks: {} as Hooks, events: [] as FsEvent[] };
+  const procs = new FakeProcs();
+  procs.table.set(SH, s.dir);
+  procs.table.set(CLAUDE, s.dir);
+  procs.table.set(PANE_PID, s.dir);
+  procs.table.set(TMUX, null);
+  procs.table.set(SHIM, s.dir);
+  procs.kids.set(CLAUDE, [SH]);
+  procs.kids.set(SH, [SHIM]);
+  procs.onTerm = (pid) => {
+    if (r.dead) return;
+    if (pid === CLAUDE && !procs.stubborn.has(pid)) {
+      procs.table.delete(CLAUDE);
+      procs.table.delete(SH);
+      procs.table.delete(SHIM);
+      world.attached = false;
+    }
+  };
+  const store = new Map<string, string>();
+  const logs: string[] = [];
+  const said: string[] = [];
+  const typing: boolean[] = [];
+  let config: SwapEar | undefined = earConfig(s);
+  const tmux: TmuxRunner = async (argv) => {
+    world.tmuxCalls.push(argv);
+    if (argv.includes("display-message")) {
+      return { code: 0, stdout: `${world.paneId} ${world.panePid}\n` };
+    }
+    if (argv.includes("capture-pane")) {
+      return { code: 0, stdout: world.captures.shift() ?? world.capture };
+    }
+    return { code: 1, stdout: "" };
+  };
+  const deps: AccountSwapDeps = {
+    clock,
+    sleep: async (ms) => {
+      world.onSleep?.();
+      clock.advance(ms);
+    },
+    config: () => config,
+    fs: recordingFs(r),
+    procs,
+    lock: (dir) => lockSeatSwap(dir),
+    tmux,
+    origin: () => world.origin,
+    readTarget: async () => world.reading,
+    hostPids: (_ear, session) =>
+      world.attached && session === SESSION ? [...CHAIN] : undefined,
+    attached: () => world.attached,
+    electiveBusy: () => world.elective,
+    holdActive: () => world.hold,
+    typing: (_ear, on) => {
+      if (!r.dead) typing.push(on);
+    },
+    say: (_ear, text) => {
+      if (!r.dead) said.push(text);
+    },
+    load: (ear) => store.get(ear),
+    save: (ear, value) => {
+      if (!r.dead) store.set(ear, value);
+    },
+    log: (level, event, fields) => {
+      logs.push(JSON.stringify({ level, event, fields }));
+    },
+    // The fake rez poll: frond-fleet 0.2.30's predicate, on the seat's temp dirs.
+    isHeld: async (_script, plain) => {
+      world.rezPolls += 1;
+      return world.rezAnswer?.(plain) ?? (rezHeld(plain) ? "held" : "not-held");
+    },
+    home: () => s.home,
+  };
+  return {
+    s,
+    clock,
+    world,
+    r,
+    procs,
+    store,
+    logs,
+    said,
+    typing,
+    deps,
+    swap: new AccountSwap(deps),
+    /** Another daemon on the same state and files (a restart). */
+    restart: () => {
+      r.dead = false;
+      return new AccountSwap(deps);
+    },
+    setConfig: (next: SwapEar | undefined) => {
+      config = next;
+    },
+  };
+}
+
+const state = (h: Rig) => parseSwapState(h.store.get(EAR));
+const phase = (h: Rig) => state(h).swap?.phase ?? null;
+const liveText = (s: Seat) => readFileSync(s.live, "utf8");
+const backups = (s: Seat) => readdirSync(s.backups).sort();
+const tempThere = (s: Seat) => existsSync(join(s.dir, SWAP_TEMP_NAME));
+
+function arm(h: Rig): Promise<string> {
+  return h.swap.arm(EAR, { target: "spare", origin: h.world.origin });
+}
+
+/** Nothing written, nothing stopped: the seat exactly as planted, no hold, no temp. */
+function untouched(h: Rig): void {
+  assert.equal(liveText(h.s), h.s.liveBytes, "the live file is unchanged");
+  assert.deepEqual(h.procs.terms, [], "nothing was signalled");
+  assert.equal(existsSync(h.s.hold), false, "no rez hold is left");
+  assert.equal(tempThere(h.s), false, "no temp is left");
+  assert.deepEqual(backups(h.s), [], "nothing was backed up");
+}
+
+/** Stopped, then nothing written: the live file unchanged, the hold released, said once. */
+function stoppedNothingWritten(h: Rig, why: RegExp): void {
+  assert.equal(phase(h), "abandoned");
+  assert.match(state(h).swap?.why ?? "", why);
+  assert.equal(liveText(h.s), h.s.liveBytes, "the live file is unchanged");
+  assert.deepEqual(h.procs.terms, [CLAUDE]);
+  assert.equal(existsSync(h.s.hold), false, "the swap's own hold is released");
+  assert.equal(tempThere(h.s), false, "the temp is removed");
+  assert.equal(h.said.length, 1);
+  assert.match(
+    h.said[0] ?? "",
+    /^account swap for scribe abandoned: .*resumes on main$/u,
+  );
+  assert.deepEqual(h.typing, [true, false], "delivery held, then let go");
+}
+
+/** No dummy credential, stored path, email or `.claude.json` field anywhere it could show. */
+function leaksNothing(h: Rig): void {
+  const captures = [
+    ...h.logs,
+    ...h.said,
+    // The rez hold's path is the one path the state keeps (to release that very file).
+    ...[...h.store.values()].map((value) =>
+      value.split(JSON.stringify(h.s.hold).slice(1, -1)).join("<hold>"),
+    ),
+    JSON.stringify(h.swap.view(EAR)),
+  ].join("\n");
+  for (const dummy of ALL_DUMMIES) {
+    assert.ok(!captures.includes(dummy), `${dummy} leaked`);
+  }
+  assert.ok(!captures.includes("secret-dir"), "a path leaked");
+  assert.ok(!captures.includes("main.json"), "a stored file's name leaked");
+  assert.ok(!captures.includes("the rest of the file"));
+}
+
+function withSeat(name: string, body: (h: Rig) => Promise<void> | void) {
+  test(name, async () => {
+    const s = seat();
+    try {
+      await body(rig(s));
+    } finally {
+      s.cleanup();
+    }
+  });
+}
+
+// ---- the happy path, and the write's shape (7.2) -----------------------------------------------
+
+withSeat(
+  "happy path: armed, the seam, the stop, the write; the live file is the target's bytes",
+  async (h) => {
+    assert.match(await arm(h), /^armed: scribe moves from main to spare/u);
+    assert.equal(phase(h), "armed");
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "written");
+    assert.equal(phase(h), "written");
+    assert.equal(liveText(h.s), creds(DUMMY.spare, DUMMY.spareRefresh));
+    assert.deepEqual(
+      h.procs.terms,
+      [CLAUDE],
+      "SIGTERM to the verified pid only",
+    );
+    // The outgoing live bytes (the freshest login of main) are what the backup holds.
+    const [backup, ...more] = backups(h.s);
+    assert.deepEqual(more, []);
+    assert.match(
+      backup ?? "",
+      /^main\.\d{8}T\d{6}Z\.[0-9a-f]{16}\.credentials\.json$/u,
+    );
+    assert.equal(
+      readFileSync(join(h.s.backups, backup ?? ""), "utf8"),
+      h.s.liveBytes,
+    );
+    assert.equal(state(h).swap?.backup, backup);
+    // The rez hold stays set until the resume step (§4) runs; delivery stays held.
+    assert.match(
+      readFileSync(h.s.hold, "utf8"),
+      /^frond-ear account swap [0-9a-f]{16}\n$/u,
+    );
+    assert.deepEqual(h.typing, [true]);
+    assert.equal(tempThere(h.s), false);
+    assert.deepEqual(h.said, [], "nothing said before it is verified");
+    // q6: only the shim's own pids were looked at, and only those at or below Claude Code.
+    assert.ok(h.procs.asked.every((pid) => [...CHAIN, SHIM].includes(pid)));
+    // The descendant walk starts at Claude Code and goes only down its tree.
+    assert.deepEqual(h.procs.walked, [CLAUDE, SH, SHIM]);
+    assert.ok(
+      !h.procs.asked.includes(PANE_PID) && !h.procs.asked.includes(TMUX),
+    );
+    leaksNothing(h);
+  },
+);
+
+withSeat(
+  "7.2: the temp is beside the live file, 0600 before any byte, fsynced; the rename, then the dir fsync",
+  async (h) => {
+    await arm(h);
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "written");
+    const temp = join(h.s.dir, SWAP_TEMP_NAME);
+    const ev = h.r.events;
+    const firstWrite = ev.findIndex((e) => e.op === "write" && e.path === temp);
+    const fsyncTemp = ev.findIndex((e) => e.op === "fsync" && e.path === temp);
+    const rename = ev.findIndex(
+      (e) => e.op === "rename" && e.path === temp && e.to === h.s.live,
+    );
+    const dirFsync = ev.findIndex(
+      (e, i) => i > rename && e.op === "fsync" && e.path === h.s.dir,
+    );
+    assert.ok(
+      firstWrite >= 0 &&
+        fsyncTemp > firstWrite &&
+        rename > fsyncTemp &&
+        dirFsync > rename,
+      JSON.stringify(ev),
+    );
+    assert.equal(ev[firstWrite]?.mode, 0o600, "0600 before the first byte");
+    const opened = ev.find((e) => e.op === "open" && e.path === temp);
+    assert.ok(opened?.flags !== undefined);
+    // Every created file was 0600 when its first byte went in; every write is in the seat dir,
+    // the backup dir, or the rez hold.
+    for (const write of ev.filter((e) => e.op === "write")) {
+      assert.equal(write.mode, 0o600, write.path);
+      assert.ok(
+        write.path.startsWith(`${h.s.dir}/`) ||
+          write.path.startsWith(`${h.s.backups}/`) ||
+          write.path === h.s.hold,
+        write.path,
+      );
+    }
+    // The backup dir is fsynced after its file.
+    assert.ok(ev.some((e) => e.op === "fsync" && e.path === h.s.backups));
+  },
+);
+
+// ---- arming ----------------------------------------------------------------------------------
+
+withSeat(
+  "arm: refused when the swap is off, stale, unestablished, the same account, busy, or one is in flight",
+  async (h) => {
+    const s = h.s;
+    h.setConfig({
+      ...earConfig(s),
+      accountFlip: { ...earConfig(s).accountFlip, dryRun: true },
+    });
+    assert.match(await arm(h), /not armed: the swap is off/u);
+    h.setConfig({ ...earConfig(s), target: "copilot-extension" });
+    assert.match(await arm(h), /not armed: the swap is off/u);
+    h.setConfig({ ...earConfig(s), tmuxTarget: null });
+    assert.match(await arm(h), /not armed: the swap is off/u);
+    h.setConfig(earConfig(s));
+    assert.match(
+      await h.swap.arm(EAR, { target: "spare", origin: "epoch-old" }),
+      /stale/u,
+    );
+    assert.match(
+      await h.swap.arm(EAR, { target: "main", origin: "epoch-0" }),
+      /not another configured account/u,
+    );
+    h.world.elective = true;
+    assert.match(await arm(h), /elective compaction/u);
+    h.world.elective = false;
+    h.world.hold = true;
+    assert.match(await arm(h), /hold_compaction/u);
+    h.world.hold = false;
+    plant(
+      join(s.dir, ".claude.json"),
+      claudeJson("00000000-0000-4000-8000-000000000099"),
+    );
+    assert.match(await arm(h), /account in use is not established/u);
+    plant(join(s.dir, ".claude.json"), claudeJson(UUIDS.main));
+    assert.match(await arm(h), /^armed/u);
+    assert.match(await arm(h), /already armed .*one at a time/u);
+    untouched(h);
+  },
+);
+
+withSeat(
+  "seam: a Stop from another session, or a pid outside the shim's chain, leaves it armed and reads no pane",
+  async (h) => {
+    await arm(h);
+    assert.equal(await h.swap.seam(EAR, OTHER_SESSION, CLAUDE), "armed");
+    assert.equal(await h.swap.seam(EAR, SESSION, 9999), "armed");
+    assert.equal(await h.swap.seam(EAR, SESSION, Number.NaN), "armed");
+    assert.deepEqual(h.world.tmuxCalls, []);
+    assert.equal(phase(h), "armed");
+    untouched(h);
+  },
+);
+
+withSeat(
+  "seam: no seam within the arm window abandons it, said nowhere, nothing touched",
+  async (h) => {
+    await arm(h);
+    h.clock.advance(SWAP_LIMITS.armMs);
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.deepEqual(h.said, []);
+    untouched(h);
+    // A new decision can arm again.
+    assert.match(await arm(h), /^armed/u);
+  },
+);
+
+// ---- §1: every precondition again before the stop ----------------------------------------------
+
+const preStop: Array<[string, (h: Rig) => void, RegExp]> = [
+  [
+    "the ear's epoch moved",
+    (h) => (h.world.origin = "epoch-1"),
+    /config changed since the plan/u,
+  ],
+  [
+    "the seat logged in elsewhere",
+    (h) => plant(join(h.s.dir, ".claude.json"), claudeJson(UUIDS.spare)),
+    /login changed/u,
+  ],
+  [
+    "the live file was rewritten",
+    (h) => plant(h.s.live, creds(DUMMY.live, "dummy-swap-live-rotated-again")),
+    /live credentials file changed/u,
+  ],
+  [
+    "an elective compaction armed",
+    (h) => (h.world.elective = true),
+    /elective compaction/u,
+  ],
+  [
+    "a hold_compaction was set",
+    (h) => (h.world.hold = true),
+    /hold_compaction/u,
+  ],
+  [
+    "the target left the config",
+    (h) =>
+      h.setConfig({
+        ...earConfig(h.s),
+        accounts: [
+          accounts(h.s)[0] as AccountConfig,
+          {
+            ...(accounts(h.s)[1] as AccountConfig),
+            accountUuid: "00000000-0000-4000-8000-000000000003",
+          },
+        ],
+      }),
+    /accounts changed/u,
+  ],
+  ["the swap was turned off", (h) => h.setConfig(undefined), /turned off/u],
+];
+for (const [name, change, why] of preStop) {
+  withSeat(
+    `pre-stop: ${name} during the settle wait: abandoned, nothing touched, nothing said`,
+    async (h) => {
+      await arm(h);
+      h.world.onSleep = () => change(h);
+      assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+      assert.match(state(h).swap?.why ?? "", why);
+      assert.deepEqual(h.said, []);
+      if (name !== "the live file was rewritten") untouched(h);
+      else assert.deepEqual(h.procs.terms, []);
+      assert.equal(existsSync(h.s.hold), false);
+    },
+  );
+}
+
+const targetReads: Array<
+  [string, QuotaReading["level"], "exhausted" | "near"]
+> = [
+  ["exhausted", "exhausted", "exhausted"],
+  ["unknown", "unknown", "exhausted"],
+  ["near under on: near", "near", "near"],
+];
+for (const [name, level, on] of targetReads) {
+  withSeat(
+    `pre-stop: the target's uncached re-read is ${name}: abandoned before the stop`,
+    async (h) => {
+      const config = earConfig(h.s);
+      h.setConfig({ ...config, accountFlip: { ...config.accountFlip, on } });
+      await arm(h);
+      h.world.reading = { level };
+      assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+      assert.match(
+        state(h).swap?.why ?? "",
+        new RegExp(`spare reads ${level} just before the stop`, "u"),
+      );
+      untouched(h);
+    },
+  );
+}
+
+withSeat(
+  "arm: a person's plain hold (rez reads held) refuses to arm; the plain file is never touched",
+  async (h) => {
+    plant(h.s.plainHold, "held by a person\n");
+    assert.match(
+      await arm(h),
+      /^not armed: the seat's rez reads it as held: held down on purpose$/u,
+    );
+    assert.equal(readFileSync(h.s.plainHold, "utf8"), "held by a person\n");
+    assert.ok(!h.r.events.some((e) => e.path === h.s.plainHold));
+  },
+);
+
+withSeat(
+  "pre-stop: a hold set after arming (rez reads held) abandons before the stop; nothing of it touched",
+  async (h) => {
+    await arm(h);
+    h.world.onSleep = () => {
+      h.world.onSleep = undefined;
+      mkdirSync(h.s.holdDir, { mode: 0o700 });
+      plant(join(h.s.holdDir, "another-tool"), "held\n");
+    };
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.match(state(h).swap?.why ?? "", /held down on purpose/u);
+    assert.equal(
+      readFileSync(join(h.s.holdDir, "another-tool"), "utf8"),
+      "held\n",
+    );
+    assert.equal(existsSync(h.s.hold), false);
+    assert.deepEqual(h.procs.terms, []);
+  },
+);
+
+withSeat(
+  "arm: an older rez that can't answer --is-held (it would ignore the hold dir) refuses",
+  async (h) => {
+    h.world.rezAnswer = () => ({ unsupported: "exit 64" });
+    assert.match(
+      await arm(h),
+      /^not armed: the seat's rez reader doesn't support the hold dir \(needs frond-fleet >= 0\.2\.30\) \(exit 64\)$/u,
+    );
+    assert.equal(state(h).swap, null);
+  },
+);
+
+withSeat(
+  "take: a reader that doesn't see the swap's hold once it is set: released and abandoned, never stopped",
+  async (h) => {
+    h.world.rezAnswer = () => "not-held";
+    await arm(h);
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.match(state(h).swap?.why ?? "", /does not read it as held/u);
+    assert.deepEqual(h.procs.terms, []);
+    assert.equal(existsSync(h.s.hold), false);
+  },
+);
+
+withSeat(
+  "pre-stop: a pane that doesn't read idle skips; a turn that opens between the idle read and the signal goes back to armed",
+  async (h) => {
+    await arm(h);
+    h.world.captures = [BUSY];
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "armed");
+    assert.equal(existsSync(h.s.hold), false, "no hold taken");
+    // Idle at the first read, busy at the re-read right before the signal.
+    h.world.captures = [IDLE_BOX, BUSY];
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "armed");
+    assert.deepEqual(h.procs.terms, [], "never signalled");
+    assert.equal(existsSync(h.s.hold), false, "its own hold released");
+    assert.deepEqual(h.typing, [true, false, true, false]);
+    // The pane respawned between the two reads: back to armed too.
+    h.world.captures = [IDLE_BOX];
+    let reads = 0;
+    h.world.onSleep = undefined;
+    const tmux = h.deps.tmux;
+    h.deps.tmux = async (argv) => {
+      if (argv.includes("display-message") && ++reads === 2) {
+        return { code: 0, stdout: `%7 ${PANE_PID + 1}\n` };
+      }
+      return tmux(argv);
+    };
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "armed");
+    assert.deepEqual(h.procs.terms, []);
+    h.deps.tmux = tmux;
+    // Then a quiet seam: it goes on to the end.
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "written");
+    assert.equal(liveText(h.s), creds(DUMMY.spare, DUMMY.spareRefresh));
+  },
+);
+
+withSeat(
+  "pre-stop: a pane that runs another process than the holder's is a wrong config: abandoned",
+  async (h) => {
+    await arm(h);
+    h.world.panePid = 7777;
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.match(
+      state(h).swap?.why ?? "",
+      /pane does not run the session holding the ear/u,
+    );
+    untouched(h);
+  },
+);
+
+withSeat(
+  "stop: the stopping phase can't be written ahead: never signalled, nothing said, the hold released",
+  async (h) => {
+    await arm(h);
+    h.deps.save = (ear, value) => {
+      if (parseSwapState(value).swap?.phase === "stopping") {
+        throw new Error("no space left");
+      }
+      h.store.set(ear, value);
+    };
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.match(state(h).swap?.why ?? "", /could not be written ahead/u);
+    assert.deepEqual(h.said, [], "nothing was stopped, so nothing is said");
+    untouched(h);
+  },
+);
+
+// ---- §2: the stop --------------------------------------------------------------------------
+
+withSeat(
+  "stop: a process that outlives SIGTERM: abandoned at the bound, said once, nothing written, no SIGKILL",
+  async (h) => {
+    await arm(h);
+    h.procs.stubborn.add(CLAUDE);
+    const start = h.clock.now();
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.ok(h.clock.now() - start >= SWAP_LIMITS.stopMs);
+    stoppedNothingWritten(h, /outlived SIGTERM/u);
+    assert.deepEqual(backups(h.s), []);
+  },
+);
+
+// ---- §1/§3: every check again immediately before the rename ------------------------------------
+
+const preRename: Array<[string, (h: Rig) => void, RegExp]> = [
+  [
+    "the ear's epoch moved",
+    (h) => (h.world.origin = "epoch-1"),
+    /config changed since the plan/u,
+  ],
+  [
+    "the seat logged in elsewhere",
+    (h) => plant(join(h.s.dir, ".claude.json"), claudeJson(UUIDS.spare)),
+    /login changed/u,
+  ],
+  [
+    "a new Claude Code attached (rez or a person)",
+    (h) => (h.world.attached = true),
+    /a shim holds the ear/u,
+  ],
+  [
+    "the stopped pid came back with the seat's dir",
+    (h) => h.procs.table.set(CLAUDE, h.s.dir),
+    /stopped Claude Code's pid is alive/u,
+  ],
+  [
+    "a process below Claude Code runs with the seat's dir",
+    (h) => h.procs.table.set(SH, h.s.dir),
+    /seat's CLAUDE_CONFIG_DIR/u,
+  ],
+  [
+    "a process below Claude Code can't be read",
+    (h) => h.procs.table.set(SH, undefined),
+    /can't be read/u,
+  ],
+];
+for (const [name, change, why] of preRename) {
+  withSeat(
+    `pre-rename: ${name}: nothing written, the temp removed, the seat resumes on the old account`,
+    async (h) => {
+      await arm(h);
+      const temp = join(h.s.dir, SWAP_TEMP_NAME);
+      h.r.hooks.afterWrite = (path) => {
+        if (path === temp) change(h);
+      };
+      assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+      stoppedNothingWritten(h, why);
+      // The backup was taken (nothing lost), the live file never renamed over.
+      assert.equal(backups(h.s).length, 1);
+      assert.ok(
+        !h.r.events.some((e) => e.op === "rename" && e.to === h.s.live),
+      );
+      leaksNothing(h);
+    },
+  );
+}
+
+withSeat(
+  "pre-rename: the live file rewritten after the stop (a write-back before the rename): nothing written",
+  async (h) => {
+    await arm(h);
+    const temp = join(h.s.dir, SWAP_TEMP_NAME);
+    h.r.hooks.afterWrite = (path) => {
+      if (path === temp)
+        plant(h.s.live, creds(DUMMY.writeBack, DUMMY.liveRefresh));
+    };
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.match(state(h).swap?.why ?? "", /live credentials file changed/u);
+    assert.equal(
+      liveText(h.s),
+      creds(DUMMY.writeBack, DUMMY.liveRefresh),
+      "left as the writer left it",
+    );
+    assert.equal(tempThere(h.s), false);
+    assert.equal(existsSync(h.s.hold), false);
+  },
+);
+
+withSeat(
+  "q6: a reused pid with another dir is no writer, and the pane's shell above Claude Code is never read",
+  async (h) => {
+    await arm(h);
+    const temp = join(h.s.dir, SWAP_TEMP_NAME);
+    h.r.hooks.afterWrite = (path) => {
+      if (path === temp) h.procs.table.set(SH, "/some/other/config");
+    };
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "written");
+    assert.ok(!h.procs.asked.includes(PANE_PID));
+  },
+);
+
+withSeat(
+  "write: another daemon holding the seat dir's lock: nothing written",
+  async (h) => {
+    await arm(h);
+    const other = lockSeatSwap(h.s.dir);
+    assert.notEqual(other, "held");
+    try {
+      assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+      stoppedNothingWritten(h, /another swap holds the seat dir's lock/u);
+    } finally {
+      if (other !== "held") other.release();
+    }
+    // Kernel-style lock: free once released, held while held.
+    const a = lockSeatSwap(h.s.dir);
+    assert.notEqual(a, "held");
+    assert.equal(lockSeatSwap(h.s.dir), "held");
+    if (a !== "held") a.release();
+  },
+);
+
+// ---- §1: the stored file's shape, at the byte read ------------------------------------------------
+
+const shapes: Array<[string, (h: Rig) => void, RegExp]> = [
+  [
+    "0644",
+    (h) => chmodSync(join(h.s.store, "spare.json"), 0o644),
+    /readable by group or others/u,
+  ],
+  [
+    "a symlink",
+    (h) => {
+      const real = join(h.s.root, "elsewhere.json");
+      plant(real, creds(DUMMY.spare, DUMMY.spareRefresh));
+      rmSync(join(h.s.store, "spare.json"));
+      symlinkSync(real, join(h.s.store, "spare.json"));
+    },
+    /is a symlink/u,
+  ],
+  [
+    "the live file through a symlinked directory (an alias O_NOFOLLOW can't see)",
+    (h) => {
+      const alias = join(h.s.root, "alias-dir");
+      symlinkSync(h.s.dir, alias);
+      const [main, spare] = accounts(h.s) as [AccountConfig, AccountConfig];
+      h.setConfig({
+        ...earConfig(h.s),
+        accounts: [
+          main,
+          { ...spare, credentialsFile: join(alias, ".credentials.json") },
+        ],
+      });
+    },
+    /^the target's stored file is the seat's live credentials file$/u,
+  ],
+  [
+    "a hard link of another file",
+    (h) =>
+      linkSync(
+        join(h.s.store, "spare.json"),
+        join(h.s.root, "second-name.json"),
+      ),
+    /^the target's stored file has another name \(a hard link\)$/u,
+  ],
+  [
+    "another user's",
+    (h) =>
+      (h.r.hooks.uid = (path) =>
+        path.endsWith("spare.json") ? 12345 : undefined),
+    /not owned by the daemon's user/u,
+  ],
+  [
+    "expired",
+    (h) =>
+      plant(
+        join(h.s.store, "spare.json"),
+        creds(DUMMY.spare, DUMMY.spareRefresh, NOW - 1),
+      ),
+    /expired; frond-ear never refreshes/u,
+  ],
+  [
+    "without a token",
+    (h) =>
+      plant(
+        join(h.s.store, "spare.json"),
+        JSON.stringify({ claudeAiOauth: {} }),
+      ),
+    /no OAuth access token/u,
+  ],
+];
+for (const [name, change, why] of shapes) {
+  withSeat(
+    `write: the target's stored file is ${name}: refused at the byte read, nothing written`,
+    async (h) => {
+      await arm(h);
+      change(h);
+      assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+      assert.match(state(h).swap?.why ?? "", why);
+      assert.equal(existsSync(h.s.hold), false);
+      assert.equal(tempThere(h.s), false);
+      assert.ok(
+        !h.r.events.some((e) => e.op === "rename" && e.to === h.s.live),
+      );
+      leaksNothing(h);
+    },
+  );
+}
+
+const liveShapes: Array<[string, (h: Rig) => void, RegExp]> = [
+  [
+    "the live file is 0644",
+    (h) => chmodSync(h.s.live, 0o644),
+    /live credentials file is readable by group or others/u,
+  ],
+  [
+    "the live file is another user's",
+    (h) => (h.r.hooks.uid = (path) => (path === h.s.live ? 12345 : undefined)),
+    /live credentials file is not owned/u,
+  ],
+  [
+    "the live file has a second name (a hard link of it elsewhere)",
+    (h) => linkSync(h.s.live, join(h.s.root, "live-second-name.json")),
+    /^the seat's live credentials file has another name \(a hard link\)$/u,
+  ],
+  [
+    "the backup dir is 0755",
+    (h) => chmodSync(h.s.backups, 0o755),
+    /backup dir is not the daemon's own 0700/u,
+  ],
+  [
+    "the backup dir is a symlink",
+    (h) => {
+      rmSync(h.s.backups, { recursive: true });
+      mkdirSync(join(h.s.root, "real-backups"), { mode: 0o700 });
+      symlinkSync(join(h.s.root, "real-backups"), h.s.backups);
+    },
+    /backup dir is missing or not a plain directory/u,
+  ],
+];
+for (const [name, change, why] of liveShapes) {
+  withSeat(`write: ${name}: refused, nothing written`, async (h) => {
+    await arm(h);
+    // After the stop: these are checked at the write, not in the plan.
+    h.procs.onTerm = ((original) => (pid: number) => {
+      original?.(pid);
+      change(h);
+    })(h.procs.onTerm);
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.match(state(h).swap?.why ?? "", why);
+    assert.ok(!h.r.events.some((e) => e.op === "rename" && e.to === h.s.live));
+    assert.equal(existsSync(h.s.hold), false);
+  });
+}
+
+withSeat(
+  "write: the live file rewritten between the stop and the backup: refused by its generation",
+  async (h) => {
+    await arm(h);
+    const lock = h.deps.lock;
+    h.deps.lock = (dir) => {
+      plant(h.s.live, creds(DUMMY.writeBack, DUMMY.liveRefresh));
+      return lock(dir);
+    };
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.equal(
+      state(h).swap?.why,
+      "the seat's live credentials file changed after the stop",
+    );
+    assert.ok(!h.r.events.some((e) => e.op === "rename" && e.to === h.s.live));
+  },
+);
+
+withSeat(
+  "write: the live file a symlink after the stop: refused by O_NOFOLLOW",
+  async (h) => {
+    await arm(h);
+    h.procs.onTerm = ((original) => (pid: number) => {
+      original?.(pid);
+      const real = join(h.s.root, "live-elsewhere.json");
+      plant(real, h.s.liveBytes);
+      rmSync(h.s.live);
+      symlinkSync(real, h.s.live);
+    })(h.procs.onTerm);
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.equal(
+      state(h).swap?.why,
+      "the seat's live credentials file is a symlink",
+    );
+    assert.ok(!h.r.events.some((e) => e.op === "rename" && e.to === h.s.live));
+  },
+);
+
+// ---- §5: rollback -----------------------------------------------------------------------------
+
+withSeat(
+  "rollback: a write-back after the rename (read-back false) restores the outgoing login; the target is ineligible",
+  async (h) => {
+    await arm(h);
+    let once = false;
+    h.r.hooks.afterRename = (_from, to) => {
+      if (to === h.s.live && !once) {
+        once = true;
+        plant(h.s.live, creds(DUMMY.writeBack, DUMMY.liveRefresh));
+      }
+    };
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "rolled_back");
+    assert.equal(
+      liveText(h.s),
+      h.s.liveBytes,
+      "the outgoing login is live again",
+    );
+    const names = backups(h.s);
+    assert.equal(names.length, 2);
+    const failed = names.find((name) => name.includes(".failed."));
+    assert.match(failed ?? "", /^spare\..*\.failed\.credentials\.json$/u);
+    assert.equal(
+      readFileSync(join(h.s.backups, failed ?? ""), "utf8"),
+      creds(DUMMY.writeBack, DUMMY.liveRefresh),
+      "the bytes it replaced are kept, never lost",
+    );
+    assert.equal(
+      existsSync(h.s.hold),
+      false,
+      "hold released: the seat resumes on main",
+    );
+    assert.deepEqual(state(h).ineligible, ["spare"]);
+    assert.equal(h.said.length, 1);
+    assert.match(
+      h.said[0] ?? "",
+      /rolled back to main: the live file did not read back as the target\. spare is not swapped to again/u,
+    );
+    assert.deepEqual(h.typing, [true, false]);
+    // Never twice, and the target stays out until a person clears it.
+    assert.equal(await h.swap.rollback(EAR, "again"), "none");
+    assert.match(await arm(h), /spare is marked ineligible/u);
+    assert.equal(h.swap.clearIneligible(EAR, "spare"), true);
+    assert.match(await arm(h), /^armed/u);
+    leaksNothing(h);
+  },
+);
+
+withSeat(
+  "rollback: a later trigger (§4's, e.g. a mislabelled target after resume) on a written swap",
+  async (h) => {
+    await arm(h);
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "written");
+    // A Claude Code runs for the seat: the rollback waits (not consumed).
+    h.world.attached = true;
+    assert.equal(
+      await h.swap.rollback(
+        EAR,
+        "the seat's .claude.json names neither account",
+      ),
+      "written",
+    );
+    assert.equal(liveText(h.s), creds(DUMMY.spare, DUMMY.spareRefresh));
+    h.world.attached = false;
+    assert.equal(
+      await h.swap.rollback(
+        EAR,
+        "the seat's .claude.json names neither account",
+      ),
+      "rolled_back",
+    );
+    assert.equal(liveText(h.s), h.s.liveBytes);
+    assert.equal(existsSync(h.s.hold), false);
+    assert.equal(await h.swap.rollback(EAR, "twice"), "none");
+    leaksNothing(h);
+  },
+);
+
+withSeat(
+  "rollback failing: the backup unusable: halted, left stopped with the rez hold kept, said once",
+  async (h) => {
+    await arm(h);
+    let once = false;
+    h.r.hooks.afterRename = (_from, to) => {
+      if (to === h.s.live && !once) {
+        once = true;
+        plant(h.s.live, creds(DUMMY.writeBack, DUMMY.liveRefresh));
+        for (const name of backups(h.s))
+          chmodSync(join(h.s.backups, name), 0o644);
+      }
+    };
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "halted");
+    assert.match(
+      state(h).swap?.why ?? "",
+      /the rollback failed: the backup is readable by group or others/u,
+    );
+    assert.ok(
+      existsSync(h.s.hold),
+      "the hold is kept: the seat stays down for a person",
+    );
+    assert.equal(tempThere(h.s), false);
+    assert.equal(h.said.length, 1);
+    assert.match(
+      h.said[0] ?? "",
+      /halted: .*left stopped, its rez hold kept, for a person/u,
+    );
+    assert.deepEqual(state(h).ineligible, ["spare"]);
+    assert.equal(await h.swap.rollback(EAR, "again"), "none", "never twice");
+    leaksNothing(h);
+  },
+);
+
+// ---- a daemon restart in each phase ------------------------------------------------------------
+
+withSeat(
+  "restart while armed: abandoned, nothing touched, nothing said",
+  async (h) => {
+    await arm(h);
+    const after = h.restart();
+    assert.equal(await after.recover(EAR), "abandoned");
+    assert.deepEqual(h.said, []);
+    untouched(h);
+  },
+);
+
+withSeat(
+  "restart after the hold was taken, before the stop: abandoned, the swap's own hold released",
+  async (h) => {
+    await arm(h);
+    let reads = 0;
+    const tmux = h.deps.tmux;
+    h.deps.tmux = async (argv) => {
+      if (argv.includes("display-message") && ++reads === 2) h.r.dead = true;
+      return tmux(argv);
+    };
+    await h.swap.seam(EAR, SESSION, CLAUDE);
+    assert.ok(existsSync(h.s.hold), "the dead daemon left its hold");
+    assert.equal(phase(h), "armed");
+    h.deps.tmux = tmux;
+    assert.equal(await h.restart().recover(EAR), "abandoned");
+    untouched(h);
+  },
+);
+
+withSeat(
+  "restart while stopping: abandoned, nothing written, the hold released",
+  async (h) => {
+    await arm(h);
+    h.procs.onTerm = () => {
+      h.r.dead = true;
+    };
+    await h.swap.seam(EAR, SESSION, CLAUDE);
+    assert.equal(phase(h), "stopping");
+    assert.equal(await h.restart().recover(EAR), "abandoned");
+    assert.equal(liveText(h.s), h.s.liveBytes);
+    assert.equal(existsSync(h.s.hold), false);
+    assert.match(
+      h.said.at(-1) ?? "",
+      /abandoned: the daemon restarted while the swap was stopping/u,
+    );
+  },
+);
+
+withSeat(
+  "restart while stopped: abandoned under the lock, nothing written",
+  async (h) => {
+    await arm(h);
+    const lock = h.deps.lock;
+    h.deps.lock = (dir) => {
+      h.r.dead = true;
+      return lock(dir);
+    };
+    await h.swap.seam(EAR, SESSION, CLAUDE);
+    assert.equal(phase(h), "stopped");
+    h.deps.lock = lock;
+    assert.equal(await h.restart().recover(EAR), "abandoned");
+    assert.equal(liveText(h.s), h.s.liveBytes);
+    assert.equal(existsSync(h.s.hold), false);
+  },
+);
+
+withSeat(
+  "restart while writing, before the rename: the live file is the backup, so abandoned and the temp removed",
+  async (h) => {
+    await arm(h);
+    h.r.hooks.beforeRename = () => {
+      h.r.dead = true;
+    };
+    await h.swap.seam(EAR, SESSION, CLAUDE);
+    assert.equal(phase(h), "writing");
+    assert.ok(tempThere(h.s), "the dead daemon left its temp");
+    h.r.hooks = {};
+    assert.equal(await h.restart().recover(EAR), "abandoned");
+    assert.equal(liveText(h.s), h.s.liveBytes);
+    assert.equal(tempThere(h.s), false);
+    assert.equal(existsSync(h.s.hold), false);
+  },
+);
+
+withSeat(
+  "restart while writing, after the rename: the live file is the target's bytes, so written",
+  async (h) => {
+    await arm(h);
+    h.r.hooks.afterRename = () => {
+      h.r.dead = true;
+    };
+    await h.swap.seam(EAR, SESSION, CLAUDE);
+    assert.equal(phase(h), "writing");
+    h.r.hooks = {};
+    assert.equal(await h.restart().recover(EAR), "written");
+    assert.equal(liveText(h.s), creds(DUMMY.spare, DUMMY.spareRefresh));
+    assert.ok(existsSync(h.s.hold), "kept for the resume step");
+  },
+);
+
+withSeat(
+  "restart while rolling back: before its rename, halted (never twice); after it, rolled back",
+  async (h) => {
+    await arm(h);
+    let renames = 0;
+    h.r.hooks.afterRename = (_from, to) => {
+      if (to === h.s.live && ++renames === 1)
+        plant(h.s.live, creds(DUMMY.writeBack, DUMMY.liveRefresh));
+    };
+    h.r.hooks.beforeRename = () => {
+      if (renames === 1) h.r.dead = true;
+    };
+    await h.swap.seam(EAR, SESSION, CLAUDE);
+    assert.equal(phase(h), "rolling_back");
+    h.r.hooks = {};
+    assert.equal(await h.restart().recover(EAR), "halted");
+    assert.ok(existsSync(h.s.hold));
+  },
+);
+
+withSeat(
+  "restart while rolling back, after its rename: rolled back, the hold released",
+  async (h) => {
+    await arm(h);
+    let renames = 0;
+    h.r.hooks.afterRename = (_from, to) => {
+      renames += to === h.s.live ? 1 : 0;
+      if (renames === 1)
+        plant(h.s.live, creds(DUMMY.writeBack, DUMMY.liveRefresh));
+      if (renames === 2) h.r.dead = true;
+    };
+    await h.swap.seam(EAR, SESSION, CLAUDE);
+    assert.equal(phase(h), "rolling_back");
+    h.r.hooks = {};
+    assert.equal(await h.restart().recover(EAR), "rolled_back");
+    assert.equal(liveText(h.s), h.s.liveBytes);
+    assert.equal(existsSync(h.s.hold), false);
+  },
+);
+
+// ---- the state is labels only ------------------------------------------------------------------
+
+test("state: nothing stored is a fresh state; anything malformed is refused, never repaired", () => {
+  assert.deepEqual(parseSwapState(undefined), { swap: null, ineligible: [] });
+  assert.throws(() => parseSwapState("{"), /not JSON/u);
+  assert.throws(() => parseSwapState("[]"), /not an object/u);
+  assert.throws(
+    () =>
+      parseSwapState(
+        JSON.stringify({ swap: null, ineligible: ["ok", "/a/path"] }),
+      ),
+    /ineligible/u,
+  );
+  assert.throws(
+    () =>
+      parseSwapState(
+        JSON.stringify({ swap: { phase: "armed" }, ineligible: [] }),
+      ),
+    /malformed swap record \(record\)|malformed swap record/u,
+  );
+});
+
+// ---- config ------------------------------------------------------------------------------------
+
+test("config: the swap is off by default, refused when on (each missing piece named), and never names a path", () => {
+  const seatRoot = mkdtempSync(join(tmpdir(), "account-swap-secret-dir-seat-"));
+  after(() => rmSync(seatRoot, { recursive: true, force: true }));
+  const dir = join(seatRoot, "config");
+  mkdirSync(dir);
+  const base = {
+    target: "claude-channel",
+    dms: true,
+    attachCanary: false,
+    channels: { [CHANNEL]: { mode: "mentions" } },
+    quotaAlert: { enabled: true, chatId: CHANNEL, claudeConfigDir: dir },
+    accounts: [
+      {
+        label: "main",
+        credentialsFile: "/stored/secret-dir/main.json",
+        accountUuid: UUIDS.main,
+      },
+      {
+        label: "spare",
+        credentialsFile: "/stored/secret-dir/spare.json",
+        accountUuid: UUIDS.spare,
+      },
+    ],
+    compaction: { enabled: false, tmuxTarget: "seat-scribe" },
+  };
+  const swapOn = {
+    enabled: true,
+    backupDir: "/stored/secret-dir-backups",
+    rezHoldDir: "/state/secret-dir/rez.disabled.d",
+    rezScript: "/opt/secret-dir/seat-rez.sh",
+  };
+  const messages: string[] = [];
+  const refuses = (extra: Record<string, unknown>, pattern: RegExp) => {
+    assert.throws(
+      () => {
+        try {
+          testConfig({ ears: { scribe: { ...base, ...extra } } });
+        } catch (error) {
+          messages.push((error as Error).message);
+          throw error;
+        }
+      },
+      pattern,
+      JSON.stringify(extra),
+    );
+  };
+  const flip = (
+    swap: Record<string, unknown>,
+    more: Record<string, unknown> = {},
+  ) => ({
+    accountFlip: { enabled: true, dryRun: false, swap, ...more },
+  });
+  refuses(
+    { accountFlip: { swap: { enabled: "yes" } } },
+    /swap\.enabled must be true or false/u,
+  );
+  refuses(
+    { accountFlip: { swap: { token: "x" } } },
+    /swap\.token: unknown key/u,
+  );
+  refuses(
+    { accountFlip: { swap: { backupDir: "relative" } } },
+    /swap\.backupDir must be an absolute directory path/u,
+  );
+  refuses(
+    { accountFlip: { swap: { rezHoldDir: "/a/../b.d" } } },
+    /swap\.rezHoldDir must be a canonical absolute path/u,
+  );
+  refuses(
+    { accountFlip: { swap: { rezHoldDir: "/state/rez.disabled" } } },
+    /swap\.rezHoldDir must be the seat's SEAT_REZ_DISABLED path with \.d appended/u,
+  );
+  refuses(
+    { accountFlip: { swap: { rezScript: "seat-rez.sh" } } },
+    /swap\.rezScript must be an absolute file path/u,
+  );
+  refuses(
+    { accountFlip: { enabled: true, dryRun: false } },
+    /dryRun must be true unless accountFlip\.swap is enabled/u,
+  );
+  refuses(
+    flip(swapOn, { enabled: false }),
+    /swap needs ears\.scribe\.accountFlip\.enabled/u,
+  );
+  refuses(
+    flip(swapOn, { dryRun: true }),
+    /swap needs ears\.scribe\.accountFlip\.dryRun false/u,
+  );
+  refuses(
+    { ...flip(swapOn), compaction: { enabled: false } },
+    /swap needs ears\.scribe\.compaction\.tmuxTarget/u,
+  );
+  refuses(
+    flip({ ...swapOn, backupDir: undefined }),
+    /swap\.backupDir is required/u,
+  );
+  refuses(
+    flip({ ...swapOn, rezHoldDir: undefined }),
+    /swap\.rezHoldDir is required: .*frond-fleet >= 0\.2\.30/u,
+  );
+  refuses(
+    flip({ ...swapOn, rezScript: undefined }),
+    /swap\.rezScript is required: .*--is-held/u,
+  );
+  refuses(
+    flip({ ...swapOn, backupDir: `${dir}/backups` }),
+    /backupDir must be outside the seat's config dir/u,
+  );
+  refuses(
+    flip({ ...swapOn, backupDir: "/stored/secret-dir" }),
+    /backupDir must not hold a stored account's file/u,
+  );
+  // Everything right: still refused, until the resume step and the daemon's wiring land.
+  refuses(
+    flip(swapOn),
+    /swap\.enabled must be false: .*not, so no seat can turn it on yet/u,
+  );
+  for (const message of messages) {
+    assert.ok(!message.includes("secret-dir"), message);
+  }
+  // Off, with its paths named: parses, and its names are protected from replies.
+  const config = testConfig({
+    ears: {
+      scribe: {
+        ...base,
+        accountFlip: { enabled: true, swap: { ...swapOn, enabled: false } },
+      },
+    },
+  });
+  const ear = config.ears.scribe;
+  assert.deepEqual(ear?.accountFlip.swap, { ...swapOn, enabled: false });
+  assert.equal(ear?.accountFlip.dryRun, true);
+  const guarded = seatCredentialPaths(config);
+  assert.ok(guarded.includes(swapOn.backupDir));
+  assert.ok(guarded.includes(join(dir, SWAP_TEMP_NAME)));
+});
+
+// ---- review fixes: Claude Code's own descendants are writers too ----------------------------
+
+withSeat(
+  "no live writer: a setsid lane under Claude Code outlives its SIGTERM on the seat's dir: nothing written",
+  async (h) => {
+    h.procs.table.set(LANE, h.s.dir);
+    h.procs.kids.set(CLAUDE, [SH, LANE]);
+    await arm(h);
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    stoppedNothingWritten(
+      h,
+      /^a process of Claude Code's tree runs with the seat's CLAUDE_CONFIG_DIR$/u,
+    );
+    assert.ok(h.procs.asked.includes(LANE));
+    assert.deepEqual(state(h).swap?.tree, [SH, LANE, SHIM]);
+  },
+);
+
+withSeat(
+  "no live writer: a lane whose environment can't be read after the stop: refused",
+  async (h) => {
+    h.procs.table.set(LANE, undefined);
+    h.procs.kids.set(SH, [SHIM, LANE]);
+    await arm(h);
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    stoppedNothingWritten(
+      h,
+      /^a process of Claude Code's tree can't be read$/u,
+    );
+  },
+);
+
+withSeat(
+  "no live writer: a lane on another config dir (or its pid reused) is no writer",
+  async (h) => {
+    h.procs.table.set(LANE, "/another/config");
+    h.procs.kids.set(CLAUDE, [SH, LANE]);
+    await arm(h);
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "written");
+  },
+);
+
+withSeat(
+  "no live writer: Claude Code's tree can't be walked before the stop: never signalled",
+  async (h) => {
+    h.procs.unreadable.add(CLAUDE);
+    await arm(h);
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.match(state(h).swap?.why ?? "", /process tree can't be read/u);
+    assert.deepEqual(h.said, []);
+    untouched(h);
+  },
+);
+
+// ---- review fixes: a state that can't be read is never acted on or overwritten ---------------
+
+const unreadableStates: Array<[string, (h: Rig) => void | Promise<void>]> = [
+  [
+    "its load throws",
+    (h) => {
+      h.deps.load = () => {
+        throw Object.assign(new Error("store gone"), { code: "EIO" });
+      };
+    },
+  ],
+  ["it is not JSON", (h) => h.store.set(EAR, "{")],
+  [
+    "a field fails its check",
+    async (h) => {
+      await arm(h);
+      const value = JSON.parse(h.store.get(EAR) ?? "{}") as {
+        swap: Record<string, unknown>;
+      };
+      value.swap.temp = "../elsewhere";
+      h.store.set(EAR, JSON.stringify(value));
+    },
+  ],
+];
+for (const [name, setup] of unreadableStates) {
+  withSeat(
+    `state: when ${name}, arm, seam, recover and rollback refuse and nothing overwrites it`,
+    async (h) => {
+      await setup(h);
+      const before = h.store.get(EAR);
+      const swap = h.restart();
+      assert.match(
+        await swap.arm(EAR, { target: "spare", origin: "epoch-0" }),
+        /^not armed: the swap's stored state .*; nothing acts until a person repairs it$/u,
+      );
+      assert.equal(await swap.seam(EAR, SESSION, CLAUDE), "unreadable");
+      assert.equal(await swap.recover(EAR), "unreadable");
+      assert.equal(await swap.rollback(EAR, "a later trigger"), "unreadable");
+      assert.equal(swap.clearIneligible(EAR, "spare"), false);
+      assert.match(JSON.stringify(swap.view(EAR)), /"unreadable":"/u);
+      assert.equal(h.store.get(EAR), before, "never overwritten");
+      assert.deepEqual(h.procs.terms, []);
+      assert.ok(
+        h.logs.some((line) => line.includes("account_swap.state_unreadable")),
+      );
+    },
+  );
+}
+
+// ---- review fixes: a notification or a save is never mistaken for a rename -------------------
+
+withSeat(
+  "notify: say throwing in the abandon path after the stop: abandoned, never rolled back",
+  async (h) => {
+    h.deps.say = () => {
+      throw new Error("the room is down");
+    };
+    await arm(h);
+    chmodSync(join(h.s.store, "spare.json"), 0o644);
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.equal(liveText(h.s), h.s.liveBytes);
+    assert.deepEqual(state(h).ineligible, [], "the target is not blamed");
+    assert.ok(!backups(h.s).some((name) => name.includes(".failed.")));
+    assert.equal(existsSync(h.s.hold), false);
+    assert.ok(h.logs.some((line) => line.includes('"where":"say"')));
+  },
+);
+
+withSeat(
+  "notify: log and typing throwing everywhere: the swap still runs to written",
+  async (h) => {
+    h.deps.log = () => {
+      throw new Error("log sink gone");
+    };
+    h.deps.typing = () => {
+      throw new Error("typing gone");
+    };
+    await arm(h);
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "written");
+    assert.equal(liveText(h.s), creds(DUMMY.spare, DUMMY.spareRefresh));
+  },
+);
+
+withSeat(
+  "notify: say throwing after a good rollback: rolled back, not halted",
+  async (h) => {
+    h.deps.say = () => {
+      throw new Error("the room is down");
+    };
+    await arm(h);
+    let once = false;
+    h.r.hooks.afterRename = (_from, to) => {
+      if (to === h.s.live && !once) {
+        once = true;
+        plant(h.s.live, creds(DUMMY.writeBack, DUMMY.liveRefresh));
+      }
+    };
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "rolled_back");
+    assert.equal(liveText(h.s), h.s.liveBytes);
+    assert.equal(existsSync(h.s.hold), false);
+  },
+);
+
+withSeat(
+  "save: written can't be saved: halted honestly, the good swap not rolled back; recover finds it written",
+  async (h) => {
+    await arm(h);
+    const save = h.deps.save;
+    h.deps.save = (ear, value) => {
+      if (parseSwapState(value).swap?.phase === "written") {
+        throw new Error("no space left");
+      }
+      save(ear, value);
+    };
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "halted");
+    assert.equal(liveText(h.s), creds(DUMMY.spare, DUMMY.spareRefresh));
+    assert.deepEqual(state(h).ineligible, []);
+    assert.ok(!backups(h.s).some((name) => name.includes(".failed.")));
+    h.deps.save = save;
+    // The state on disk says writing (or halted); a restart's recover reads the files.
+    const after = h.restart();
+    const phaseNow = phase(h);
+    assert.ok(
+      phaseNow === "writing" || phaseNow === "halted",
+      String(phaseNow),
+    );
+    if (phaseNow === "writing")
+      assert.equal(await after.recover(EAR), "written");
+  },
+);
+
+// ---- review fixes: leftover temps are removed by their identity --------------------------------
+
+withSeat(
+  "temp: its write fails: the temp removed by identity, the errno logged, and the next swap is not blocked",
+  async (h) => {
+    await arm(h);
+    const temp = join(h.s.dir, SWAP_TEMP_NAME);
+    let once = false;
+    h.r.hooks.beforeWrite = (path) => {
+      if (path === temp && !once) {
+        once = true;
+        throw Object.assign(new Error("disk"), { code: "EIO" });
+      }
+    };
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.equal(tempThere(h.s), false);
+    assert.equal(liveText(h.s), h.s.liveBytes);
+    assert.ok(h.logs.some((line) => line.includes('"code":"EIO"')));
+    // The seat came back on main; the next swap goes through.
+    h.procs.table.set(CLAUDE, h.s.dir);
+    h.procs.table.set(SH, h.s.dir);
+    h.procs.table.set(SHIM, h.s.dir);
+    h.world.attached = true;
+    assert.match(await arm(h), /^armed/u);
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "written");
+  },
+);
+
+withSeat(
+  "temp: the created temp fails its own check: removed by identity",
+  async (h) => {
+    await arm(h);
+    const temp = join(h.s.dir, SWAP_TEMP_NAME);
+    h.r.hooks.uid = (path) => (path === temp ? 12345 : undefined);
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.equal(tempThere(h.s), false);
+  },
+);
+
+withSeat(
+  "restart between the temp's creation and its bytes: recover removes it by its recorded identity",
+  async (h) => {
+    await arm(h);
+    const temp = join(h.s.dir, SWAP_TEMP_NAME);
+    h.r.hooks.beforeWrite = (path) => {
+      if (path === temp) h.r.dead = true;
+    };
+    await h.swap.seam(EAR, SESSION, CLAUDE);
+    assert.ok(tempThere(h.s), "the dead daemon left an empty temp");
+    assert.match(state(h).swap?.temp ?? "", /^\d+:\d+$/u);
+    h.r.hooks = {};
+    assert.equal(await h.restart().recover(EAR), "abandoned");
+    assert.equal(tempThere(h.s), false);
+    assert.equal(existsSync(h.s.hold), false);
+  },
+);
+
+withSeat(
+  "temp: a leftover temp that isn't this swap's is never removed",
+  async (h) => {
+    plant(join(h.s.dir, SWAP_TEMP_NAME), "someone else's");
+    await arm(h);
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.match(state(h).swap?.why ?? "", /already exists/u);
+    assert.equal(
+      readFileSync(join(h.s.dir, SWAP_TEMP_NAME), "utf8"),
+      "someone else's",
+    );
+  },
+);
+
+// ---- review fixes: the rez hold never leaks ----------------------------------------------------
+
+withSeat(
+  "hold: its write fails: the half-written hold removed, nothing stopped",
+  async (h) => {
+    await arm(h);
+    h.r.hooks.beforeWrite = (path) => {
+      if (path === h.s.hold) {
+        throw Object.assign(new Error("disk"), { code: "EIO" });
+      }
+    };
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    untouched(h);
+  },
+);
+
+withSeat(
+  "hold: made 0700 if absent, the file 0600, its dir fsynced after it is made and after it is removed",
+  async (h) => {
+    await arm(h);
+    h.world.captures = [IDLE_BOX, BUSY];
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "armed");
+    const ev = h.r.events;
+    assert.ok(ev.some((e) => e.op === "mkdir" && e.path === h.s.holdDir));
+    assert.equal(lstatSync(h.s.holdDir).mode & 0o777, 0o700);
+    const made = ev.findIndex((e) => e.op === "write" && e.path === h.s.hold);
+    const gone = ev.findIndex((e) => e.op === "unlink" && e.path === h.s.hold);
+    assert.equal(ev[made]?.mode, 0o600);
+    assert.ok(made >= 0 && gone > made);
+    assert.ok(
+      ev.some(
+        (e, i) =>
+          i > made && i < gone && e.op === "fsync" && e.path === h.s.holdDir,
+      ),
+    );
+    assert.ok(
+      ev.some((e, i) => i > gone && e.op === "fsync" && e.path === h.s.holdDir),
+    );
+    assert.ok(
+      !ev.some((e) => e.op === "rename" && e.path === h.s.hold),
+      "no capture",
+    );
+  },
+);
+
+withSeat(
+  "restart between taking the hold and recording it: the intent was recorded first, so recover releases it",
+  async (h) => {
+    await arm(h);
+    h.r.hooks.afterWrite = (path) => {
+      if (path === h.s.hold) h.r.dead = true;
+    };
+    await h.swap.seam(EAR, SESSION, CLAUDE);
+    assert.ok(existsSync(h.s.hold));
+    h.r.hooks = {};
+    assert.equal(await h.restart().recover(EAR), "abandoned");
+    assert.equal(existsSync(h.s.hold), false);
+    untouched(h);
+  },
+);
+
+withSeat(
+  "hold: the config's hold dir changes between taking and releasing: the file taken is the one released",
+  async (h) => {
+    await arm(h);
+    const other = join(h.s.root, "another.d");
+    mkdirSync(other, { mode: 0o700 });
+    plant(join(other, "frond-ear-swap.scribe"), "not this swap's\n");
+    let reads = 0;
+    const tmux = h.deps.tmux;
+    h.deps.tmux = async (argv) => {
+      if (argv.includes("display-message") && ++reads === 2) {
+        const config = earConfig(h.s);
+        h.setConfig({
+          ...config,
+          accountFlip: {
+            ...config.accountFlip,
+            swap: { ...config.accountFlip.swap, rezHoldDir: other },
+          },
+        });
+        return { code: 0, stdout: `%7 ${PANE_PID + 1}\n` };
+      }
+      return tmux(argv);
+    };
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "armed");
+    assert.equal(existsSync(h.s.hold), false, "the hold taken is released");
+    assert.equal(
+      readFileSync(join(other, "frond-ear-swap.scribe"), "utf8"),
+      "not this swap's\n",
+    );
+  },
+);
+
+// ---- review fixes: recover and rollback never throw, and read bytes without the expiry ------------
+
+withSeat(
+  "restart after the rename, once the target's access token has expired: still recognised as written",
+  async (h) => {
+    await arm(h);
+    h.r.hooks.afterRename = () => {
+      h.r.dead = true;
+    };
+    await h.swap.seam(EAR, SESSION, CLAUDE);
+    assert.equal(phase(h), "writing");
+    h.r.hooks = {};
+    h.clock.advance(2 * 3_600_000);
+    assert.equal(await h.restart().recover(EAR), "written");
+  },
+);
+
+withSeat(
+  "lock: a throwing lock never escapes write, recover or rollback, and its code is logged",
+  async (h) => {
+    await arm(h);
+    const lock = h.deps.lock;
+    h.deps.lock = () => {
+      throw Object.assign(new Error("lock"), { code: "EACCES" });
+    };
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.match(
+      state(h).swap?.why ?? "",
+      /lock could not be taken \(EACCES\)/u,
+    );
+    assert.ok(h.logs.some((line) => line.includes('"code":"EACCES"')));
+    // A written swap: rollback and recover with a throwing lock return, never throw.
+    h.deps.lock = lock;
+    h.procs.table.set(CLAUDE, h.s.dir);
+    h.procs.table.set(SH, h.s.dir);
+    h.procs.table.set(SHIM, h.s.dir);
+    h.world.attached = true;
+    await arm(h);
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "written");
+    h.deps.lock = () => {
+      throw Object.assign(new Error("lock"), { code: "EACCES" });
+    };
+    assert.equal(await h.swap.rollback(EAR, "a later trigger"), "written");
+    const value = JSON.parse(h.store.get(EAR) ?? "{}") as {
+      swap: { phase: string };
+    };
+    value.swap.phase = "writing";
+    h.store.set(EAR, JSON.stringify(value));
+    assert.equal(await h.restart().recover(EAR), "writing");
+  },
+);
+
+withSeat(
+  "lock: recover and rollback skipping on a held lock say so in the log",
+  async (h) => {
+    await arm(h);
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "written");
+    const other = lockSeatSwap(h.s.dir);
+    assert.notEqual(other, "held");
+    try {
+      assert.equal(await h.swap.rollback(EAR, "a later trigger"), "written");
+      const value = JSON.parse(h.store.get(EAR) ?? "{}") as {
+        swap: { phase: string };
+      };
+      value.swap.phase = "writing";
+      h.store.set(EAR, JSON.stringify(value));
+      assert.equal(await h.restart().recover(EAR), "writing");
+    } finally {
+      if (other !== "held") other.release();
+    }
+    const held = h.logs.filter((line) =>
+      line.includes("account_swap.lock_held"),
+    );
+    assert.equal(held.length, 2);
+  },
+);
+
+// ---- review fixes: q5, and a live file that isn't there -----------------------------------------
+
+/** The seat on spare now, main's stored file an hour old, a backup of main from just now. */
+/** A backup of main, dated `at` (its mtime set explicitly, never the wall clock). */
+function mainBackup(h: Rig, name: string, at: number): void {
+  const path = join(h.s.backups, name);
+  plant(path, creds(DUMMY.live, DUMMY.liveRefresh));
+  utimesSync(path, new Date(at), new Date(at));
+}
+
+function flipBack(h: Rig): void {
+  plant(h.s.live, creds(DUMMY.spare, DUMMY.spareRefresh));
+  plant(join(h.s.dir, ".claude.json"), claudeJson(UUIDS.spare));
+  const old = new Date(NOW - 3_600_000);
+  utimesSync(join(h.s.store, "main.json"), old, old);
+}
+
+withSeat(
+  "q5: a flip back to an account with a backup newer than its stored file is refused at arm",
+  async (h) => {
+    flipBack(h);
+    mainBackup(
+      h,
+      "main.20261205T025900Z.0123456789abcdef.credentials.json",
+      NOW,
+    );
+    assert.match(
+      await h.swap.arm(EAR, { target: "main", origin: "epoch-0" }),
+      /^not armed: account main has a backup newer than its stored file; which copy a flip back uses is open \(#181 q5\)/u,
+    );
+  },
+);
+
+withSeat(
+  "q5: the same, when the backup appears after arming: refused at the byte read, nothing written",
+  async (h) => {
+    flipBack(h);
+    assert.match(
+      await h.swap.arm(EAR, { target: "main", origin: "epoch-0" }),
+      /^armed/u,
+    );
+    h.world.onSleep = () => {
+      h.world.onSleep = undefined;
+      mainBackup(
+        h,
+        "main.20261205T025900Z.0123456789abcdef.credentials.json",
+        NOW,
+      );
+    };
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.match(state(h).swap?.why ?? "", /#181 q5/u);
+    assert.equal(liveText(h.s), creds(DUMMY.spare, DUMMY.spareRefresh));
+  },
+);
+
+withSeat(
+  "q5 control: a backup of another account, or an older one, doesn't block the flip back",
+  async (h) => {
+    flipBack(h);
+    const older = join(
+      h.s.backups,
+      "main.20261205T010000Z.0123456789abcdef.credentials.json",
+    );
+    plant(older, creds(DUMMY.live, DUMMY.liveRefresh));
+    const ancient = new Date(NOW - 7_200_000);
+    utimesSync(older, ancient, ancient);
+    plant(
+      join(
+        h.s.backups,
+        "main.2.20261205T025900Z.0123456789abcdef.credentials.json",
+      ),
+      creds(DUMMY.live, DUMMY.liveRefresh),
+    );
+    assert.match(
+      await h.swap.arm(EAR, { target: "main", origin: "epoch-0" }),
+      /^armed/u,
+    );
+  },
+);
+
+withSeat(
+  "arm: refused while the live credentials file is absent",
+  async (h) => {
+    rmSync(h.s.live);
+    assert.match(
+      await arm(h),
+      /^not armed: the seat's live credentials file is absent or unreadable/u,
+    );
+  },
+);
+
+// ---- fe#184: the rez hold is the swap's own file in the hold dir --------------------------
+
+const PERSON = "a person's hold\n";
+
+withSeat(
+  "hold witness: a rez poll between every step of take, check and release reads held from the hold's creation to its unlink, and a person's plain hold is never touched",
+  async (h) => {
+    await arm(h);
+    const polls: Array<{ op: string; path: string; held: boolean }> = [];
+    h.r.hooks.afterOp = (op, path) => {
+      polls.push({ op, path, held: rezHeld(h.s.plainHold) });
+    };
+    // A person holds the seat too, once the swap's hold is set: theirs must outlive the swap's.
+    h.r.hooks.afterWrite = (path) => {
+      if (path === h.s.hold) plant(h.s.plainHold, PERSON);
+    };
+    chmodSync(join(h.s.store, "spare.json"), 0o644);
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    const created = polls.findIndex(
+      (p) => p.op === "open" && p.path === h.s.hold,
+    );
+    const removed = polls.findIndex(
+      (p) => p.op === "unlink" && p.path === h.s.hold,
+    );
+    assert.ok(created >= 0 && removed > created, JSON.stringify(polls));
+    assert.ok(
+      polls.slice(created, removed).every((p) => p.held),
+      "held throughout",
+    );
+    assert.ok(
+      polls.slice(removed).every((p) => p.held),
+      "the person's hold still holds",
+    );
+    assert.equal(readFileSync(h.s.plainHold, "utf8"), PERSON);
+    assert.ok(
+      !h.r.events.some((e) => e.path === h.s.plainHold),
+      "never opened, renamed or removed",
+    );
+    assert.equal(await rezSays(h), "held");
+    assert.equal(state(h).swap?.rezAfter, "held");
+    assert.match(
+      h.said.at(-1) ?? "",
+      /rez reads it as held, so it stays down$/u,
+    );
+  },
+);
+
+withSeat(
+  "hold witness: without a person's hold, the poll reads held from creation to unlink and not held after; the room hears that",
+  async (h) => {
+    await arm(h);
+    const polls: Array<{ op: string; path: string; held: boolean }> = [];
+    h.r.hooks.afterOp = (op, path) => {
+      polls.push({ op, path, held: rezHeld(h.s.plainHold) });
+    };
+    chmodSync(join(h.s.store, "spare.json"), 0o644);
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    const created = polls.findIndex(
+      (p) => p.op === "open" && p.path === h.s.hold,
+    );
+    const removed = polls.findIndex(
+      (p) => p.op === "unlink" && p.path === h.s.hold,
+    );
+    assert.ok(
+      polls.slice(0, created).every((p) => !p.held),
+      "not held before it",
+    );
+    assert.ok(polls.slice(created, removed).every((p) => p.held));
+    assert.ok(polls.slice(removed).every((p) => !p.held));
+    assert.equal(await rezSays(h), "not-held");
+    assert.equal(state(h).swap?.rezAfter, "not-held");
+    assert.match(
+      h.said.at(-1) ?? "",
+      /rez reads it as not held, so it resumes on main$/u,
+    );
+  },
+);
+
+/**
+ * One EIO at one step of take, nonce-check or release (an op on a path, the nth such call),
+ * during a swap that takes the hold, stops the seat and then abandons (a target refused at the
+ * byte read).
+ */
+const holdFaults: Array<
+  [
+    string,
+    (h: Rig) => [string, string, boolean | null, number],
+    "take" | "release",
+  ]
+> = [
+  ["making the hold dir", (h) => ["mkdir", h.s.holdDir, null, 1], "take"],
+  ["creating the hold file", (h) => ["open", h.s.hold, true, 1], "take"],
+  ["writing the nonce", (h) => ["write", h.s.hold, null, 1], "take"],
+  ["fsyncing the hold file", (h) => ["fsync", h.s.hold, null, 1], "take"],
+  [
+    "fsyncing the dir after the create",
+    (h) => ["fsync", h.s.holdDir, null, 1],
+    "take",
+  ],
+  [
+    "opening the hold to check its nonce",
+    (h) => ["open", h.s.hold, false, 1],
+    "release",
+  ],
+  ["reading the nonce", (h) => ["read", h.s.hold, null, 1], "release"],
+  ["unlinking the hold", (h) => ["unlink", h.s.hold, null, 1], "release"],
+  [
+    "fsyncing the dir after the unlink",
+    (h) => ["fsync", h.s.holdDir, null, 2],
+    "release",
+  ],
+];
+for (const [name, spec, stage] of holdFaults) {
+  withSeat(
+    `hold fault: an EIO ${name} leaves the hold effective, and record and room line say what rez reads`,
+    async (h) => {
+      const [op, path, creating, nth] = spec(h);
+      let seen = 0;
+      h.r.hooks.fault = (o, p, c) =>
+        o === op &&
+        p === path &&
+        (creating === null || c === creating) &&
+        ++seen === nth;
+      chmodSync(join(h.s.store, "spare.json"), 0o644);
+      await arm(h);
+      const phase = await h.swap.seam(EAR, SESSION, CLAUDE);
+      assert.ok(seen >= nth, `the fault was reached (${seen})`);
+      const says = await rezSays(h);
+      const present = existsSync(h.s.hold);
+      // Through the reader: the swap's file still there is exactly what keeps rez reading held.
+      assert.equal(
+        says === "held",
+        present,
+        `rez says ${says}, file present ${present}`,
+      );
+      if (stage === "take") {
+        assert.deepEqual(
+          h.procs.terms,
+          [],
+          "a failed take never stops the seat",
+        );
+      }
+      if (!present && h.procs.terms.length > 0) {
+        assert.equal(
+          name,
+          "fsyncing the dir after the unlink",
+          "only a completed unlink frees a stopped seat",
+        );
+      }
+      const record = state(h).swap;
+      assert.equal(
+        record?.hold !== null,
+        present,
+        "ownership on record while the file is there",
+      );
+      assert.ok(phase === "abandoned" || phase === "armed", phase);
+      for (const line of h.said) {
+        if (says === "held") assert.doesNotMatch(line, /resumes/u, line);
+        else assert.doesNotMatch(line, /stays down/u, line);
+      }
+      if (present) {
+        // And the next restart's recover releases it.
+        h.r.hooks = {};
+        await h.restart().recover(EAR);
+        assert.equal(existsSync(h.s.hold), false);
+        assert.equal(await rezSays(h), "not-held");
+        assert.equal(state(h).swap?.rezAfter, "not-held");
+      }
+    },
+  );
+}
+
+withSeat(
+  "hold: a transient release failure keeps ownership recorded, says so, and a restart's recover releases it",
+  async (h) => {
+    await arm(h);
+    let once = false;
+    h.r.hooks.beforeUnlink = (path) => {
+      if (path === h.s.hold && !once) {
+        once = true;
+        throw Object.assign(new Error("busy"), { code: "EIO" });
+      }
+    };
+    chmodSync(join(h.s.store, "spare.json"), 0o644);
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.ok(existsSync(h.s.hold), "still held");
+    assert.match(
+      state(h).swap?.hold ?? "",
+      /^[0-9a-f]{16}$/u,
+      "ownership kept",
+    );
+    assert.equal(state(h).swap?.holdPath, h.s.hold);
+    assert.match(
+      h.said.at(-1) ?? "",
+      /own rez hold could not be released yet/u,
+    );
+    assert.match(h.said.at(-1) ?? "", /reads it as held, so it stays down$/u);
+    assert.doesNotMatch(h.said.at(-1) ?? "", /resumes on/u);
+    h.r.hooks = {};
+    assert.equal(await h.restart().recover(EAR), "abandoned");
+    assert.equal(existsSync(h.s.hold), false, "released on retry");
+    assert.equal(state(h).swap?.hold, null);
+  },
+);
+
+withSeat(
+  "hold: a halted swap's hold is never released by recover",
+  async (h) => {
+    await arm(h);
+    let once = false;
+    h.r.hooks.afterRename = (_from, to) => {
+      if (to === h.s.live && !once) {
+        once = true;
+        plant(h.s.live, creds(DUMMY.writeBack, DUMMY.liveRefresh));
+        for (const name of backups(h.s))
+          chmodSync(join(h.s.backups, name), 0o644);
+      }
+    };
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "halted");
+    h.r.hooks = {};
+    assert.equal(await h.restart().recover(EAR), "halted");
+    assert.ok(existsSync(h.s.hold));
+  },
+);
+
+// ---- fe#184: every process of the daemon's user on the seat's dir (🌿's q6 answer) ---------
+
+const OTHER_LANE = 7001;
+
+withSeat(
+  "seat scan: a lane in another tmux on the seat's dir refuses before the stop: never signalled",
+  async (h) => {
+    h.procs.table.set(OTHER_LANE, h.s.dir);
+    await arm(h);
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.match(
+      state(h).swap?.why ?? "",
+      /^another process runs with the seat's CLAUDE_CONFIG_DIR/u,
+    );
+    assert.deepEqual(h.said, []);
+    untouched(h);
+  },
+);
+
+withSeat(
+  "seat scan: a lane that starts on the seat's dir after the stop refuses before the rename",
+  async (h) => {
+    await arm(h);
+    const temp = join(h.s.dir, SWAP_TEMP_NAME);
+    h.r.hooks.afterWrite = (path) => {
+      if (path === temp) h.procs.table.set(OTHER_LANE, h.s.dir);
+    };
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    stoppedNothingWritten(
+      h,
+      /^another process runs with the seat's CLAUDE_CONFIG_DIR/u,
+    );
+  },
+);
+
+withSeat(
+  "seat scan: the seat's dir reached through a symlink is the seat's dir",
+  async (h) => {
+    const alias = join(h.s.root, "seat-alias");
+    symlinkSync(h.s.dir, alias);
+    h.procs.table.set(OTHER_LANE, alias);
+    await arm(h);
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.match(
+      state(h).swap?.why ?? "",
+      /^another process runs with the seat's CLAUDE_CONFIG_DIR/u,
+    );
+  },
+);
+
+withSeat("seat scan: a process on another config dir passes", async (h) => {
+  h.procs.table.set(OTHER_LANE, "/another/config");
+  await arm(h);
+  assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "written");
+});
+
+withSeat(
+  "seat scan: a same-user process whose environment can't be read refuses: can't tell",
+  async (h) => {
+    h.procs.table.set(OTHER_LANE, undefined);
+    await arm(h);
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.match(state(h).swap?.why ?? "", /can't tell/u);
+    untouched(h);
+  },
+);
+
+withSeat(
+  "seat scan: processes that can't be listed refuse: can't tell",
+  async (h) => {
+    h.procs.listable = false;
+    await arm(h);
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.match(state(h).swap?.why ?? "", /can't tell/u);
+    untouched(h);
+  },
+);
+
+test("seat scan on a fake /proc: same uid read for that one key only; another uid skipped; unreadable is undefined", () => {
+  const root = mkdtempSync(join(tmpdir(), "account-swap-proc-"));
+  try {
+    const me = 4321;
+    const proc = (pid: string, uid: number | null, environ: string | null) => {
+      mkdirSync(join(root, pid));
+      if (uid !== null) {
+        writeFileSync(
+          join(root, pid, "status"),
+          `Name:\tx\nUid:\t${uid}\t${uid}\t${uid}\t${uid}\n`,
+        );
+      }
+      if (environ === null) mkdirSync(join(root, pid, "environ"));
+      else writeFileSync(join(root, pid, "environ"), environ);
+    };
+    proc(
+      "100",
+      me,
+      "SECRET_THING=dummy-swap-never-kept\0CLAUDE_CONFIG_DIR=/seat/dir\0OTHER=1\0",
+    );
+    proc("200", 1000, "CLAUDE_CONFIG_DIR=/seat/dir\0");
+    proc("300", me, null);
+    proc("400", me, "PATH=/bin\0");
+    proc("500", null, "CLAUDE_CONFIG_DIR=/seat/dir\0");
+    proc("600", me, "CLAUDE_CONFIG_DIR=/seat/dir\0");
+    mkdirSync(join(root, "net"));
+    const found = scanSameUser(root, me, 600);
+    assert.deepEqual(
+      found?.sort((a, b) => a.pid - b.pid),
+      [
+        { pid: 100, configDir: "/seat/dir" },
+        { pid: 300, configDir: undefined },
+        { pid: 400, configDir: null },
+      ],
+    );
+    assert.ok(!JSON.stringify(found).includes("dummy-swap"));
+    assert.equal(scanSameUser(join(root, "missing"), me, 1), undefined);
+    // Only a process that exited is skipped: any other read error is "can't tell".
+    const failing =
+      (fail: Record<string, string>) =>
+      (path: string): Buffer => {
+        for (const [needle, code] of Object.entries(fail)) {
+          if (path.endsWith(needle)) {
+            throw Object.assign(new Error("injected"), { code });
+          }
+        }
+        return readFileSync(path);
+      };
+    const read = (fail: Record<string, string>) =>
+      scanSameUser(root, me, 600, failing(fail))?.sort((a, b) => a.pid - b.pid);
+    assert.deepEqual(
+      read({ "/200/status": "EACCES" })?.find((p) => p.pid === 200),
+      {
+        pid: 200,
+        configDir: undefined,
+      },
+    );
+    assert.deepEqual(
+      read({ "/200/status": "EIO" })?.find((p) => p.pid === 200),
+      {
+        pid: 200,
+        configDir: undefined,
+      },
+    );
+    assert.deepEqual(
+      read({ "/100/environ": "EACCES" })?.find((p) => p.pid === 100),
+      {
+        pid: 100,
+        configDir: undefined,
+      },
+    );
+    assert.deepEqual(
+      read({ "/100/environ": "EIO" })?.find((p) => p.pid === 100),
+      {
+        pid: 100,
+        configDir: undefined,
+      },
+    );
+    assert.equal(
+      read({ "/100/environ": "ENOENT" })?.find((p) => p.pid === 100),
+      undefined,
+    );
+    assert.equal(
+      read({ "/100/status": "ESRCH" })?.find((p) => p.pid === 100),
+      undefined,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("config: the swap is refused for a seat on the default ~/.claude, by real path (a symlink alias too), and when either can't be resolved", () => {
+  const aliasRoot = mkdtempSync(join(tmpdir(), "account-swap-alias-"));
+  after(() => rmSync(aliasRoot, { recursive: true, force: true }));
+  const alias = join(aliasRoot, "looks-like-a-seat");
+  symlinkSync(join(homedir(), ".claude"), alias);
+  const ear = (dir: string) => ({
+    target: "claude-channel",
+    dms: true,
+    attachCanary: false,
+    channels: { [CHANNEL]: { mode: "mentions" } },
+    quotaAlert: { enabled: true, chatId: CHANNEL, claudeConfigDir: dir },
+    accounts: [
+      {
+        label: "main",
+        credentialsFile: "/stored/a/main.json",
+        accountUuid: UUIDS.main,
+      },
+      {
+        label: "spare",
+        credentialsFile: "/stored/a/spare.json",
+        accountUuid: UUIDS.spare,
+      },
+    ],
+    compaction: { enabled: false, tmuxTarget: "seat-scribe" },
+    accountFlip: {
+      enabled: true,
+      dryRun: false,
+      swap: {
+        enabled: true,
+        backupDir: "/stored/b",
+        rezHoldDir: "/state/rez.disabled.d",
+        rezScript: "/opt/seat-rez.sh",
+      },
+    },
+  });
+  for (const dir of [join(homedir(), ".claude"), alias]) {
+    assert.throws(
+      () => testConfig({ ears: { scribe: ear(dir) } }),
+      /swap needs a seat on its own CLAUDE_CONFIG_DIR, not the default/u,
+      dir,
+    );
+  }
+  assert.throws(
+    () => testConfig({ ears: { scribe: ear(join(aliasRoot, "missing")) } }),
+    /needs the seat's config dir and ~\/\.claude both to resolve/u,
+  );
+});
+
+withSeat(
+  "arm: the engine refuses a seat on the default ~/.claude by real path, a symlink alias, or one that can't be resolved",
+  async (h) => {
+    const alias = join(h.s.root, "seat-alias-of-home-claude");
+    symlinkSync(join(h.s.home, ".claude"), alias);
+    for (const dir of [
+      join(h.s.home, ".claude"),
+      alias,
+      join(h.s.root, "missing"),
+    ]) {
+      h.setConfig({ ...earConfig(h.s), claudeConfigDir: dir });
+      assert.match(await arm(h), /^not armed: the swap is off/u, dir);
+    }
+    h.setConfig(earConfig(h.s));
+    assert.match(await arm(h), /^armed/u);
+  },
+);
+
+// ---- the rez reader seam: rezIsHeld ----------------------------------------------------------
+
+test("rezIsHeld: argv only, a bounded call; held / not-held answers; an older rez or any other answer is unsupported", async () => {
+  const root = mkdtempSync(join(tmpdir(), "account-swap-rez-"));
+  try {
+    const script = (name: string, body: string) => {
+      const path = join(root, name);
+      writeFileSync(path, `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 });
+      chmodSync(path, 0o755);
+      return path;
+    };
+    const plain = join(root, "rez.disabled");
+    const echoEnv = script(
+      "env.sh",
+      '[ "$1" = --is-held ] || exit 2; [ -z "${SECRET_CANARY:-}" ] || exit 9; [ -e "$SEAT_REZ_DISABLED" ] && echo held || echo not-held',
+    );
+    process.env.SECRET_CANARY = "dummy-swap-never-passed";
+    try {
+      assert.equal(await rezIsHeld(echoEnv, plain), "not-held");
+      writeFileSync(plain, "");
+      assert.equal(await rezIsHeld(echoEnv, plain), "held");
+    } finally {
+      delete process.env.SECRET_CANARY;
+    }
+    assert.deepEqual(
+      await rezIsHeld(
+        script("legacy.sh", 'echo "rez: unknown argument $1" >&2; exit 64'),
+        plain,
+      ),
+      { unsupported: "exit 64" },
+    );
+    assert.deepEqual(await rezIsHeld(script("odd.sh", "echo maybe"), plain), {
+      unsupported: "no held or not-held answer",
+    });
+    const slow = await rezIsHeld(
+      script("slow.sh", "sleep 5; echo held"),
+      plain,
+      200,
+    );
+    assert.ok(typeof slow === "object", JSON.stringify(slow));
+    assert.ok(
+      typeof (await rezIsHeld(join(root, "missing.sh"), plain)) === "object",
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+const REAL_REZ = process.env.FROND_EAR_TEST_SEAT_REZ;
+test(
+  "rezIsHeld against the real seat-rez.sh --is-held (frond-fleet >= 0.2.30), when FROND_EAR_TEST_SEAT_REZ points at it",
+  {
+    skip: REAL_REZ
+      ? false
+      : "set FROND_EAR_TEST_SEAT_REZ to a seat-rez.sh to run",
+  },
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), "account-swap-real-rez-"));
+    try {
+      const plain = join(root, "rez.disabled");
+      const dir = `${plain}.d`;
+      const ask = () => rezIsHeld(REAL_REZ as string, plain);
+      assert.equal(await ask(), "not-held");
+      writeFileSync(plain, "");
+      assert.equal(await ask(), "held");
+      rmSync(plain);
+      mkdirSync(dir);
+      assert.equal(await ask(), "not-held", "an empty .d");
+      writeFileSync(join(dir, ".keep"), "");
+      assert.equal(await ask(), "not-held", "a dotfile only");
+      writeFileSync(
+        join(dir, "frond-ear-swap.scribe"),
+        "frond-ear account swap 0123456789abcdef\n",
+      );
+      assert.equal(await ask(), "held", "the swap's own file");
+      chmodSync(dir, 0o000);
+      try {
+        assert.equal(await ask(), "held", "an unreadable .d");
+      } finally {
+        chmodSync(dir, 0o700);
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+withSeat(
+  "hold: a file at the swap's own hold name that isn't its own is left in place; the halt before the stop never says 'left stopped'",
+  async (h) => {
+    await arm(h);
+    h.world.captures = [IDLE_BOX, BUSY];
+    h.r.hooks.afterWrite = (path) => {
+      if (path === h.s.hold) plant(h.s.hold, "someone else's\n");
+    };
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "halted");
+    assert.equal(readFileSync(h.s.hold, "utf8"), "someone else's\n");
+    assert.deepEqual(h.procs.terms, []);
+    assert.equal(h.said.length, 1);
+    assert.match(
+      h.said[0] ?? "",
+      /^account swap for scribe halted before the stop: .*not its own, so it was left in place\. Nothing was stopped or written; left for a person$/u,
+    );
+    assert.doesNotMatch(h.said[0] ?? "", /left stopped/u);
+  },
+);
+
+// ---- the default dir: a missing ~/.claude can't be the seat's; any other error refuses ----------
+
+withSeat(
+  "arm: a home with no .claude (ENOENT) can't be the seat's default dir: armed; EACCES on it refuses",
+  async (h) => {
+    const bare = join(h.s.root, "bare-home");
+    mkdirSync(bare);
+    h.deps.home = () => bare;
+    assert.match(await arm(h), /^armed/u);
+    const locked = join(h.s.root, "locked-home");
+    mkdirSync(join(locked, ".claude"), { recursive: true });
+    h.deps.home = () => locked;
+    const fresh = h.restart();
+    chmodSync(locked, 0o000);
+    try {
+      h.setConfig({ ...earConfig(h.s) });
+      assert.match(
+        await fresh.arm(EAR, { target: "spare", origin: "epoch-0" }),
+        /^not armed: the swap is off/u,
+      );
+      assert.equal(
+        JSON.stringify(fresh.view(EAR)).includes('"enabled":false'),
+        true,
+        "EACCES on ~/.claude reads as not ready",
+      );
+    } finally {
+      chmodSync(locked, 0o700);
+    }
+  },
+);
+
+test("config: a home with no .claude passes the default-dir check; EACCES on it refuses", () => {
+  const root = mkdtempSync(join(tmpdir(), "account-swap-homes-"));
+  const saved = process.env.HOME;
+  try {
+    const seatDir = join(root, "seat");
+    mkdirSync(seatDir);
+    const ear = {
+      target: "claude-channel",
+      dms: true,
+      attachCanary: false,
+      channels: { [CHANNEL]: { mode: "mentions" } },
+      quotaAlert: { enabled: true, chatId: CHANNEL, claudeConfigDir: seatDir },
+      accounts: [
+        {
+          label: "main",
+          credentialsFile: "/stored/a/main.json",
+          accountUuid: UUIDS.main,
+        },
+        {
+          label: "spare",
+          credentialsFile: "/stored/a/spare.json",
+          accountUuid: UUIDS.spare,
+        },
+      ],
+      compaction: { enabled: false, tmuxTarget: "seat-scribe" },
+      accountFlip: {
+        enabled: true,
+        dryRun: false,
+        swap: {
+          enabled: true,
+          backupDir: "/stored/b",
+          rezHoldDir: "/state/rez.disabled.d",
+          rezScript: "/opt/seat-rez.sh",
+        },
+      },
+    };
+    const bare = join(root, "bare-home");
+    mkdirSync(bare);
+    process.env.HOME = bare;
+    // Past the default-dir check: the next refusal is the last one, the wiring gate.
+    assert.throws(
+      () => testConfig({ ears: { scribe: ear } }),
+      /swap\.enabled must be false: .*no seat can turn it on yet/u,
+    );
+    const locked = join(root, "locked-home");
+    mkdirSync(join(locked, ".claude"), { recursive: true });
+    process.env.HOME = locked;
+    chmodSync(locked, 0o000);
+    try {
+      assert.throws(
+        () => testConfig({ ears: { scribe: ear } }),
+        /needs the seat's config dir and ~\/\.claude both to resolve/u,
+      );
+    } finally {
+      chmodSync(locked, 0o700);
+    }
+  } finally {
+    process.env.HOME = saved;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// ---- fe#184 round 4: nobody else may remove the swap's hold ------------------------------------
+
+/** A hold dir made before arming, at `mode`. */
+function holdDirAt(h: Rig, mode: number): void {
+  mkdirSync(h.s.holdDir, { mode: 0o700 });
+  chmodSync(h.s.holdDir, mode);
+}
+
+const holdDirRefusals: Array<[string, (h: Rig) => void, RegExp]> = [
+  [
+    "a pre-existing 0777 hold dir",
+    (h) => holdDirAt(h, 0o777),
+    /rez hold dir must be a 0700 directory/u,
+  ],
+  [
+    "a 0750 hold dir",
+    (h) => holdDirAt(h, 0o750),
+    /rez hold dir must be a 0700 directory/u,
+  ],
+  [
+    "a symlinked hold dir",
+    (h) => {
+      const real = join(h.s.root, "real-hold-dir");
+      mkdirSync(real, { mode: 0o700 });
+      symlinkSync(real, h.s.holdDir);
+    },
+    /rez hold dir's path has a symlink at .*rez\.disabled\.d/u,
+  ],
+  [
+    "a hold dir another user owns",
+    (h) => {
+      holdDirAt(h, 0o700);
+      h.r.hooks.uid = (path) => (path === h.s.holdDir ? 12345 : undefined);
+    },
+    /rez hold dir must be a 0700 directory/u,
+  ],
+  [
+    "a group-writable parent",
+    (h) => chmodSync(h.s.root, 0o770),
+    /ancestor .* lets another user rename it away/u,
+  ],
+  [
+    "a sticky parent the daemon's user owns, writable by others",
+    (h) => chmodSync(h.s.root, 0o1777),
+    /ancestor .* lets another user rename it away/u,
+  ],
+  [
+    "a parent another user owns",
+    (h) => {
+      const parent = realpathSync(h.s.root);
+      h.r.hooks.uid = (path) => (path === parent ? 12345 : undefined);
+    },
+    /ancestor .* lets another user rename it away/u,
+  ],
+];
+for (const [name, setup, why] of holdDirRefusals) {
+  withSeat(
+    `hold dir: ${name} refuses at arm, and nothing is stopped`,
+    async (h) => {
+      try {
+        setup(h);
+        assert.match(
+          await arm(h),
+          new RegExp(`^not armed: .*${why.source}`, "u"),
+        );
+        assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "none");
+        assert.deepEqual(h.procs.terms, []);
+      } finally {
+        chmodSync(h.s.root, 0o700);
+      }
+    },
+  );
+}
+
+withSeat(
+  "hold dir: a 0777 hold dir made after arming refuses at the take: never reaches SIGTERM",
+  async (h) => {
+    await arm(h);
+    h.world.onSleep = () => {
+      h.world.onSleep = undefined;
+      holdDirAt(h, 0o777);
+    };
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.match(
+      state(h).swap?.why ?? "",
+      /rez hold dir must be a 0700 directory/u,
+    );
+    assert.deepEqual(h.procs.terms, []);
+    assert.equal(existsSync(h.s.hold), false, "nothing written into it");
+  },
+);
+
+withSeat(
+  "hold dir: loosened to 0777 between the take and SIGTERM: refused before the stop, its own hold released",
+  async (h) => {
+    await arm(h);
+    h.r.hooks.afterWrite = (path) => {
+      if (path === h.s.hold) chmodSync(h.s.holdDir, 0o777);
+    };
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.match(
+      state(h).swap?.why ?? "",
+      /rez hold dir must be a 0700 directory/u,
+    );
+    assert.deepEqual(h.procs.terms, [], "never signalled");
+    assert.equal(existsSync(h.s.hold), false, "its own hold released");
+    assert.equal(state(h).swap?.hold, null);
+  },
+);
+
+withSeat("hold dir: a pre-existing 0700 hold dir passes", async (h) => {
+  holdDirAt(h, 0o700);
+  assert.match(await arm(h), /^armed/u);
+  assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "written");
+});
+
+withSeat(
+  "hold dir: a sticky parent root owns, writable by others (like /tmp), passes",
+  async (h) => {
+    const parent = realpathSync(h.s.root);
+    chmodSync(h.s.root, 0o1777);
+    h.r.hooks.uid = (path) => (path === parent ? 0 : undefined);
+    try {
+      assert.match(await arm(h), /^armed/u);
+    } finally {
+      chmodSync(h.s.root, 0o700);
+    }
+  },
+);
+
+withSeat("hold dir: the swap makes it 0700 and checks it after", async (h) => {
+  await arm(h);
+  h.world.captures = [IDLE_BOX, BUSY];
+  await h.swap.seam(EAR, SESSION, CLAUDE);
+  assert.equal(lstatSync(h.s.holdDir).mode & 0o777, 0o700);
+});
+
+withSeat(
+  "hold dir: gone (renamed away) between the take and SIGTERM: refused before the stop",
+  async (h) => {
+    await arm(h);
+    let reads = 0;
+    const tmux = h.deps.tmux;
+    h.deps.tmux = async (argv) => {
+      // The commit-point pane read comes after the take and its rez check.
+      if (argv.includes("display-message") && ++reads === 2) {
+        renameSync(h.s.holdDir, join(h.s.root, "moved-away"));
+      }
+      return tmux(argv);
+    };
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.match(state(h).swap?.why ?? "", /rez hold dir is gone/u);
+    assert.deepEqual(h.procs.terms, []);
+  },
+);
+
+// ---- fe#184 round 5: every ancestor of the hold dir, not just its parent ------------------------
+
+/** The hold dir under `root/<levels...>`, each level made 0700, the config pointed at it. */
+function deepHold(h: Rig, levels: string[]): string[] {
+  let dir = h.s.root;
+  const made: string[] = [];
+  for (const level of levels) {
+    dir = join(dir, level);
+    mkdirSync(dir, { mode: 0o700 });
+    chmodSync(dir, 0o700);
+    made.push(dir);
+  }
+  const config = earConfig(h.s);
+  h.setConfig({
+    ...config,
+    accountFlip: {
+      ...config.accountFlip,
+      swap: {
+        ...config.accountFlip.swap,
+        rezHoldDir: join(dir, "rez.disabled.d"),
+      },
+    },
+  });
+  return made;
+}
+
+const ancestorWhy = (path: string) =>
+  new RegExp(
+    `ancestor ${realpathSync(path).replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")} lets another user rename it away`,
+    "u",
+  );
+
+withSeat(
+  "ancestors: a 0700 parent under a non-sticky 0777 grandparent refuses at arm, naming the grandparent",
+  async (h) => {
+    const [gp] = deepHold(h, ["gp", "parent"]);
+    chmodSync(gp as string, 0o777);
+    try {
+      assert.match(await arm(h), ancestorWhy(gp as string));
+      assert.deepEqual(h.procs.terms, []);
+    } finally {
+      chmodSync(gp as string, 0o700);
+    }
+  },
+);
+
+withSeat(
+  "ancestors: the grandparent loosened after arm refuses at the take, before any stop",
+  async (h) => {
+    const [gp] = deepHold(h, ["gp", "parent"]);
+    assert.match(await arm(h), /^armed/u);
+    h.world.onSleep = () => {
+      h.world.onSleep = undefined;
+      chmodSync(gp as string, 0o777);
+    };
+    try {
+      assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+      assert.match(state(h).swap?.why ?? "", ancestorWhy(gp as string));
+      assert.deepEqual(h.procs.terms, []);
+    } finally {
+      chmodSync(gp as string, 0o700);
+    }
+  },
+);
+
+withSeat(
+  "ancestors: the grandparent loosened between the take and SIGTERM refuses before the stop",
+  async (h) => {
+    const [gp, parent] = deepHold(h, ["gp", "parent"]);
+    assert.match(await arm(h), /^armed/u);
+    let reads = 0;
+    const tmux = h.deps.tmux;
+    h.deps.tmux = async (argv) => {
+      if (argv.includes("display-message") && ++reads === 2)
+        chmodSync(gp as string, 0o777);
+      return tmux(argv);
+    };
+    try {
+      assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+      assert.match(state(h).swap?.why ?? "", ancestorWhy(gp as string));
+      assert.deepEqual(h.procs.terms, []);
+      assert.equal(
+        existsSync(
+          join(parent as string, "rez.disabled.d", "frond-ear-swap.scribe"),
+        ),
+        false,
+      );
+    } finally {
+      chmodSync(gp as string, 0o700);
+    }
+  },
+);
+
+withSeat(
+  "ancestors: a great-grandparent at 0777 refuses: the walk goes all the way up",
+  async (h) => {
+    const [ggp] = deepHold(h, ["ggp", "gp", "parent"]);
+    chmodSync(ggp as string, 0o777);
+    try {
+      assert.match(await arm(h), ancestorWhy(ggp as string));
+    } finally {
+      chmodSync(ggp as string, 0o700);
+    }
+  },
+);
+
+withSeat("ancestors: one another user owns refuses", async (h) => {
+  const [gp] = deepHold(h, ["gp", "parent"]);
+  const real = realpathSync(gp as string);
+  h.r.hooks.uid = (path) => (path === real ? 12345 : undefined);
+  assert.match(await arm(h), ancestorWhy(gp as string));
+});
+
+withSeat(
+  "ancestors: a sticky one root owns, writable by others (like /tmp), passes",
+  async (h) => {
+    const [gp] = deepHold(h, ["gp", "parent"]);
+    const real = realpathSync(gp as string);
+    chmodSync(gp as string, 0o1777);
+    h.r.hooks.uid = (path) => (path === real ? 0 : undefined);
+    try {
+      assert.match(await arm(h), /^armed/u);
+    } finally {
+      chmodSync(gp as string, 0o700);
+    }
+  },
+);
+
+withSeat(
+  "ancestors: a component replaced after arm (renamed away, a new dir at its name) refuses before any stop",
+  async (h) => {
+    const [, parent] = deepHold(h, ["gp", "parent"]);
+    assert.match(await arm(h), /^armed/u);
+    h.world.onSleep = () => {
+      h.world.onSleep = undefined;
+      renameSync(parent as string, `${parent as string}-old`);
+      mkdirSync(parent as string, { mode: 0o700 });
+    };
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.match(state(h).swap?.why ?? "", /path changed since arm/u);
+    assert.deepEqual(h.procs.terms, []);
+  },
+);
+
+withSeat(
+  "aliases: a symlink put in place of a component after arm refuses before any stop, naming it",
+  async (h) => {
+    const [, parent] = deepHold(h, ["gp", "parent"]);
+    assert.match(await arm(h), /^armed/u);
+    h.world.onSleep = () => {
+      h.world.onSleep = undefined;
+      renameSync(parent as string, `${parent as string}-real`);
+      symlinkSync(`${parent as string}-real`, parent as string);
+    };
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.match(
+      state(h).swap?.why ?? "",
+      new RegExp(
+        `path has a symlink at ${(parent as string).replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")}:`,
+        "u",
+      ),
+    );
+    assert.deepEqual(h.procs.terms, []);
+  },
+);
+
+withSeat(
+  "aliases: Silas's fixture (a protected dir reached through a symlink in a non-sticky 0777 dir) refuses at arm, never stops",
+  async (h) => {
+    const physical = join(h.s.root, "physical");
+    mkdirSync(physical, { mode: 0o700 });
+    const shared = join(h.s.root, "shared");
+    mkdirSync(shared);
+    chmodSync(shared, 0o777);
+    symlinkSync(physical, join(shared, "link"));
+    const config = earConfig(h.s);
+    h.setConfig({
+      ...config,
+      accountFlip: {
+        ...config.accountFlip,
+        swap: {
+          ...config.accountFlip.swap,
+          rezHoldDir: join(shared, "link", "rez.disabled.d"),
+        },
+      },
+    });
+    try {
+      assert.match(await arm(h), ancestorWhy(shared));
+      assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "none");
+      assert.deepEqual(h.procs.terms, []);
+    } finally {
+      chmodSync(shared, 0o700);
+    }
+  },
+);
+
+withSeat(
+  "aliases: a symlink in an otherwise safe path refuses at arm, naming it",
+  async (h) => {
+    const physical = join(h.s.root, "physical");
+    mkdirSync(physical, { mode: 0o700 });
+    const link = join(h.s.root, "link");
+    symlinkSync(physical, link);
+    const config = earConfig(h.s);
+    h.setConfig({
+      ...config,
+      accountFlip: {
+        ...config.accountFlip,
+        swap: {
+          ...config.accountFlip.swap,
+          rezHoldDir: join(link, "rez.disabled.d"),
+        },
+      },
+    });
+    assert.match(
+      await arm(h),
+      new RegExp(
+        `path has a symlink at ${link.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")}:`,
+        "u",
+      ),
+    );
+  },
+);
+
+withSeat("aliases: the direct protected path passes", async (h) => {
+  deepHold(h, ["physical"]);
+  assert.match(await arm(h), /^armed/u);
+  assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "written");
+});
+
+test("config: a non-canonical rezHoldDir spelling refuses", () => {
+  for (const spelling of [
+    "/state/../rez.disabled.d",
+    "/state//rez.disabled.d",
+    "/state/./rez.disabled.d",
+    "/state/rez.disabled.d/.",
+    "/state/rez.disabled.d/",
+  ]) {
+    assert.throws(
+      () =>
+        testConfig({
+          ears: {
+            scribe: {
+              target: "claude-channel",
+              channels: { [CHANNEL]: { mode: "mentions" } },
+              accountFlip: { swap: { rezHoldDir: spelling } },
+            },
+          },
+        }),
+      /rezHoldDir must be a canonical absolute path/u,
+      spelling,
+    );
+  }
+});
+
+withSeat(
+  "aliases: a path that resolves elsewhere after the lstat walk (a symlink raced in) refuses by the realpath cross-check",
+  async (h) => {
+    mkdirSync(h.s.holdDir, { mode: 0o700 });
+    h.r.hooks.realpathOf = (path) =>
+      path === h.s.holdDir ? join(h.s.root, "somewhere-else") : undefined;
+    assert.match(
+      await arm(h),
+      /^not armed: the rez hold dir's path is not its own real path/u,
+    );
+  },
+);

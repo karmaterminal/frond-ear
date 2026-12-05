@@ -404,6 +404,34 @@ export const systemTmux: TmuxRunner = (argv) =>
     );
   });
 
+/** What a tmux target names now: its %pane_id and pane_pid, or why that can't be read. */
+export type PaneIdentity =
+  | { kind: "pane"; paneId: string; panePid: number }
+  | { kind: "unreadable"; why: string };
+
+/**
+ * One display-message answers both. Unreadable when tmux fails or answers in any other shape
+ * (no pane, a dead server). `argv` adds the configured socket, if any.
+ */
+export async function readPaneIdentity(
+  tmux: TmuxRunner,
+  argv: (...rest: string[]) => string[],
+  target: string,
+): Promise<PaneIdentity> {
+  const answer = await tmux(
+    argv("display-message", "-p", "-t", target, PANE_FORMAT),
+  );
+  if (answer.code !== 0) {
+    return { kind: "unreadable", why: `exit ${answer.code}` };
+  }
+  const match = /^(%\d{1,9}) (\d{1,10})$/u.exec(answer.stdout.trim());
+  const panePid = Number(match?.[2]);
+  if (!match?.[1] || !Number.isSafeInteger(panePid) || panePid <= 1) {
+    return { kind: "unreadable", why: "no pane id and pid in its answer" };
+  }
+  return { kind: "pane", paneId: match[1], panePid };
+}
+
 type State = "armed" | "firing" | "fired";
 type Outcome = "done" | "failed" | "cancelled";
 
@@ -739,25 +767,11 @@ export class ElectiveCompaction {
    * What a tmux target names now: its %pane_id and pane_pid, from one display-message.
    * Unreadable when tmux fails or answers in any other shape (no pane, a dead server).
    */
-  private async paneIdentity(
+  private paneIdentity(
     argv: (...rest: string[]) => string[],
     target: string,
-  ): Promise<
-    | { kind: "pane"; paneId: string; panePid: number }
-    | { kind: "unreadable"; why: string }
-  > {
-    const answer = await this.deps.tmux(
-      argv("display-message", "-p", "-t", target, PANE_FORMAT),
-    );
-    if (answer.code !== 0) {
-      return { kind: "unreadable", why: `exit ${answer.code}` };
-    }
-    const match = /^(%\d{1,9}) (\d{1,10})$/u.exec(answer.stdout.trim());
-    const panePid = Number(match?.[2]);
-    if (!match?.[1] || !Number.isSafeInteger(panePid) || panePid <= 1) {
-      return { kind: "unreadable", why: "no pane id and pid in its answer" };
-    }
-    return { kind: "pane", paneId: match[1], panePid };
+  ): Promise<PaneIdentity> {
+    return readPaneIdentity(this.deps.tmux, argv, target);
   }
 
   /**

@@ -60,7 +60,7 @@ filename is git-ignored) and fill in the fields below.
 | `ears.<name>.sendFileRoots` | Absolute directories a `reply`'s `files` may come from. Empty (the default): this ear sends no files. See **Sending files** below.                                                                   |
 | `ears.<name>.quotaAlert`    | `{ enabled, chatId, claudeConfigDir }`: the daemon posts the seat's quota level to `chatId` (one of this ear's channels) when it changes. Off by default. See **Quota alerts to the room** below.    |
 | `ears.<name>.accounts`      | `[{ label, credentialsFile, accountUuid }]`: the seat's stored logins, in order; the one in use is recognised by its uuid. Only labels are ever shown. See **Account flip, dry run** below.          |
-| `ears.<name>.accountFlip`   | `{ enabled, dryRun, on }`: says in the quota alert's chat which account an exhausted seat would move to. Dry run only. Off by default. See **Account flip, dry run** below.                          |
+| `ears.<name>.accountFlip`   | `{ enabled, dryRun, on, swap }`: says in the quota alert's chat which account an exhausted seat would move to. Dry run only; `swap` refused. Off by default. See **Account flip, dry run** below.    |
 
 **Modes**
 
@@ -1022,7 +1022,8 @@ by default**, per ear, needs `quotaAlert` enabled, and is refused for an ear tha
   without following a symlink and compared by device and inode with the live file, so a symlink, a
   symlinked directory or a hard link to the live file reads `unknown` and its token is never sent.
 - Labels are 1-32 letters, digits, `_ . -`, and are all that a post, log, `ear_status` or stored
-  state ever shows; a file's path stays in the config. `dryRun: false` is refused.
+  state ever shows; a file's path stays in the config. `dryRun: false` is refused unless
+  `swap.enabled` is on, and `swap.enabled` is itself refused for now (below).
 - When the account in use reads `exhausted` (or `near` too, with `"on": "near"`), the other
   accounts are read in order with their own token, under the quota alert's rules: the usage
   endpoint only, the token never stored and never refreshed, each account at most once per 10
@@ -1064,6 +1065,74 @@ by default**, per ear, needs `quotaAlert` enabled, and is refused for an ear tha
   file too, so a renewal during a read costs one more read. The quota alert's own lines don't
   look at this: a login changed during its read can make it post one line for the old account,
   and the fresh read that follows corrects it.
+
+### Account flip, the swap (built, not on)
+
+The swap moves a seat's live login to the dry run's target at a seam (#181, `src/account-swap.ts`).
+It is built and proven on fakes only: a config with `accountFlip.swap.enabled: true` is refused at
+load until its resume-and-verify step and the daemon's wiring land, so no seat can turn it on.
+Its config shape, checked in this order before that last refusal:
+
+```json
+"accountFlip": {
+  "enabled": true,
+  "dryRun": false,
+  "on": "exhausted",
+  "swap": {
+    "enabled": true,
+    "backupDir": "/path/to/stored-accounts/backups",
+    "rezHoldDir": "/path/to/the/seat/rez.disabled.d",
+    "rezScript": "/path/to/frond-fleet/skills/scribe-seat-survival/scripts/seat-rez.sh"
+  }
+}
+```
+
+- `dryRun: false`, `compaction.tmuxTarget` (the seat's pane), `backupDir` (a `0700` directory of
+  the daemon's user, outside the seat's config dir, holding no stored account), `rezHoldDir` (the
+  seat's `SEAT_REZ_DISABLED` path with `.d` appended) and `rezScript` (the seat's own
+  `seat-rez.sh`) are all required.
+- **They need frond-fleet >= 0.2.30** on the seat: its rez and pulse hold a seat while the plain
+  `SEAT_REZ_DISABLED` file exists or its `.d/` holds a regular non-dot file, and its
+  `seat-rez.sh --is-held` answers `held` or `not-held`. The swap writes only its own file,
+  `frond-ear-swap.<ear>`, in `.d/`, and removes only that name after checking its nonce; it never
+  reads, renames or removes the plain file a person uses. It asks `--is-held` (no shell; only
+  `SEAT_REZ_DISABLED`, `PATH` and `HOME` in its environment; bounded) at arm, before taking its
+  hold, after taking it (it must read held, or the swap releases it and abandons without stopping
+  anything) and after every release; the room hears what rez said, never an assumption. An older
+  rez answers `--is-held` with a usage error, and the swap refuses to arm. A swap can't check
+  which frond-fleet a seat's rez and pulse came from beyond that answer, so turning it on also
+  stays gated by the wiring above.
+- Order, at a Stop of the session holding the ear with its Claude Code's pid: every dry-run check
+  again, the pane read idle, the target re-read uncached, the hold set (a seat rez already reads
+  as held is held down on purpose: stop), the pane and every check read again, `SIGTERM`, a
+  bounded wait. Before the stop and again before the rename, every process of the daemon's user
+  is checked for `CLAUDE_CONFIG_DIR` (only that one variable is read): any other than the seat's
+  own Claude Code, its shim's chain and its tree that resolves to the seat's dir refuses the swap
+  (a lane on the seat's dir in another tmux would have its login changed mid-run), and one whose
+  status or environment can't be read refuses as "can't tell". Claude Code's whole descendant
+  tree is walked just before the `SIGTERM`; after it, no pid of that tree may still run on the
+  seat's dir. Then: a lock on the seat dir, the outgoing live file backed up, the target written
+  to `.credentials.json.frond-ear-swap` (`0600`) beside it, fsynced, every check again, renamed
+  over it, the directory fsynced, read back. A failed read-back restores the backup once and
+  marks the target ineligible. `backupDir` and the temp are never sent as files.
+- Nobody but the daemon's user may be able to remove the swap's hold. `rezHoldDir` and the
+  seat's `SEAT_REZ_DISABLED` must use the same canonical, alias-free spelling: absolute, no `.`,
+  `..`, repeated or trailing slash (config refuses one), and no symlink anywhere in it (the
+  swap refuses one, naming it), since rez and the swap both use that spelling. At arm, at the
+  take and right before the stop, every component of it is walked from `/` with lstat: each
+  ancestor a real directory, the daemon's user's or root's and not writable by group or
+  others (unless sticky and root's, like `/tmp`); the hold dir a real directory of the
+  daemon's user with no group or other permissions; each component's identity the one seen
+  at arm. The swap makes the dir `0700` when it is absent; rez's own `.d` should be `0700`
+  too. Anything else refuses, naming the component, and nothing is stopped.
+- A release that fails keeps the hold on record, says so, and is retried after a restart. A
+  file at the swap's own hold name that isn't its own is left in place, and the swap halts.
+- A seat whose config dir is `~/.claude` by real path (a symlink alias included) is refused: a
+  process with no `CLAUDE_CONFIG_DIR` uses the default, and no check can see that. So is one whose
+  dir can't be resolved, or where `~/.claude` fails other than by not existing (a missing
+  `~/.claude` can't be the seat's dir). A flip back to an account whose backup is newer than its
+  stored file is refused until #181 q5 decides which copy it uses. A stored state that can't be
+  read is never acted on or overwritten.
 
 ## 7. Survive a reboot
 

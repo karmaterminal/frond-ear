@@ -10,6 +10,7 @@ import {
   type AccountConfig,
   type AccountFlipConfig,
 } from "./account-flip.ts";
+import { SWAP_TEMP_NAME } from "./account-swap.ts";
 import { parseCompaction, type CompactionConfig } from "./elective.ts";
 import { parseQuotaAlert, type QuotaAlertConfig } from "./quota-alert.ts";
 import type { Mode } from "./types.ts";
@@ -65,7 +66,9 @@ export interface EarConfig {
  * Seat credentials frond-ear knows of, never sent as a reply's file (🌫 on #182): every ear's
  * stored accounts' `credentialsFile`, and each named seat directory's live `.credentials.json`
  * and `.claude.json`, whether or not the quota alert or the flip is on. Derived from the config
- * now, so a reload that adds an account protects its file at once.
+ * now, so a reload that adds an account protects its file at once. The swap's names too
+ * (#181): its `backupDir` (a directory: everything under it), and the temp a target is
+ * written to beside the live file before its rename.
  */
 export function seatCredentialPaths(config: Config): string[] {
   const paths = new Set<string>();
@@ -75,7 +78,10 @@ export function seatCredentialPaths(config: Config): string[] {
     if (dir !== null) {
       paths.add(join(dir, ".credentials.json"));
       paths.add(join(dir, ".claude.json"));
+      paths.add(join(dir, SWAP_TEMP_NAME));
     }
+    const backups = ear.accountFlip.swap.backupDir;
+    if (backups !== null) paths.add(backups);
   }
   return [...paths];
 }
@@ -845,6 +851,7 @@ export function parseConfig(candidate: unknown): Config {
       name,
       quotaAlert.claudeConfigDir,
     );
+    const compaction = parseCompaction(value.compaction, name);
     ears[name] = {
       target: target as EarTarget,
       channels,
@@ -853,13 +860,15 @@ export function parseConfig(candidate: unknown): Config {
       attachCanary: value.attachCanary !== false,
       instructions: (value.instructions as string | undefined) ?? "",
       sendFileRoots: [...(sendFileRoots as string[])],
-      compaction: parseCompaction(value.compaction, name),
+      compaction,
       quotaAlert,
       accounts,
       accountFlip: parseAccountFlip(value.accountFlip, name, {
         target,
         accounts,
         quotaAlertEnabled: quotaAlert.enabled,
+        claudeConfigDir: quotaAlert.claudeConfigDir,
+        tmuxTarget: compaction.tmuxTarget,
       }),
     };
   }
