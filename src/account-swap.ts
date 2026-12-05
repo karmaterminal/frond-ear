@@ -25,20 +25,31 @@
  *   holder shim's ancestors; then a settle wait, the pane resolved once to its %pane_id, its
  *   pid among the shim's ancestors, the pane read idle, and all of it re-read right before
  *   SIGTERM. Delivery is held from the first pane read. SIGTERM only, waited for, bounded.
- * - **The rez hold** (q2, 🌿 on #181): the seat-survival kit's SEAT_REZ_DISABLED file. One
- *   already there stops the swap before anything is touched; otherwise the swap records its
- *   intent (nonce and path), then sets its own before the stop, and releases only a file that
- *   still holds its own nonce, at the path it recorded.
- * - **No live writer** (§3, q6 as 🌿 answered it). Immediately before SIGTERM, Claude Code's
+ * - **The rez hold** (q2, 🌿 on #181): the seat-survival kit's SEAT_REZ_DISABLED file, the one
+ *   path rez tests. One already there stops the swap before anything is touched; otherwise the
+ *   swap records its intent (nonce and path), then sets its own before the stop. It releases by
+ *   capture: an atomic rename to a private name, the nonce checked on the captured file, then an
+ *   unlink; a captured file that isn't its own goes back with link() (never over a newer hold)
+ *   and the swap halts. Ownership stays recorded until the release is proven, so a failed one is
+ *   retried by `recover`; a halted swap's hold is kept for a person.
+ * - **Nothing else on the seat's login** (§3). This supersedes the narrow q6 scope (only the
+ *   shim's own pids): 🌿 answered on #181 that on one host his lanes run in their own tmux on the
+ *   seat's config dir, so a swap would change their login mid-run. So, before the stop and
+ *   again immediately before the rename, every process of the daemon's uid (`/proc/<pid>/status`
+ *   real Uid) is looked at: its `environ` is read as bytes for the one key CLAUDE_CONFIG_DIR, the
+ *   buffer dropped at once, no other variable kept or logged. Any process other than the seat's
+ *   own (the holder shim's chain, Claude Code, its tree) whose CLAUDE_CONFIG_DIR resolves to the
+ *   seat's dir refuses the swap; a same-uid process whose environment can't be read is "can't
+ *   tell" and refuses too; other uids are skipped unread.
+ * - **No live writer** after the stop, on top of that: immediately before SIGTERM, Claude Code's
  *   whole descendant tree is walked from it through `/proc/<pid>/task/<tid>/children` and
- *   recorded: a lane it started under setsid keeps its parent pid until Claude Code exits, so
- *   it is in the walk. After the stop, nothing is written while a shim holds the ear, while the
- *   stopped Claude Code's pid lives, or while any pid of that walk (or of the shim's chain below
- *   Claude Code) lives with the seat's CLAUDE_CONFIG_DIR or with an environment that can't be
- *   read. Only those pids are looked at, and of each environment only that one variable is
- *   kept; never a scan of every process. What this does not see: a process started outside
- *   that tree with the seat's dir and no shim (a person's `claude` by hand, a cron job), and a
- *   child Claude Code forks after the walk and before SIGTERM lands.
+ *   recorded (a lane it started under setsid keeps its parent pid until Claude Code exits). No
+ *   write while a shim holds the ear, while the stopped Claude Code's pid lives, or while any pid
+ *   of that tree (or of the shim's chain below Claude Code) lives with the seat's
+ *   CLAUDE_CONFIG_DIR or an environment that can't be read.
+ * - **Still not seen**: a process that writes the seat's credentials without CLAUDE_CONFIG_DIR in
+ *   its environment, which only Claude Code's default `~/.claude` would do; a seat on the default
+ *   dir is refused (config and `isDefaultConfigDir`). And a process another user runs.
  * - **The write** (§3): one swap per seat dir across daemons by a kernel-released lock; the
  *   outgoing live file backed up from an O_NOFOLLOW fd; the target's bytes (from the checked fd)
  *   written to a 0600 temp beside the live file, its identity recorded before any byte, fsynced,
@@ -59,6 +70,7 @@ import {
   closeSync,
   constants as fsConstants,
   fstatSync,
+  linkSync,
   fsyncSync,
   lstatSync,
   openSync,
@@ -70,6 +82,7 @@ import {
   writeSync,
   type BigIntStats,
 } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
@@ -142,6 +155,7 @@ export interface SwapFs {
   realpath(path: string): string;
   /** A directory's entry names. */
   list(dir: string): string[];
+  link(from: string, to: string): void;
 }
 
 function toStat(stat: BigIntStats): SwapStat {
@@ -178,7 +192,79 @@ export const systemSwapFs: SwapFs = {
   unlink: (path) => unlinkSync(path),
   realpath: (path) => realpathSync(path),
   list: (dir) => readdirSync(dir),
+  link: (from, to) => linkSync(from, to),
 };
+
+/** One process of the daemon's user, and its CLAUDE_CONFIG_DIR (null unset, undefined unreadable). */
+export interface SameUserProcess {
+  pid: number;
+  configDir: string | null | undefined;
+}
+
+const CONFIG_KEY = Buffer.from("CLAUDE_CONFIG_DIR=");
+
+/**
+ * The CLAUDE_CONFIG_DIR in an environ file: read as bytes, only that one key looked for, the
+ * buffer dropped on return. Null when unset; undefined when it can't be read; "gone" when the
+ * process exited meanwhile.
+ */
+function readConfigDir(path: string): string | null | undefined | "gone" {
+  let environ: Buffer;
+  try {
+    environ = readFileSync(path);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === "ENOENT" || code === "ESRCH" ? "gone" : undefined;
+  }
+  for (let from = 0; from < environ.length; ) {
+    let end = environ.indexOf(0, from);
+    if (end < 0) end = environ.length;
+    if (
+      end - from >= CONFIG_KEY.length &&
+      environ.subarray(from, from + CONFIG_KEY.length).equals(CONFIG_KEY)
+    ) {
+      return environ.subarray(from + CONFIG_KEY.length, end).toString("utf8");
+    }
+    from = end + 1;
+  }
+  return null;
+}
+
+/**
+ * Every process under `root` (`/proc`) whose real uid is `uid`, but `self`, with its
+ * CLAUDE_CONFIG_DIR. Another uid's process is skipped without reading its environment; one that
+ * exits during the scan is skipped. Undefined when `root` can't be listed.
+ */
+export function scanSameUser(
+  root: string,
+  uid: number,
+  self: number,
+): SameUserProcess[] | undefined {
+  let names: string[];
+  try {
+    names = readdirSync(root);
+  } catch {
+    return undefined;
+  }
+  const found: SameUserProcess[] = [];
+  for (const name of names) {
+    if (!/^\d{1,10}$/u.test(name)) continue;
+    const pid = Number(name);
+    if (pid === self) continue;
+    let status: string;
+    try {
+      status = readFileSync(join(root, name, "status"), "utf8");
+    } catch {
+      continue;
+    }
+    const real = /^Uid:\s+(\d+)/mu.exec(status)?.[1];
+    if (real === undefined || Number(real) !== uid) continue;
+    const configDir = readConfigDir(join(root, name, "environ"));
+    if (configDir === "gone") continue;
+    found.push({ pid, configDir });
+  }
+  return found;
+}
 
 /** The processes the swap looks at: only pids it was handed or walked to, never every one. */
 export interface SwapProcs {
@@ -193,6 +279,8 @@ export interface SwapProcs {
   configDir(pid: number): string | null | undefined;
   /** That pid's children (every thread's), or undefined when they can't be read. */
   children(pid: number): number[] | undefined;
+  /** Every other process of the daemon's user, with its CLAUDE_CONFIG_DIR (`scanSameUser`). */
+  sameUser(): SameUserProcess[] | undefined;
   /** The daemon's uid. */
   uid(): number;
 }
@@ -210,27 +298,15 @@ export const systemSwapProcs: SwapProcs = {
     process.kill(pid, "SIGTERM");
   },
   configDir: (pid) => {
-    let environ: Buffer;
-    try {
-      environ = readFileSync(`/proc/${pid}/environ`);
-    } catch {
-      return undefined;
-    }
-    // Only the one variable is kept; the buffer goes out of scope with the rest.
-    const key = Buffer.from("CLAUDE_CONFIG_DIR=");
-    for (let from = 0; from < environ.length; ) {
-      let end = environ.indexOf(0, from);
-      if (end < 0) end = environ.length;
-      if (
-        end - from >= key.length &&
-        environ.subarray(from, from + key.length).equals(key)
-      ) {
-        return environ.subarray(from + key.length, end).toString("utf8");
-      }
-      from = end + 1;
-    }
-    return null;
+    const dir = readConfigDir(`/proc/${pid}/environ`);
+    return dir === "gone" ? undefined : dir;
   },
+  sameUser: () =>
+    scanSameUser(
+      "/proc",
+      typeof process.getuid === "function" ? process.getuid() : -1,
+      process.pid,
+    ),
   children: (pid) => {
     try {
       const found = new Set<number>();
@@ -551,6 +627,17 @@ const backupOf = (label: string) =>
 
 type Ready = SwapEar & { claudeConfigDir: string; tmuxTarget: string };
 
+/**
+ * Whether a seat dir is Claude Code's default `~/.claude`, by spelling only (nothing under it is
+ * opened). A process with no CLAUDE_CONFIG_DIR uses that dir, so no environment scan can see it:
+ * the swap is refused for such a seat (config refuses it too).
+ */
+export function isDefaultConfigDir(dir: string): boolean {
+  return (
+    dir.replace(/\/+$/u, "") === join(homedir(), ".claude").replace(/\/+$/u, "")
+  );
+}
+
 export class AccountSwap {
   private readonly deps: AccountSwapDeps;
   /** Only states that were read: nothing saves an ear whose state could not be. */
@@ -685,6 +772,7 @@ export class AccountSwap {
       config.accounts.length >= 2 &&
       config.accounts.every((account) => account.accountUuid !== null) &&
       config.claudeConfigDir !== null &&
+      !isDefaultConfigDir(config.claudeConfigDir) &&
       config.tmuxTarget !== null
     );
   }
@@ -1066,6 +1154,13 @@ export class AccountSwap {
       );
     }
 
+    const others = this.othersOnSeat(ear, config.claudeConfigDir, [
+      ...holder,
+      claudePid,
+      ...tree,
+    ]);
+    if (others !== null) return this.abandon(ear, record, others);
+
     record.sessionId = sessionId;
     record.claudePid = claudePid;
     record.hostPids = [...holder];
@@ -1122,8 +1217,19 @@ export class AccountSwap {
 
   /** Back to armed with the hold released: nothing was stopped. */
   private unhold(ear: string, record: SwapRecord, why: string): SwapPhase {
-    this.releaseHold(ear, record);
+    const released = this.releaseHold(ear, record);
+    if (released === "not_ours") return this.holdLost(ear, record, why);
+    if (released === "failed") return this.abandon(ear, record, why);
     return this.skip(ear, record, why);
+  }
+
+  /** The hold at the recorded path proved not to be this swap's: put back, left for a person. */
+  private holdLost(ear: string, record: SwapRecord, why: string): SwapPhase {
+    return this.halt(
+      ear,
+      record,
+      `${why}; the rez hold is no longer this swap's (someone else's was put back where it was)`,
+    );
   }
 
   // ---- files: small steps that clean up after themselves ---------------------------------------
@@ -1411,6 +1517,11 @@ export class AccountSwap {
 
   // ---- the rez hold (q2) -------------------------------------------------------------------
 
+  /** Where a hold is captured to be checked: beside it (one filesystem), a name rez never reads. */
+  private captureName(path: string, nonce: string): string {
+    return `${path}.frond-ear-release-${nonce}`;
+  }
+
   private holdText(nonce: string): Buffer {
     return Buffer.from(`frond-ear account swap ${nonce}\n`);
   }
@@ -1475,44 +1586,95 @@ export class AccountSwap {
     }
   }
 
-  /** Removes the rez hold this swap recorded, at the path it recorded, only if still its own. */
-  private releaseHold(ear: string, record: SwapRecord): void {
-    if (record.hold === null) return;
+  /**
+   * Releases the rez hold this swap recorded, at the path it recorded, without ever removing a
+   * file it hasn't proven its own. Linux has no unlink-by-descriptor, so the hold is captured
+   * first: renamed (atomic) to a private name beside it that rez never reads, its nonce checked
+   * on the captured file, and only then unlinked. A captured file that isn't this swap's is put
+   * back with link(), which refuses if a new hold appeared meanwhile; then both are kept.
+   *
+   * The cost: between the capture and the put-back (a few syscalls) the hold path is empty, and
+   * a rez that tests it in that moment starts the seat. That happens only when someone replaced
+   * the hold in the instant of release, and then only if rez lands in that moment too; the
+   * unlink-by-name it replaces deleted such a replacement outright, every time.
+   *
+   * Ownership stays recorded until the release (or the hold's absence) is proven: "failed"
+   * leaves it for `recover` to retry. "not_ours" clears it (nothing of this swap's is there).
+   */
+  private releaseHold(
+    ear: string,
+    record: SwapRecord,
+  ): "released" | "absent" | "not_ours" | "failed" {
+    if (record.hold === null) return "released";
     const path = record.holdPath;
+    if (path === null) return "failed";
+    const nonce = record.hold;
+    const captured = this.captureName(path, nonce);
     const { fs } = this.deps;
-    let released = false;
-    if (path !== null) {
-      try {
-        let ours = false;
-        let fd: number | undefined;
+    let outcome: "released" | "absent" | "not_ours" | "failed";
+    try {
+      // A capture an earlier attempt made and didn't finish is checked first.
+      let have = fs.lstat(captured) !== undefined;
+      if (!have) {
         try {
-          fd = fs.open(path, READ_FLAGS);
+          fs.rename(path, captured);
+          have = true;
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-          released = true;
         }
-        if (fd !== undefined) {
+      }
+      if (!have) {
+        outcome = "absent";
+      } else {
+        let ours = false;
+        try {
+          const fd = fs.open(captured, READ_FLAGS);
           try {
-            ours = sameBytes(fs.readAll(fd), this.holdText(record.hold));
+            ours = sameBytes(fs.readAll(fd), this.holdText(nonce));
           } finally {
             this.closeQuietly(ear, fd);
           }
-          if (ours) {
-            fs.unlink(path);
-            this.fsyncDir(dirname(path));
-            released = true;
-          }
+        } catch (error) {
+          // A symlink planted at the hold path is not this swap's (O_NOFOLLOW).
+          if ((error as NodeJS.ErrnoException).code !== "ELOOP") throw error;
         }
-      } catch (error) {
-        this.unexpected(ear, "release_hold", error);
+        if (ours) {
+          fs.unlink(captured);
+          outcome = "released";
+        } else {
+          try {
+            fs.link(captured, path);
+            fs.unlink(captured);
+          } catch (error) {
+            // EEXIST: a newer hold is at the path. Theirs stays captured, never deleted.
+            if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+            this.log("warn", "account_swap.hold_kept_aside", {
+              ear,
+              id: record.id,
+            });
+          }
+          outcome = "not_ours";
+        }
+        this.fsyncDir(dirname(path));
       }
+    } catch (error) {
+      this.unexpected(ear, "release_hold", error);
+      outcome = "failed";
     }
-    if (!released) {
+    if (outcome === "failed") {
+      this.log("warn", "account_swap.hold_release_failed", {
+        ear,
+        id: record.id,
+      });
+      return outcome;
+    }
+    if (outcome === "not_ours") {
       this.log("warn", "account_swap.hold_not_ours", { ear, id: record.id });
     }
     record.hold = null;
     record.holdPath = null;
     this.save(ear);
+    return outcome;
   }
 
   // ---- no live writer, and the write (§3) --------------------------------------------------
@@ -1576,6 +1738,69 @@ export class AccountSwap {
     return found;
   }
 
+  /**
+   * Null when no process of the daemon's user, other than the seat's own (the holder shim's
+   * chain, Claude Code, its walked tree), runs with CLAUDE_CONFIG_DIR resolving to the seat's
+   * dir; else why. 🌿 on #181: lanes on one host run in their own tmux on the seat's dir, and a
+   * swap would change their login mid-run. A same-user process whose environment can't be read,
+   * or a process list that can't be read, is "can't tell": refused.
+   */
+  private othersOnSeat(
+    ear: string,
+    dir: string,
+    own: Iterable<number>,
+  ): string | null {
+    const mine = new Set(own);
+    const list = this.deps.procs.sameUser();
+    if (list === undefined) {
+      return "the daemon's processes can't be listed, so another one on the seat's dir can't tell";
+    }
+    let seat = dir;
+    try {
+      seat = this.deps.fs.realpath(dir);
+    } catch (error) {
+      this.unexpected(ear, "realpath", error);
+    }
+    let onSeat = 0;
+    let unreadable = 0;
+    for (const { pid, configDir } of list) {
+      if (mine.has(pid)) continue;
+      if (configDir === undefined) {
+        unreadable += 1;
+        continue;
+      }
+      if (configDir === null) continue;
+      let real = configDir;
+      try {
+        real = this.deps.fs.realpath(configDir);
+      } catch {
+        // Compared as written: a dir that doesn't resolve is not the seat's.
+      }
+      if (real === seat || configDir === dir) onSeat += 1;
+    }
+    this.log("info", "account_swap.seat_scan", {
+      ear,
+      scanned: list.length,
+      onSeat,
+      unreadable,
+    });
+    if (onSeat > 0) {
+      return "another process runs with the seat's CLAUDE_CONFIG_DIR (a lane or another Claude Code): a swap would change its login mid-run";
+    }
+    if (unreadable > 0) {
+      return "a process of the daemon's user can't be read, so whether it uses the seat's dir can't tell";
+    }
+    return null;
+  }
+
+  private ownPids(record: SwapRecord): number[] {
+    return [
+      ...record.hostPids,
+      ...record.tree,
+      ...(record.claudePid === null ? [] : [record.claudePid]),
+    ];
+  }
+
   private async write(ear: string, record: SwapRecord): Promise<SwapPhase> {
     const config = this.configOf(ear);
     if (!this.ready(config)) {
@@ -1637,6 +1862,7 @@ export class AccountSwap {
         // every plan check again.
         const late =
           this.liveWriter(ear, record, dir) ??
+          this.othersOnSeat(ear, dir, this.ownPids(record)) ??
           this.recheck(ear, record, record.stoppedGeneration as string);
         if (late !== null) throw new Refusal(late);
       } catch (error) {
@@ -1873,7 +2099,14 @@ export class AccountSwap {
       );
     }
     record.phase = "rolled_back";
-    this.releaseHold(ear, record);
+    const released = this.releaseHold(ear, record);
+    if (released === "not_ours") {
+      return this.holdLost(
+        ear,
+        record,
+        `${why}; rolled back to ${record.from}`,
+      );
+    }
     this.setTyping(ear, false);
     this.save(ear);
     this.log("warn", "account_swap.rolled_back", {
@@ -1881,10 +2114,11 @@ export class AccountSwap {
       from: record.from,
       to: record.to,
       why,
+      holdReleased: released !== "failed",
     });
     this.say(
       ear,
-      `account swap for ${ear} rolled back to ${record.from}: ${why}. ${record.to} is not swapped to again until a person clears it`,
+      `account swap for ${ear} rolled back to ${record.from}: ${why}. ${record.to} is not swapped to again until a person clears it${released === "failed" ? ". Its rez hold could not be released yet; the seat stays down until a restart's recover releases it" : ""}`,
     );
     return "rolled_back";
   }
@@ -1901,7 +2135,8 @@ export class AccountSwap {
     const config = this.configOf(ear);
     if (config?.claudeConfigDir)
       this.dropTemp(ear, config.claudeConfigDir, record);
-    this.releaseHold(ear, record);
+    const released = this.releaseHold(ear, record);
+    if (released === "not_ours") return this.holdLost(ear, record, why);
     this.setTyping(ear, false);
     record.phase = "abandoned";
     record.why = why;
@@ -1912,8 +2147,15 @@ export class AccountSwap {
       from: record.from,
       to: record.to,
       why,
+      holdReleased: released !== "failed",
     });
-    if (stopped) {
+    if (released === "failed") {
+      // Never "it resumes": the seat stays held until recover releases the hold.
+      this.say(
+        ear,
+        `account swap for ${ear} abandoned: ${why}. Nothing was written, but its rez hold could not be released yet; the seat stays down until a restart's recover releases it`,
+      );
+    } else if (stopped) {
       this.say(
         ear,
         `account swap for ${ear} abandoned: ${why}. Nothing was written; it resumes on ${record.from}`,
@@ -1955,6 +2197,23 @@ export class AccountSwap {
     const state = this.load(ear);
     if ("unreadable" in state) return "unreadable";
     const record = state.swap;
+    if (
+      record &&
+      (record.phase === "abandoned" || record.phase === "rolled_back") &&
+      record.hold !== null
+    ) {
+      // A release that failed earlier: retried, ownership still on record. (A halted swap's
+      // hold is kept on purpose, for a person, and never released here.)
+      try {
+        const released = this.releaseHold(ear, record);
+        if (released === "not_ours") {
+          return this.holdLost(ear, record, "a retried hold release");
+        }
+      } catch (error) {
+        this.unexpected(ear, "recover", error);
+      }
+      return record.phase;
+    }
     if (
       !record ||
       SETTLED.includes(record.phase) ||
@@ -2013,8 +2272,10 @@ export class AccountSwap {
         if (record.phase === "rolling_back") {
           this.dropTemp(ear, dir, record);
           record.phase = "rolled_back";
-          this.releaseHold(ear, record);
           this.save(ear);
+          if (this.releaseHold(ear, record) === "not_ours") {
+            return this.holdLost(ear, record, why);
+          }
           return "rolled_back";
         }
         return this.abandon(ear, record, why);

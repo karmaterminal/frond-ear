@@ -1092,17 +1092,25 @@ Its config shape, checked in this order before that last refusal:
 - Order, at a Stop of the session holding the ear with its Claude Code's pid: every dry-run check
   again, the pane read idle, the target re-read uncached, the rez hold set (one already there:
   stop, it is held down on purpose), the pane and every check read again, `SIGTERM`, a bounded
-  wait. Claude Code's whole descendant tree is walked just before the `SIGTERM`. Then, with no
-  shim on the ear, Claude Code gone, and no pid of that tree alive with the seat's
-  `CLAUDE_CONFIG_DIR` (or with an environment it can't read): a lock on the seat dir, the
-  outgoing live file backed up, the target written to `.credentials.json.frond-ear-swap`
-  (`0600`) beside it, fsynced, every check again, renamed over it, the directory fsynced, read
-  back. A failed read-back restores the backup once and marks the target ineligible.
-  `backupDir` and the temp are never sent as files.
-- Not seen by that check: a process started outside Claude Code's tree with the seat's dir and
-  no shim (a `claude` run by hand). A flip back to an account whose backup is newer than its
-  stored file is refused until #181 q5 decides which copy it uses. A stored state that can't be
-  read is never acted on or overwritten.
+  wait. Before the stop and again before the rename, every process of the daemon's user is
+  checked for `CLAUDE_CONFIG_DIR` (only that one variable is read): any other than the seat's own
+  Claude Code, its shim's chain and its tree that resolves to the seat's dir refuses the swap (a
+  lane on the seat's dir in another tmux would have its login changed mid-run), and one whose
+  environment can't be read refuses as "can't tell". Claude Code's whole descendant tree is
+  walked just before the `SIGTERM`; after it, no pid of that tree may still run on the seat's
+  dir. Then: a lock on the seat dir, the outgoing live file backed up, the target written to
+  `.credentials.json.frond-ear-swap` (`0600`) beside it, fsynced, every check again, renamed over
+  it, the directory fsynced, read back. A failed read-back restores the backup once and marks the
+  target ineligible. `backupDir` and the temp are never sent as files.
+- The swap's own rez hold is released by capture: renamed to
+  `<rezHoldFile>.frond-ear-release-<nonce>`, checked, then removed. One that isn't the swap's is
+  put back (never over a newer one) and the swap halts for a person. A release that fails keeps
+  the hold, says so, and is retried after a restart. rez tests only the one `SEAT_REZ_DISABLED`
+  path, so the swap and a person share it.
+- A seat on the default `~/.claude` is refused: a process with no `CLAUDE_CONFIG_DIR` uses it, and
+  no check can see that. A flip back to an account whose backup is newer than its stored file is
+  refused until #181 q5 decides which copy it uses. A stored state that can't be read is never
+  acted on or overwritten.
 
 ## 7. Survive a reboot
 

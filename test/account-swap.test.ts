@@ -17,7 +17,7 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 
@@ -25,6 +25,7 @@ import type { AccountConfig } from "../src/account-flip.ts";
 import {
   AccountSwap,
   lockSeatSwap,
+  scanSameUser,
   parseSwapState,
   SWAP_LIMITS,
   SWAP_TEMP_NAME,
@@ -188,7 +189,7 @@ function earConfig(s: Seat): SwapEar {
 // ---- the fakes -------------------------------------------------------------------------------
 
 interface FsEvent {
-  op: "open" | "write" | "fsync" | "rename" | "unlink";
+  op: "open" | "write" | "fsync" | "rename" | "unlink" | "link";
   path: string;
   to?: string;
   /** For a write: the file's mode on its descriptor when the first byte went in. */
@@ -201,6 +202,8 @@ interface Hooks {
   beforeWrite?: (path: string) => void;
   afterWrite?: (path: string) => void;
   beforeFsync?: (path: string) => void;
+  beforeUnlink?: (path: string) => void;
+  beforeLink?: (from: string, to: string) => void;
   beforeRename?: (from: string, to: string) => void;
   afterRename?: (from: string, to: string) => void;
   /** Reports another owner for a path's descriptor. */
@@ -273,9 +276,16 @@ function recordingFs(r: {
       r.hooks.afterRename?.(from, to);
     },
     unlink(path) {
+      r.hooks.beforeUnlink?.(path);
       alive();
       r.events.push({ op: "unlink", path });
       systemSwapFs.unlink(path);
+    },
+    link(from, to) {
+      r.hooks.beforeLink?.(from, to);
+      alive();
+      systemSwapFs.link(from, to);
+      r.events.push({ op: "link", path: from, to });
     },
     realpath(path) {
       alive();
@@ -300,6 +310,17 @@ class FakeProcs implements SwapProcs {
   public readonly kids = new Map<number, number[]>();
   public readonly unreadable = new Set<number>();
   public readonly walked: number[] = [];
+  /** Every process of the daemon's user is in `table` (the fake has one user); off: unlistable. */
+  public listable = true;
+  public sameUser():
+    | Array<{ pid: number; configDir: string | null | undefined }>
+    | undefined {
+    if (!this.listable) return undefined;
+    return [...this.table.entries()].map(([pid, configDir]) => ({
+      pid,
+      configDir,
+    }));
+  }
   public children(pid: number): number[] | undefined {
     this.walked.push(pid);
     if (this.unreadable.has(pid) || !this.table.has(pid)) return undefined;
@@ -874,7 +895,9 @@ for (const [name, change, why] of preRename) {
       stoppedNothingWritten(h, why);
       // The backup was taken (nothing lost), the live file never renamed over.
       assert.equal(backups(h.s).length, 1);
-      assert.ok(!h.r.events.some((e) => e.op === "rename"));
+      assert.ok(
+        !h.r.events.some((e) => e.op === "rename" && e.to === h.s.live),
+      );
       leaksNothing(h);
     },
   );
@@ -1013,7 +1036,9 @@ for (const [name, change, why] of shapes) {
       assert.match(state(h).swap?.why ?? "", why);
       assert.equal(existsSync(h.s.hold), false);
       assert.equal(tempThere(h.s), false);
-      assert.ok(!h.r.events.some((e) => e.op === "rename"));
+      assert.ok(
+        !h.r.events.some((e) => e.op === "rename" && e.to === h.s.live),
+      );
       leaksNothing(h);
     },
   );
@@ -1060,7 +1085,7 @@ for (const [name, change, why] of liveShapes) {
     })(h.procs.onTerm);
     assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
     assert.match(state(h).swap?.why ?? "", why);
-    assert.ok(!h.r.events.some((e) => e.op === "rename"));
+    assert.ok(!h.r.events.some((e) => e.op === "rename" && e.to === h.s.live));
     assert.equal(existsSync(h.s.hold), false);
   });
 }
@@ -1079,7 +1104,7 @@ withSeat(
       state(h).swap?.why,
       "the seat's live credentials file changed after the stop",
     );
-    assert.ok(!h.r.events.some((e) => e.op === "rename"));
+    assert.ok(!h.r.events.some((e) => e.op === "rename" && e.to === h.s.live));
   },
 );
 
@@ -1099,7 +1124,7 @@ withSeat(
       state(h).swap?.why,
       "the seat's live credentials file is a symlink",
     );
-    assert.ok(!h.r.events.some((e) => e.op === "rename"));
+    assert.ok(!h.r.events.some((e) => e.op === "rename" && e.to === h.s.live));
   },
 );
 
@@ -1783,7 +1808,11 @@ withSeat(
     assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "armed");
     const ev = h.r.events;
     const made = ev.findIndex((e) => e.op === "write" && e.path === h.s.hold);
-    const gone = ev.findIndex((e) => e.op === "unlink" && e.path === h.s.hold);
+    const gone = ev.findIndex(
+      (e) =>
+        e.op === "unlink" &&
+        e.path.startsWith(`${h.s.hold}.frond-ear-release-`),
+    );
     const dir = dirname(h.s.hold);
     assert.ok(made >= 0 && gone > made);
     assert.ok(
@@ -2005,3 +2034,322 @@ withSeat("arm: refused while the live credentials file is absent", (h) => {
     /^not armed: the seat's live credentials file is absent or unreadable/u,
   );
 });
+
+// ---- fe#184: the rez hold is captured, never unlinked by name -----------------------------
+
+const PERSON = "a person's hold\n";
+
+withSeat(
+  "hold witness: a person replaces the hold just as it is released: theirs survives at its path, and the swap halts",
+  async (h) => {
+    arm(h);
+    h.world.captures = [IDLE_BOX, BUSY];
+    h.r.hooks.beforeRename = (from) => {
+      if (from === h.s.hold) plant(h.s.hold, PERSON);
+    };
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "halted");
+    assert.equal(
+      readFileSync(h.s.hold, "utf8"),
+      PERSON,
+      "the person's hold is back",
+    );
+    assert.deepEqual(
+      readdirSync(dirname(h.s.hold)).filter((name) =>
+        name.includes("frond-ear-release"),
+      ),
+      [],
+      "nothing left captured",
+    );
+    assert.match(
+      state(h).swap?.why ?? "",
+      /rez hold is no longer this swap's/u,
+    );
+    assert.equal(
+      state(h).swap?.hold,
+      null,
+      "never retried against a hold that isn't ours",
+    );
+    assert.deepEqual(h.procs.terms, []);
+  },
+);
+
+withSeat(
+  "hold witness: a new hold appears while a person's captured one is being put back: both survive, link refuses to overwrite",
+  async (h) => {
+    arm(h);
+    h.world.captures = [IDLE_BOX, BUSY];
+    h.r.hooks.beforeRename = (from) => {
+      if (from === h.s.hold) plant(h.s.hold, PERSON);
+    };
+    h.r.hooks.beforeLink = (_from, to) => {
+      if (to === h.s.hold) plant(h.s.hold, "a newer hold\n");
+    };
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "halted");
+    assert.equal(readFileSync(h.s.hold, "utf8"), "a newer hold\n");
+    const kept = readdirSync(dirname(h.s.hold)).filter((name) =>
+      name.includes("frond-ear-release"),
+    );
+    assert.equal(
+      kept.length,
+      1,
+      "the person's captured hold is kept, not deleted",
+    );
+    assert.equal(
+      readFileSync(join(dirname(h.s.hold), kept[0] ?? ""), "utf8"),
+      PERSON,
+    );
+  },
+);
+
+withSeat(
+  "hold: released by capture (rename to a private name), its nonce checked on the captured file, then unlinked",
+  async (h) => {
+    arm(h);
+    h.world.captures = [IDLE_BOX, BUSY];
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "armed");
+    const ev = h.r.events;
+    const capture = ev.findIndex(
+      (e) =>
+        e.op === "rename" &&
+        e.path === h.s.hold &&
+        (e.to ?? "").includes("frond-ear-release"),
+    );
+    assert.ok(capture >= 0, JSON.stringify(ev));
+    assert.ok(
+      !ev.some((e) => e.op === "unlink" && e.path === h.s.hold),
+      "never unlinked by its shared name",
+    );
+    assert.ok(
+      ev.some(
+        (e, i) =>
+          i > capture && e.op === "unlink" && e.path === ev[capture]?.to,
+      ),
+    );
+    assert.equal(existsSync(h.s.hold), false);
+  },
+);
+
+withSeat(
+  "hold: a transient release failure keeps ownership recorded, says so, and a restart's recover releases it",
+  async (h) => {
+    arm(h);
+    let once = false;
+    h.r.hooks.beforeRename = (from) => {
+      if (from === h.s.hold && !once) {
+        once = true;
+        throw Object.assign(new Error("busy"), { code: "EIO" });
+      }
+    };
+    chmodSync(join(h.s.store, "spare.json"), 0o644);
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.ok(existsSync(h.s.hold), "still held");
+    assert.match(
+      state(h).swap?.hold ?? "",
+      /^[0-9a-f]{16}$/u,
+      "ownership kept",
+    );
+    assert.equal(state(h).swap?.holdPath, h.s.hold);
+    assert.match(h.said.at(-1) ?? "", /rez hold could not be released yet/u);
+    assert.doesNotMatch(h.said.at(-1) ?? "", /resumes on/u);
+    h.r.hooks = {};
+    assert.equal(h.restart().recover(EAR), "abandoned");
+    assert.equal(existsSync(h.s.hold), false, "released on retry");
+    assert.equal(state(h).swap?.hold, null);
+  },
+);
+
+withSeat(
+  "hold: a halted swap's hold is never released by recover",
+  async (h) => {
+    arm(h);
+    let once = false;
+    h.r.hooks.afterRename = (_from, to) => {
+      if (to === h.s.live && !once) {
+        once = true;
+        plant(h.s.live, creds(DUMMY.writeBack, DUMMY.liveRefresh));
+        for (const name of backups(h.s))
+          chmodSync(join(h.s.backups, name), 0o644);
+      }
+    };
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "halted");
+    h.r.hooks = {};
+    assert.equal(h.restart().recover(EAR), "halted");
+    assert.ok(existsSync(h.s.hold));
+  },
+);
+
+// ---- fe#184: every process of the daemon's user on the seat's dir (🌿's q6 answer) ---------
+
+const OTHER_LANE = 7001;
+
+withSeat(
+  "seat scan: a lane in another tmux on the seat's dir refuses before the stop: never signalled",
+  async (h) => {
+    h.procs.table.set(OTHER_LANE, h.s.dir);
+    arm(h);
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.match(
+      state(h).swap?.why ?? "",
+      /^another process runs with the seat's CLAUDE_CONFIG_DIR/u,
+    );
+    assert.deepEqual(h.said, []);
+    untouched(h);
+  },
+);
+
+withSeat(
+  "seat scan: a lane that starts on the seat's dir after the stop refuses before the rename",
+  async (h) => {
+    arm(h);
+    const temp = join(h.s.dir, SWAP_TEMP_NAME);
+    h.r.hooks.afterWrite = (path) => {
+      if (path === temp) h.procs.table.set(OTHER_LANE, h.s.dir);
+    };
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    stoppedNothingWritten(
+      h,
+      /^another process runs with the seat's CLAUDE_CONFIG_DIR/u,
+    );
+  },
+);
+
+withSeat(
+  "seat scan: the seat's dir reached through a symlink is the seat's dir",
+  async (h) => {
+    const alias = join(h.s.root, "seat-alias");
+    symlinkSync(h.s.dir, alias);
+    h.procs.table.set(OTHER_LANE, alias);
+    arm(h);
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.match(
+      state(h).swap?.why ?? "",
+      /^another process runs with the seat's CLAUDE_CONFIG_DIR/u,
+    );
+  },
+);
+
+withSeat("seat scan: a process on another config dir passes", async (h) => {
+  h.procs.table.set(OTHER_LANE, "/another/config");
+  arm(h);
+  assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "written");
+});
+
+withSeat(
+  "seat scan: a same-user process whose environment can't be read refuses: can't tell",
+  async (h) => {
+    h.procs.table.set(OTHER_LANE, undefined);
+    arm(h);
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.match(state(h).swap?.why ?? "", /can't tell/u);
+    untouched(h);
+  },
+);
+
+withSeat(
+  "seat scan: processes that can't be listed refuse: can't tell",
+  async (h) => {
+    h.procs.listable = false;
+    arm(h);
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.match(state(h).swap?.why ?? "", /can't tell/u);
+    untouched(h);
+  },
+);
+
+test("seat scan on a fake /proc: same uid read for that one key only; another uid skipped; unreadable is undefined", () => {
+  const root = mkdtempSync(join(tmpdir(), "account-swap-proc-"));
+  try {
+    const me = 4321;
+    const proc = (pid: string, uid: number | null, environ: string | null) => {
+      mkdirSync(join(root, pid));
+      if (uid !== null) {
+        writeFileSync(
+          join(root, pid, "status"),
+          `Name:\tx\nUid:\t${uid}\t${uid}\t${uid}\t${uid}\n`,
+        );
+      }
+      if (environ === null) mkdirSync(join(root, pid, "environ"));
+      else writeFileSync(join(root, pid, "environ"), environ);
+    };
+    proc(
+      "100",
+      me,
+      "SECRET_THING=dummy-swap-never-kept\0CLAUDE_CONFIG_DIR=/seat/dir\0OTHER=1\0",
+    );
+    proc("200", 1000, "CLAUDE_CONFIG_DIR=/seat/dir\0");
+    proc("300", me, null);
+    proc("400", me, "PATH=/bin\0");
+    proc("500", null, "CLAUDE_CONFIG_DIR=/seat/dir\0");
+    proc("600", me, "CLAUDE_CONFIG_DIR=/seat/dir\0");
+    mkdirSync(join(root, "net"));
+    const found = scanSameUser(root, me, 600);
+    assert.deepEqual(
+      found?.sort((a, b) => a.pid - b.pid),
+      [
+        { pid: 100, configDir: "/seat/dir" },
+        { pid: 300, configDir: undefined },
+        { pid: 400, configDir: null },
+      ],
+    );
+    assert.ok(!JSON.stringify(found).includes("dummy-swap"));
+    assert.equal(scanSameUser(join(root, "missing"), me, 1), undefined);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("config: the swap is refused for a seat on the default ~/.claude (a process without the variable uses it unseen)", () => {
+  const dir = join(homedir(), ".claude");
+  assert.throws(
+    () =>
+      testConfig({
+        ears: {
+          scribe: {
+            target: "claude-channel",
+            dms: true,
+            attachCanary: false,
+            channels: { [CHANNEL]: { mode: "mentions" } },
+            quotaAlert: {
+              enabled: true,
+              chatId: CHANNEL,
+              claudeConfigDir: dir,
+            },
+            accounts: [
+              {
+                label: "main",
+                credentialsFile: "/stored/a/main.json",
+                accountUuid: UUIDS.main,
+              },
+              {
+                label: "spare",
+                credentialsFile: "/stored/a/spare.json",
+                accountUuid: UUIDS.spare,
+              },
+            ],
+            compaction: { enabled: false, tmuxTarget: "seat-scribe" },
+            accountFlip: {
+              enabled: true,
+              dryRun: false,
+              swap: {
+                enabled: true,
+                backupDir: "/stored/b",
+                rezHoldFile: "/state/rez.disabled",
+              },
+            },
+          },
+        },
+      }),
+    /swap needs a seat on its own CLAUDE_CONFIG_DIR, not the default/u,
+  );
+});
+
+withSeat(
+  "arm: the engine also refuses a seat on the default ~/.claude",
+  (h) => {
+    h.setConfig({
+      ...earConfig(h.s),
+      claudeConfigDir: join(homedir(), ".claude"),
+    });
+    assert.match(arm(h), /^not armed: the swap is off/u);
+  },
+);

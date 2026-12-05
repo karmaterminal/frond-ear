@@ -25,6 +25,7 @@
  * Nothing here stops a process, writes a credentials file or resumes a session.
  */
 import { readFileSync, realpathSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 
 import type { Clock } from "./types.ts";
@@ -358,6 +359,17 @@ export function parseAccountFlip(
     ) {
       throw new Error(
         `${at}.backupDir must not hold a stored account's file: backups and stored logins are kept apart`,
+      );
+    }
+    // A process with no CLAUDE_CONFIG_DIR uses ~/.claude, and no environment scan can see it:
+    // a seat there could have another Claude Code on its login that the swap can't rule out.
+    // Compared by spelling only: nothing under ~/.claude is opened.
+    if (
+      dir !== null &&
+      dir.replace(/\/+$/u, "") === join(homedir(), ".claude")
+    ) {
+      throw new Error(
+        `${at} needs a seat on its own CLAUDE_CONFIG_DIR, not the default ~/.claude: a process with no CLAUDE_CONFIG_DIR uses the default, and the swap can't see it`,
       );
     }
     if (!SWAP_WIRED) {
