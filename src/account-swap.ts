@@ -27,8 +27,9 @@
  *   SIGTERM. Delivery is held from the first pane read. SIGTERM only, waited for, bounded.
  * - **The rez hold** (q2, 🌿 on #181), in a file of its own. rez (frond-fleet >= 0.2.30) holds
  *   a seat while its plain SEAT_REZ_DISABLED file exists or `${SEAT_REZ_DISABLED}.d/` holds a
- *   regular non-dot file. The dir must be a 0700 directory of the daemon's user, in a parent no
- *   one else can rename it out of (checked at arm, at the take and right before the stop). The
+ *   regular non-dot file. The dir must be a 0700 directory of the daemon's user, every ancestor of
+ *   it one no one else can rename it out of (checked at arm, at the take and right before the
+ *   stop, by real path). The
  *   swap writes only `frond-ear-swap.<ear>` in that dir (config
  *   `rezHoldDir`) and removes only that name, after checking its nonce: it never reads, renames
  *   or removes the plain file a person uses, so it can never remove a person's hold. The seat's
@@ -760,6 +761,8 @@ export class AccountSwap {
   private readonly origins = new Map<string, string>();
   private readonly busy = new Set<string>();
   private readonly holding = new Set<string>();
+  /** The hold dir's parent, by real path, as checked at arm: memory only, like the epoch. */
+  private readonly holdParents = new Map<string, string>();
 
   public constructor(deps: AccountSwapDeps) {
     this.deps = deps;
@@ -1751,8 +1754,10 @@ export class AccountSwap {
   /**
    * Null when nobody but the daemon's user can remove the swap's hold, else why. The rez hold
    * dir must be a real directory (not a symlink) of the daemon's user with no group or other
-   * permission bits; its parent must be the daemon's user's or root's and not writable by group
-   * or others, unless it is sticky and root's (like /tmp), or someone could rename the dir away.
+   * permission bits. Every ancestor from / down to its parent (by real path) must be the
+   * daemon's user's or root's and not writable by group or others, unless it is sticky and
+   * root's (like /tmp): otherwise someone could rename a dir on the way and the hold would leave
+   * rez's path. After arm, that parent's real path must still be the one checked at arm.
    * `when`: at arm an absent dir is fine (only its parent is checked); at the take it is made
    * 0700 (its parent fsynced) and then checked the same way; right before the stop it must be
    * there, since the swap's hold is in it. Never throws.
@@ -1765,17 +1770,34 @@ export class AccountSwap {
     const { fs } = this.deps;
     const uid = this.deps.procs.uid();
     try {
+      // Every ancestor of the hold dir, by real path (a symlink on the configured path is
+      // resolved, and the resolved chain is what is checked), from / down to its parent.
       const parentPath = fs.realpath(dirname(dir));
-      const parent = fs.lstat(parentPath);
-      const writable = parent !== undefined && (parent.mode & 0o022) !== 0;
-      const sticky = parent !== undefined && (parent.mode & 0o1000) !== 0;
-      if (
-        parent === undefined ||
-        !parent.isDirectory ||
-        (parent.uid !== uid && parent.uid !== 0) ||
-        (writable && !(sticky && parent.uid === 0))
-      ) {
-        return "the rez hold dir's parent lets another user rename it away (it must be the daemon's user's or root's, and not writable by group or others unless sticky and root's)";
+      if (when === "arm") {
+        this.holdParents.set(ear, parentPath);
+      } else if (this.holdParents.get(ear) !== parentPath) {
+        return "the rez hold dir's parent moved since arm (its real path is not the one checked then)";
+      }
+      let walked = "";
+      const chain = [
+        "/",
+        ...parentPath
+          .split("/")
+          .filter((part) => part !== "")
+          .map((part) => (walked = `${walked}/${part}`)),
+      ];
+      for (const ancestor of chain) {
+        const stat = fs.lstat(ancestor);
+        const writable = stat !== undefined && (stat.mode & 0o022) !== 0;
+        const sticky = stat !== undefined && (stat.mode & 0o1000) !== 0;
+        if (
+          stat === undefined ||
+          !stat.isDirectory ||
+          (stat.uid !== uid && stat.uid !== 0) ||
+          (writable && !(sticky && stat.uid === 0))
+        ) {
+          return `the rez hold dir's ancestor ${ancestor} lets another user rename it away (each must be the daemon's user's or root's, and not writable by group or others unless sticky and root's)`;
+        }
       }
       let stat = fs.lstat(dir);
       if (stat === undefined) {

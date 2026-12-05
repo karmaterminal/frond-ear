@@ -2884,12 +2884,12 @@ const holdDirRefusals: Array<[string, (h: Rig) => void, RegExp]> = [
   [
     "a group-writable parent",
     (h) => chmodSync(h.s.root, 0o770),
-    /parent lets another user rename it away/u,
+    /ancestor .* lets another user rename it away/u,
   ],
   [
     "a sticky parent the daemon's user owns, writable by others",
     (h) => chmodSync(h.s.root, 0o1777),
-    /parent lets another user rename it away/u,
+    /ancestor .* lets another user rename it away/u,
   ],
   [
     "a parent another user owns",
@@ -2897,7 +2897,7 @@ const holdDirRefusals: Array<[string, (h: Rig) => void, RegExp]> = [
       const parent = realpathSync(h.s.root);
       h.r.hooks.uid = (path) => (path === parent ? 12345 : undefined);
     },
-    /parent lets another user rename it away/u,
+    /ancestor .* lets another user rename it away/u,
   ],
 ];
 for (const [name, setup, why] of holdDirRefusals) {
@@ -2997,6 +2997,166 @@ withSeat(
     };
     assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
     assert.match(state(h).swap?.why ?? "", /rez hold dir is gone/u);
+    assert.deepEqual(h.procs.terms, []);
+  },
+);
+
+// ---- fe#184 round 5: every ancestor of the hold dir, not just its parent ------------------------
+
+/** The hold dir under `root/<levels...>`, each level made 0700, the config pointed at it. */
+function deepHold(h: Rig, levels: string[]): string[] {
+  let dir = h.s.root;
+  const made: string[] = [];
+  for (const level of levels) {
+    dir = join(dir, level);
+    mkdirSync(dir, { mode: 0o700 });
+    chmodSync(dir, 0o700);
+    made.push(dir);
+  }
+  const config = earConfig(h.s);
+  h.setConfig({
+    ...config,
+    accountFlip: {
+      ...config.accountFlip,
+      swap: {
+        ...config.accountFlip.swap,
+        rezHoldDir: join(dir, "rez.disabled.d"),
+      },
+    },
+  });
+  return made;
+}
+
+const ancestorWhy = (path: string) =>
+  new RegExp(
+    `ancestor ${realpathSync(path).replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")} lets another user rename it away`,
+    "u",
+  );
+
+withSeat(
+  "ancestors: a 0700 parent under a non-sticky 0777 grandparent refuses at arm, naming the grandparent",
+  async (h) => {
+    const [gp] = deepHold(h, ["gp", "parent"]);
+    chmodSync(gp as string, 0o777);
+    try {
+      assert.match(await arm(h), ancestorWhy(gp as string));
+      assert.deepEqual(h.procs.terms, []);
+    } finally {
+      chmodSync(gp as string, 0o700);
+    }
+  },
+);
+
+withSeat(
+  "ancestors: the grandparent loosened after arm refuses at the take, before any stop",
+  async (h) => {
+    const [gp] = deepHold(h, ["gp", "parent"]);
+    assert.match(await arm(h), /^armed/u);
+    h.world.onSleep = () => {
+      h.world.onSleep = undefined;
+      chmodSync(gp as string, 0o777);
+    };
+    try {
+      assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+      assert.match(state(h).swap?.why ?? "", ancestorWhy(gp as string));
+      assert.deepEqual(h.procs.terms, []);
+    } finally {
+      chmodSync(gp as string, 0o700);
+    }
+  },
+);
+
+withSeat(
+  "ancestors: the grandparent loosened between the take and SIGTERM refuses before the stop",
+  async (h) => {
+    const [gp, parent] = deepHold(h, ["gp", "parent"]);
+    assert.match(await arm(h), /^armed/u);
+    let reads = 0;
+    const tmux = h.deps.tmux;
+    h.deps.tmux = async (argv) => {
+      if (argv.includes("display-message") && ++reads === 2)
+        chmodSync(gp as string, 0o777);
+      return tmux(argv);
+    };
+    try {
+      assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+      assert.match(state(h).swap?.why ?? "", ancestorWhy(gp as string));
+      assert.deepEqual(h.procs.terms, []);
+      assert.equal(
+        existsSync(
+          join(parent as string, "rez.disabled.d", "frond-ear-swap.scribe"),
+        ),
+        false,
+      );
+    } finally {
+      chmodSync(gp as string, 0o700);
+    }
+  },
+);
+
+withSeat(
+  "ancestors: a great-grandparent at 0777 refuses: the walk goes all the way up",
+  async (h) => {
+    const [ggp] = deepHold(h, ["ggp", "gp", "parent"]);
+    chmodSync(ggp as string, 0o777);
+    try {
+      assert.match(await arm(h), ancestorWhy(ggp as string));
+    } finally {
+      chmodSync(ggp as string, 0o700);
+    }
+  },
+);
+
+withSeat("ancestors: one another user owns refuses", async (h) => {
+  const [gp] = deepHold(h, ["gp", "parent"]);
+  const real = realpathSync(gp as string);
+  h.r.hooks.uid = (path) => (path === real ? 12345 : undefined);
+  assert.match(await arm(h), ancestorWhy(gp as string));
+});
+
+withSeat(
+  "ancestors: a sticky one root owns, writable by others (like /tmp), passes",
+  async (h) => {
+    const [gp] = deepHold(h, ["gp", "parent"]);
+    const real = realpathSync(gp as string);
+    chmodSync(gp as string, 0o1777);
+    h.r.hooks.uid = (path) => (path === real ? 0 : undefined);
+    try {
+      assert.match(await arm(h), /^armed/u);
+    } finally {
+      chmodSync(gp as string, 0o700);
+    }
+  },
+);
+
+withSeat(
+  "ancestors: the hold dir's parent moved after arm (a symlink in the configured path repointed): refused before any stop",
+  async (h) => {
+    const a = join(h.s.root, "a");
+    const b = join(h.s.root, "b");
+    mkdirSync(a, { mode: 0o700 });
+    mkdirSync(b, { mode: 0o700 });
+    const link = join(h.s.root, "link");
+    symlinkSync(a, link);
+    const config = earConfig(h.s);
+    h.setConfig({
+      ...config,
+      accountFlip: {
+        ...config.accountFlip,
+        swap: {
+          ...config.accountFlip.swap,
+          rezHoldDir: join(link, "rez.disabled.d"),
+        },
+      },
+    });
+    assert.match(await arm(h), /^armed/u);
+    h.world.onSleep = () => {
+      h.world.onSleep = undefined;
+      rmSync(link);
+      symlinkSync(b, link);
+    };
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.match(state(h).swap?.why ?? "", /parent moved since arm/u);
     assert.deepEqual(h.procs.terms, []);
   },
 );
