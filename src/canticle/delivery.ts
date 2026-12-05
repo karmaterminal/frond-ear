@@ -1921,7 +1921,11 @@ export class CanticleDelivery {
       a.held = "view_incomplete";
       return;
     }
-    if (now < (a.since ?? now) + delivery.debounceMs) return;
+    // `held` is read afresh on every pass, from what holds the note now.
+    if (now < (a.since ?? now) + delivery.debounceMs) {
+      a.held = "debounce";
+      return;
+    }
     a.sent = a.sent.filter((at) => at > now - HOUR_MS);
     // A push's holds, the shared push budget among them, then the notes' own budget.
     const held =

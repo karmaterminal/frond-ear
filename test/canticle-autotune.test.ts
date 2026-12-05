@@ -746,6 +746,33 @@ test("appeared: a pending note holds while the host is blind (view_incomplete), 
   }
 });
 
+test("appeared: held is read afresh each pass: view_incomplete only while the view is, debounce while a found stream waits its debounceMs, cleared once sent", () => {
+  const { h, host } = rig({ autoTune: [EMERGENCY] });
+  try {
+    const shim = h.attach("scribe", { sessionId: SESSION });
+    h.timers.advance(1_000);
+    host.sing(1, { station: "alpha", stream: "emergency", ttlMs: 600_000 });
+    h.timers.advance(1_000); // found: its debounce runs 5 s from here
+    assert.equal(status(h).autoTune!.appeared.held, "debounce");
+    host.health(["no_datagrams"]); // blind
+    h.timers.advance(1_000);
+    assert.equal(status(h).autoTune!.appeared.held, "view_incomplete");
+    host.health([]); // seeing again, inside the debounce
+    h.timers.advance(1_000);
+    assert.equal(appeared(shim).length, 0, "the debounce still runs");
+    assert.equal(
+      status(h).autoTune!.appeared.held,
+      "debounce",
+      "the view is complete again: no longer view_incomplete",
+    );
+    h.timers.advance(3_000);
+    assert.equal(appeared(shim).length, 1, "sent at the debounce's end");
+    assert.equal(status(h).autoTune!.appeared.held, null, "cleared");
+  } finally {
+    h.dispose();
+  }
+});
+
 test("appeared: through an incomplete rejoin a pending note holds; gone at the next complete view, it is appeared_expired, never sent", () => {
   const { h, host, over } = rig({ autoTune: [EMERGENCY] });
   try {

@@ -1871,7 +1871,10 @@ The rule already tunes it; the note says so once.
   `debounceMs` of each other share one note; a note names 10 streams and counts the rest. At most 256 wait
   (`appeared_dropped` past that).
 - `ear_status` shows `canticleDelivery.autoTune`: the ear's rules, `allowStandingWake`, and `appeared`
-  (`notes`, `pending`, `held`, `notesLastHour`, `maxPerHour`).
+  (`notes`, `pending`, `held`, `notesLastHour`, `maxPerHour`). `held` is read afresh on every pass, from what
+  holds the pending notes then: `view_incomplete` only while the view is, `debounce` while the oldest waits its
+  `debounceMs`, a push hold (`paused`, `no_session`, `breaker_*`, `push_budget`), `appeared_budget`, or
+  `not_taken` after a send no connection took; `null` with nothing pending or once a note has gone.
 
 **Standing wake allowance (off; decision pending).** A rule may carry
 `"wake": { "classes": ["ambient"], "collapseSeconds": 60 }`: those classes may wake the ear from the auto-tuned
