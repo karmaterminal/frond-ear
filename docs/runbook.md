@@ -1081,36 +1081,47 @@ Its config shape, checked in this order before that last refusal:
   "swap": {
     "enabled": true,
     "backupDir": "/path/to/stored-accounts/backups",
-    "rezHoldFile": "/path/to/the/seat/rez.disabled"
+    "rezHoldDir": "/path/to/the/seat/rez.disabled.d",
+    "rezScript": "/path/to/frond-fleet/skills/scribe-seat-survival/scripts/seat-rez.sh"
   }
 }
 ```
 
 - `dryRun: false`, `compaction.tmuxTarget` (the seat's pane), `backupDir` (a `0700` directory of
-  the daemon's user, outside the seat's config dir, holding no stored account) and `rezHoldFile`
-  (the seat-survival kit's `SEAT_REZ_DISABLED` file) are all required.
+  the daemon's user, outside the seat's config dir, holding no stored account), `rezHoldDir` (the
+  seat's `SEAT_REZ_DISABLED` path with `.d` appended) and `rezScript` (the seat's own
+  `seat-rez.sh`) are all required.
+- **They need frond-fleet >= 0.2.30** on the seat: its rez and pulse hold a seat while the plain
+  `SEAT_REZ_DISABLED` file exists or its `.d/` holds a regular non-dot file, and its
+  `seat-rez.sh --is-held` answers `held` or `not-held`. The swap writes only its own file,
+  `frond-ear-swap.<ear>`, in `.d/`, and removes only that name after checking its nonce; it never
+  reads, renames or removes the plain file a person uses. It asks `--is-held` (no shell; only
+  `SEAT_REZ_DISABLED`, `PATH` and `HOME` in its environment; bounded) at arm, before taking its
+  hold, after taking it (it must read held, or the swap releases it and abandons without stopping
+  anything) and after every release; the room hears what rez said, never an assumption. An older
+  rez answers `--is-held` with a usage error, and the swap refuses to arm. A swap can't check
+  which frond-fleet a seat's rez and pulse came from beyond that answer, so turning it on also
+  stays gated by the wiring above.
 - Order, at a Stop of the session holding the ear with its Claude Code's pid: every dry-run check
-  again, the pane read idle, the target re-read uncached, the rez hold set (one already there:
-  stop, it is held down on purpose), the pane and every check read again, `SIGTERM`, a bounded
-  wait. Before the stop and again before the rename, every process of the daemon's user is
-  checked for `CLAUDE_CONFIG_DIR` (only that one variable is read): any other than the seat's own
-  Claude Code, its shim's chain and its tree that resolves to the seat's dir refuses the swap (a
-  lane on the seat's dir in another tmux would have its login changed mid-run), and one whose
-  environment can't be read refuses as "can't tell". Claude Code's whole descendant tree is
-  walked just before the `SIGTERM`; after it, no pid of that tree may still run on the seat's
-  dir. Then: a lock on the seat dir, the outgoing live file backed up, the target written to
-  `.credentials.json.frond-ear-swap` (`0600`) beside it, fsynced, every check again, renamed over
-  it, the directory fsynced, read back. A failed read-back restores the backup once and marks the
-  target ineligible. `backupDir` and the temp are never sent as files.
-- The swap's own rez hold is released by capture: renamed to
-  `<rezHoldFile>.frond-ear-release-<nonce>`, checked, then removed. One that isn't the swap's is
-  put back (never over a newer one) and the swap halts for a person. A release that fails keeps
-  the hold, says so, and is retried after a restart. rez tests only the one `SEAT_REZ_DISABLED`
-  path, so the swap and a person share it.
-- A seat on the default `~/.claude` is refused: a process with no `CLAUDE_CONFIG_DIR` uses it, and
-  no check can see that. A flip back to an account whose backup is newer than its stored file is
-  refused until #181 q5 decides which copy it uses. A stored state that can't be read is never
-  acted on or overwritten.
+  again, the pane read idle, the target re-read uncached, the hold set (a seat rez already reads
+  as held is held down on purpose: stop), the pane and every check read again, `SIGTERM`, a
+  bounded wait. Before the stop and again before the rename, every process of the daemon's user
+  is checked for `CLAUDE_CONFIG_DIR` (only that one variable is read): any other than the seat's
+  own Claude Code, its shim's chain and its tree that resolves to the seat's dir refuses the swap
+  (a lane on the seat's dir in another tmux would have its login changed mid-run), and one whose
+  status or environment can't be read refuses as "can't tell". Claude Code's whole descendant
+  tree is walked just before the `SIGTERM`; after it, no pid of that tree may still run on the
+  seat's dir. Then: a lock on the seat dir, the outgoing live file backed up, the target written
+  to `.credentials.json.frond-ear-swap` (`0600`) beside it, fsynced, every check again, renamed
+  over it, the directory fsynced, read back. A failed read-back restores the backup once and
+  marks the target ineligible. `backupDir` and the temp are never sent as files.
+- A release that fails keeps the hold on record, says so, and is retried after a restart. A
+  file at the swap's own hold name that isn't its own is left in place, and the swap halts.
+- A seat whose config dir is `~/.claude` by real path (a symlink alias included) is refused, and
+  so is one where either path can't be resolved: a process with no `CLAUDE_CONFIG_DIR` uses the
+  default, and no check can see that. A flip back to an account whose backup is newer than its
+  stored file is refused until #181 q5 decides which copy it uses. A stored state that can't be
+  read is never acted on or overwritten.
 
 ## 7. Survive a reboot
 

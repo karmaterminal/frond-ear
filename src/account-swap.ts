@@ -25,13 +25,18 @@
  *   holder shim's ancestors; then a settle wait, the pane resolved once to its %pane_id, its
  *   pid among the shim's ancestors, the pane read idle, and all of it re-read right before
  *   SIGTERM. Delivery is held from the first pane read. SIGTERM only, waited for, bounded.
- * - **The rez hold** (q2, 🌿 on #181): the seat-survival kit's SEAT_REZ_DISABLED file, the one
- *   path rez tests. One already there stops the swap before anything is touched; otherwise the
- *   swap records its intent (nonce and path), then sets its own before the stop. It releases by
- *   capture: an atomic rename to a private name, the nonce checked on the captured file, then an
- *   unlink; a captured file that isn't its own goes back with link() (never over a newer hold)
- *   and the swap halts. Ownership stays recorded until the release is proven, so a failed one is
- *   retried by `recover`; a halted swap's hold is kept for a person.
+ * - **The rez hold** (q2, 🌿 on #181), in a file of its own. rez (frond-fleet >= 0.2.30) holds
+ *   a seat while its plain SEAT_REZ_DISABLED file exists or `${SEAT_REZ_DISABLED}.d/` holds a
+ *   regular non-dot file. The swap writes only `frond-ear-swap.<ear>` in that dir (config
+ *   `rezHoldDir`) and removes only that name, after checking its nonce: it never reads, renames
+ *   or removes the plain file a person uses, so it can never remove a person's hold. The seat's
+ *   own `seat-rez.sh --is-held` (config `rezScript`) is asked, never assumed: at arm (a reader
+ *   that can't answer, an older rez, refuses: it would ignore the dir), before the hold is taken
+ *   (held means held down on purpose), after it is taken (it must read held, or the swap
+ *   releases and abandons without stopping anything), and after every release (what it says is
+ *   recorded and is what the room hears). Ownership stays recorded until the release, or the
+ *   file's absence, is proven; a failed release is retried by `recover`; a halted swap's hold is
+ *   kept for a person.
  * - **Nothing else on the seat's login** (§3). This supersedes the narrow q6 scope (only the
  *   shim's own pids): 🌿 answered on #181 that on one host his lanes run in their own tmux on the
  *   seat's config dir, so a swap would change their login mid-run. So, before the stop and
@@ -48,8 +53,9 @@
  *   of that tree (or of the shim's chain below Claude Code) lives with the seat's
  *   CLAUDE_CONFIG_DIR or an environment that can't be read.
  * - **Still not seen**: a process that writes the seat's credentials without CLAUDE_CONFIG_DIR in
- *   its environment, which only Claude Code's default `~/.claude` would do; a seat on the default
- *   dir is refused (config and `isDefaultConfigDir`). And a process another user runs.
+ *   its environment, which only Claude Code's default `~/.claude` would do; a seat whose dir is
+ *   `~/.claude` by real path (a symlink alias included) is refused, at config and wherever the
+ *   swap acts, and a path that can't be resolved refuses too. And a process another user runs.
  * - **The write** (§3): one swap per seat dir across daemons by a kernel-released lock; the
  *   outgoing live file backed up from an O_NOFOLLOW fd; the target's bytes (from the checked fd)
  *   written to a 0600 temp beside the live file, its identity recorded before any byte, fsynced,
@@ -65,14 +71,15 @@
  *   refreshes a token or starts a session. A room line, a log line or the delivery hold failing
  *   never changes what the swap does.
  */
+import { execFile } from "node:child_process";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import {
   closeSync,
   constants as fsConstants,
   fstatSync,
-  linkSync,
   fsyncSync,
   lstatSync,
+  mkdirSync,
   openSync,
   readdirSync,
   readFileSync,
@@ -155,7 +162,8 @@ export interface SwapFs {
   realpath(path: string): string;
   /** A directory's entry names. */
   list(dir: string): string[];
-  link(from: string, to: string): void;
+  /** A new directory (not recursive). */
+  mkdir(path: string, mode: number): void;
 }
 
 function toStat(stat: BigIntStats): SwapStat {
@@ -192,7 +200,9 @@ export const systemSwapFs: SwapFs = {
   unlink: (path) => unlinkSync(path),
   realpath: (path) => realpathSync(path),
   list: (dir) => readdirSync(dir),
-  link: (from, to) => linkSync(from, to),
+  mkdir: (path, mode) => {
+    mkdirSync(path, { mode });
+  },
 };
 
 /** One process of the daemon's user, and its CLAUDE_CONFIG_DIR (null unset, undefined unreadable). */
@@ -203,18 +213,30 @@ export interface SameUserProcess {
 
 const CONFIG_KEY = Buffer.from("CLAUDE_CONFIG_DIR=");
 
+/** Reads one /proc file whole. Injectable so a test can fault it. */
+export type ProcRead = (path: string) => Buffer;
+const procRead: ProcRead = (path) => readFileSync(path);
+
+/** A read error that means the process is gone (it exited meanwhile), not that it hides. */
+const gone = (error: unknown) => {
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === "ENOENT" || code === "ESRCH";
+};
+
 /**
  * The CLAUDE_CONFIG_DIR in an environ file: read as bytes, only that one key looked for, the
  * buffer dropped on return. Null when unset; undefined when it can't be read; "gone" when the
  * process exited meanwhile.
  */
-function readConfigDir(path: string): string | null | undefined | "gone" {
+function readConfigDir(
+  path: string,
+  read: ProcRead = procRead,
+): string | null | undefined | "gone" {
   let environ: Buffer;
   try {
-    environ = readFileSync(path);
+    environ = read(path);
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    return code === "ENOENT" || code === "ESRCH" ? "gone" : undefined;
+    return gone(error) ? "gone" : undefined;
   }
   for (let from = 0; from < environ.length; ) {
     let end = environ.indexOf(0, from);
@@ -232,13 +254,17 @@ function readConfigDir(path: string): string | null | undefined | "gone" {
 
 /**
  * Every process under `root` (`/proc`) whose real uid is `uid`, but `self`, with its
- * CLAUDE_CONFIG_DIR. Another uid's process is skipped without reading its environment; one that
- * exits during the scan is skipped. Undefined when `root` can't be listed.
+ * CLAUDE_CONFIG_DIR. Another uid's process is skipped without reading its environment. Only a
+ * process that exited during the scan (ENOENT, ESRCH) is skipped; any other error reading its
+ * status or environ, or a status with no Uid line, is listed with an unreadable
+ * (`undefined`) dir: whose it is and what it uses can't tell. Undefined when `root` can't be
+ * listed.
  */
 export function scanSameUser(
   root: string,
   uid: number,
   self: number,
+  read: ProcRead = procRead,
 ): SameUserProcess[] | undefined {
   let names: string[];
   try {
@@ -253,13 +279,18 @@ export function scanSameUser(
     if (pid === self) continue;
     let status: string;
     try {
-      status = readFileSync(join(root, name, "status"), "utf8");
-    } catch {
+      status = read(join(root, name, "status")).toString("utf8");
+    } catch (error) {
+      if (!gone(error)) found.push({ pid, configDir: undefined });
       continue;
     }
     const real = /^Uid:\s+(\d+)/mu.exec(status)?.[1];
-    if (real === undefined || Number(real) !== uid) continue;
-    const configDir = readConfigDir(join(root, name, "environ"));
+    if (real === undefined) {
+      found.push({ pid, configDir: undefined });
+      continue;
+    }
+    if (Number(real) !== uid) continue;
+    const configDir = readConfigDir(join(root, name, "environ"), read);
     if (configDir === "gone") continue;
     found.push({ pid, configDir });
   }
@@ -411,8 +442,10 @@ export interface SwapRecord {
   backup: string | null;
   /** The nonce this swap's rez hold holds (recorded before the file is made), or null. */
   hold: string | null;
-  /** Where that hold is: released there, whatever the config says by then. */
+  /** Where that hold is (the swap's own file in the rez hold dir): released there. */
   holdPath: string | null;
+  /** What the seat's rez answered `--is-held` after the hold was last released. */
+  rezAfter: "held" | "not-held" | "unknown" | null;
   rolledBack: boolean;
   armedAt: number;
   armExpiresAt: number;
@@ -502,6 +535,14 @@ export function parseSwapState(raw: string | undefined): SwapState {
   if (r.holdPath !== null && !PATH(r.holdPath)) throw bad("holdPath");
   if (typeof r.rolledBack !== "boolean") throw bad("rolledBack");
   if (r.why !== null && typeof r.why !== "string") throw bad("why");
+  if (
+    r.rezAfter !== null &&
+    r.rezAfter !== "held" &&
+    r.rezAfter !== "not-held" &&
+    r.rezAfter !== "unknown"
+  ) {
+    throw bad("rezAfter");
+  }
   return {
     ineligible,
     swap: {
@@ -522,6 +563,7 @@ export function parseSwapState(raw: string | undefined): SwapState {
       backup: maybe("backup", BACKUP),
       hold: maybe("hold", HEX),
       holdPath: r.holdPath as string | null,
+      rezAfter: r.rezAfter as SwapRecord["rezAfter"],
       rolledBack: r.rolledBack,
       armedAt: time("armedAt"),
       armExpiresAt: time("armExpiresAt"),
@@ -579,6 +621,63 @@ export interface AccountSwapDeps {
   save(ear: string, value: string): void;
   /** May throw: never fatal. */
   log(level: "info" | "warn", event: string, fields: object): void;
+  /** The seat's rez reader: `<rezScript> --is-held` (`rezIsHeld`). Never throws by contract. */
+  isHeld(rezScript: string, plainHold: string): Promise<RezAnswer>;
+  /** The home dir whose `.claude` is Claude Code's default config dir (`os.homedir`). */
+  home?(): string;
+}
+
+/** What the seat's rez reader says: `held`, `not-held`, or why it gave no such answer. */
+export type RezAnswer = "held" | "not-held" | { unsupported: string };
+
+export const REZ_READER_TIMEOUT_MS = 5_000;
+
+/**
+ * Asks the seat's own `seat-rez.sh --is-held` (frond-fleet >= 0.2.30) whether rez reads the seat
+ * as held: argv only, no shell, an environment of SEAT_REZ_DISABLED (the plain hold file), PATH
+ * and HOME only, bounded. An older rez answers with a usage error: `unsupported`. Never throws.
+ */
+export function rezIsHeld(
+  rezScript: string,
+  plainHold: string,
+  timeoutMs: number = REZ_READER_TIMEOUT_MS,
+): Promise<RezAnswer> {
+  return new Promise((resolve) => {
+    try {
+      execFile(
+        rezScript,
+        ["--is-held"],
+        {
+          env: {
+            SEAT_REZ_DISABLED: plainHold,
+            PATH: process.env.PATH ?? "/usr/bin:/bin",
+            HOME: process.env.HOME ?? homedir(),
+          },
+          timeout: timeoutMs,
+          maxBuffer: 4096,
+          encoding: "utf8",
+        },
+        (error, stdout) => {
+          const word = typeof stdout === "string" ? stdout.trim() : "";
+          if (error === null && (word === "held" || word === "not-held")) {
+            resolve(word);
+            return;
+          }
+          const code = (error as { code?: unknown } | null)?.code;
+          resolve({
+            unsupported:
+              error === null
+                ? "no held or not-held answer"
+                : typeof code === "number"
+                  ? `exit ${code}`
+                  : errorCode(error),
+          });
+        },
+      );
+    } catch (error) {
+      resolve({ unsupported: errorCode(error) });
+    }
+  });
 }
 
 /** Why a step can't go on; thrown inside the swap, caught at its edge. Fixed words only. */
@@ -627,16 +726,24 @@ const backupOf = (label: string) =>
 
 type Ready = SwapEar & { claudeConfigDir: string; tmuxTarget: string };
 
-/**
- * Whether a seat dir is Claude Code's default `~/.claude`, by spelling only (nothing under it is
- * opened). A process with no CLAUDE_CONFIG_DIR uses that dir, so no environment scan can see it:
- * the swap is refused for such a seat (config refuses it too).
- */
-export function isDefaultConfigDir(dir: string): boolean {
-  return (
-    dir.replace(/\/+$/u, "") === join(homedir(), ".claude").replace(/\/+$/u, "")
+/** The swap's own hold file in the rez hold dir, and the plain hold file it never touches. */
+function holdPaths(
+  config: Ready,
+  ear: string,
+): { dir: string; file: string; plain: string } {
+  const dir = (config.accountFlip.swap.rezHoldDir as string).replace(
+    /\/+$/u,
+    "",
   );
+  return {
+    dir,
+    file: join(dir, `frond-ear-swap.${ear}`),
+    plain: dir.slice(0, -".d".length),
+  };
 }
+
+const READER_TOO_OLD =
+  "the seat's rez reader doesn't support the hold dir (needs frond-fleet >= 0.2.30)";
 
 export class AccountSwap {
   private readonly deps: AccountSwapDeps;
@@ -768,13 +875,62 @@ export class AccountSwap {
       !config.accountFlip.dryRun &&
       config.accountFlip.swap.enabled &&
       config.accountFlip.swap.backupDir !== null &&
-      config.accountFlip.swap.rezHoldFile !== null &&
+      config.accountFlip.swap.rezHoldDir !== null &&
+      config.accountFlip.swap.rezScript !== null &&
       config.accounts.length >= 2 &&
       config.accounts.every((account) => account.accountUuid !== null) &&
       config.claudeConfigDir !== null &&
-      !isDefaultConfigDir(config.claudeConfigDir) &&
+      !this.onDefaultDir(config.claudeConfigDir) &&
       config.tmuxTarget !== null
     );
+  }
+
+  /**
+   * Whether the seat dir is Claude Code's default `~/.claude` by real path (a symlink alias is
+   * the same dir). A path that can't be resolved fails closed: true.
+   */
+  private onDefaultDir(dir: string): boolean {
+    try {
+      const home = (this.deps.home ?? homedir)();
+      return (
+        this.deps.fs.realpath(dir) ===
+        this.deps.fs.realpath(join(home, ".claude"))
+      );
+    } catch {
+      return true;
+    }
+  }
+
+  /** The seat's rez reader, asked now; never throws. */
+  private async ask(
+    ear: string,
+    config: Ready,
+  ): Promise<"held" | "not-held" | { unsupported: string }> {
+    try {
+      return await this.deps.isHeld(
+        config.accountFlip.swap.rezScript as string,
+        holdPaths(config, ear).plain,
+      );
+    } catch (error) {
+      this.unexpected(ear, "is_held", error);
+      return { unsupported: errorCode(error) };
+    }
+  }
+
+  /** After a release: what rez reads now, recorded. */
+  private async rezNow(
+    ear: string,
+    record: SwapRecord,
+  ): Promise<"held" | "not-held" | "unknown"> {
+    const config = this.configOf(ear);
+    let said: "held" | "not-held" | "unknown" = "unknown";
+    if (this.ready(config)) {
+      const answer = await this.ask(ear, config);
+      if (answer === "held" || answer === "not-held") said = answer;
+    }
+    record.rezAfter = said;
+    this.save(ear);
+    return said;
   }
 
   private live(dir: string): LiveAccount {
@@ -885,7 +1041,10 @@ export class AccountSwap {
    * A flip decision from the dry run's reading (`origin` is the epoch it was taken under).
    * Arms the swap, or says why not. Touches no file.
    */
-  public arm(ear: string, input: { target: string; origin: string }): string {
+  public async arm(
+    ear: string,
+    input: { target: string; origin: string },
+  ): Promise<string> {
     const state = this.load(ear);
     if ("unreadable" in state) {
       return `not armed: ${state.unreadable}; nothing acts until a person repairs it`;
@@ -898,7 +1057,7 @@ export class AccountSwap {
       this.deps.clock.now() >= current.armExpiresAt &&
       !this.busy.has(ear)
     ) {
-      this.abandon(ear, current, "no idle seam within the arm window");
+      await this.abandon(ear, current, "no idle seam within the arm window");
     }
     if (current && !SETTLED.includes(current.phase)) {
       return `not armed: a swap is already ${current.phase} for this ear; one at a time`;
@@ -929,6 +1088,20 @@ export class AccountSwap {
     }
     const stale = this.staleStored(ear, config, to);
     if (stale !== null) return `not armed: ${stale}`;
+    if (current && current.hold !== null) {
+      return "not armed: the last swap's rez hold is not released yet (a restart's recover retries it)";
+    }
+    // The seat's own rez, asked: an older one that ignores the hold dir can't be armed against.
+    const answer = await this.ask(ear, config);
+    if (answer === "held") {
+      return "not armed: the seat's rez reads it as held: held down on purpose";
+    }
+    if (answer !== "not-held") {
+      return `not armed: ${READER_TOO_OLD} (${answer.unsupported})`;
+    }
+    if (state.swap !== current || this.busy.has(ear)) {
+      return "not armed: the swap's state changed while rez was asked";
+    }
     const now = this.deps.clock.now();
     state.swap = {
       id: randomBytes(8).toString("hex"),
@@ -948,6 +1121,7 @@ export class AccountSwap {
       backup: null,
       hold: null,
       holdPath: null,
+      rezAfter: null,
       rolledBack: false,
       armedAt: now,
       armExpiresAt: now + SWAP_LIMITS.armMs,
@@ -985,7 +1159,11 @@ export class AccountSwap {
     if (!record || record.phase !== "armed") return "none";
     if (this.busy.has(ear)) return record.phase;
     if (this.deps.clock.now() >= record.armExpiresAt) {
-      return this.abandon(ear, record, "no idle seam within the arm window");
+      return await this.abandon(
+        ear,
+        record,
+        "no idle seam within the arm window",
+      );
     }
     const pids = this.deps.hostPids(ear, sessionId);
     if (pids === undefined) {
@@ -1018,7 +1196,7 @@ export class AccountSwap {
         record.phase === "stopping" ||
         record.phase === "stopped"
       ) {
-        return this.abandon(ear, record, why);
+        return await this.abandon(ear, record, why);
       }
       if (record.phase === "writing" || record.phase === "rolling_back") {
         return this.halt(ear, record, why);
@@ -1067,8 +1245,8 @@ export class AccountSwap {
     pids: number[],
   ): Promise<SwapPhase> {
     await this.deps.sleep(SWAP_LIMITS.settleMs);
-    const before = this.recheck(ear, record, record.armedGeneration);
-    if (before !== null) return this.abandon(ear, record, before);
+    const first = this.recheck(ear, record, record.armedGeneration);
+    if (first !== null) return await this.abandon(ear, record, first);
     const config = this.configOf(ear) as Ready;
     const socket = config.tmuxSocket;
     const argv = (...rest: string[]) =>
@@ -1085,7 +1263,7 @@ export class AccountSwap {
       return this.skip(ear, record, "tmux could not resolve the pane");
     }
     if (!pids.includes(pane.panePid)) {
-      return this.abandon(
+      return await this.abandon(
         ear,
         record,
         "the configured pane does not run the session holding the ear",
@@ -1108,18 +1286,37 @@ export class AccountSwap {
       reading = { level: "unknown", problem: "usage read failed" };
     }
     if (!flipViable(config.accountFlip.on, reading.level)) {
-      return this.abandon(
+      return await this.abandon(
         ear,
         record,
         `account ${record.to} reads ${reading.level} just before the stop`,
       );
     }
     const again = this.recheck(ear, record, record.armedGeneration);
-    if (again !== null) return this.abandon(ear, record, again);
+    if (again !== null) return await this.abandon(ear, record, again);
 
-    // The rez hold: one already set means held down on purpose (sps#84).
+    // The rez hold, in the swap's own file. Someone else holding the seat means held down on
+    // purpose (sps#84); a reader that can't say means it can't be relied on to honour ours.
+    const before = await this.ask(ear, config);
+    if (before !== "not-held") {
+      return await this.abandon(
+        ear,
+        record,
+        before === "held"
+          ? "the seat's rez reads it as held: held down on purpose"
+          : `${READER_TOO_OLD} (${before.unsupported})`,
+      );
+    }
     const held = this.takeHold(ear, record, config);
-    if (held !== null) return this.abandon(ear, record, held);
+    if (held !== null) return await this.abandon(ear, record, held);
+    const holding = await this.ask(ear, config);
+    if (holding !== "held") {
+      return await this.abandon(
+        ear,
+        record,
+        "with the swap's hold set, the seat's rez does not read it as held",
+      );
+    }
 
     // The commit point: the same pane, the same process, still the holder's, still idle,
     // every plan check again. Anything else: back to armed, nothing done.
@@ -1130,24 +1327,28 @@ export class AccountSwap {
       same.paneId !== pane.paneId ||
       same.panePid !== pane.panePid
     ) {
-      return this.unhold(ear, record, "the pane changed before the stop");
+      return await this.unhold(ear, record, "the pane changed before the stop");
     }
     if (
       holder === undefined ||
       !holder.includes(pane.panePid) ||
       !holder.includes(claudePid)
     ) {
-      return this.unhold(ear, record, "the session no longer holds the ear");
+      return await this.unhold(
+        ear,
+        record,
+        "the session no longer holds the ear",
+      );
     }
     const still = await this.idle(argv, pane.paneId);
-    if (still !== null) return this.unhold(ear, record, still);
+    if (still !== null) return await this.unhold(ear, record, still);
     const last = this.recheck(ear, record, record.armedGeneration);
-    if (last !== null) return this.abandon(ear, record, last);
+    if (last !== null) return await this.abandon(ear, record, last);
     // Claude Code's whole tree, while it still runs: after it exits, its children are
     // reparented and can't be found from it.
     const tree = this.walk(claudePid);
     if (tree === null) {
-      return this.abandon(
+      return await this.abandon(
         ear,
         record,
         "Claude Code's process tree can't be read, so a writer it leaves behind could not be found",
@@ -1159,7 +1360,7 @@ export class AccountSwap {
       claudePid,
       ...tree,
     ]);
-    if (others !== null) return this.abandon(ear, record, others);
+    if (others !== null) return await this.abandon(ear, record, others);
 
     record.sessionId = sessionId;
     record.claudePid = claudePid;
@@ -1168,14 +1369,18 @@ export class AccountSwap {
     try {
       this.enter(ear, record, "stopping");
     } catch (error) {
-      return this.abandon(ear, record, reason(error, "an unexpected failure"));
+      return await this.abandon(
+        ear,
+        record,
+        reason(error, "an unexpected failure"),
+      );
     }
     try {
       this.deps.procs.terminate(claudePid);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ESRCH") {
         this.unexpected(ear, "terminate", error);
-        return this.abandon(
+        return await this.abandon(
           ear,
           record,
           `SIGTERM could not be sent (${errorCode(error)})`,
@@ -1185,7 +1390,7 @@ export class AccountSwap {
     const deadline = this.deps.clock.now() + SWAP_LIMITS.stopMs;
     while (this.deps.procs.alive(claudePid) || this.deps.attached(ear)) {
       if (this.deps.clock.now() >= deadline) {
-        return this.abandon(
+        return await this.abandon(
           ear,
           record,
           `the seat's Claude Code outlived SIGTERM by ${SWAP_LIMITS.stopMs / 1000} s`,
@@ -1197,7 +1402,11 @@ export class AccountSwap {
     try {
       this.enter(ear, record, "stopped");
     } catch (error) {
-      return this.abandon(ear, record, reason(error, "an unexpected failure"));
+      return await this.abandon(
+        ear,
+        record,
+        reason(error, "an unexpected failure"),
+      );
     }
     return this.write(ear, record);
   }
@@ -1216,19 +1425,23 @@ export class AccountSwap {
   }
 
   /** Back to armed with the hold released: nothing was stopped. */
-  private unhold(ear: string, record: SwapRecord, why: string): SwapPhase {
+  private async unhold(
+    ear: string,
+    record: SwapRecord,
+    why: string,
+  ): Promise<SwapPhase> {
     const released = this.releaseHold(ear, record);
     if (released === "not_ours") return this.holdLost(ear, record, why);
-    if (released === "failed") return this.abandon(ear, record, why);
+    if (released === "failed") return await this.abandon(ear, record, why);
     return this.skip(ear, record, why);
   }
 
-  /** The hold at the recorded path proved not to be this swap's: put back, left for a person. */
+  /** The file at the swap's own hold name isn't its own: left in place, for a person. */
   private holdLost(ear: string, record: SwapRecord, why: string): SwapPhase {
     return this.halt(
       ear,
       record,
-      `${why}; the rez hold is no longer this swap's (someone else's was put back where it was)`,
+      `${why}; the file at the swap's own rez hold name is not its own, so it was left in place`,
     );
   }
 
@@ -1517,28 +1730,27 @@ export class AccountSwap {
 
   // ---- the rez hold (q2) -------------------------------------------------------------------
 
-  /** Where a hold is captured to be checked: beside it (one filesystem), a name rez never reads. */
-  private captureName(path: string, nonce: string): string {
-    return `${path}.frond-ear-release-${nonce}`;
-  }
-
   private holdText(nonce: string): Buffer {
     return Buffer.from(`frond-ear account swap ${nonce}\n`);
   }
 
   /**
-   * Sets this swap's own rez hold, its nonce and path recorded first. Null when set; else why
-   * not, with no file of its own left behind.
+   * Sets this swap's own rez hold: the file `frond-ear-swap.<ear>` in the rez hold dir
+   * (`${SEAT_REZ_DISABLED}.d`, made 0700 if absent), created exclusively without following a
+   * symlink, 0600, holding its nonce; its nonce and path recorded first, the dir fsynced. It
+   * never shares a path with a person's hold (the plain file), which it never reads, renames or
+   * removes. Null when set; else why not. A failure after the file was made leaves its record:
+   * the abandon that follows releases it, or keeps it on record for recover.
    */
   private takeHold(
     ear: string,
     record: SwapRecord,
     config: Ready,
   ): string | null {
-    const path = config.accountFlip.swap.rezHoldFile as string;
+    const { dir, file } = holdPaths(config, ear);
     const nonce = randomBytes(8).toString("hex");
     record.hold = nonce;
-    record.holdPath = path;
+    record.holdPath = file;
     if (!this.save(ear)) {
       record.hold = null;
       record.holdPath = null;
@@ -1550,56 +1762,66 @@ export class AccountSwap {
       this.save(ear);
     };
     const { fs } = this.deps;
+    try {
+      let stat = fs.lstat(dir);
+      if (stat === undefined) {
+        try {
+          fs.mkdir(dir, 0o700);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        }
+        this.fsyncDir(dirname(dir));
+        stat = fs.lstat(dir);
+      }
+      if (
+        stat === undefined ||
+        !stat.isDirectory ||
+        stat.isSymbolicLink ||
+        stat.uid !== this.deps.procs.uid()
+      ) {
+        forget();
+        return "the rez hold dir is not a plain directory of the daemon's user";
+      }
+    } catch (error) {
+      this.unexpected(ear, "hold_dir", error);
+      forget();
+      return `the rez hold dir could not be made ready (${errorCode(error)})`;
+    }
     let fd: number;
     try {
-      fd = fs.open(path, CREATE_FLAGS, 0o600);
+      fd = fs.open(file, CREATE_FLAGS, 0o600);
     } catch (error) {
       forget();
       const code = (error as NodeJS.ErrnoException).code;
       if (code === "EEXIST" || code === "ELOOP") {
-        return "the seat's rez hold is already set: held down on purpose; ask whoever set it";
+        return "the swap's own rez hold file is already there (a leftover); a person removes it";
       }
       this.unexpected(ear, "hold", error);
-      return `the seat's rez hold could not be set (${errorCode(error)})`;
+      return `the swap's rez hold could not be set (${errorCode(error)})`;
     }
-    let identity: string | null = null;
     try {
-      identity = fs.fstat(fd).identity;
       fs.writeAll(fd, this.holdText(nonce));
       fs.fsync(fd);
       this.closeQuietly(ear, fd);
-      this.fsyncDir(dirname(path));
+      this.fsyncDir(dir);
       return null;
     } catch (error) {
       this.unexpected(ear, "hold", error);
       this.closeQuietly(ear, fd);
-      const gone = identity !== null && this.removeIfSame(ear, path, identity);
-      if (gone) {
-        try {
-          this.fsyncDir(dirname(path));
-        } catch (fsync) {
-          this.unexpected(ear, "hold", fsync);
-        }
-        forget();
-      }
-      return `the seat's rez hold could not be written (${errorCode(error)})`;
+      return `the swap's rez hold could not be written (${errorCode(error)})`;
     }
   }
 
   /**
-   * Releases the rez hold this swap recorded, at the path it recorded, without ever removing a
-   * file it hasn't proven its own. Linux has no unlink-by-descriptor, so the hold is captured
-   * first: renamed (atomic) to a private name beside it that rez never reads, its nonce checked
-   * on the captured file, and only then unlinked. A captured file that isn't this swap's is put
-   * back with link(), which refuses if a new hold appeared meanwhile; then both are kept.
+   * Releases the swap's own rez hold file: its nonce checked on an O_NOFOLLOW descriptor (the
+   * whole text, or a prefix of it that a write cut short), then that swap-owned name unlinked
+   * and the dir fsynced. Linux has no unlink-by-descriptor, so a file put at that name between
+   * the check and the unlink would be removed; only something writing the swap's own name, which
+   * nothing else does, could do that. Never the plain hold file.
    *
-   * The cost: between the capture and the put-back (a few syscalls) the hold path is empty, and
-   * a rez that tests it in that moment starts the seat. That happens only when someone replaced
-   * the hold in the instant of release, and then only if rez lands in that moment too; the
-   * unlink-by-name it replaces deleted such a replacement outright, every time.
-   *
-   * Ownership stays recorded until the release (or the hold's absence) is proven: "failed"
-   * leaves it for `recover` to retry. "not_ours" clears it (nothing of this swap's is there).
+   * Ownership stays recorded until the release, or the file's absence, is proven: "failed" (the
+   * file still there, or unknown) leaves it for recover. "not_ours": a file at that name holds
+   * something else; it is left in place.
    */
   private releaseHold(
     ear: string,
@@ -1608,58 +1830,54 @@ export class AccountSwap {
     if (record.hold === null) return "released";
     const path = record.holdPath;
     if (path === null) return "failed";
-    const nonce = record.hold;
-    const captured = this.captureName(path, nonce);
+    const mine = this.holdText(record.hold);
     const { fs } = this.deps;
-    let outcome: "released" | "absent" | "not_ours" | "failed";
+    let outcome: "released" | "absent" | "not_ours" | "failed" = "failed";
     try {
-      // A capture an earlier attempt made and didn't finish is checked first.
-      let have = fs.lstat(captured) !== undefined;
-      if (!have) {
-        try {
-          fs.rename(path, captured);
-          have = true;
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-        }
+      let fd: number | undefined;
+      try {
+        fd = fs.open(path, READ_FLAGS);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "ENOENT") outcome = "absent";
+        else if (code === "ELOOP") outcome = "not_ours";
+        else throw error;
       }
-      if (!have) {
-        outcome = "absent";
-      } else {
-        let ours = false;
+      if (fd !== undefined) {
+        let bytes: Buffer;
         try {
-          const fd = fs.open(captured, READ_FLAGS);
-          try {
-            ours = sameBytes(fs.readAll(fd), this.holdText(nonce));
-          } finally {
-            this.closeQuietly(ear, fd);
-          }
-        } catch (error) {
-          // A symlink planted at the hold path is not this swap's (O_NOFOLLOW).
-          if ((error as NodeJS.ErrnoException).code !== "ELOOP") throw error;
+          bytes = fs.readAll(fd);
+        } finally {
+          this.closeQuietly(ear, fd);
         }
-        if (ours) {
-          fs.unlink(captured);
-          outcome = "released";
-        } else {
-          try {
-            fs.link(captured, path);
-            fs.unlink(captured);
-          } catch (error) {
-            // EEXIST: a newer hold is at the path. Theirs stays captured, never deleted.
-            if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-            this.log("warn", "account_swap.hold_kept_aside", {
-              ear,
-              id: record.id,
-            });
-          }
+        const ours =
+          bytes.length <= mine.length &&
+          sameBytes(bytes, mine.subarray(0, bytes.length));
+        if (!ours) {
           outcome = "not_ours";
+        } else {
+          fs.unlink(path);
+          outcome = "released";
+          try {
+            this.fsyncDir(dirname(path));
+          } catch (error) {
+            // Unlinked; only its durability is in doubt (a crash could bring the hold back,
+            // which keeps the seat down: the safe side).
+            this.unexpected(ear, "release_hold", error);
+          }
         }
-        this.fsyncDir(dirname(path));
       }
     } catch (error) {
       this.unexpected(ear, "release_hold", error);
       outcome = "failed";
+    }
+    if (outcome === "failed") {
+      // What is there now, read again: absent is released; anything else stays on record.
+      try {
+        if (fs.lstat(path) === undefined) outcome = "absent";
+      } catch (error) {
+        this.unexpected(ear, "release_hold", error);
+      }
     }
     if (outcome === "failed") {
       this.log("warn", "account_swap.hold_release_failed", {
@@ -1804,7 +2022,7 @@ export class AccountSwap {
   private async write(ear: string, record: SwapRecord): Promise<SwapPhase> {
     const config = this.configOf(ear);
     if (!this.ready(config)) {
-      return this.abandon(
+      return await this.abandon(
         ear,
         record,
         "the swap was turned off or its config changed",
@@ -1815,9 +2033,9 @@ export class AccountSwap {
     const tempPath = join(dir, SWAP_TEMP_NAME);
     const backups = config.accountFlip.swap.backupDir as string;
     const writer = this.liveWriter(ear, record, dir);
-    if (writer !== null) return this.abandon(ear, record, writer);
+    if (writer !== null) return await this.abandon(ear, record, writer);
     const lock = this.lockSeat(ear, dir, "write");
-    if ("why" in lock) return this.abandon(ear, record, lock.why);
+    if ("why" in lock) return await this.abandon(ear, record, lock.why);
     try {
       let target: Buffer;
       try {
@@ -1868,7 +2086,7 @@ export class AccountSwap {
       } catch (error) {
         if (!(error instanceof Refusal)) this.unexpected(ear, "write", error);
         this.dropTemp(ear, dir, record);
-        return this.abandon(
+        return await this.abandon(
           ear,
           record,
           reason(error, "an unexpected failure before the rename"),
@@ -1883,7 +2101,7 @@ export class AccountSwap {
         const where = this.renamed(ear, dir, identity);
         if (where === "no") {
           this.dropTemp(ear, dir, record);
-          return this.abandon(
+          return await this.abandon(
             ear,
             record,
             `the rename failed (${errorCode(error)})`,
@@ -1902,7 +2120,7 @@ export class AccountSwap {
         this.fsyncDir(dir);
       } catch (error) {
         this.unexpected(ear, "fsync_dir", error);
-        return this.restore(
+        return await this.restore(
           ear,
           record,
           `the seat dir could not be fsynced after the rename (${errorCode(error)})`,
@@ -1923,7 +2141,7 @@ export class AccountSwap {
         same = false;
       }
       if (!same) {
-        return this.restore(
+        return await this.restore(
           ear,
           record,
           "the live file did not read back as the target",
@@ -1968,14 +2186,18 @@ export class AccountSwap {
     const record = state.swap;
     if (!record || record.phase !== "written") return "none";
     try {
-      return this.rollbackNow(ear, record, why);
+      return await this.rollbackNow(ear, record, why);
     } catch (error) {
       this.unexpected(ear, "rollback", error);
       return record.phase;
     }
   }
 
-  private rollbackNow(ear: string, record: SwapRecord, why: string): SwapPhase {
+  private async rollbackNow(
+    ear: string,
+    record: SwapRecord,
+    why: string,
+  ): Promise<SwapPhase> {
     const config = this.configOf(ear);
     if (!config?.claudeConfigDir) {
       return this.halt(ear, record, `${why}; the seat's config is gone`);
@@ -1996,14 +2218,18 @@ export class AccountSwap {
     const lock = this.lockSeat(ear, config.claudeConfigDir, "rollback");
     if ("why" in lock) return record.phase;
     try {
-      return this.restore(ear, record, why);
+      return await this.restore(ear, record, why);
     } finally {
       this.unlock(ear, lock);
     }
   }
 
   /** The reverse write, under a lock the caller holds. Never throws. */
-  private restore(ear: string, record: SwapRecord, why: string): SwapPhase {
+  private async restore(
+    ear: string,
+    record: SwapRecord,
+    why: string,
+  ): Promise<SwapPhase> {
     const config = this.configOf(ear);
     const dir = config?.claudeConfigDir ?? null;
     const backups = config?.accountFlip.swap.backupDir ?? null;
@@ -2109,16 +2335,18 @@ export class AccountSwap {
     }
     this.setTyping(ear, false);
     this.save(ear);
+    const rez = await this.rezNow(ear, record);
     this.log("warn", "account_swap.rolled_back", {
       ear,
       from: record.from,
       to: record.to,
       why,
       holdReleased: released !== "failed",
+      rez,
     });
     this.say(
       ear,
-      `account swap for ${ear} rolled back to ${record.from}: ${why}. ${record.to} is not swapped to again until a person clears it${released === "failed" ? ". Its rez hold could not be released yet; the seat stays down until a restart's recover releases it" : ""}`,
+      `account swap for ${ear} rolled back to ${record.from}: ${why}. ${record.to} is not swapped to again until a person clears it${released === "failed" ? ". Its own rez hold could not be released yet (a restart's recover retries it)" : ""}${this.rezLine(rez, true, record.from)}`,
     );
     return "rolled_back";
   }
@@ -2126,11 +2354,37 @@ export class AccountSwap {
   // ---- endings: never throw -------------------------------------------------------------------
 
   /**
-   * Nothing written (or nothing left written): the rez hold released, so the seat's own resume
-   * brings it back on the old account. Said in the room only once the stop was under way:
-   * before it, the dry run's line is the only output.
+   * What the room hears of the seat after a release: what its rez said, never an assumption.
+   * "stays down" only while rez reads it as held, "resumes" only while it reads it as not held.
    */
-  private abandon(ear: string, record: SwapRecord, why: string): SwapPhase {
+  private rezLine(
+    rez: "held" | "not-held" | "unknown",
+    stopped: boolean,
+    from: string,
+  ): string {
+    if (rez === "held") {
+      return stopped
+        ? ". The seat's rez reads it as held, so it stays down"
+        : ". The seat's rez reads it as held";
+    }
+    if (rez === "not-held") {
+      return stopped
+        ? `. The seat's rez reads it as not held, so it resumes on ${from}`
+        : ". The seat's rez reads it as not held";
+    }
+    return ". The seat's rez reader could not be asked whether it is held";
+  }
+
+  /**
+   * Nothing written (or nothing left written): the swap's own rez hold released, then the
+   * seat's rez asked what it reads now, and the room told that. Before the stop, the room hears
+   * nothing unless the hold could not be released.
+   */
+  private async abandon(
+    ear: string,
+    record: SwapRecord,
+    why: string,
+  ): Promise<SwapPhase> {
     const stopped = record.phase !== "armed";
     const config = this.configOf(ear);
     if (config?.claudeConfigDir)
@@ -2142,30 +2396,33 @@ export class AccountSwap {
     record.why = why;
     this.origins.delete(ear);
     this.save(ear);
+    const rez =
+      stopped || released === "failed"
+        ? await this.rezNow(ear, record)
+        : "unknown";
     this.log("warn", "account_swap.abandoned", {
       ear,
       from: record.from,
       to: record.to,
       why,
       holdReleased: released !== "failed",
+      ...(stopped || released === "failed" ? { rez } : {}),
     });
-    if (released === "failed") {
-      // Never "it resumes": the seat stays held until recover releases the hold.
+    if (stopped || released === "failed") {
       this.say(
         ear,
-        `account swap for ${ear} abandoned: ${why}. Nothing was written, but its rez hold could not be released yet; the seat stays down until a restart's recover releases it`,
-      );
-    } else if (stopped) {
-      this.say(
-        ear,
-        `account swap for ${ear} abandoned: ${why}. Nothing was written; it resumes on ${record.from}`,
+        `account swap for ${ear} abandoned${stopped ? "" : " before the stop"}: ${why}. Nothing was written${released === "failed" ? "; its own rez hold could not be released yet (a restart's recover retries it)" : ""}${this.rezLine(rez, stopped, record.from)}`,
       );
     }
     return "abandoned";
   }
 
-  /** Left stopped, the rez hold kept, for a person. Said once. */
+  /**
+   * Left for a person. Said once, and only what is so: after the stop the seat is left stopped
+   * with a hold in place; before it, nothing was stopped or written.
+   */
   private halt(ear: string, record: SwapRecord, why: string): SwapPhase {
+    const stopped = record.phase !== "armed";
     record.phase = "halted";
     record.why = why;
     this.setTyping(ear, false);
@@ -2179,7 +2436,9 @@ export class AccountSwap {
     });
     this.say(
       ear,
-      `account swap for ${ear} halted: ${why}. The seat is left stopped, its rez hold kept, for a person`,
+      stopped
+        ? `account swap for ${ear} halted: ${why}. The seat is left stopped, its rez hold kept, for a person`
+        : `account swap for ${ear} halted before the stop: ${why}. Nothing was stopped or written; left for a person`,
     );
     return "halted";
   }
@@ -2193,7 +2452,9 @@ export class AccountSwap {
    * token that expired since doesn't change what was written). Returns the phase it left.
    * Never throws.
    */
-  public recover(ear: string): SwapPhase | "none" | "unreadable" {
+  public async recover(
+    ear: string,
+  ): Promise<SwapPhase | "none" | "unreadable"> {
     const state = this.load(ear);
     if ("unreadable" in state) return "unreadable";
     const record = state.swap;
@@ -2209,6 +2470,7 @@ export class AccountSwap {
         if (released === "not_ours") {
           return this.holdLost(ear, record, "a retried hold release");
         }
+        if (released !== "failed") await this.rezNow(ear, record);
       } catch (error) {
         this.unexpected(ear, "recover", error);
       }
@@ -2222,17 +2484,20 @@ export class AccountSwap {
       return record?.phase ?? "none";
     }
     try {
-      return this.recoverNow(ear, record);
+      return await this.recoverNow(ear, record);
     } catch (error) {
       this.unexpected(ear, "recover", error);
       return record.phase;
     }
   }
 
-  private recoverNow(ear: string, record: SwapRecord): SwapPhase {
+  private async recoverNow(
+    ear: string,
+    record: SwapRecord,
+  ): Promise<SwapPhase> {
     const why = `the daemon restarted while the swap was ${record.phase}`;
     if (record.phase === "armed" || record.phase === "stopping") {
-      return this.abandon(ear, record, why);
+      return await this.abandon(ear, record, why);
     }
     const config = this.configOf(ear);
     const dir = config?.claudeConfigDir ?? null;
@@ -2242,7 +2507,8 @@ export class AccountSwap {
     const lock = this.lockSeat(ear, dir, "recover");
     if ("why" in lock) return record.phase;
     try {
-      if (record.phase === "stopped") return this.abandon(ear, record, why);
+      if (record.phase === "stopped")
+        return await this.abandon(ear, record, why);
       const backups = config.accountFlip.swap.backupDir;
       if (record.backup === null || backups === null) {
         return this.halt(ear, record, `${why}; no backup on record`);
@@ -2273,12 +2539,14 @@ export class AccountSwap {
           this.dropTemp(ear, dir, record);
           record.phase = "rolled_back";
           this.save(ear);
-          if (this.releaseHold(ear, record) === "not_ours") {
+          const released = this.releaseHold(ear, record);
+          if (released === "not_ours") {
             return this.holdLost(ear, record, why);
           }
+          if (released !== "failed") await this.rezNow(ear, record);
           return "rolled_back";
         }
-        return this.abandon(ear, record, why);
+        return await this.abandon(ear, record, why);
       }
       if (record.phase === "rolling_back") {
         return this.halt(ear, record, `${why}; the rollback did not finish`);

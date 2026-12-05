@@ -61,16 +61,23 @@ export interface SwapConfig {
    */
   backupDir: string | null;
   /**
-   * The seat's rez hold file (the seat-survival kit's SEAT_REZ_DISABLED): while it exists the
-   * seat's resume path does not relaunch. The swap sets its own and releases only its own.
+   * The seat's rez hold dir: `${SEAT_REZ_DISABLED}.d`. While it holds a regular non-dot file the
+   * seat's resume path does not relaunch (frond-fleet >= 0.2.30). The swap writes and removes only
+   * its own file there, `frond-ear-swap.<ear>`; it never touches the plain hold file.
    */
-  rezHoldFile: string | null;
+  rezHoldDir: string | null;
+  /**
+   * The seat's own `seat-rez.sh`: the swap asks it `--is-held` (frond-fleet >= 0.2.30) instead of
+   * assuming what rez reads. An older one answers with a usage error, and the swap refuses.
+   */
+  rezScript: string | null;
 }
 
 export const SWAP_OFF: SwapConfig = {
   enabled: false,
   backupDir: null,
-  rezHoldFile: null,
+  rezHoldDir: null,
+  rezScript: null,
 };
 
 /**
@@ -97,7 +104,7 @@ export const ACCOUNT_FLIP_OFF: AccountFlipConfig = {
 };
 
 const FLIP_KEYS = ["enabled", "dryRun", "on", "swap"];
-const SWAP_KEYS = ["enabled", "backupDir", "rezHoldFile"];
+const SWAP_KEYS = ["enabled", "backupDir", "rezHoldDir", "rezScript"];
 const ACCOUNT_KEYS = ["label", "credentialsFile", "accountUuid"];
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 
@@ -218,6 +225,33 @@ function within(child: string, parent: string): boolean {
   return c === p || c.startsWith(`${p}/`);
 }
 
+/** The rez hold dir is the hold file's name with `.d`: the plain file is that, without it. */
+function holdDir(dir: string | null, name: string): string | null {
+  if (dir === null) return null;
+  const trimmed = dir.replace(/\/+$/u, "");
+  if (!trimmed.endsWith(".d") || trimmed.length <= "/.d".length) {
+    throw new Error(
+      `ears.${name}.accountFlip.swap.rezHoldDir must be the seat's SEAT_REZ_DISABLED path with .d appended`,
+    );
+  }
+  return trimmed;
+}
+
+/**
+ * Whether `dir` is Claude Code's default `~/.claude`, by real path (a symlink alias is the same
+ * dir). Undefined when either can't be resolved: the caller refuses then.
+ */
+export function sameAsDefaultConfigDir(
+  dir: string,
+  home: string = homedir(),
+): boolean | undefined {
+  try {
+    return realpathSync(dir) === realpathSync(join(home, ".claude"));
+  } catch {
+    return undefined;
+  }
+}
+
 /** `ears.<ear>.accountFlip.swap`: its shape only. Errors never name a path. */
 function parseSwap(value: unknown, name: string): SwapConfig {
   if (value === undefined) return { ...SWAP_OFF };
@@ -238,7 +272,10 @@ function parseSwap(value: unknown, name: string): SwapConfig {
       `ears.${name}.accountFlip.swap.enabled must be true or false`,
     );
   }
-  const path = (key: "backupDir" | "rezHoldFile", what: string) => {
+  const path = (
+    key: "backupDir" | "rezHoldDir" | "rezScript",
+    what: string,
+  ) => {
     const raw = fields[key] ?? null;
     if (raw !== null && !absoluteFile(raw)) {
       throw new Error(
@@ -250,7 +287,8 @@ function parseSwap(value: unknown, name: string): SwapConfig {
   return {
     enabled,
     backupDir: path("backupDir", "directory"),
-    rezHoldFile: path("rezHoldFile", "file"),
+    rezHoldDir: holdDir(path("rezHoldDir", "directory"), name),
+    rezScript: path("rezScript", "file"),
   };
 }
 
@@ -341,9 +379,14 @@ export function parseAccountFlip(
         `${at}.backupDir is required: the outgoing login is copied there before it is replaced`,
       );
     }
-    if (swap.rezHoldFile === null) {
+    if (swap.rezHoldDir === null) {
       throw new Error(
-        `${at}.rezHoldFile is required: the seat's resume path must be held down while its login is replaced`,
+        `${at}.rezHoldDir is required: the seat's resume path must be held down while its login is replaced (its rez and pulse need frond-fleet >= 0.2.30)`,
+      );
+    }
+    if (swap.rezScript === null) {
+      throw new Error(
+        `${at}.rezScript is required: the swap asks the seat's own seat-rez.sh --is-held (frond-fleet >= 0.2.30) whether the seat is held`,
       );
     }
     const dir = ear.claudeConfigDir ?? null;
@@ -363,14 +406,17 @@ export function parseAccountFlip(
     }
     // A process with no CLAUDE_CONFIG_DIR uses ~/.claude, and no environment scan can see it:
     // a seat there could have another Claude Code on its login that the swap can't rule out.
-    // Compared by spelling only: nothing under ~/.claude is opened.
-    if (
-      dir !== null &&
-      dir.replace(/\/+$/u, "") === join(homedir(), ".claude")
-    ) {
-      throw new Error(
-        `${at} needs a seat on its own CLAUDE_CONFIG_DIR, not the default ~/.claude: a process with no CLAUDE_CONFIG_DIR uses the default, and the swap can't see it`,
-      );
+    // Compared by real path (a symlink alias is the same dir); either path not resolving fails
+    // closed. Nothing under either dir is opened.
+    if (dir !== null) {
+      const same = sameAsDefaultConfigDir(dir);
+      if (same !== false) {
+        throw new Error(
+          same === true
+            ? `${at} needs a seat on its own CLAUDE_CONFIG_DIR, not the default ~/.claude: a process with no CLAUDE_CONFIG_DIR uses the default, and the swap can't see it`
+            : `${at} needs the seat's config dir and ~/.claude both to resolve, so it can tell the seat is not on the default dir`,
+        );
+      }
     }
     if (!SWAP_WIRED) {
       throw new Error(

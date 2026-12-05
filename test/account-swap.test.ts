@@ -6,6 +6,8 @@
 import assert from "node:assert/strict";
 import {
   chmodSync,
+  constants as fsConstants,
+  lstatSync,
   existsSync,
   linkSync,
   mkdirSync,
@@ -18,19 +20,21 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import test from "node:test";
+import { join } from "node:path";
+import test, { after } from "node:test";
 
 import type { AccountConfig } from "../src/account-flip.ts";
 import {
   AccountSwap,
   lockSeatSwap,
+  rezIsHeld,
   scanSameUser,
   parseSwapState,
   SWAP_LIMITS,
   SWAP_TEMP_NAME,
   systemSwapFs,
   type AccountSwapDeps,
+  type RezAnswer,
   type SwapEar,
   type SwapFs,
   type SwapProcs,
@@ -39,6 +43,12 @@ import { seatCredentialPaths } from "../src/config.ts";
 import type { TmuxRunner } from "../src/elective.ts";
 import type { QuotaReading } from "../src/quota.ts";
 import { CHANNEL, FakeClock, testConfig } from "./helpers.ts";
+
+// Config parsing resolves ~/.claude (the default config dir): a fake home, never the real one.
+const FAKE_HOME = mkdtempSync(join(tmpdir(), "account-swap-home-"));
+mkdirSync(join(FAKE_HOME, ".claude"));
+process.env.HOME = FAKE_HOME;
+after(() => rmSync(FAKE_HOME, { recursive: true, force: true }));
 
 const NOW = Date.parse("2026-12-05T03:00:00Z");
 const EAR = "scribe";
@@ -111,6 +121,11 @@ function plant(path: string, text: string, mode = 0o600): void {
 
 interface Seat {
   root: string;
+  /** The seat's rez hold dir (`${SEAT_REZ_DISABLED}.d`) and the plain hold file a person uses. */
+  holdDir: string;
+  plainHold: string;
+  /** The home whose `.claude` is the default config dir. */
+  home: string;
   dir: string;
   store: string;
   backups: string;
@@ -126,6 +141,8 @@ function seat(): Seat {
   const dir = join(root, "seat");
   const store = join(root, "stored");
   const backups = join(root, "backups");
+  const home = join(root, "home");
+  mkdirSync(join(home, ".claude"), { recursive: true });
   for (const d of [dir, store, backups]) {
     mkdirSync(d, { mode: 0o700 });
     chmodSync(d, 0o700);
@@ -141,7 +158,10 @@ function seat(): Seat {
     dir,
     store,
     backups,
-    hold: join(root, "rez.disabled"),
+    holdDir: join(root, "rez.disabled.d"),
+    plainHold: join(root, "rez.disabled"),
+    home,
+    hold: join(root, "rez.disabled.d", "frond-ear-swap.scribe"),
     live,
     liveBytes,
     cleanup: () => rmSync(root, { recursive: true, force: true }),
@@ -178,7 +198,12 @@ function earConfig(s: Seat): SwapEar {
       enabled: true,
       dryRun: false,
       on: "exhausted",
-      swap: { enabled: true, backupDir: s.backups, rezHoldFile: s.hold },
+      swap: {
+        enabled: true,
+        backupDir: s.backups,
+        rezHoldDir: s.holdDir,
+        rezScript: "/fake/seat-rez.sh",
+      },
     },
     claudeConfigDir: s.dir,
     tmuxTarget: "seat-scribe",
@@ -189,7 +214,7 @@ function earConfig(s: Seat): SwapEar {
 // ---- the fakes -------------------------------------------------------------------------------
 
 interface FsEvent {
-  op: "open" | "write" | "fsync" | "rename" | "unlink" | "link";
+  op: "open" | "write" | "fsync" | "rename" | "unlink" | "mkdir";
   path: string;
   to?: string;
   /** For a write: the file's mode on its descriptor when the first byte went in. */
@@ -198,12 +223,15 @@ interface FsEvent {
 }
 
 interface Hooks {
+  /** Fails one call with EIO when it returns true (op, path, O_CREAT for an open). */
+  fault?: (op: string, path: string, creating: boolean) => boolean;
+  /** After every call that succeeded. */
+  afterOp?: (op: string, path: string) => void;
   /** Before a write's bytes go in: may throw (a failed write) or crash the daemon. */
   beforeWrite?: (path: string) => void;
   afterWrite?: (path: string) => void;
   beforeFsync?: (path: string) => void;
   beforeUnlink?: (path: string) => void;
-  beforeLink?: (from: string, to: string) => void;
   beforeRename?: (from: string, to: string) => void;
   afterRename?: (from: string, to: string) => void;
   /** Reports another owner for a path's descriptor. */
@@ -217,17 +245,22 @@ function recordingFs(r: {
   events: FsEvent[];
 }): SwapFs {
   const paths = new Map<number, string>();
-  const alive = () => {
+  const alive = (op = "", path = "", creating = false) => {
     if (r.dead) {
       throw Object.assign(new Error("this daemon is gone"), { code: "EDEAD" });
     }
+    if (r.hooks.fault?.(op, path, creating)) {
+      throw Object.assign(new Error("injected"), { code: "EIO" });
+    }
   };
+  const done = (op: string, path: string) => r.hooks.afterOp?.(op, path);
   return {
     open(path, flags, mode) {
-      alive();
+      alive("open", path, (flags & fsConstants.O_CREAT) !== 0);
       const fd = systemSwapFs.open(path, flags, mode);
       paths.set(fd, path);
       r.events.push({ op: "open", path, flags });
+      done("open", path);
       return fd;
     },
     fstat(fd) {
@@ -241,51 +274,59 @@ function recordingFs(r: {
       return systemSwapFs.lstat(path);
     },
     readAll(fd) {
-      alive();
-      return systemSwapFs.readAll(fd);
+      alive("read", paths.get(fd) ?? "");
+      const bytes = systemSwapFs.readAll(fd);
+      done("read", paths.get(fd) ?? "");
+      return bytes;
     },
     writeAll(fd, bytes) {
       const path = paths.get(fd) ?? "";
       r.hooks.beforeWrite?.(path);
-      alive();
+      alive("write", path);
       r.events.push({
         op: "write",
         path,
         mode: systemSwapFs.fstat(fd).mode & 0o777,
       });
       systemSwapFs.writeAll(fd, bytes);
+      done("write", path);
       r.hooks.afterWrite?.(path);
     },
     fsync(fd) {
       r.hooks.beforeFsync?.(paths.get(fd) ?? "");
-      alive();
+      alive("fsync", paths.get(fd) ?? "");
       r.events.push({ op: "fsync", path: paths.get(fd) ?? "" });
       systemSwapFs.fsync(fd);
+      done("fsync", paths.get(fd) ?? "");
     },
     close(fd) {
       // Always: a test never leaks a descriptor, crashed or not.
+      const path = paths.get(fd) ?? "";
       paths.delete(fd);
       systemSwapFs.close(fd);
+      done("close", path);
     },
     rename(from, to) {
       alive();
       r.hooks.beforeRename?.(from, to);
-      alive();
+      alive("rename", from);
       systemSwapFs.rename(from, to);
       r.events.push({ op: "rename", path: from, to });
+      done("rename", from);
       r.hooks.afterRename?.(from, to);
     },
     unlink(path) {
       r.hooks.beforeUnlink?.(path);
-      alive();
+      alive("unlink", path);
       r.events.push({ op: "unlink", path });
       systemSwapFs.unlink(path);
+      done("unlink", path);
     },
-    link(from, to) {
-      r.hooks.beforeLink?.(from, to);
-      alive();
-      systemSwapFs.link(from, to);
-      r.events.push({ op: "link", path: from, to });
+    mkdir(path, mode) {
+      alive("mkdir", path);
+      systemSwapFs.mkdir(path, mode);
+      r.events.push({ op: "mkdir", path });
+      done("mkdir", path);
     },
     realpath(path) {
       alive();
@@ -342,6 +383,34 @@ class FakeProcs implements SwapProcs {
   }
 }
 
+/**
+ * rez's hold predicate (frond-fleet 0.2.30 `seat_held`): the plain file exists, or its `.d`
+ * holds a regular non-dot file; a `.d` that can't be read, or isn't a directory, holds.
+ */
+function rezHeld(plain: string): boolean {
+  if (existsSync(plain)) return true;
+  const dir = `${plain}.d`;
+  let stat;
+  try {
+    stat = lstatSync(dir);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ENOENT";
+  }
+  if (!stat.isDirectory()) return true;
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return true;
+  }
+  return names.some(
+    (name) => !name.startsWith(".") && lstatSync(join(dir, name)).isFile(),
+  );
+}
+
+/** What the injected rez reader (the swap's own seam) says about the seat now. */
+const rezSays = (h: Rig) => h.deps.isHeld("/fake/seat-rez.sh", h.s.plainHold);
+
 type Rig = ReturnType<typeof rig>;
 
 function rig(s: Seat) {
@@ -357,6 +426,9 @@ function rig(s: Seat) {
     elective: false,
     hold: false,
     onSleep: undefined as (() => void) | undefined,
+    /** Replaces the fake rez reader's answer (an older rez, or one that ignores .d). */
+    rezAnswer: undefined as ((plain: string) => RezAnswer) | undefined,
+    rezPolls: 0,
     tmuxCalls: [] as string[][],
   };
   const r = { dead: false, hooks: {} as Hooks, events: [] as FsEvent[] };
@@ -423,6 +495,12 @@ function rig(s: Seat) {
     log: (level, event, fields) => {
       logs.push(JSON.stringify({ level, event, fields }));
     },
+    // The fake rez poll: frond-fleet 0.2.30's predicate, on the seat's temp dirs.
+    isHeld: async (_script, plain) => {
+      world.rezPolls += 1;
+      return world.rezAnswer?.(plain) ?? (rezHeld(plain) ? "held" : "not-held");
+    },
+    home: () => s.home,
   };
   return {
     s,
@@ -453,7 +531,7 @@ const liveText = (s: Seat) => readFileSync(s.live, "utf8");
 const backups = (s: Seat) => readdirSync(s.backups).sort();
 const tempThere = (s: Seat) => existsSync(join(s.dir, SWAP_TEMP_NAME));
 
-function arm(h: Rig): string {
+function arm(h: Rig): Promise<string> {
   return h.swap.arm(EAR, { target: "spare", origin: h.world.origin });
 }
 
@@ -517,7 +595,7 @@ function withSeat(name: string, body: (h: Rig) => Promise<void> | void) {
 withSeat(
   "happy path: armed, the seam, the stop, the write; the live file is the target's bytes",
   async (h) => {
-    assert.match(arm(h), /^armed: scribe moves from main to spare/u);
+    assert.match(await arm(h), /^armed: scribe moves from main to spare/u);
     assert.equal(phase(h), "armed");
     assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "written");
     assert.equal(phase(h), "written");
@@ -561,7 +639,7 @@ withSeat(
 withSeat(
   "7.2: the temp is beside the live file, 0600 before any byte, fsynced; the rename, then the dir fsync",
   async (h) => {
-    arm(h);
+    await arm(h);
     assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "written");
     const temp = join(h.s.dir, SWAP_TEMP_NAME);
     const ev = h.r.events;
@@ -609,34 +687,34 @@ withSeat(
       ...earConfig(s),
       accountFlip: { ...earConfig(s).accountFlip, dryRun: true },
     });
-    assert.match(arm(h), /not armed: the swap is off/u);
+    assert.match(await arm(h), /not armed: the swap is off/u);
     h.setConfig({ ...earConfig(s), target: "copilot-extension" });
-    assert.match(arm(h), /not armed: the swap is off/u);
+    assert.match(await arm(h), /not armed: the swap is off/u);
     h.setConfig({ ...earConfig(s), tmuxTarget: null });
-    assert.match(arm(h), /not armed: the swap is off/u);
+    assert.match(await arm(h), /not armed: the swap is off/u);
     h.setConfig(earConfig(s));
     assert.match(
-      h.swap.arm(EAR, { target: "spare", origin: "epoch-old" }),
+      await h.swap.arm(EAR, { target: "spare", origin: "epoch-old" }),
       /stale/u,
     );
     assert.match(
-      h.swap.arm(EAR, { target: "main", origin: "epoch-0" }),
+      await h.swap.arm(EAR, { target: "main", origin: "epoch-0" }),
       /not another configured account/u,
     );
     h.world.elective = true;
-    assert.match(arm(h), /elective compaction/u);
+    assert.match(await arm(h), /elective compaction/u);
     h.world.elective = false;
     h.world.hold = true;
-    assert.match(arm(h), /hold_compaction/u);
+    assert.match(await arm(h), /hold_compaction/u);
     h.world.hold = false;
     plant(
       join(s.dir, ".claude.json"),
       claudeJson("00000000-0000-4000-8000-000000000099"),
     );
-    assert.match(arm(h), /account in use is not established/u);
+    assert.match(await arm(h), /account in use is not established/u);
     plant(join(s.dir, ".claude.json"), claudeJson(UUIDS.main));
-    assert.match(arm(h), /^armed/u);
-    assert.match(arm(h), /already armed .*one at a time/u);
+    assert.match(await arm(h), /^armed/u);
+    assert.match(await arm(h), /already armed .*one at a time/u);
     untouched(h);
   },
 );
@@ -644,7 +722,7 @@ withSeat(
 withSeat(
   "seam: a Stop from another session, or a pid outside the shim's chain, leaves it armed and reads no pane",
   async (h) => {
-    arm(h);
+    await arm(h);
     assert.equal(await h.swap.seam(EAR, OTHER_SESSION, CLAUDE), "armed");
     assert.equal(await h.swap.seam(EAR, SESSION, 9999), "armed");
     assert.equal(await h.swap.seam(EAR, SESSION, Number.NaN), "armed");
@@ -657,13 +735,13 @@ withSeat(
 withSeat(
   "seam: no seam within the arm window abandons it, said nowhere, nothing touched",
   async (h) => {
-    arm(h);
+    await arm(h);
     h.clock.advance(SWAP_LIMITS.armMs);
     assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
     assert.deepEqual(h.said, []);
     untouched(h);
     // A new decision can arm again.
-    assert.match(arm(h), /^armed/u);
+    assert.match(await arm(h), /^armed/u);
   },
 );
 
@@ -716,7 +794,7 @@ for (const [name, change, why] of preStop) {
   withSeat(
     `pre-stop: ${name} during the settle wait: abandoned, nothing touched, nothing said`,
     async (h) => {
-      arm(h);
+      await arm(h);
       h.world.onSleep = () => change(h);
       assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
       assert.match(state(h).swap?.why ?? "", why);
@@ -741,7 +819,7 @@ for (const [name, level, on] of targetReads) {
     async (h) => {
       const config = earConfig(h.s);
       h.setConfig({ ...config, accountFlip: { ...config.accountFlip, on } });
-      arm(h);
+      await arm(h);
       h.world.reading = { level };
       assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
       assert.match(
@@ -754,25 +832,66 @@ for (const [name, level, on] of targetReads) {
 }
 
 withSeat(
-  "pre-stop: a rez hold already set means held down on purpose: nothing touched, the hold left as it was",
+  "arm: a person's plain hold (rez reads held) refuses to arm; the plain file is never touched",
   async (h) => {
-    plant(h.s.hold, "held by a person\n");
-    arm(h);
-    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    plant(h.s.plainHold, "held by a person\n");
     assert.match(
-      state(h).swap?.why ?? "",
-      /rez hold is already set: held down on purpose/u,
+      await arm(h),
+      /^not armed: the seat's rez reads it as held: held down on purpose$/u,
     );
-    assert.equal(readFileSync(h.s.hold, "utf8"), "held by a person\n");
+    assert.equal(readFileSync(h.s.plainHold, "utf8"), "held by a person\n");
+    assert.ok(!h.r.events.some((e) => e.path === h.s.plainHold));
+  },
+);
+
+withSeat(
+  "pre-stop: a hold set after arming (rez reads held) abandons before the stop; nothing of it touched",
+  async (h) => {
+    await arm(h);
+    h.world.onSleep = () => {
+      h.world.onSleep = undefined;
+      mkdirSync(h.s.holdDir, { mode: 0o700 });
+      plant(join(h.s.holdDir, "another-tool"), "held\n");
+    };
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.match(state(h).swap?.why ?? "", /held down on purpose/u);
+    assert.equal(
+      readFileSync(join(h.s.holdDir, "another-tool"), "utf8"),
+      "held\n",
+    );
+    assert.equal(existsSync(h.s.hold), false);
     assert.deepEqual(h.procs.terms, []);
-    assert.equal(liveText(h.s), h.s.liveBytes);
+  },
+);
+
+withSeat(
+  "arm: an older rez that can't answer --is-held (it would ignore the hold dir) refuses",
+  async (h) => {
+    h.world.rezAnswer = () => ({ unsupported: "exit 64" });
+    assert.match(
+      await arm(h),
+      /^not armed: the seat's rez reader doesn't support the hold dir \(needs frond-fleet >= 0\.2\.30\) \(exit 64\)$/u,
+    );
+    assert.equal(state(h).swap, null);
+  },
+);
+
+withSeat(
+  "take: a reader that doesn't see the swap's hold once it is set: released and abandoned, never stopped",
+  async (h) => {
+    h.world.rezAnswer = () => "not-held";
+    await arm(h);
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    assert.match(state(h).swap?.why ?? "", /does not read it as held/u);
+    assert.deepEqual(h.procs.terms, []);
+    assert.equal(existsSync(h.s.hold), false);
   },
 );
 
 withSeat(
   "pre-stop: a pane that doesn't read idle skips; a turn that opens between the idle read and the signal goes back to armed",
   async (h) => {
-    arm(h);
+    await arm(h);
     h.world.captures = [BUSY];
     assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "armed");
     assert.equal(existsSync(h.s.hold), false, "no hold taken");
@@ -805,7 +924,7 @@ withSeat(
 withSeat(
   "pre-stop: a pane that runs another process than the holder's is a wrong config: abandoned",
   async (h) => {
-    arm(h);
+    await arm(h);
     h.world.panePid = 7777;
     assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
     assert.match(
@@ -819,7 +938,7 @@ withSeat(
 withSeat(
   "stop: the stopping phase can't be written ahead: never signalled, nothing said, the hold released",
   async (h) => {
-    arm(h);
+    await arm(h);
     h.deps.save = (ear, value) => {
       if (parseSwapState(value).swap?.phase === "stopping") {
         throw new Error("no space left");
@@ -838,7 +957,7 @@ withSeat(
 withSeat(
   "stop: a process that outlives SIGTERM: abandoned at the bound, said once, nothing written, no SIGKILL",
   async (h) => {
-    arm(h);
+    await arm(h);
     h.procs.stubborn.add(CLAUDE);
     const start = h.clock.now();
     assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
@@ -886,7 +1005,7 @@ for (const [name, change, why] of preRename) {
   withSeat(
     `pre-rename: ${name}: nothing written, the temp removed, the seat resumes on the old account`,
     async (h) => {
-      arm(h);
+      await arm(h);
       const temp = join(h.s.dir, SWAP_TEMP_NAME);
       h.r.hooks.afterWrite = (path) => {
         if (path === temp) change(h);
@@ -906,7 +1025,7 @@ for (const [name, change, why] of preRename) {
 withSeat(
   "pre-rename: the live file rewritten after the stop (a write-back before the rename): nothing written",
   async (h) => {
-    arm(h);
+    await arm(h);
     const temp = join(h.s.dir, SWAP_TEMP_NAME);
     h.r.hooks.afterWrite = (path) => {
       if (path === temp)
@@ -927,7 +1046,7 @@ withSeat(
 withSeat(
   "q6: a reused pid with another dir is no writer, and the pane's shell above Claude Code is never read",
   async (h) => {
-    arm(h);
+    await arm(h);
     const temp = join(h.s.dir, SWAP_TEMP_NAME);
     h.r.hooks.afterWrite = (path) => {
       if (path === temp) h.procs.table.set(SH, "/some/other/config");
@@ -940,7 +1059,7 @@ withSeat(
 withSeat(
   "write: another daemon holding the seat dir's lock: nothing written",
   async (h) => {
-    arm(h);
+    await arm(h);
     const other = lockSeatSwap(h.s.dir);
     assert.notEqual(other, "held");
     try {
@@ -1030,7 +1149,7 @@ for (const [name, change, why] of shapes) {
   withSeat(
     `write: the target's stored file is ${name}: refused at the byte read, nothing written`,
     async (h) => {
-      arm(h);
+      await arm(h);
       change(h);
       assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
       assert.match(state(h).swap?.why ?? "", why);
@@ -1077,7 +1196,7 @@ const liveShapes: Array<[string, (h: Rig) => void, RegExp]> = [
 ];
 for (const [name, change, why] of liveShapes) {
   withSeat(`write: ${name}: refused, nothing written`, async (h) => {
-    arm(h);
+    await arm(h);
     // After the stop: these are checked at the write, not in the plan.
     h.procs.onTerm = ((original) => (pid: number) => {
       original?.(pid);
@@ -1093,7 +1212,7 @@ for (const [name, change, why] of liveShapes) {
 withSeat(
   "write: the live file rewritten between the stop and the backup: refused by its generation",
   async (h) => {
-    arm(h);
+    await arm(h);
     const lock = h.deps.lock;
     h.deps.lock = (dir) => {
       plant(h.s.live, creds(DUMMY.writeBack, DUMMY.liveRefresh));
@@ -1111,7 +1230,7 @@ withSeat(
 withSeat(
   "write: the live file a symlink after the stop: refused by O_NOFOLLOW",
   async (h) => {
-    arm(h);
+    await arm(h);
     h.procs.onTerm = ((original) => (pid: number) => {
       original?.(pid);
       const real = join(h.s.root, "live-elsewhere.json");
@@ -1133,7 +1252,7 @@ withSeat(
 withSeat(
   "rollback: a write-back after the rename (read-back false) restores the outgoing login; the target is ineligible",
   async (h) => {
-    arm(h);
+    await arm(h);
     let once = false;
     h.r.hooks.afterRename = (_from, to) => {
       if (to === h.s.live && !once) {
@@ -1170,9 +1289,9 @@ withSeat(
     assert.deepEqual(h.typing, [true, false]);
     // Never twice, and the target stays out until a person clears it.
     assert.equal(await h.swap.rollback(EAR, "again"), "none");
-    assert.match(arm(h), /spare is marked ineligible/u);
+    assert.match(await arm(h), /spare is marked ineligible/u);
     assert.equal(h.swap.clearIneligible(EAR, "spare"), true);
-    assert.match(arm(h), /^armed/u);
+    assert.match(await arm(h), /^armed/u);
     leaksNothing(h);
   },
 );
@@ -1180,7 +1299,7 @@ withSeat(
 withSeat(
   "rollback: a later trigger (§4's, e.g. a mislabelled target after resume) on a written swap",
   async (h) => {
-    arm(h);
+    await arm(h);
     assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "written");
     // A Claude Code runs for the seat: the rollback waits (not consumed).
     h.world.attached = true;
@@ -1210,7 +1329,7 @@ withSeat(
 withSeat(
   "rollback failing: the backup unusable: halted, left stopped with the rez hold kept, said once",
   async (h) => {
-    arm(h);
+    await arm(h);
     let once = false;
     h.r.hooks.afterRename = (_from, to) => {
       if (to === h.s.live && !once) {
@@ -1246,9 +1365,9 @@ withSeat(
 withSeat(
   "restart while armed: abandoned, nothing touched, nothing said",
   async (h) => {
-    arm(h);
+    await arm(h);
     const after = h.restart();
-    assert.equal(after.recover(EAR), "abandoned");
+    assert.equal(await after.recover(EAR), "abandoned");
     assert.deepEqual(h.said, []);
     untouched(h);
   },
@@ -1257,7 +1376,7 @@ withSeat(
 withSeat(
   "restart after the hold was taken, before the stop: abandoned, the swap's own hold released",
   async (h) => {
-    arm(h);
+    await arm(h);
     let reads = 0;
     const tmux = h.deps.tmux;
     h.deps.tmux = async (argv) => {
@@ -1268,7 +1387,7 @@ withSeat(
     assert.ok(existsSync(h.s.hold), "the dead daemon left its hold");
     assert.equal(phase(h), "armed");
     h.deps.tmux = tmux;
-    assert.equal(h.restart().recover(EAR), "abandoned");
+    assert.equal(await h.restart().recover(EAR), "abandoned");
     untouched(h);
   },
 );
@@ -1276,13 +1395,13 @@ withSeat(
 withSeat(
   "restart while stopping: abandoned, nothing written, the hold released",
   async (h) => {
-    arm(h);
+    await arm(h);
     h.procs.onTerm = () => {
       h.r.dead = true;
     };
     await h.swap.seam(EAR, SESSION, CLAUDE);
     assert.equal(phase(h), "stopping");
-    assert.equal(h.restart().recover(EAR), "abandoned");
+    assert.equal(await h.restart().recover(EAR), "abandoned");
     assert.equal(liveText(h.s), h.s.liveBytes);
     assert.equal(existsSync(h.s.hold), false);
     assert.match(
@@ -1295,7 +1414,7 @@ withSeat(
 withSeat(
   "restart while stopped: abandoned under the lock, nothing written",
   async (h) => {
-    arm(h);
+    await arm(h);
     const lock = h.deps.lock;
     h.deps.lock = (dir) => {
       h.r.dead = true;
@@ -1304,7 +1423,7 @@ withSeat(
     await h.swap.seam(EAR, SESSION, CLAUDE);
     assert.equal(phase(h), "stopped");
     h.deps.lock = lock;
-    assert.equal(h.restart().recover(EAR), "abandoned");
+    assert.equal(await h.restart().recover(EAR), "abandoned");
     assert.equal(liveText(h.s), h.s.liveBytes);
     assert.equal(existsSync(h.s.hold), false);
   },
@@ -1313,7 +1432,7 @@ withSeat(
 withSeat(
   "restart while writing, before the rename: the live file is the backup, so abandoned and the temp removed",
   async (h) => {
-    arm(h);
+    await arm(h);
     h.r.hooks.beforeRename = () => {
       h.r.dead = true;
     };
@@ -1321,7 +1440,7 @@ withSeat(
     assert.equal(phase(h), "writing");
     assert.ok(tempThere(h.s), "the dead daemon left its temp");
     h.r.hooks = {};
-    assert.equal(h.restart().recover(EAR), "abandoned");
+    assert.equal(await h.restart().recover(EAR), "abandoned");
     assert.equal(liveText(h.s), h.s.liveBytes);
     assert.equal(tempThere(h.s), false);
     assert.equal(existsSync(h.s.hold), false);
@@ -1331,14 +1450,14 @@ withSeat(
 withSeat(
   "restart while writing, after the rename: the live file is the target's bytes, so written",
   async (h) => {
-    arm(h);
+    await arm(h);
     h.r.hooks.afterRename = () => {
       h.r.dead = true;
     };
     await h.swap.seam(EAR, SESSION, CLAUDE);
     assert.equal(phase(h), "writing");
     h.r.hooks = {};
-    assert.equal(h.restart().recover(EAR), "written");
+    assert.equal(await h.restart().recover(EAR), "written");
     assert.equal(liveText(h.s), creds(DUMMY.spare, DUMMY.spareRefresh));
     assert.ok(existsSync(h.s.hold), "kept for the resume step");
   },
@@ -1347,7 +1466,7 @@ withSeat(
 withSeat(
   "restart while rolling back: before its rename, halted (never twice); after it, rolled back",
   async (h) => {
-    arm(h);
+    await arm(h);
     let renames = 0;
     h.r.hooks.afterRename = (_from, to) => {
       if (to === h.s.live && ++renames === 1)
@@ -1359,7 +1478,7 @@ withSeat(
     await h.swap.seam(EAR, SESSION, CLAUDE);
     assert.equal(phase(h), "rolling_back");
     h.r.hooks = {};
-    assert.equal(h.restart().recover(EAR), "halted");
+    assert.equal(await h.restart().recover(EAR), "halted");
     assert.ok(existsSync(h.s.hold));
   },
 );
@@ -1367,7 +1486,7 @@ withSeat(
 withSeat(
   "restart while rolling back, after its rename: rolled back, the hold released",
   async (h) => {
-    arm(h);
+    await arm(h);
     let renames = 0;
     h.r.hooks.afterRename = (_from, to) => {
       renames += to === h.s.live ? 1 : 0;
@@ -1378,7 +1497,7 @@ withSeat(
     await h.swap.seam(EAR, SESSION, CLAUDE);
     assert.equal(phase(h), "rolling_back");
     h.r.hooks = {};
-    assert.equal(h.restart().recover(EAR), "rolled_back");
+    assert.equal(await h.restart().recover(EAR), "rolled_back");
     assert.equal(liveText(h.s), h.s.liveBytes);
     assert.equal(existsSync(h.s.hold), false);
   },
@@ -1409,7 +1528,10 @@ test("state: nothing stored is a fresh state; anything malformed is refused, nev
 // ---- config ------------------------------------------------------------------------------------
 
 test("config: the swap is off by default, refused when on (each missing piece named), and never names a path", () => {
-  const dir = "/seat/secret-dir/.claude";
+  const seatRoot = mkdtempSync(join(tmpdir(), "account-swap-secret-dir-seat-"));
+  after(() => rmSync(seatRoot, { recursive: true, force: true }));
+  const dir = join(seatRoot, "config");
+  mkdirSync(dir);
   const base = {
     target: "claude-channel",
     dms: true,
@@ -1433,7 +1555,8 @@ test("config: the swap is off by default, refused when on (each missing piece na
   const swapOn = {
     enabled: true,
     backupDir: "/stored/secret-dir-backups",
-    rezHoldFile: "/state/secret-dir/rez.disabled",
+    rezHoldDir: "/state/secret-dir/rez.disabled.d",
+    rezScript: "/opt/secret-dir/seat-rez.sh",
   };
   const messages: string[] = [];
   const refuses = (extra: Record<string, unknown>, pattern: RegExp) => {
@@ -1469,8 +1592,16 @@ test("config: the swap is off by default, refused when on (each missing piece na
     /swap\.backupDir must be an absolute directory path/u,
   );
   refuses(
-    { accountFlip: { swap: { rezHoldFile: "/a/../b" } } },
-    /swap\.rezHoldFile must be an absolute file path/u,
+    { accountFlip: { swap: { rezHoldDir: "/a/../b.d" } } },
+    /swap\.rezHoldDir must be an absolute directory path/u,
+  );
+  refuses(
+    { accountFlip: { swap: { rezHoldDir: "/state/rez.disabled" } } },
+    /swap\.rezHoldDir must be the seat's SEAT_REZ_DISABLED path with \.d appended/u,
+  );
+  refuses(
+    { accountFlip: { swap: { rezScript: "seat-rez.sh" } } },
+    /swap\.rezScript must be an absolute file path/u,
   );
   refuses(
     { accountFlip: { enabled: true, dryRun: false } },
@@ -1493,8 +1624,12 @@ test("config: the swap is off by default, refused when on (each missing piece na
     /swap\.backupDir is required/u,
   );
   refuses(
-    flip({ ...swapOn, rezHoldFile: undefined }),
-    /swap\.rezHoldFile is required/u,
+    flip({ ...swapOn, rezHoldDir: undefined }),
+    /swap\.rezHoldDir is required: .*frond-fleet >= 0\.2\.30/u,
+  );
+  refuses(
+    flip({ ...swapOn, rezScript: undefined }),
+    /swap\.rezScript is required: .*--is-held/u,
   );
   refuses(
     flip({ ...swapOn, backupDir: `${dir}/backups` }),
@@ -1536,7 +1671,7 @@ withSeat(
   async (h) => {
     h.procs.table.set(LANE, h.s.dir);
     h.procs.kids.set(CLAUDE, [SH, LANE]);
-    arm(h);
+    await arm(h);
     assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
     stoppedNothingWritten(
       h,
@@ -1552,7 +1687,7 @@ withSeat(
   async (h) => {
     h.procs.table.set(LANE, undefined);
     h.procs.kids.set(SH, [SHIM, LANE]);
-    arm(h);
+    await arm(h);
     assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
     stoppedNothingWritten(
       h,
@@ -1566,7 +1701,7 @@ withSeat(
   async (h) => {
     h.procs.table.set(LANE, "/another/config");
     h.procs.kids.set(CLAUDE, [SH, LANE]);
-    arm(h);
+    await arm(h);
     assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "written");
   },
 );
@@ -1575,7 +1710,7 @@ withSeat(
   "no live writer: Claude Code's tree can't be walked before the stop: never signalled",
   async (h) => {
     h.procs.unreadable.add(CLAUDE);
-    arm(h);
+    await arm(h);
     assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
     assert.match(state(h).swap?.why ?? "", /process tree can't be read/u);
     assert.deepEqual(h.said, []);
@@ -1585,7 +1720,7 @@ withSeat(
 
 // ---- review fixes: a state that can't be read is never acted on or overwritten ---------------
 
-const unreadableStates: Array<[string, (h: Rig) => void]> = [
+const unreadableStates: Array<[string, (h: Rig) => void | Promise<void>]> = [
   [
     "its load throws",
     (h) => {
@@ -1597,8 +1732,8 @@ const unreadableStates: Array<[string, (h: Rig) => void]> = [
   ["it is not JSON", (h) => h.store.set(EAR, "{")],
   [
     "a field fails its check",
-    (h) => {
-      arm(h);
+    async (h) => {
+      await arm(h);
       const value = JSON.parse(h.store.get(EAR) ?? "{}") as {
         swap: Record<string, unknown>;
       };
@@ -1611,15 +1746,15 @@ for (const [name, setup] of unreadableStates) {
   withSeat(
     `state: when ${name}, arm, seam, recover and rollback refuse and nothing overwrites it`,
     async (h) => {
-      setup(h);
+      await setup(h);
       const before = h.store.get(EAR);
       const swap = h.restart();
       assert.match(
-        swap.arm(EAR, { target: "spare", origin: "epoch-0" }),
+        await swap.arm(EAR, { target: "spare", origin: "epoch-0" }),
         /^not armed: the swap's stored state .*; nothing acts until a person repairs it$/u,
       );
       assert.equal(await swap.seam(EAR, SESSION, CLAUDE), "unreadable");
-      assert.equal(swap.recover(EAR), "unreadable");
+      assert.equal(await swap.recover(EAR), "unreadable");
       assert.equal(await swap.rollback(EAR, "a later trigger"), "unreadable");
       assert.equal(swap.clearIneligible(EAR, "spare"), false);
       assert.match(JSON.stringify(swap.view(EAR)), /"unreadable":"/u);
@@ -1640,7 +1775,7 @@ withSeat(
     h.deps.say = () => {
       throw new Error("the room is down");
     };
-    arm(h);
+    await arm(h);
     chmodSync(join(h.s.store, "spare.json"), 0o644);
     assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
     assert.equal(liveText(h.s), h.s.liveBytes);
@@ -1660,7 +1795,7 @@ withSeat(
     h.deps.typing = () => {
       throw new Error("typing gone");
     };
-    arm(h);
+    await arm(h);
     assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "written");
     assert.equal(liveText(h.s), creds(DUMMY.spare, DUMMY.spareRefresh));
   },
@@ -1672,7 +1807,7 @@ withSeat(
     h.deps.say = () => {
       throw new Error("the room is down");
     };
-    arm(h);
+    await arm(h);
     let once = false;
     h.r.hooks.afterRename = (_from, to) => {
       if (to === h.s.live && !once) {
@@ -1689,7 +1824,7 @@ withSeat(
 withSeat(
   "save: written can't be saved: halted honestly, the good swap not rolled back; recover finds it written",
   async (h) => {
-    arm(h);
+    await arm(h);
     const save = h.deps.save;
     h.deps.save = (ear, value) => {
       if (parseSwapState(value).swap?.phase === "written") {
@@ -1709,7 +1844,8 @@ withSeat(
       phaseNow === "writing" || phaseNow === "halted",
       String(phaseNow),
     );
-    if (phaseNow === "writing") assert.equal(after.recover(EAR), "written");
+    if (phaseNow === "writing")
+      assert.equal(await after.recover(EAR), "written");
   },
 );
 
@@ -1718,7 +1854,7 @@ withSeat(
 withSeat(
   "temp: its write fails: the temp removed by identity, the errno logged, and the next swap is not blocked",
   async (h) => {
-    arm(h);
+    await arm(h);
     const temp = join(h.s.dir, SWAP_TEMP_NAME);
     let once = false;
     h.r.hooks.beforeWrite = (path) => {
@@ -1736,7 +1872,7 @@ withSeat(
     h.procs.table.set(SH, h.s.dir);
     h.procs.table.set(SHIM, h.s.dir);
     h.world.attached = true;
-    assert.match(arm(h), /^armed/u);
+    assert.match(await arm(h), /^armed/u);
     assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "written");
   },
 );
@@ -1744,7 +1880,7 @@ withSeat(
 withSeat(
   "temp: the created temp fails its own check: removed by identity",
   async (h) => {
-    arm(h);
+    await arm(h);
     const temp = join(h.s.dir, SWAP_TEMP_NAME);
     h.r.hooks.uid = (path) => (path === temp ? 12345 : undefined);
     assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
@@ -1755,7 +1891,7 @@ withSeat(
 withSeat(
   "restart between the temp's creation and its bytes: recover removes it by its recorded identity",
   async (h) => {
-    arm(h);
+    await arm(h);
     const temp = join(h.s.dir, SWAP_TEMP_NAME);
     h.r.hooks.beforeWrite = (path) => {
       if (path === temp) h.r.dead = true;
@@ -1764,7 +1900,7 @@ withSeat(
     assert.ok(tempThere(h.s), "the dead daemon left an empty temp");
     assert.match(state(h).swap?.temp ?? "", /^\d+:\d+$/u);
     h.r.hooks = {};
-    assert.equal(h.restart().recover(EAR), "abandoned");
+    assert.equal(await h.restart().recover(EAR), "abandoned");
     assert.equal(tempThere(h.s), false);
     assert.equal(existsSync(h.s.hold), false);
   },
@@ -1774,7 +1910,7 @@ withSeat(
   "temp: a leftover temp that isn't this swap's is never removed",
   async (h) => {
     plant(join(h.s.dir, SWAP_TEMP_NAME), "someone else's");
-    arm(h);
+    await arm(h);
     assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
     assert.match(state(h).swap?.why ?? "", /already exists/u);
     assert.equal(
@@ -1789,7 +1925,7 @@ withSeat(
 withSeat(
   "hold: its write fails: the half-written hold removed, nothing stopped",
   async (h) => {
-    arm(h);
+    await arm(h);
     h.r.hooks.beforeWrite = (path) => {
       if (path === h.s.hold) {
         throw Object.assign(new Error("disk"), { code: "EIO" });
@@ -1801,27 +1937,30 @@ withSeat(
 );
 
 withSeat(
-  "hold: its directory is fsynced after it is made and after it is removed",
+  "hold: made 0700 if absent, the file 0600, its dir fsynced after it is made and after it is removed",
   async (h) => {
-    arm(h);
+    await arm(h);
     h.world.captures = [IDLE_BOX, BUSY];
     assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "armed");
     const ev = h.r.events;
+    assert.ok(ev.some((e) => e.op === "mkdir" && e.path === h.s.holdDir));
+    assert.equal(lstatSync(h.s.holdDir).mode & 0o777, 0o700);
     const made = ev.findIndex((e) => e.op === "write" && e.path === h.s.hold);
-    const gone = ev.findIndex(
-      (e) =>
-        e.op === "unlink" &&
-        e.path.startsWith(`${h.s.hold}.frond-ear-release-`),
-    );
-    const dir = dirname(h.s.hold);
+    const gone = ev.findIndex((e) => e.op === "unlink" && e.path === h.s.hold);
+    assert.equal(ev[made]?.mode, 0o600);
     assert.ok(made >= 0 && gone > made);
     assert.ok(
       ev.some(
-        (e, i) => i > made && i < gone && e.op === "fsync" && e.path === dir,
+        (e, i) =>
+          i > made && i < gone && e.op === "fsync" && e.path === h.s.holdDir,
       ),
     );
     assert.ok(
-      ev.some((e, i) => i > gone && e.op === "fsync" && e.path === dir),
+      ev.some((e, i) => i > gone && e.op === "fsync" && e.path === h.s.holdDir),
+    );
+    assert.ok(
+      !ev.some((e) => e.op === "rename" && e.path === h.s.hold),
+      "no capture",
     );
   },
 );
@@ -1829,25 +1968,26 @@ withSeat(
 withSeat(
   "restart between taking the hold and recording it: the intent was recorded first, so recover releases it",
   async (h) => {
-    arm(h);
+    await arm(h);
     h.r.hooks.afterWrite = (path) => {
       if (path === h.s.hold) h.r.dead = true;
     };
     await h.swap.seam(EAR, SESSION, CLAUDE);
     assert.ok(existsSync(h.s.hold));
     h.r.hooks = {};
-    assert.equal(h.restart().recover(EAR), "abandoned");
+    assert.equal(await h.restart().recover(EAR), "abandoned");
     assert.equal(existsSync(h.s.hold), false);
     untouched(h);
   },
 );
 
 withSeat(
-  "hold: the config's hold path changes between taking and releasing: the file taken is the one released",
+  "hold: the config's hold dir changes between taking and releasing: the file taken is the one released",
   async (h) => {
-    arm(h);
-    const other = join(h.s.root, "another-hold");
-    plant(other, "a person's hold\n");
+    await arm(h);
+    const other = join(h.s.root, "another.d");
+    mkdirSync(other, { mode: 0o700 });
+    plant(join(other, "frond-ear-swap.scribe"), "not this swap's\n");
     let reads = 0;
     const tmux = h.deps.tmux;
     h.deps.tmux = async (argv) => {
@@ -1857,7 +1997,7 @@ withSeat(
           ...config,
           accountFlip: {
             ...config.accountFlip,
-            swap: { ...config.accountFlip.swap, rezHoldFile: other },
+            swap: { ...config.accountFlip.swap, rezHoldDir: other },
           },
         });
         return { code: 0, stdout: `%7 ${PANE_PID + 1}\n` };
@@ -1866,7 +2006,10 @@ withSeat(
     };
     assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "armed");
     assert.equal(existsSync(h.s.hold), false, "the hold taken is released");
-    assert.equal(readFileSync(other, "utf8"), "a person's hold\n");
+    assert.equal(
+      readFileSync(join(other, "frond-ear-swap.scribe"), "utf8"),
+      "not this swap's\n",
+    );
   },
 );
 
@@ -1875,7 +2018,7 @@ withSeat(
 withSeat(
   "restart after the rename, once the target's access token has expired: still recognised as written",
   async (h) => {
-    arm(h);
+    await arm(h);
     h.r.hooks.afterRename = () => {
       h.r.dead = true;
     };
@@ -1883,14 +2026,14 @@ withSeat(
     assert.equal(phase(h), "writing");
     h.r.hooks = {};
     h.clock.advance(2 * 3_600_000);
-    assert.equal(h.restart().recover(EAR), "written");
+    assert.equal(await h.restart().recover(EAR), "written");
   },
 );
 
 withSeat(
   "lock: a throwing lock never escapes write, recover or rollback, and its code is logged",
   async (h) => {
-    arm(h);
+    await arm(h);
     const lock = h.deps.lock;
     h.deps.lock = () => {
       throw Object.assign(new Error("lock"), { code: "EACCES" });
@@ -1907,7 +2050,7 @@ withSeat(
     h.procs.table.set(SH, h.s.dir);
     h.procs.table.set(SHIM, h.s.dir);
     h.world.attached = true;
-    arm(h);
+    await arm(h);
     assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "written");
     h.deps.lock = () => {
       throw Object.assign(new Error("lock"), { code: "EACCES" });
@@ -1918,14 +2061,14 @@ withSeat(
     };
     value.swap.phase = "writing";
     h.store.set(EAR, JSON.stringify(value));
-    assert.equal(h.restart().recover(EAR), "writing");
+    assert.equal(await h.restart().recover(EAR), "writing");
   },
 );
 
 withSeat(
   "lock: recover and rollback skipping on a held lock say so in the log",
   async (h) => {
-    arm(h);
+    await arm(h);
     assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "written");
     const other = lockSeatSwap(h.s.dir);
     assert.notEqual(other, "held");
@@ -1936,7 +2079,7 @@ withSeat(
       };
       value.swap.phase = "writing";
       h.store.set(EAR, JSON.stringify(value));
-      assert.equal(h.restart().recover(EAR), "writing");
+      assert.equal(await h.restart().recover(EAR), "writing");
     } finally {
       if (other !== "held") other.release();
     }
@@ -1966,7 +2109,7 @@ function flipBack(h: Rig): void {
 
 withSeat(
   "q5: a flip back to an account with a backup newer than its stored file is refused at arm",
-  (h) => {
+  async (h) => {
     flipBack(h);
     mainBackup(
       h,
@@ -1974,7 +2117,7 @@ withSeat(
       NOW,
     );
     assert.match(
-      h.swap.arm(EAR, { target: "main", origin: "epoch-0" }),
+      await h.swap.arm(EAR, { target: "main", origin: "epoch-0" }),
       /^not armed: account main has a backup newer than its stored file; which copy a flip back uses is open \(#181 q5\)/u,
     );
   },
@@ -1985,7 +2128,7 @@ withSeat(
   async (h) => {
     flipBack(h);
     assert.match(
-      h.swap.arm(EAR, { target: "main", origin: "epoch-0" }),
+      await h.swap.arm(EAR, { target: "main", origin: "epoch-0" }),
       /^armed/u,
     );
     h.world.onSleep = () => {
@@ -2021,121 +2164,202 @@ withSeat(
       creds(DUMMY.live, DUMMY.liveRefresh),
     );
     assert.match(
-      h.swap.arm(EAR, { target: "main", origin: "epoch-0" }),
+      await h.swap.arm(EAR, { target: "main", origin: "epoch-0" }),
       /^armed/u,
     );
   },
 );
 
-withSeat("arm: refused while the live credentials file is absent", (h) => {
-  rmSync(h.s.live);
-  assert.match(
-    arm(h),
-    /^not armed: the seat's live credentials file is absent or unreadable/u,
-  );
-});
+withSeat(
+  "arm: refused while the live credentials file is absent",
+  async (h) => {
+    rmSync(h.s.live);
+    assert.match(
+      await arm(h),
+      /^not armed: the seat's live credentials file is absent or unreadable/u,
+    );
+  },
+);
 
-// ---- fe#184: the rez hold is captured, never unlinked by name -----------------------------
+// ---- fe#184: the rez hold is the swap's own file in the hold dir --------------------------
 
 const PERSON = "a person's hold\n";
 
 withSeat(
-  "hold witness: a person replaces the hold just as it is released: theirs survives at its path, and the swap halts",
+  "hold witness: a rez poll between every step of take, check and release reads held from the hold's creation to its unlink, and a person's plain hold is never touched",
   async (h) => {
-    arm(h);
-    h.world.captures = [IDLE_BOX, BUSY];
-    h.r.hooks.beforeRename = (from) => {
-      if (from === h.s.hold) plant(h.s.hold, PERSON);
+    await arm(h);
+    const polls: Array<{ op: string; path: string; held: boolean }> = [];
+    h.r.hooks.afterOp = (op, path) => {
+      polls.push({ op, path, held: rezHeld(h.s.plainHold) });
     };
-    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "halted");
-    assert.equal(
-      readFileSync(h.s.hold, "utf8"),
-      PERSON,
-      "the person's hold is back",
+    // A person holds the seat too, once the swap's hold is set: theirs must outlive the swap's.
+    h.r.hooks.afterWrite = (path) => {
+      if (path === h.s.hold) plant(h.s.plainHold, PERSON);
+    };
+    chmodSync(join(h.s.store, "spare.json"), 0o644);
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    const created = polls.findIndex(
+      (p) => p.op === "open" && p.path === h.s.hold,
     );
-    assert.deepEqual(
-      readdirSync(dirname(h.s.hold)).filter((name) =>
-        name.includes("frond-ear-release"),
-      ),
-      [],
-      "nothing left captured",
+    const removed = polls.findIndex(
+      (p) => p.op === "unlink" && p.path === h.s.hold,
     );
+    assert.ok(created >= 0 && removed > created, JSON.stringify(polls));
+    assert.ok(
+      polls.slice(created, removed).every((p) => p.held),
+      "held throughout",
+    );
+    assert.ok(
+      polls.slice(removed).every((p) => p.held),
+      "the person's hold still holds",
+    );
+    assert.equal(readFileSync(h.s.plainHold, "utf8"), PERSON);
+    assert.ok(
+      !h.r.events.some((e) => e.path === h.s.plainHold),
+      "never opened, renamed or removed",
+    );
+    assert.equal(await rezSays(h), "held");
+    assert.equal(state(h).swap?.rezAfter, "held");
     assert.match(
-      state(h).swap?.why ?? "",
-      /rez hold is no longer this swap's/u,
-    );
-    assert.equal(
-      state(h).swap?.hold,
-      null,
-      "never retried against a hold that isn't ours",
-    );
-    assert.deepEqual(h.procs.terms, []);
-  },
-);
-
-withSeat(
-  "hold witness: a new hold appears while a person's captured one is being put back: both survive, link refuses to overwrite",
-  async (h) => {
-    arm(h);
-    h.world.captures = [IDLE_BOX, BUSY];
-    h.r.hooks.beforeRename = (from) => {
-      if (from === h.s.hold) plant(h.s.hold, PERSON);
-    };
-    h.r.hooks.beforeLink = (_from, to) => {
-      if (to === h.s.hold) plant(h.s.hold, "a newer hold\n");
-    };
-    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "halted");
-    assert.equal(readFileSync(h.s.hold, "utf8"), "a newer hold\n");
-    const kept = readdirSync(dirname(h.s.hold)).filter((name) =>
-      name.includes("frond-ear-release"),
-    );
-    assert.equal(
-      kept.length,
-      1,
-      "the person's captured hold is kept, not deleted",
-    );
-    assert.equal(
-      readFileSync(join(dirname(h.s.hold), kept[0] ?? ""), "utf8"),
-      PERSON,
+      h.said.at(-1) ?? "",
+      /rez reads it as held, so it stays down$/u,
     );
   },
 );
 
 withSeat(
-  "hold: released by capture (rename to a private name), its nonce checked on the captured file, then unlinked",
+  "hold witness: without a person's hold, the poll reads held from creation to unlink and not held after; the room hears that",
   async (h) => {
-    arm(h);
-    h.world.captures = [IDLE_BOX, BUSY];
-    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "armed");
-    const ev = h.r.events;
-    const capture = ev.findIndex(
-      (e) =>
-        e.op === "rename" &&
-        e.path === h.s.hold &&
-        (e.to ?? "").includes("frond-ear-release"),
+    await arm(h);
+    const polls: Array<{ op: string; path: string; held: boolean }> = [];
+    h.r.hooks.afterOp = (op, path) => {
+      polls.push({ op, path, held: rezHeld(h.s.plainHold) });
+    };
+    chmodSync(join(h.s.store, "spare.json"), 0o644);
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
+    const created = polls.findIndex(
+      (p) => p.op === "open" && p.path === h.s.hold,
     );
-    assert.ok(capture >= 0, JSON.stringify(ev));
-    assert.ok(
-      !ev.some((e) => e.op === "unlink" && e.path === h.s.hold),
-      "never unlinked by its shared name",
+    const removed = polls.findIndex(
+      (p) => p.op === "unlink" && p.path === h.s.hold,
     );
     assert.ok(
-      ev.some(
-        (e, i) =>
-          i > capture && e.op === "unlink" && e.path === ev[capture]?.to,
-      ),
+      polls.slice(0, created).every((p) => !p.held),
+      "not held before it",
     );
-    assert.equal(existsSync(h.s.hold), false);
+    assert.ok(polls.slice(created, removed).every((p) => p.held));
+    assert.ok(polls.slice(removed).every((p) => !p.held));
+    assert.equal(await rezSays(h), "not-held");
+    assert.equal(state(h).swap?.rezAfter, "not-held");
+    assert.match(
+      h.said.at(-1) ?? "",
+      /rez reads it as not held, so it resumes on main$/u,
+    );
   },
 );
+
+/**
+ * One EIO at one step of take, nonce-check or release (an op on a path, the nth such call),
+ * during a swap that takes the hold, stops the seat and then abandons (a target refused at the
+ * byte read).
+ */
+const holdFaults: Array<
+  [
+    string,
+    (h: Rig) => [string, string, boolean | null, number],
+    "take" | "release",
+  ]
+> = [
+  ["making the hold dir", (h) => ["mkdir", h.s.holdDir, null, 1], "take"],
+  ["creating the hold file", (h) => ["open", h.s.hold, true, 1], "take"],
+  ["writing the nonce", (h) => ["write", h.s.hold, null, 1], "take"],
+  ["fsyncing the hold file", (h) => ["fsync", h.s.hold, null, 1], "take"],
+  [
+    "fsyncing the dir after the create",
+    (h) => ["fsync", h.s.holdDir, null, 1],
+    "take",
+  ],
+  [
+    "opening the hold to check its nonce",
+    (h) => ["open", h.s.hold, false, 1],
+    "release",
+  ],
+  ["reading the nonce", (h) => ["read", h.s.hold, null, 1], "release"],
+  ["unlinking the hold", (h) => ["unlink", h.s.hold, null, 1], "release"],
+  [
+    "fsyncing the dir after the unlink",
+    (h) => ["fsync", h.s.holdDir, null, 2],
+    "release",
+  ],
+];
+for (const [name, spec, stage] of holdFaults) {
+  withSeat(
+    `hold fault: an EIO ${name} leaves the hold effective, and record and room line say what rez reads`,
+    async (h) => {
+      const [op, path, creating, nth] = spec(h);
+      let seen = 0;
+      h.r.hooks.fault = (o, p, c) =>
+        o === op &&
+        p === path &&
+        (creating === null || c === creating) &&
+        ++seen === nth;
+      chmodSync(join(h.s.store, "spare.json"), 0o644);
+      await arm(h);
+      const phase = await h.swap.seam(EAR, SESSION, CLAUDE);
+      assert.ok(seen >= nth, `the fault was reached (${seen})`);
+      const says = await rezSays(h);
+      const present = existsSync(h.s.hold);
+      // Through the reader: the swap's file still there is exactly what keeps rez reading held.
+      assert.equal(
+        says === "held",
+        present,
+        `rez says ${says}, file present ${present}`,
+      );
+      if (stage === "take") {
+        assert.deepEqual(
+          h.procs.terms,
+          [],
+          "a failed take never stops the seat",
+        );
+      }
+      if (!present && h.procs.terms.length > 0) {
+        assert.equal(
+          name,
+          "fsyncing the dir after the unlink",
+          "only a completed unlink frees a stopped seat",
+        );
+      }
+      const record = state(h).swap;
+      assert.equal(
+        record?.hold !== null,
+        present,
+        "ownership on record while the file is there",
+      );
+      assert.ok(phase === "abandoned" || phase === "armed", phase);
+      for (const line of h.said) {
+        if (says === "held") assert.doesNotMatch(line, /resumes/u, line);
+        else assert.doesNotMatch(line, /stays down/u, line);
+      }
+      if (present) {
+        // And the next restart's recover releases it.
+        h.r.hooks = {};
+        await h.restart().recover(EAR);
+        assert.equal(existsSync(h.s.hold), false);
+        assert.equal(await rezSays(h), "not-held");
+        assert.equal(state(h).swap?.rezAfter, "not-held");
+      }
+    },
+  );
+}
 
 withSeat(
   "hold: a transient release failure keeps ownership recorded, says so, and a restart's recover releases it",
   async (h) => {
-    arm(h);
+    await arm(h);
     let once = false;
-    h.r.hooks.beforeRename = (from) => {
-      if (from === h.s.hold && !once) {
+    h.r.hooks.beforeUnlink = (path) => {
+      if (path === h.s.hold && !once) {
         once = true;
         throw Object.assign(new Error("busy"), { code: "EIO" });
       }
@@ -2149,10 +2373,14 @@ withSeat(
       "ownership kept",
     );
     assert.equal(state(h).swap?.holdPath, h.s.hold);
-    assert.match(h.said.at(-1) ?? "", /rez hold could not be released yet/u);
+    assert.match(
+      h.said.at(-1) ?? "",
+      /own rez hold could not be released yet/u,
+    );
+    assert.match(h.said.at(-1) ?? "", /reads it as held, so it stays down$/u);
     assert.doesNotMatch(h.said.at(-1) ?? "", /resumes on/u);
     h.r.hooks = {};
-    assert.equal(h.restart().recover(EAR), "abandoned");
+    assert.equal(await h.restart().recover(EAR), "abandoned");
     assert.equal(existsSync(h.s.hold), false, "released on retry");
     assert.equal(state(h).swap?.hold, null);
   },
@@ -2161,7 +2389,7 @@ withSeat(
 withSeat(
   "hold: a halted swap's hold is never released by recover",
   async (h) => {
-    arm(h);
+    await arm(h);
     let once = false;
     h.r.hooks.afterRename = (_from, to) => {
       if (to === h.s.live && !once) {
@@ -2173,7 +2401,7 @@ withSeat(
     };
     assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "halted");
     h.r.hooks = {};
-    assert.equal(h.restart().recover(EAR), "halted");
+    assert.equal(await h.restart().recover(EAR), "halted");
     assert.ok(existsSync(h.s.hold));
   },
 );
@@ -2186,7 +2414,7 @@ withSeat(
   "seat scan: a lane in another tmux on the seat's dir refuses before the stop: never signalled",
   async (h) => {
     h.procs.table.set(OTHER_LANE, h.s.dir);
-    arm(h);
+    await arm(h);
     assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
     assert.match(
       state(h).swap?.why ?? "",
@@ -2200,7 +2428,7 @@ withSeat(
 withSeat(
   "seat scan: a lane that starts on the seat's dir after the stop refuses before the rename",
   async (h) => {
-    arm(h);
+    await arm(h);
     const temp = join(h.s.dir, SWAP_TEMP_NAME);
     h.r.hooks.afterWrite = (path) => {
       if (path === temp) h.procs.table.set(OTHER_LANE, h.s.dir);
@@ -2219,7 +2447,7 @@ withSeat(
     const alias = join(h.s.root, "seat-alias");
     symlinkSync(h.s.dir, alias);
     h.procs.table.set(OTHER_LANE, alias);
-    arm(h);
+    await arm(h);
     assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
     assert.match(
       state(h).swap?.why ?? "",
@@ -2230,7 +2458,7 @@ withSeat(
 
 withSeat("seat scan: a process on another config dir passes", async (h) => {
   h.procs.table.set(OTHER_LANE, "/another/config");
-  arm(h);
+  await arm(h);
   assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "written");
 });
 
@@ -2238,7 +2466,7 @@ withSeat(
   "seat scan: a same-user process whose environment can't be read refuses: can't tell",
   async (h) => {
     h.procs.table.set(OTHER_LANE, undefined);
-    arm(h);
+    await arm(h);
     assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
     assert.match(state(h).swap?.why ?? "", /can't tell/u);
     untouched(h);
@@ -2249,7 +2477,7 @@ withSeat(
   "seat scan: processes that can't be listed refuse: can't tell",
   async (h) => {
     h.procs.listable = false;
-    arm(h);
+    await arm(h);
     assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "abandoned");
     assert.match(state(h).swap?.why ?? "", /can't tell/u);
     untouched(h);
@@ -2293,63 +2521,229 @@ test("seat scan on a fake /proc: same uid read for that one key only; another ui
     );
     assert.ok(!JSON.stringify(found).includes("dummy-swap"));
     assert.equal(scanSameUser(join(root, "missing"), me, 1), undefined);
+    // Only a process that exited is skipped: any other read error is "can't tell".
+    const failing =
+      (fail: Record<string, string>) =>
+      (path: string): Buffer => {
+        for (const [needle, code] of Object.entries(fail)) {
+          if (path.endsWith(needle)) {
+            throw Object.assign(new Error("injected"), { code });
+          }
+        }
+        return readFileSync(path);
+      };
+    const read = (fail: Record<string, string>) =>
+      scanSameUser(root, me, 600, failing(fail))?.sort((a, b) => a.pid - b.pid);
+    assert.deepEqual(
+      read({ "/200/status": "EACCES" })?.find((p) => p.pid === 200),
+      {
+        pid: 200,
+        configDir: undefined,
+      },
+    );
+    assert.deepEqual(
+      read({ "/200/status": "EIO" })?.find((p) => p.pid === 200),
+      {
+        pid: 200,
+        configDir: undefined,
+      },
+    );
+    assert.deepEqual(
+      read({ "/100/environ": "EACCES" })?.find((p) => p.pid === 100),
+      {
+        pid: 100,
+        configDir: undefined,
+      },
+    );
+    assert.deepEqual(
+      read({ "/100/environ": "EIO" })?.find((p) => p.pid === 100),
+      {
+        pid: 100,
+        configDir: undefined,
+      },
+    );
+    assert.equal(
+      read({ "/100/environ": "ENOENT" })?.find((p) => p.pid === 100),
+      undefined,
+    );
+    assert.equal(
+      read({ "/100/status": "ESRCH" })?.find((p) => p.pid === 100),
+      undefined,
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
 
-test("config: the swap is refused for a seat on the default ~/.claude (a process without the variable uses it unseen)", () => {
-  const dir = join(homedir(), ".claude");
+test("config: the swap is refused for a seat on the default ~/.claude, by real path (a symlink alias too), and when either can't be resolved", () => {
+  const aliasRoot = mkdtempSync(join(tmpdir(), "account-swap-alias-"));
+  after(() => rmSync(aliasRoot, { recursive: true, force: true }));
+  const alias = join(aliasRoot, "looks-like-a-seat");
+  symlinkSync(join(homedir(), ".claude"), alias);
+  const ear = (dir: string) => ({
+    target: "claude-channel",
+    dms: true,
+    attachCanary: false,
+    channels: { [CHANNEL]: { mode: "mentions" } },
+    quotaAlert: { enabled: true, chatId: CHANNEL, claudeConfigDir: dir },
+    accounts: [
+      {
+        label: "main",
+        credentialsFile: "/stored/a/main.json",
+        accountUuid: UUIDS.main,
+      },
+      {
+        label: "spare",
+        credentialsFile: "/stored/a/spare.json",
+        accountUuid: UUIDS.spare,
+      },
+    ],
+    compaction: { enabled: false, tmuxTarget: "seat-scribe" },
+    accountFlip: {
+      enabled: true,
+      dryRun: false,
+      swap: {
+        enabled: true,
+        backupDir: "/stored/b",
+        rezHoldDir: "/state/rez.disabled.d",
+        rezScript: "/opt/seat-rez.sh",
+      },
+    },
+  });
+  for (const dir of [join(homedir(), ".claude"), alias]) {
+    assert.throws(
+      () => testConfig({ ears: { scribe: ear(dir) } }),
+      /swap needs a seat on its own CLAUDE_CONFIG_DIR, not the default/u,
+      dir,
+    );
+  }
   assert.throws(
-    () =>
-      testConfig({
-        ears: {
-          scribe: {
-            target: "claude-channel",
-            dms: true,
-            attachCanary: false,
-            channels: { [CHANNEL]: { mode: "mentions" } },
-            quotaAlert: {
-              enabled: true,
-              chatId: CHANNEL,
-              claudeConfigDir: dir,
-            },
-            accounts: [
-              {
-                label: "main",
-                credentialsFile: "/stored/a/main.json",
-                accountUuid: UUIDS.main,
-              },
-              {
-                label: "spare",
-                credentialsFile: "/stored/a/spare.json",
-                accountUuid: UUIDS.spare,
-              },
-            ],
-            compaction: { enabled: false, tmuxTarget: "seat-scribe" },
-            accountFlip: {
-              enabled: true,
-              dryRun: false,
-              swap: {
-                enabled: true,
-                backupDir: "/stored/b",
-                rezHoldFile: "/state/rez.disabled",
-              },
-            },
-          },
-        },
-      }),
-    /swap needs a seat on its own CLAUDE_CONFIG_DIR, not the default/u,
+    () => testConfig({ ears: { scribe: ear(join(aliasRoot, "missing")) } }),
+    /needs the seat's config dir and ~\/\.claude both to resolve/u,
   );
 });
 
 withSeat(
-  "arm: the engine also refuses a seat on the default ~/.claude",
-  (h) => {
-    h.setConfig({
-      ...earConfig(h.s),
-      claudeConfigDir: join(homedir(), ".claude"),
+  "arm: the engine refuses a seat on the default ~/.claude by real path, a symlink alias, or one that can't be resolved",
+  async (h) => {
+    const alias = join(h.s.root, "seat-alias-of-home-claude");
+    symlinkSync(join(h.s.home, ".claude"), alias);
+    for (const dir of [
+      join(h.s.home, ".claude"),
+      alias,
+      join(h.s.root, "missing"),
+    ]) {
+      h.setConfig({ ...earConfig(h.s), claudeConfigDir: dir });
+      assert.match(await arm(h), /^not armed: the swap is off/u, dir);
+    }
+    h.setConfig(earConfig(h.s));
+    assert.match(await arm(h), /^armed/u);
+  },
+);
+
+// ---- the rez reader seam: rezIsHeld ----------------------------------------------------------
+
+test("rezIsHeld: argv only, a bounded call; held / not-held answers; an older rez or any other answer is unsupported", async () => {
+  const root = mkdtempSync(join(tmpdir(), "account-swap-rez-"));
+  try {
+    const script = (name: string, body: string) => {
+      const path = join(root, name);
+      writeFileSync(path, `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 });
+      chmodSync(path, 0o755);
+      return path;
+    };
+    const plain = join(root, "rez.disabled");
+    const echoEnv = script(
+      "env.sh",
+      '[ "$1" = --is-held ] || exit 2; [ -z "${SECRET_CANARY:-}" ] || exit 9; [ -e "$SEAT_REZ_DISABLED" ] && echo held || echo not-held',
+    );
+    process.env.SECRET_CANARY = "dummy-swap-never-passed";
+    try {
+      assert.equal(await rezIsHeld(echoEnv, plain), "not-held");
+      writeFileSync(plain, "");
+      assert.equal(await rezIsHeld(echoEnv, plain), "held");
+    } finally {
+      delete process.env.SECRET_CANARY;
+    }
+    assert.deepEqual(
+      await rezIsHeld(
+        script("legacy.sh", 'echo "rez: unknown argument $1" >&2; exit 64'),
+        plain,
+      ),
+      { unsupported: "exit 64" },
+    );
+    assert.deepEqual(await rezIsHeld(script("odd.sh", "echo maybe"), plain), {
+      unsupported: "no held or not-held answer",
     });
-    assert.match(arm(h), /^not armed: the swap is off/u);
+    const slow = await rezIsHeld(
+      script("slow.sh", "sleep 5; echo held"),
+      plain,
+      200,
+    );
+    assert.ok(typeof slow === "object", JSON.stringify(slow));
+    assert.ok(
+      typeof (await rezIsHeld(join(root, "missing.sh"), plain)) === "object",
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+const REAL_REZ = process.env.FROND_EAR_TEST_SEAT_REZ;
+test(
+  "rezIsHeld against the real seat-rez.sh --is-held (frond-fleet >= 0.2.30), when FROND_EAR_TEST_SEAT_REZ points at it",
+  {
+    skip: REAL_REZ
+      ? false
+      : "set FROND_EAR_TEST_SEAT_REZ to a seat-rez.sh to run",
+  },
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), "account-swap-real-rez-"));
+    try {
+      const plain = join(root, "rez.disabled");
+      const dir = `${plain}.d`;
+      const ask = () => rezIsHeld(REAL_REZ as string, plain);
+      assert.equal(await ask(), "not-held");
+      writeFileSync(plain, "");
+      assert.equal(await ask(), "held");
+      rmSync(plain);
+      mkdirSync(dir);
+      assert.equal(await ask(), "not-held", "an empty .d");
+      writeFileSync(join(dir, ".keep"), "");
+      assert.equal(await ask(), "not-held", "a dotfile only");
+      writeFileSync(
+        join(dir, "frond-ear-swap.scribe"),
+        "frond-ear account swap 0123456789abcdef\n",
+      );
+      assert.equal(await ask(), "held", "the swap's own file");
+      chmodSync(dir, 0o000);
+      try {
+        assert.equal(await ask(), "held", "an unreadable .d");
+      } finally {
+        chmodSync(dir, 0o700);
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+withSeat(
+  "hold: a file at the swap's own hold name that isn't its own is left in place; the halt before the stop never says 'left stopped'",
+  async (h) => {
+    await arm(h);
+    h.world.captures = [IDLE_BOX, BUSY];
+    h.r.hooks.afterWrite = (path) => {
+      if (path === h.s.hold) plant(h.s.hold, "someone else's\n");
+    };
+    assert.equal(await h.swap.seam(EAR, SESSION, CLAUDE), "halted");
+    assert.equal(readFileSync(h.s.hold, "utf8"), "someone else's\n");
+    assert.deepEqual(h.procs.terms, []);
+    assert.equal(h.said.length, 1);
+    assert.match(
+      h.said[0] ?? "",
+      /^account swap for scribe halted before the stop: .*not its own, so it was left in place\. Nothing was stopped or written; left for a person$/u,
+    );
+    assert.doesNotMatch(h.said[0] ?? "", /left stopped/u);
   },
 );

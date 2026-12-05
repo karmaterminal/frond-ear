@@ -260,7 +260,12 @@ test("config: accounts and accountFlip are off by default and parse an explicit 
     enabled: false,
     dryRun: true,
     on: "exhausted",
-    swap: { enabled: false, backupDir: null, rezHoldFile: null },
+    swap: {
+      enabled: false,
+      backupDir: null,
+      rezHoldDir: null,
+      rezScript: null,
+    },
   });
   const s = { dir: "/seat/.claude", store: "/stored" };
   const ear = flipConfig(s, { on: "near" }).ears.scribe!;
@@ -297,7 +302,12 @@ test("config: accounts and accountFlip are off by default and parse an explicit 
     enabled: true,
     dryRun: true,
     on: "near",
-    swap: { enabled: false, backupDir: null, rezHoldFile: null },
+    swap: {
+      enabled: false,
+      backupDir: null,
+      rezHoldDir: null,
+      rezScript: null,
+    },
   });
   // Accounts may be listed with the flip off, and the flip off needs nothing else.
   const listed = testConfig({
