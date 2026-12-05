@@ -1117,9 +1117,10 @@ Its config shape, checked in this order before that last refusal:
   marks the target ineligible. `backupDir` and the temp are never sent as files.
 - A release that fails keeps the hold on record, says so, and is retried after a restart. A
   file at the swap's own hold name that isn't its own is left in place, and the swap halts.
-- A seat whose config dir is `~/.claude` by real path (a symlink alias included) is refused, and
-  so is one where either path can't be resolved: a process with no `CLAUDE_CONFIG_DIR` uses the
-  default, and no check can see that. A flip back to an account whose backup is newer than its
+- A seat whose config dir is `~/.claude` by real path (a symlink alias included) is refused: a
+  process with no `CLAUDE_CONFIG_DIR` uses the default, and no check can see that. So is one whose
+  dir can't be resolved, or where `~/.claude` fails other than by not existing (a missing
+  `~/.claude` can't be the seat's dir). A flip back to an account whose backup is newer than its
   stored file is refused until #181 q5 decides which copy it uses. A stored state that can't be
   read is never acted on or overwritten.
 

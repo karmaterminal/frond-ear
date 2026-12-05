@@ -239,17 +239,29 @@ function holdDir(dir: string | null, name: string): string | null {
 
 /**
  * Whether `dir` is Claude Code's default `~/.claude`, by real path (a symlink alias is the same
- * dir). Undefined when either can't be resolved: the caller refuses then.
+ * dir). False when `~/.claude` doesn't exist (ENOENT): the seat's dir can't be it. Undefined when
+ * the seat's dir can't be resolved, or `~/.claude` fails any other way: the caller refuses then.
  */
 export function sameAsDefaultConfigDir(
   dir: string,
   home: string = homedir(),
 ): boolean | undefined {
+  let seat: string;
   try {
-    return realpathSync(dir) === realpathSync(join(home, ".claude"));
+    seat = realpathSync(dir);
   } catch {
     return undefined;
   }
+  let fallback: string;
+  try {
+    fallback = realpathSync(join(home, ".claude"));
+  } catch (error) {
+    // No ~/.claude at all: the seat's dir can't be it. Any other error can't tell.
+    return (error as NodeJS.ErrnoException).code === "ENOENT"
+      ? false
+      : undefined;
+  }
+  return seat === fallback;
 }
 
 /** `ears.<ear>.accountFlip.swap`: its shape only. Errors never name a path. */

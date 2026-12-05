@@ -55,7 +55,12 @@
  * - **Still not seen**: a process that writes the seat's credentials without CLAUDE_CONFIG_DIR in
  *   its environment, which only Claude Code's default `~/.claude` would do; a seat whose dir is
  *   `~/.claude` by real path (a symlink alias included) is refused, at config and wherever the
- *   swap acts, and a path that can't be resolved refuses too. And a process another user runs.
+ *   swap acts. A `~/.claude` that doesn't exist can't be the seat's dir; any other failure to
+ *   resolve either path refuses. And a process another user runs.
+ * - **Documented limits.** On a host whose `/proc` is mounted with `hidepid=1`, other users'
+ *   status files can't be read, so the same-uid scan reads them as "can't tell" and the swap
+ *   always refuses there. A hold file holding a prefix of the swap's own nonce text (a write a
+ *   crash cut short) is released as its own: safe only because nothing else writes that name.
  * - **The write** (§3): one swap per seat dir across daemons by a kernel-released lock; the
  *   outgoing live file backed up from an O_NOFOLLOW fd; the target's bytes (from the checked fd)
  *   written to a 0600 temp beside the live file, its identity recorded before any byte, fsynced,
@@ -887,17 +892,22 @@ export class AccountSwap {
 
   /**
    * Whether the seat dir is Claude Code's default `~/.claude` by real path (a symlink alias is
-   * the same dir). A path that can't be resolved fails closed: true.
+   * the same dir). A `~/.claude` that doesn't exist (ENOENT) can't be the seat's dir: false. The
+   * seat dir not resolving, or `~/.claude` failing any other way, fails closed: true.
    */
   private onDefaultDir(dir: string): boolean {
+    let seat: string;
     try {
-      const home = (this.deps.home ?? homedir)();
-      return (
-        this.deps.fs.realpath(dir) ===
-        this.deps.fs.realpath(join(home, ".claude"))
-      );
+      seat = this.deps.fs.realpath(dir);
     } catch {
       return true;
+    }
+    try {
+      const home = (this.deps.home ?? homedir)();
+      return seat === this.deps.fs.realpath(join(home, ".claude"));
+    } catch (error) {
+      // No ~/.claude at all: the seat's dir can't be it. Any other error can't tell: refused.
+      return (error as NodeJS.ErrnoException).code !== "ENOENT";
     }
   }
 

@@ -2747,3 +2747,96 @@ withSeat(
     assert.doesNotMatch(h.said[0] ?? "", /left stopped/u);
   },
 );
+
+// ---- the default dir: a missing ~/.claude can't be the seat's; any other error refuses ----------
+
+withSeat(
+  "arm: a home with no .claude (ENOENT) can't be the seat's default dir: armed; EACCES on it refuses",
+  async (h) => {
+    const bare = join(h.s.root, "bare-home");
+    mkdirSync(bare);
+    h.deps.home = () => bare;
+    assert.match(await arm(h), /^armed/u);
+    const locked = join(h.s.root, "locked-home");
+    mkdirSync(join(locked, ".claude"), { recursive: true });
+    h.deps.home = () => locked;
+    const fresh = h.restart();
+    chmodSync(locked, 0o000);
+    try {
+      h.setConfig({ ...earConfig(h.s) });
+      assert.match(
+        await fresh.arm(EAR, { target: "spare", origin: "epoch-0" }),
+        /^not armed: the swap is off/u,
+      );
+      assert.equal(
+        JSON.stringify(fresh.view(EAR)).includes('"enabled":false'),
+        true,
+        "EACCES on ~/.claude reads as not ready",
+      );
+    } finally {
+      chmodSync(locked, 0o700);
+    }
+  },
+);
+
+test("config: a home with no .claude passes the default-dir check; EACCES on it refuses", () => {
+  const root = mkdtempSync(join(tmpdir(), "account-swap-homes-"));
+  const saved = process.env.HOME;
+  try {
+    const seatDir = join(root, "seat");
+    mkdirSync(seatDir);
+    const ear = {
+      target: "claude-channel",
+      dms: true,
+      attachCanary: false,
+      channels: { [CHANNEL]: { mode: "mentions" } },
+      quotaAlert: { enabled: true, chatId: CHANNEL, claudeConfigDir: seatDir },
+      accounts: [
+        {
+          label: "main",
+          credentialsFile: "/stored/a/main.json",
+          accountUuid: UUIDS.main,
+        },
+        {
+          label: "spare",
+          credentialsFile: "/stored/a/spare.json",
+          accountUuid: UUIDS.spare,
+        },
+      ],
+      compaction: { enabled: false, tmuxTarget: "seat-scribe" },
+      accountFlip: {
+        enabled: true,
+        dryRun: false,
+        swap: {
+          enabled: true,
+          backupDir: "/stored/b",
+          rezHoldDir: "/state/rez.disabled.d",
+          rezScript: "/opt/seat-rez.sh",
+        },
+      },
+    };
+    const bare = join(root, "bare-home");
+    mkdirSync(bare);
+    process.env.HOME = bare;
+    // Past the default-dir check: the next refusal is the last one, the wiring gate.
+    assert.throws(
+      () => testConfig({ ears: { scribe: ear } }),
+      /swap\.enabled must be false: .*no seat can turn it on yet/u,
+    );
+    const locked = join(root, "locked-home");
+    mkdirSync(join(locked, ".claude"), { recursive: true });
+    process.env.HOME = locked;
+    chmodSync(locked, 0o000);
+    try {
+      assert.throws(
+        () => testConfig({ ears: { scribe: ear } }),
+        /needs the seat's config dir and ~\/\.claude both to resolve/u,
+      );
+    } finally {
+      chmodSync(locked, 0o700);
+    }
+  } finally {
+    process.env.HOME = saved;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
