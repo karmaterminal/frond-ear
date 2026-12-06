@@ -5509,7 +5509,7 @@ withSeat(
     assert.equal(h.said.length, 2);
     assert.match(
       h.said[1] ?? "",
-      /^account swap for scribe halted: retry; no idle seam to stop the seat at within 30 min \(its recorded bound passed\)\. Nothing was written; whatever runs for the seat is left as it is, and the swap's own rez hold is kept, so rez does not relaunch the seat; left for a person$/u,
+      /^account swap for scribe halted: retry; the rollback's recorded bound passed while it waited \(no idle seam to stop the seat at: the pane is busy \(a turn or hook is running\)\)\. Nothing was written; whatever runs for the seat is left as it is, and the swap's own rez hold is kept, so rez does not relaunch the seat; left for a person$/u,
     );
     leaksNothing(h);
     // A restart never releases a halted swap's hold.
@@ -7210,7 +7210,7 @@ function haltedUnproven(
   assert.equal(said.length, 1, "said once");
   assert.match(
     said[0] ?? "",
-    /^account swap for scribe halted: (?:retry|the live login is not account spare's: its profile names another account); the seat's live login is not proven to be the account the swap moved it to \((?:its profile names another account|its profile read was refused \(HTTP 401\)|its profile could not be read \(an error, a timeout or an answer naming no account\)|no token could be read from its live credentials file)\): a person may have logged in, and which account is live is not guessed, so nothing is written over it\. Nothing was written; whatever runs for the seat is left as it is, and the swap's own rez hold is kept, so rez does not relaunch the seat; left for a person$/u,
+    /^account swap for scribe halted: (?:retry|the live login is not account spare's: its profile names another account); the seat's live login is not proven to be the account the swap moved it to \((?:its profile names another account|its profile read was refused \(HTTP 401\)|its profile names no account|no token could be read from its live credentials file)\): a person may have logged in, and which account is live is not guessed, so nothing is written over it\. Nothing was written; whatever runs for the seat is left as it is, and the swap's own rez hold is kept, so rez does not relaunch the seat; left for a person$/u,
     "fixed words only",
   );
   // Never an account's name, email, uuid or token: in what is said, logged or stored.
@@ -7261,7 +7261,25 @@ withSeat(
   },
 );
 
-for (const [name, answer] of [
+/** The fake profile endpoint answering `answer` (a failed read) until `answered()` says stop. */
+function profileFails(
+  h: Rig,
+  answer: () => Response | Promise<Response>,
+): { stop: () => void } {
+  const fetch = h.deps.fetch;
+  let failing = true;
+  h.deps.fetch = async (url, init) =>
+    failing && url.endsWith("/api/oauth/profile")
+      ? await answer()
+      : await fetch(url, init);
+  return {
+    stop: () => {
+      failing = false;
+    },
+  };
+}
+
+const TRANSIENT: Array<[string, () => Response | Promise<Response>]> = [
   [
     "throws",
     () => {
@@ -7279,32 +7297,143 @@ for (const [name, answer] of [
       ),
   ],
   ["answers HTTP 500", () => new Response("{}", { status: 500 })],
-  [
-    "answers with no account",
-    () => Response.json({ organization: { name: DUMMY.email } }),
-  ],
-] as Array<[string, () => Response | Promise<Response>]>) {
+];
+
+/** Waiting on a profile read with no answer: nothing written, the swap's own hold kept. */
+function waitsUnread(
+  h: Rig,
+  login: string,
+  json: string,
+  waiting = "rollback_due",
+): void {
+  assert.equal(phase(h), waiting);
+  assert.equal(liveText(h.s), login, "the login live");
+  assert.equal(readFileSync(claudeJsonPath(h.s), "utf8"), json, "no relabel");
+  assert.deepEqual(failedBackups(h), [], "no .failed backup");
+  assert.equal(tempThere(h.s), false);
+  assert.equal(state(h).swap?.rolledBack, false);
+  ownHoldKept(h);
+  assert.ok(!h.said.some((line) => /halted/u.test(line)));
+}
+
+/** A halt past the bound of a profile-read wait names the profile read, never a seam. */
+function pastBoundNamesTheRead(h: Rig): void {
+  const why = state(h).swap?.why ?? "";
+  assert.match(
+    why,
+    /the rollback's recorded bound passed while it waited \(whose login is live could not be read from its profile \(an error, a timeout or no answer\); asked again on the next poll\)/u,
+  );
+  assert.doesNotMatch(why, /seam/u, "not a seam wait");
+  const said = h.said.filter((line) => /halted/u.test(line));
+  assert.equal(said.length, 1, "said once");
+  assert.match(said[0] ?? "", /could not be read from its profile/u);
+  assert.doesNotMatch(said[0] ?? "", /seam/u);
+}
+
+for (const [name, answer] of TRANSIENT) {
   withSeat(
-    `#181 proof (3): the same, the profile read ${name}: halted, even for a login of the target's own account`,
+    `#181 proof (3): the same, the profile read ${name}: it waits, nothing written; the next poll's read matches: it restores (🌿 on #187, F4)`,
     async (h) => {
-      // The fresh login would prove (it is the target's), but the answer never comes.
+      // The fresh login is the target's own: it proves once an answer comes.
       h.world.profiles.set(SPARE_REFRESHED, UUIDS.spare);
       const json = await killedThenLoggedIn(h, spareRefreshed());
-      const fetch = h.deps.fetch;
-      h.deps.fetch = async (url, init) =>
-        url.endsWith("/api/oauth/profile")
-          ? await answer()
-          : await fetch(url, init);
-      assert.equal(await h.swap.rollback(EAR, "retry"), "halted");
-      haltedUnproven(
-        h,
-        spareRefreshed(),
-        json,
-        /its profile could not be read/u,
-      );
+      const failing = profileFails(h, answer);
+      assert.equal(await h.swap.rollback(EAR, "retry"), "rollback_due");
+      waitsUnread(h, spareRefreshed(), json);
+      failing.stop();
+      h.clock.advance(5_000);
+      assert.equal(await h.swap.rollback(EAR, "retry"), "rolled_back");
+      assert.equal(liveText(h.s), h.s.liveBytes);
     },
   );
 }
+
+withSeat(
+  "#181 proof (3) F4: a profile read that keeps failing past the rollback's bound: halted, nothing written",
+  async (h) => {
+    h.world.profiles.set(SPARE_REFRESHED, UUIDS.spare);
+    const json = await killedThenLoggedIn(h, spareRefreshed());
+    const by = state(h).swap?.rollbackBy ?? null;
+    assert.equal(typeof by, "number", "the stop wait's bound runs");
+    profileFails(h, () => new Response("{}", { status: 503 }));
+    let result = await h.swap.rollback(EAR, "retry");
+    let polls = 1;
+    while (result === "rollback_due" && polls < 1_000) {
+      waitsUnread(h, spareRefreshed(), json);
+      h.clock.advance(30_000);
+      result = await h.swap.rollback(EAR, "retry");
+      polls += 1;
+    }
+    assert.equal(result, "halted");
+    assert.ok(h.clock.now() >= (by as number), "halted only past the bound");
+    pastBoundNamesTheRead(h);
+    assert.equal(liveText(h.s), spareRefreshed());
+    assert.equal(readFileSync(claudeJsonPath(h.s), "utf8"), json);
+    assert.deepEqual(failedBackups(h), []);
+    ownHoldKept(h);
+  },
+);
+
+withSeat(
+  "#181 proof (3) F4: a written swap's rollback (no stop wait, so no bound yet) with no profile answer: a bound starts, and past it, halted",
+  async (h) => {
+    await written(h);
+    const json = readFileSync(claudeJsonPath(h.s), "utf8");
+    // A person's fresh login to the target's own account: only its profile proves it.
+    h.world.profiles.set(SPARE_REFRESHED, UUIDS.spare);
+    plant(h.s.live, spareRefreshed());
+    assert.equal(state(h).swap?.rollbackBy, null);
+    profileFails(h, () => new Response("{}", { status: 500 }));
+    const asked = h.clock.now();
+    // Not yet due, only polled: it waits in the phase it is in.
+    assert.equal(await h.swap.rollback(EAR, "retry"), "written");
+    const by = state(h).swap?.rollbackBy ?? null;
+    assert.equal(
+      by,
+      asked + SWAP_LIMITS.rollbackSeamMs,
+      "bounded from the first unanswered read",
+    );
+    waitsUnread(h, spareRefreshed(), json, "written");
+    h.clock.value = (by as number) + 1;
+    assert.equal(await h.swap.rollback(EAR, "retry"), "halted");
+    pastBoundNamesTheRead(h);
+    assert.equal(liveText(h.s), spareRefreshed());
+    assert.deepEqual(failedBackups(h), []);
+    ownHoldKept(h);
+  },
+);
+
+withSeat(
+  "#181 proof (3) F4: a login changed while the rollback waits on an unanswered read: halted, the new login live",
+  async (h) => {
+    h.world.profiles.set(SPARE_REFRESHED, UUIDS.spare);
+    const json = await killedThenLoggedIn(h, spareRefreshed());
+    const failing = profileFails(h, () => new Response("{}", { status: 500 }));
+    assert.equal(await h.swap.rollback(EAR, "retry"), "rollback_due");
+    // Between the polls another account's login lands; then the endpoint answers again.
+    plant(h.s.live, PERSON_LOGIN);
+    failing.stop();
+    h.clock.advance(5_000);
+    assert.equal(await h.swap.rollback(EAR, "retry"), "halted");
+    assert.equal(liveText(h.s), PERSON_LOGIN);
+    assert.equal(readFileSync(claudeJsonPath(h.s), "utf8"), json);
+    assert.deepEqual(failedBackups(h), []);
+    ownHoldKept(h);
+  },
+);
+
+withSeat(
+  "#181 proof (3): the same, the profile read answers naming no account: a definite answer, halted at once",
+  async (h) => {
+    h.world.profiles.set(SPARE_REFRESHED, UUIDS.spare);
+    const json = await killedThenLoggedIn(h, spareRefreshed());
+    profileFails(h, () =>
+      Response.json({ organization: { name: DUMMY.email } }),
+    );
+    assert.equal(await h.swap.rollback(EAR, "retry"), "halted");
+    haltedUnproven(h, spareRefreshed(), json, /its profile names no account/u);
+  },
+);
 
 withSeat(
   "#181 proof (4) control: the running seat refreshes its own token (the target's account) between polls, then our SIGTERM: proven by its profile, it restores",
@@ -7496,6 +7625,19 @@ test("#181 proof (8): the rollback's reverse write rests on a proof of whose log
         `${head}: proven before its last await`,
       );
       const tail = within.slice(lastAwait);
+      // 🌿 on #187 (F1): rez's answer is the last await before the write, on every path (no
+      // branch skips it after the profile read).
+      assert.match(
+        tail,
+        /^await this\.ask\(ear, config\);/u,
+        `${head}: rez asked after the proof, as the last await`,
+      );
+      const between = within.slice(proven, lastAwait);
+      assert.equal(
+        /\bif \(!?rezFresh\)/u.test(between),
+        false,
+        `${head}: no path skips rez after the proof`,
+      );
       const reread = tail.indexOf("const now = this.generation(ear, dir)");
       const acted = tail.indexOf('"why" in proven');
       const bound = tail.indexOf("proven.generation !== now");
@@ -7545,3 +7687,149 @@ for (const [name, login] of [
     },
   );
 }
+
+// ---- 🌿's review of #187 at 1bb563e (6207924100) ------------------------------------------------
+//
+// His repro tests were not posted (they stayed in his review worktree); these are rebuilt from the
+// review's prose, under his names, with the file's own rig.
+
+/**
+ * A due rollback whose seat ran at poll N, then (before N+1) its own refresh of the target's
+ * login landed and a person stopped it: the next poll's proof needs a profile read.
+ */
+async function refreshedThenStopped(h: Rig): Promise<void> {
+  h.world.profiles.set(SPARE_REFRESHED, UUIDS.spare);
+  await killedThenLoggedIn(h, spareRefreshed());
+}
+
+withSeat(
+  "review187 R5: after a restart (rez asked first, by the hold proof), rez reads not-held while the profile read is out: rez is asked again after it, nothing written",
+  async (h) => {
+    await refreshedThenStopped(h);
+    const after = h.restart();
+    let atFlip = -1;
+    let atRename = -1;
+    const trap = duringFetch(h, "profile", () => {
+      atFlip = h.world.rezPolls;
+      h.world.rezAnswer = () => "not-held";
+    });
+    h.r.hooks.beforeRename = (_from, to) => {
+      if (to === h.s.live) atRename = h.world.rezPolls;
+    };
+    const result = await after.recover(EAR);
+    assert.equal(trap.fired(), true);
+    assert.ok(
+      h.world.rezPolls > atFlip,
+      `rez asks: at flip=${atFlip}, after=${h.world.rezPolls}`,
+    );
+    assert.equal(atRename, -1, "no reverse rename");
+    assert.equal(result, "rollback_due");
+    assert.equal(liveText(h.s), spareRefreshed());
+    assert.deepEqual(failedBackups(h), []);
+    ownHoldKept(h);
+  },
+);
+
+withSeat(
+  "review187 R5 control: the same flip with no restart (rez asked after the read): it waits, nothing written",
+  async (h) => {
+    await refreshedThenStopped(h);
+    const trap = duringFetch(h, "profile", () => {
+      h.world.rezAnswer = () => "not-held";
+    });
+    assert.equal(await h.swap.rollback(EAR, "retry"), "rollback_due");
+    assert.equal(trap.fired(), true);
+    assert.equal(liveText(h.s), spareRefreshed());
+    assert.deepEqual(failedBackups(h), []);
+    ownHoldKept(h);
+  },
+);
+
+withSeat(
+  "review187 R5 positive control: after a restart, rez still reading held after the profile read: it restores",
+  async (h) => {
+    await refreshedThenStopped(h);
+    const after = h.restart();
+    const asks = h.world.rezPolls;
+    assert.equal(await after.recover(EAR), "rolled_back");
+    assert.ok(
+      h.world.rezPolls >= asks + 2,
+      "asked by the hold proof and again after the read",
+    );
+    assert.equal(liveText(h.s), h.s.liveBytes);
+  },
+);
+
+withSeat(
+  "review187 R3: a restart in writing; a person's login lands between recover's byte check and its generation read; a later rollback: halted, never restored over it without a profile read",
+  async (h) => {
+    await arm(h);
+    h.r.hooks.afterRename = () => {
+      h.r.dead = true;
+    };
+    await h.swap.seam(EAR, SESSION, CLAUDE);
+    assert.equal(phase(h), "writing");
+    h.r.hooks = {};
+    h.r.dead = false;
+    // After recover read the live bytes (the target's), and before it reads the live file's
+    // generation: the first read of any other file (the backup) lands a person's login.
+    let liveRead = false;
+    let landed = false;
+    h.r.hooks.afterOp = (op, path) => {
+      if (op !== "read") return;
+      if (path === h.s.live) liveRead = true;
+      else if (liveRead && !landed) {
+        landed = true;
+        plant(h.s.live, PERSON_LOGIN);
+      }
+    };
+    const after = h.restart();
+    assert.equal(await after.recover(EAR), "written");
+    h.r.hooks = {};
+    assert.equal(landed, true);
+    assert.equal(liveText(h.s), PERSON_LOGIN);
+    const reads = profileReads(h);
+    h.clock.advance(5_000);
+    const result = await after.rollback(EAR, "retry");
+    assert.equal(
+      profileReads(h),
+      reads + 1,
+      `profile reads during rollback: ${profileReads(h) - reads}`,
+    );
+    assert.equal(result, "halted");
+    assert.match(state(h).swap?.why ?? "", UNPROVEN_RE);
+    assert.equal(liveText(h.s), PERSON_LOGIN);
+    assert.deepEqual(failedBackups(h), []);
+  },
+);
+
+withSeat(
+  "review187 R3 control: a restart in writing with nothing landing: written, and a later rollback restores on the swap's own bytes, no profile read",
+  async (h) => {
+    await arm(h);
+    h.r.hooks.afterRename = () => {
+      h.r.dead = true;
+    };
+    await h.swap.seam(EAR, SESSION, CLAUDE);
+    h.r.hooks = {};
+    h.r.dead = false;
+    const after = h.restart();
+    assert.equal(await after.recover(EAR), "written");
+    const reads = profileReads(h);
+    h.clock.advance(5_000);
+    assert.equal(await after.rollback(EAR, "retry"), "rolled_back");
+    assert.equal(profileReads(h), reads);
+    assert.equal(liveText(h.s), h.s.liveBytes);
+  },
+);
+
+withSeat(
+  "review187 F4: a 401 on the profile read halts at once, with no wait",
+  async (h) => {
+    h.world.profiles.set(SPARE_REFRESHED, UUIDS.spare);
+    const json = await killedThenLoggedIn(h, spareRefreshed());
+    h.world.profileStatus = 401;
+    assert.equal(await h.swap.rollback(EAR, "retry"), "halted");
+    haltedUnproven(h, spareRefreshed(), json, /its profile read was refused/u);
+  },
+);

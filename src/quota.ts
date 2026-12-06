@@ -490,7 +490,9 @@ export const PROFILE_URL = "https://api.anthropic.com/api/oauth/profile";
 
 /**
  * Whose account a token is (#181 §8 q3): `match` when the profile's `account.uuid` is `uuid`,
- * `mismatch` when it names another, `refused` on HTTP 401, `unknown` on anything else. Only
+ * `mismatch` when it names another, `refused` on HTTP 401, `unnamed` when a successful answer
+ * names no account (a definite answer, not a failed read), `unknown` on anything else (another
+ * status, an error, a timeout, a body that isn't JSON). Only
  * that one field is looked at, compared, and dropped: the email, names and the rest of the
  * response are never read into anything kept. The token goes only to PROFILE_URL. Never throws.
  */
@@ -498,7 +500,7 @@ export async function readProfileMatches(
   token: string,
   uuid: string,
   fetchImpl: QuotaFetch,
-): Promise<"match" | "mismatch" | "refused" | "unknown"> {
+): Promise<"match" | "mismatch" | "refused" | "unnamed" | "unknown"> {
   try {
     const response = await fetchImpl(PROFILE_URL, {
       headers: {
@@ -519,7 +521,7 @@ export async function readProfileMatches(
       account && typeof account === "object"
         ? (account as { uuid?: unknown }).uuid
         : undefined;
-    if (typeof found !== "string" || found === "") return "unknown";
+    if (typeof found !== "string" || found === "") return "unnamed";
     return found.toLowerCase() === uuid.toLowerCase() ? "match" : "mismatch";
   } catch {
     return "unknown";
