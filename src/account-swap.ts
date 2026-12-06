@@ -1067,6 +1067,19 @@ const IDLE_MOVED =
   "the seat's live login changed (or can't be read) between two polls while no Claude Code ran for it: a person or a process wrote it, and which is not guessed, so nothing is written over it";
 const POLL_MOVED =
   "the seat's live login changed (or can't be read) while the rollback checked the seat: a person or a process touched it, and which is not guessed, so nothing is written over it";
+/**
+ * A rollback's live login not proven to be the target's (`targetProven`): fixed words, one
+ * clause per outcome, never an account's name, email, uuid or token.
+ */
+const UNPROVEN = {
+  mismatch: "its profile names another account",
+  refused: "its profile read was refused (HTTP 401)",
+  unknown:
+    "its profile could not be read (an error, a timeout or an answer naming no account)",
+  unread: "no token could be read from its live credentials file",
+} as const;
+const unproven = (outcome: keyof typeof UNPROVEN): string =>
+  `the seat's live login is not proven to be the account the swap moved it to (${UNPROVEN[outcome]}): a person may have logged in, and which account is live is not guessed, so nothing is written over it`;
 
 const READER_TOO_OLD =
   "the seat's rez reader doesn't support the hold dir (needs frond-fleet >= 0.2.30)";
@@ -2699,7 +2712,10 @@ export class AccountSwap {
         const fd = this.deps.fs.open(livePath, READ_FLAGS);
         try {
           same = sameBytes(this.deps.fs.readAll(fd), target);
-          record.writtenGeneration = this.deps.fs.fstat(fd).generation;
+          // Only bytes that read back as the target are the swap's own write: a rollback's
+          // proof of whose login is live rests on this generation (`targetProven`).
+          if (same)
+            record.writtenGeneration = this.deps.fs.fstat(fd).generation;
         } finally {
           this.closeQuietly(ear, fd);
         }
@@ -3015,29 +3031,36 @@ export class AccountSwap {
         ),
       };
     }
+    // #181, the residual #186 stated: a seat running at one poll, killed by a person who logs in
+    // afresh before the next with no hold ever set, leaves no generation pin across that
+    // interval. Whose login is live is proven here (`targetProven`), and acted on only in the
+    // final synchronous block below, bound to the generation re-read there.
+    const proven = await this.targetProven(ear, record, dir);
+    let held: "held" | "not-held" | { unsupported: string } = "held";
     if (!rezFresh) {
-      // Immediately before any write: rez asked at once, then the hold and the seat read again
-      // after that await.
-      const held = await this.ask(ear, config);
+      // Immediately before any write: rez asked at once.
+      held = await this.ask(ear, config);
       this.rollbackAsked.set(ear, {
         id: record.id,
         at: this.deps.clock.now(),
         why: null,
       });
-      const lateHold =
-        (held === "held"
-          ? null
-          : "with the swap's hold set, the seat's rez does not read it as held") ??
-        this.holdStill(ear, record, config);
-      if (lateHold !== null) {
-        letGoIfTook();
-        return waits(lateHold);
-      }
-      const lateWriter = writerNow();
-      if (lateWriter !== null) {
-        letGoIfTook();
-        return waits(lateWriter, "writer");
-      }
+    }
+    // After every await of this poll (the profile read, rez's answer): the swap's own hold and
+    // the seat read again.
+    const lateHold =
+      (held === "held"
+        ? null
+        : "with the swap's hold set, the seat's rez does not read it as held") ??
+      this.holdStill(ear, record, config);
+    if (lateHold !== null) {
+      letGoIfTook();
+      return waits(lateHold);
+    }
+    const lateWriter = writerNow();
+    if (lateWriter !== null) {
+      letGoIfTook();
+      return waits(lateWriter, "writer");
     }
     // After the seam and every await: no hold but the swap's own, read again before the lock
     // (and once more inside the restore, right before each write).
@@ -3057,6 +3080,29 @@ export class AccountSwap {
           ear,
           record,
           `${why}; ${record.stopGeneration !== null ? STOP_MOVED : POLL_MOVED}`,
+          this.notStopped(record),
+        ),
+      };
+    }
+    // #181: the live login proven to be the target's, or halted for a person (the swap's own
+    // hold kept, nothing written: no credentials, no relabel, no .failed backup); proven, only
+    // onto the very bytes the proof rests on.
+    if ("why" in proven) {
+      return {
+        phase: this.halt(
+          ear,
+          record,
+          `${why}; ${proven.why}`,
+          this.notStopped(record),
+        ),
+      };
+    }
+    if (proven.generation !== now) {
+      return {
+        phase: this.halt(
+          ear,
+          record,
+          `${why}; ${POLL_MOVED}`,
           this.notStopped(record),
         ),
       };
@@ -4347,6 +4393,53 @@ export class AccountSwap {
     } finally {
       bytes.fill(0);
     }
+  }
+
+  /**
+   * Before a rollback's reverse write (#181, the residual #186 stated): the live login proven to
+   * be the swap's target, the account the rollback moves the seat off. Proven by either
+   * - the very bytes the swap wrote: their generation is `writtenGeneration` (nobody wrote since,
+   *   so no person's login is under them, whatever its profile says; a §5 trigger may be that
+   *   very profile naming another account, or refusing the token), or
+   * - a profile read naming the target's uuid, asked with the token of the bytes read through
+   *   one checked descriptor, whose fstat gives their generation, with no await between that
+   *   read and the request (#185's verify reads it the same way).
+   * A person's fresh login to the target's own account proves too, on purpose: it is the
+   * account the rollback is meant to move off, so restoring the outgoing login over it is the
+   * rollback's own job (and the restore keeps it as the .failed backup, as it keeps any live
+   * login it replaces).
+   * Anything else is unproven, said in fixed words: another account, a refused token (HTTP 401,
+   * which #185's verify counts as a refusal), no token to read, an error, a timeout, an answer
+   * naming no account. `generation`: of the bytes the proof rests on; the caller compares it with
+   * the generation it re-reads after its last await. Never throws.
+   */
+  private async targetProven(
+    ear: string,
+    record: SwapRecord,
+    dir: string,
+  ): Promise<{ generation: string } | { why: string }> {
+    const live = this.liveToken(ear, dir);
+    if ("why" in live) return { why: unproven("unread") };
+    if (
+      record.writtenGeneration !== null &&
+      REAL_GENERATION.test(record.writtenGeneration) &&
+      live.generation === record.writtenGeneration
+    ) {
+      return { generation: live.generation };
+    }
+    // Never throws: a fetch that throws, times out or answers otherwise is `unknown`.
+    const asked = await readProfileMatches(
+      live.token,
+      record.toUuid,
+      this.deps.fetch,
+    );
+    if (asked === "match") return { generation: live.generation };
+    this.log("warn", "account_swap.rollback_unproven", {
+      ear,
+      id: record.id,
+      asked,
+    });
+    return { why: unproven(asked) };
   }
 
   /**

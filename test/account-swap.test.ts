@@ -7098,8 +7098,19 @@ withSeat(
     h.clock.advance(5_000);
     assert.equal(await h.swap.rollback(EAR, "retry"), "rollback_due");
     assert.equal(state(h).swap?.idleGeneration, null, "a writer runs: no pin");
-    // The running seat refreshes its own token (same account, new bytes and generation).
-    plant(h.s.live, creds(DUMMY.spare, DUMMY.spareRefresh, NOW + 7_200_000));
+    // The running seat refreshes its own token (same account, new bytes and generation). #181:
+    // a new access token whose profile names the target, so the reverse write's proof holds
+    // (dueWhileRunning's trigger made the stored target token name another account; a refresh
+    // of that is unproven and halts: "#181 proof: the rollback's own trigger …" below).
+    h.world.profiles.set("dummy-swap-spare-refreshed-access", UUIDS.spare);
+    plant(
+      h.s.live,
+      creds(
+        "dummy-swap-spare-refreshed-access",
+        DUMMY.spareRefresh,
+        NOW + 7_200_000,
+      ),
+    );
     h.world.capture = IDLE_BOX;
     h.clock.advance(5_000);
     assert.equal(await h.swap.rollback(EAR, "retry"), "rolled_back");
@@ -7134,3 +7145,403 @@ withSeat(
     assert.ok(!h.said.some((line) => /halted/u.test(line)));
   },
 );
+
+// ---- #181: whose login is live, proven before a rollback's reverse write (the residual #186 stated)
+//
+// A seat still running at one poll, killed by a person who completes a fresh login before the
+// next, no hold ever set: no generation pin crosses that interval (a running seat's own token
+// refreshes would make one halt every long stop wait). Before the reverse write the live login
+// is proven to be the swap's target: the very bytes the swap wrote, or a profile read naming the
+// target, made with the token of bytes whose generation is compared again right before the write.
+
+const UNPROVEN_RE =
+  /the seat's live login is not proven to be the account the swap moved it to/u;
+
+/** The target account's refreshed login: the seat's own refresh, or a person's same-account login. */
+const SPARE_REFRESHED = "dummy-swap-spare-refreshed-access";
+const spareRefreshed = (access = SPARE_REFRESHED) =>
+  creds(access, "dummy-swap-spare-refreshed-refresh", NOW + 7_200_000);
+/** The uuid the fake profile endpoint names for a token it doesn't know: another account. */
+const OTHER_UUID = "ffffffff-0000-4000-8000-00000000000f";
+
+const profileReads = (h: Rig) =>
+  h.world.requests.filter((r) => r.url.endsWith("/api/oauth/profile")).length;
+
+/**
+ * A due rollback whose resumed seat is still running at poll N (a busy pane: waits for a seam,
+ * the swap's own hold kept); then, before poll N+1, a person kills it and writes `login`, with no
+ * hold of their own ever set.
+ */
+async function killedThenLoggedIn(h: Rig, login: string): Promise<string> {
+  assert.equal(await dueWhileRunning(h), "rollback_due");
+  assert.deepEqual(h.procs.terms, [CLAUDE], "running at poll N: not signalled");
+  assert.equal(
+    state(h).swap?.idleGeneration,
+    null,
+    "a writer ran: no idle pin",
+  );
+  ownHoldKept(h);
+  const json = readFileSync(claudeJsonPath(h.s), "utf8");
+  resumedExits(h);
+  plant(h.s.live, login);
+  assert.equal(existsSync(h.s.plainHold), false, "no hold but the swap's own");
+  h.clock.advance(5_000);
+  return json;
+}
+
+/** Halted on an unproven login: it live, nothing written, the swap's hold kept, said once. */
+function haltedUnproven(
+  h: Rig,
+  login: string,
+  json: string,
+  words: RegExp,
+): void {
+  assert.equal(phase(h), "halted");
+  const why = state(h).swap?.why ?? "";
+  assert.match(why, UNPROVEN_RE);
+  assert.match(why, words);
+  assert.equal(liveText(h.s), login, "the fresh login live");
+  assert.equal(readFileSync(claudeJsonPath(h.s), "utf8"), json, "no relabel");
+  assert.deepEqual(failedBackups(h), [], "no .failed backup");
+  assert.equal(tempThere(h.s), false);
+  assert.equal(state(h).swap?.rolledBack, false, "the rollback not spent");
+  ownHoldKept(h);
+  const said = h.said.filter((line) => UNPROVEN_RE.test(line));
+  assert.equal(said.length, 1, "said once");
+  assert.match(
+    said[0] ?? "",
+    /^account swap for scribe halted: (?:retry|the live login is not account spare's: its profile names another account); the seat's live login is not proven to be the account the swap moved it to \((?:its profile names another account|its profile read was refused \(HTTP 401\)|its profile could not be read \(an error, a timeout or an answer naming no account\)|no token could be read from its live credentials file)\): a person may have logged in, and which account is live is not guessed, so nothing is written over it\. Nothing was written; whatever runs for the seat is left as it is, and the swap's own rez hold is kept, so rez does not relaunch the seat; left for a person$/u,
+    "fixed words only",
+  );
+  // Never an account's name, email, uuid or token: in what is said, logged or stored.
+  const captures = [...h.logs, ...h.said, ...h.store.values()].join("\n");
+  for (const secret of [
+    DUMMY.email,
+    OTHER_UUID,
+    "dummy-person-fresh",
+    SPARE_REFRESHED,
+  ]) {
+    assert.ok(!captures.includes(secret), `${secret} leaked`);
+  }
+}
+
+withSeat(
+  "#181 proof (1): running at poll N, killed and another account's fresh login before N+1, no hold: halted, the fresh login live",
+  async (h) => {
+    const json = await killedThenLoggedIn(h, PERSON_LOGIN);
+    const reads = profileReads(h);
+    assert.equal(await h.swap.rollback(EAR, "retry"), "halted");
+    assert.equal(profileReads(h), reads + 1, "asked once whose login it is");
+    haltedUnproven(h, PERSON_LOGIN, json, /its profile names another account/u);
+    // Settled: a later poll writes nothing and says nothing more.
+    h.clock.advance(5_000);
+    assert.equal(await h.swap.rollback(EAR, "retry"), "none");
+    assert.equal(liveText(h.s), PERSON_LOGIN);
+    assert.equal(h.said.filter((line) => UNPROVEN_RE.test(line)).length, 1);
+  },
+);
+
+withSeat(
+  "#181 proof (1b): the same with a daemon restart between the polls: recover halts, the fresh login live",
+  async (h) => {
+    const json = await killedThenLoggedIn(h, PERSON_LOGIN);
+    const after = h.restart();
+    assert.equal(await after.recover(EAR), "halted");
+    haltedUnproven(h, PERSON_LOGIN, json, /its profile names another account/u);
+  },
+);
+
+withSeat(
+  "#181 proof (2): the same, the profile read refused (HTTP 401): halted, the fresh login live",
+  async (h) => {
+    const json = await killedThenLoggedIn(h, PERSON_LOGIN);
+    h.world.profileStatus = 401;
+    assert.equal(await h.swap.rollback(EAR, "retry"), "halted");
+    haltedUnproven(h, PERSON_LOGIN, json, /its profile read was refused/u);
+  },
+);
+
+for (const [name, answer] of [
+  [
+    "throws",
+    () => {
+      throw new Error("socket hang up");
+    },
+  ],
+  [
+    "times out",
+    () =>
+      Promise.reject(
+        new DOMException(
+          "The operation was aborted due to timeout",
+          "TimeoutError",
+        ),
+      ),
+  ],
+  ["answers HTTP 500", () => new Response("{}", { status: 500 })],
+  [
+    "answers with no account",
+    () => Response.json({ organization: { name: DUMMY.email } }),
+  ],
+] as Array<[string, () => Response | Promise<Response>]>) {
+  withSeat(
+    `#181 proof (3): the same, the profile read ${name}: halted, even for a login of the target's own account`,
+    async (h) => {
+      // The fresh login would prove (it is the target's), but the answer never comes.
+      h.world.profiles.set(SPARE_REFRESHED, UUIDS.spare);
+      const json = await killedThenLoggedIn(h, spareRefreshed());
+      const fetch = h.deps.fetch;
+      h.deps.fetch = async (url, init) =>
+        url.endsWith("/api/oauth/profile")
+          ? await answer()
+          : await fetch(url, init);
+      assert.equal(await h.swap.rollback(EAR, "retry"), "halted");
+      haltedUnproven(
+        h,
+        spareRefreshed(),
+        json,
+        /its profile could not be read/u,
+      );
+    },
+  );
+}
+
+withSeat(
+  "#181 proof (4) control: the running seat refreshes its own token (the target's account) between polls, then our SIGTERM: proven by its profile, it restores",
+  async (h) => {
+    assert.equal(await dueWhileRunning(h), "rollback_due");
+    h.world.profiles.set(SPARE_REFRESHED, UUIDS.spare);
+    plant(h.s.live, spareRefreshed());
+    h.world.capture = IDLE_BOX;
+    const reads = profileReads(h);
+    h.clock.advance(5_000);
+    assert.equal(await h.swap.rollback(EAR, "retry"), "rolled_back");
+    assert.deepEqual(
+      h.procs.terms,
+      [CLAUDE, NEW_CLAUDE],
+      "stopped by our SIGTERM",
+    );
+    assert.equal(profileReads(h), reads + 1, "proven by its profile");
+    assert.equal(liveText(h.s), h.s.liveBytes, "the outgoing login is back");
+    assert.ok(!h.said.some((line) => /halted/u.test(line)));
+  },
+);
+
+withSeat(
+  "#181 proof (4b) control: a person kills the seat and logs in afresh to the target's own account, no hold: the account the rollback moves off, so it restores",
+  async (h) => {
+    h.world.profiles.set(SPARE_REFRESHED, UUIDS.spare);
+    await killedThenLoggedIn(h, spareRefreshed());
+    assert.equal(await h.swap.rollback(EAR, "retry"), "rolled_back");
+    assert.equal(liveText(h.s), h.s.liveBytes);
+    // The target's fresh login is kept as this rollback's .failed backup, as any restore keeps it.
+    const [failed, ...more] = failedBackups(h);
+    assert.deepEqual(more, []);
+    assert.equal(
+      readFileSync(join(h.s.backups, failed ?? ""), "utf8"),
+      spareRefreshed(),
+    );
+  },
+);
+
+withSeat(
+  "#181 proof (5) control: nothing changed (the seat stopped, the live file still the swap's own write): it restores, proven by its bytes, no profile read",
+  async (h) => {
+    assert.equal(await dueWhileRunning(h), "rollback_due");
+    resumedExits(h);
+    const reads = profileReads(h);
+    h.clock.advance(5_000);
+    assert.equal(await h.swap.rollback(EAR, "retry"), "rolled_back");
+    assert.equal(
+      profileReads(h),
+      reads,
+      "no profile read: the bytes are the swap's own",
+    );
+    assert.equal(liveText(h.s), h.s.liveBytes);
+  },
+);
+
+withSeat(
+  "#181 proof (5b) control: nothing changed across our own SIGTERM: it restores, proven by its bytes",
+  async (h) => {
+    await inStopWait(h);
+    const reads = profileReads(h);
+    h.clock.advance(5_000);
+    assert.equal(await h.swap.rollback(EAR, "retry"), "rolled_back");
+    assert.deepEqual(h.procs.terms, [CLAUDE, NEW_CLAUDE]);
+    assert.equal(profileReads(h), reads);
+    assert.equal(liveText(h.s), h.s.liveBytes);
+  },
+);
+
+withSeat(
+  "#181 proof: the rollback's own trigger was another account's profile and the seat then refreshed that login: unproven, halted (which account a refresh is can't be told from a person's login)",
+  async (h) => {
+    assert.equal(await dueWhileRunning(h), "rollback_due");
+    // dueWhileRunning's trigger: the target's stored token names main. The seat refreshes it.
+    const refreshed = creds(DUMMY.spare, DUMMY.spareRefresh, NOW + 7_200_000);
+    plant(h.s.live, refreshed);
+    const json = readFileSync(claudeJsonPath(h.s), "utf8");
+    h.world.capture = IDLE_BOX;
+    h.clock.advance(5_000);
+    assert.equal(await h.swap.rollback(EAR, "retry"), "halted");
+    assert.deepEqual(h.procs.terms, [CLAUDE, NEW_CLAUDE]);
+    haltedUnproven(h, refreshed, json, /its profile names another account/u);
+  },
+);
+
+withSeat(
+  "#181 proof (6): recover's rolling_back with another account's login live (no hold): halted, nothing relabelled; that site is proven by bytes (the outgoing backup), not by a profile",
+  async (h) => {
+    await crashAfterReverseRename(h);
+    h.r.dead = false;
+    const json = readFileSync(claudeJsonPath(h.s), "utf8");
+    plant(h.s.live, PERSON_LOGIN);
+    const reads = profileReads(h);
+    const after = h.restart();
+    assert.equal(await after.recover(EAR), "halted");
+    assert.equal(liveText(h.s), PERSON_LOGIN);
+    assert.equal(readFileSync(claudeJsonPath(h.s), "utf8"), json, "no relabel");
+    assert.equal(existsSync(relabelTemp(h.s)), false);
+    assert.equal(profileReads(h), reads, "no profile read at that site");
+  },
+);
+
+withSeat(
+  "#181 proof (6b) control: recover's rolling_back with the outgoing login live: relabels, no profile read",
+  async (h) => {
+    await crashAfterReverseRename(h);
+    h.r.dead = false;
+    const reads = profileReads(h);
+    const after = h.restart();
+    assert.equal(await after.recover(EAR), "rolled_back");
+    assert.equal(liveText(h.s), h.s.liveBytes);
+    assert.equal(
+      Object.hasOwn(readJson(h.s).oauthAccount, "profileFetchedAt"),
+      false,
+    );
+    assert.equal(profileReads(h), reads);
+  },
+);
+
+withSeat(
+  "#181 proof (7): the live file changes between the profile read and the write (a match on the old bytes): halted, nothing written",
+  async (h) => {
+    assert.equal(await dueWhileRunning(h), "rollback_due");
+    h.world.profiles.set(SPARE_REFRESHED, UUIDS.spare);
+    plant(h.s.live, spareRefreshed());
+    resumedExits(h);
+    const json = readFileSync(claudeJsonPath(h.s), "utf8");
+    const late = spareRefreshed("dummy-swap-spare-late-access");
+    const trap = duringFetch(h, "profile", () => plant(h.s.live, late));
+    h.clock.advance(5_000);
+    assert.equal(await h.swap.rollback(EAR, "retry"), "halted");
+    assert.equal(trap.fired(), true, "the profile was read, and matched");
+    assert.equal(liveText(h.s), late, "the late login live");
+    assert.equal(readFileSync(claudeJsonPath(h.s), "utf8"), json, "no relabel");
+    assert.deepEqual(failedBackups(h), []);
+    assert.equal(tempThere(h.s), false);
+    ownHoldKept(h);
+  },
+);
+
+test("#181 proof (8): the rollback's reverse write rests on a proof of whose login is live, bound to the generation its final synchronous block re-reads; recover's relabel rests on the outgoing backup's bytes", () => {
+  const source = readFileSync(
+    new URL("../src/account-swap.ts", import.meta.url),
+    "utf8",
+  );
+  const method = (head: string): string => {
+    const start = source.indexOf(head);
+    assert.ok(start > 0, `${head} is in the source`);
+    const rest = source.slice(start + head.length);
+    const next = rest.search(
+      /^ {2}(?:private |public )?(?:async )?[a-zA-Z]+\(/mu,
+    );
+    return source
+      .slice(start, start + head.length + (next === -1 ? rest.length : next))
+      .replace(/\/\/.*$/gmu, "");
+  };
+  // The proof: the token and its generation from one checked read, the request with no await
+  // before it, for the target's uuid; only a match (or the swap's own bytes) proves.
+  const proof = method("private async targetProven(");
+  const read = proof.indexOf("this.liveToken(ear, dir)");
+  const ask = proof.indexOf("await readProfileMatches(");
+  assert.ok(read > 0 && ask > read, "the token read, then the request");
+  assert.equal(
+    proof.slice(read, ask).includes("await "),
+    false,
+    "no await between the read of the bytes and the request",
+  );
+  assert.match(
+    proof.slice(ask),
+    /^await readProfileMatches\(\s*live\.token,\s*record\.toUuid,/u,
+  );
+  assert.match(proof, /record\.writtenGeneration/u);
+  assert.match(proof, /asked === "match"/u);
+  // Every rollback reverse write: the proof awaited before the method's last await, then acted
+  // on, and its generation compared with the one re-read, after that last await.
+  const sites: string[] = [];
+  for (const head of ["private async rollbackNow("]) {
+    const body = method(head);
+    for (const m of body.matchAll(/this\.restore\(/gu)) {
+      const at = m.index ?? 0;
+      sites.push(head);
+      const within = body.slice(0, body.lastIndexOf("\n", at));
+      const lastAwait = within.lastIndexOf("await ");
+      const proven = within.indexOf(
+        "await this.targetProven(ear, record, dir)",
+      );
+      assert.ok(
+        proven > 0 && proven < lastAwait,
+        `${head}: proven before its last await`,
+      );
+      const tail = within.slice(lastAwait);
+      const reread = tail.indexOf("const now = this.generation(ear, dir)");
+      const acted = tail.indexOf('"why" in proven');
+      const bound = tail.indexOf("proven.generation !== now");
+      assert.ok(
+        reread > 0,
+        `${head}: the generation re-read after the last await`,
+      );
+      assert.ok(acted > reread, `${head}: an unproven login halts there`);
+      assert.ok(
+        bound > acted,
+        `${head}: the proof bound to the re-read generation`,
+      );
+    }
+  }
+  assert.equal(sites.length, 1, "one rollback reverse write site");
+  // recover's reverse relabel: the live bytes are the outgoing backup, byte for byte, their own
+  // generation re-read after the last await (a profile naming the target would refuse every
+  // legitimate finish there: the live login is the outgoing account's).
+  const recover = method("private async recoverNow(");
+  const relabel = recover.indexOf("this.relabelFile(");
+  const within = recover.slice(0, recover.lastIndexOf("\n", relabel));
+  const pinned = within.indexOf("liveGeneration = read.stat.generation");
+  const bytes = within.indexOf("sameBytes(live, old)");
+  assert.ok(
+    pinned > 0 && bytes > pinned,
+    "the outgoing login proven by its bytes",
+  );
+  assert.match(
+    within.slice(within.lastIndexOf("await ")),
+    /nowGeneration !== liveGeneration/u,
+  );
+  // restore's own relabel follows its own rename and read-back with no await (r4's check).
+});
+
+for (const [name, login] of [
+  ["holds no token", "{}"],
+  ["is not JSON", "not credentials"],
+] as Array<[string, string]>) {
+  withSeat(
+    `#181 proof (3b): running at poll N, killed and the live file ${name} before N+1: halted, nothing written over it`,
+    async (h) => {
+      const json = await killedThenLoggedIn(h, login);
+      const reads = profileReads(h);
+      assert.equal(await h.swap.rollback(EAR, "retry"), "halted");
+      assert.equal(profileReads(h), reads, "no token, so nothing asked");
+      haltedUnproven(h, login, json, /no token could be read/u);
+    },
+  );
+}
