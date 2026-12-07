@@ -58,6 +58,7 @@ import {
   runtimeOptions,
   type CanticleConfig,
 } from "../config.ts";
+import { UnknownConfigKeyError } from "../config-keys.ts";
 import { Manifest } from "./manifest.ts";
 import { tunes } from "./tune.ts";
 
@@ -1437,6 +1438,10 @@ export function houseExport(input: {
  */
 function errorWord(error: unknown): string {
   if (error instanceof HouseError) return error.message;
+  // Its path is the config's, not shown here; doctor shows it, and the setting meant (#154).
+  if (error instanceof UnknownConfigKeyError) {
+    return "a key it doesn't take, which `frond-ear doctor` shows";
+  }
   if (error instanceof DaemonTimeoutError) return "timed out";
   const code = (error as { code?: unknown } | null)?.code;
   if (typeof code === "string" && /^[A-Z][A-Z0-9_]{1,31}$/u.test(code))

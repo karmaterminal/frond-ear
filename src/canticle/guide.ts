@@ -135,7 +135,11 @@ export interface GuideOptions {
   limit: number;
   cursor?: string | undefined;
   /** This ear's delivery mode for a station, or (undefined) for the ear as a whole. */
-  mode: (target?: { key: string; station: string }) => DeliveryMode;
+  mode: (target?: {
+    key: string;
+    station: string;
+    stream?: string;
+  }) => DeliveryMode;
 }
 
 const rowKey = (station: string, stream: string) =>
@@ -422,7 +426,7 @@ function render(
   // holds, a mute above all (🌿 N3 on #133).
   const mode = narrowest(
     (keys.length > 0 ? keys : [""]).map((key) =>
-      options.mode({ key, station: row.station }),
+      options.mode({ key, station: row.station, stream: row.stream }),
     ),
   );
   return {

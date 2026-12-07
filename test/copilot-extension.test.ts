@@ -19,6 +19,8 @@ import test from "node:test";
 
 import { targetAdvice } from "../src/advice.ts";
 import { detachedNotice } from "../src/render.ts";
+import { TOOLS } from "../src/shim.ts";
+import { toolsForTarget } from "../src/targets.ts";
 import { BOT, CHANNEL, GUILD, PRINCIPAL } from "./helpers.ts";
 
 const CLI = join(import.meta.dirname, "..", "src", "cli.ts");
@@ -579,4 +581,42 @@ test("copilot extension: its detached notice is the shim's text", () => {
     core.includes(`\`${detachedNotice("${message.reason}")}\``),
     "copilot-extension/core.mjs must carry detachedNotice's text verbatim",
   );
+});
+
+test("copilot extension: the installed tools are the capability table's, without hold_compaction or request_compaction (#177)", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "frond-ear-copilot-tools-"));
+  try {
+    const extDir = join(directory, "ext");
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      HOME: directory,
+      COPILOT_HOME: join(directory, "copilot-home"),
+      FROND_EAR_SOCKET: join(directory, "daemon.sock"),
+    };
+    const installed = await run(
+      ["copilot-extension", "--ear", "walker", "--dir", extDir],
+      env,
+    );
+    assert.equal(installed.code, 0);
+    const config = JSON.parse(
+      readFileSync(join(extDir, "config.json"), "utf8"),
+    ) as { tools: Array<{ name: string }> };
+    const names = config.tools.map((tool) => tool.name);
+    assert.ok(!names.includes("hold_compaction"), "no hold_compaction");
+    assert.ok(!names.includes("request_compaction"), "no request_compaction");
+    // Exactly the table's list for the target, schemas and all.
+    assert.deepEqual(
+      config.tools,
+      JSON.parse(JSON.stringify(toolsForTarget("copilot-extension", TOOLS))),
+    );
+    // And only those two are left out of the shim's tools.
+    assert.deepEqual(
+      TOOLS.map((tool) => tool.name)
+        .filter((name) => !names.includes(name))
+        .sort(),
+      ["hold_compaction", "request_compaction"],
+    );
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });

@@ -12,14 +12,16 @@ import test from "node:test";
 import { HOLD_LIMITS } from "../src/daemon.ts";
 import {
   holdReading,
+  latestReading,
   pendingTokens,
   strictUsageTokens,
+  usageVerdict,
   withNotice,
 } from "../src/pressure.ts";
 import { TOOLS } from "../src/shim.ts";
 import { watchdogOutcome } from "../src/watchdog.ts";
 import { listenUnix } from "../src/server.ts";
-import { harness, testConfig } from "./helpers.ts";
+import { CHANNEL, harness, testConfig } from "./helpers.ts";
 
 const SESSION = "aaaaaaaa-1111-2222-3333-444444444444";
 const OTHER = "bbbbbbbb-1111-2222-3333-444444444444";
@@ -303,12 +305,19 @@ test("the advertised tool contract says what the hook does (#108 F5)", () => {
     "blocks nothing",
     "makes the request fail",
     "after any compaction",
+    "a restart or a takeover drops the hold and any notice together",
+    "check ear_status (hold: null)",
     "manual /compact always runs",
     "blocksAnswered",
   ]) {
     assert.ok(text.includes(needed), `says ${needed}`);
   }
-  for (const withdrawn of ["can't be blocked", "600,000", "600000"]) {
+  for (const withdrawn of [
+    "can't be blocked",
+    "600,000",
+    "600000",
+    "tells you once if it ended without your release",
+  ]) {
     assert.ok(!text.includes(withdrawn), `no longer says ${withdrawn}`);
   }
   const status = TOOLS.find((item) => item.name === "ear_status");
@@ -489,7 +498,6 @@ test("holdReading: invalid newest usage is unknown, never a small number or a fa
     '{"input_tokens":1e999,"output_tokens":1}',
     '{"input_tokens":1.5,"output_tokens":1}',
     '{"input_tokens":"700000","output_tokens":1}',
-    '{"input_tokens":0,"output_tokens":0}',
     '{"input_tokens":1,"output_tokens":1,"cache_creation_input_tokens":null}',
     "null",
     "[]",
@@ -639,6 +647,11 @@ test("frond-ear precompact --hook exits 2 only for a held auto compaction under 
     `${turn(250_000)}\n${JSON.stringify({ type: "user", message: { content: "y".repeat(1_200_000) } })}\n`,
   );
   writeFileSync(compacted, `${turn(250_000)}\n${marker}\n`);
+  const zeroAfter = join(directory, "zero-after.jsonl");
+  writeFileSync(
+    zeroAfter,
+    `${turn(250_000)}\n${JSON.stringify({ type: "assistant", message: { role: "assistant", usage: { input_tokens: 0, output_tokens: 0 } } })}\n`,
+  );
   const h = harness();
   const server = await listenUnix(h.daemon, socketPath);
   try {
@@ -708,6 +721,11 @@ test("frond-ear precompact --hook exits 2 only for a held auto compaction under 
         hook({}),
       ],
       ["garbage stdin", env, "not json"],
+      [
+        "all-zero row after 250k (🌫 #110)",
+        env,
+        hook({ transcript_path: zeroAfter }),
+      ],
       ["oversized stdin", env, `{"x":"${"z".repeat(70 * 1024)}"}`],
     ];
     for (const [name, caseEnv, stdin] of cases) {
@@ -944,5 +962,114 @@ test("stopping the hook (SIGTERM, SIGINT) while its worker is blocked stops the 
       }
     }
     rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("the gauge and the hold agree on invalid (#109); an all-zero synthetic row is passed by the gauge but stays unknown for the hold (unchanged policy, 🌫 on #110)", () => {
+  const row = (usage: string) =>
+    `{"type":"assistant","message":{"role":"assistant","usage":${usage}}}`;
+  const big = turn(700_000);
+  // Invalid newest usage: unknown, never coerced, never a fall back.
+  for (const usage of [
+    '{"input_tokens":null,"output_tokens":1}',
+    '{"output_tokens":1}',
+    '{"input_tokens":700000,"output_tokens":1,"cache_read_input_tokens":-699999}',
+    '{"input_tokens":"700000","output_tokens":1}',
+    '{"input_tokens":1.5,"output_tokens":1}',
+  ]) {
+    const transcript = `${big}\n${row(usage)}\n`;
+    assert.equal(latestReading(transcript).tokens, undefined, `gauge ${usage}`);
+    assert.equal(holdReading(transcript).tokens, undefined, `hold ${usage}`);
+    assert.equal(usageVerdict(JSON.parse(usage)).kind, "invalid", usage);
+  }
+  // An all-zero row (Claude Code writes one after an API error) carries no reading:
+  // the gauge passes it and keeps the real one; the hold keeps #108's fail-open read
+  // (unknown, so it allows), since changing what blocks belongs in its own change.
+  const zero = row(
+    '{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0}',
+  );
+  const t = `${big}\n${zero}\n`;
+  assert.equal(
+    usageVerdict({ input_tokens: 0, output_tokens: 0 }).kind,
+    "zero",
+  );
+  assert.equal(latestReading(t).tokens, 700_000);
+  assert.equal(holdReading(t).tokens, undefined);
+  assert.equal(
+    strictUsageTokens({ input_tokens: 0, output_tokens: 0 }),
+    undefined,
+  );
+  // Valid control: the newest valid row wins for both.
+  const small = `${big}\n${row('{"input_tokens":3,"output_tokens":4}')}\n`;
+  assert.equal(latestReading(small).tokens, 7);
+  assert.equal(holdReading(small).tokens, 7);
+});
+
+test("hold_compaction on a Copilot ear is refused with the target and the reason, and holds nothing (#177 C2)", async () => {
+  const h = harness(
+    testConfig({
+      ears: {
+        scribe: {
+          target: "copilot-extension",
+          attachCanary: false,
+          channels: { [CHANNEL]: { mode: "mentions" } },
+        },
+      },
+    }),
+    { nonce: "hold-copilot" },
+  );
+  try {
+    const shim = h.attach("scribe", { sessionId: SESSION });
+    const set = await h.call(shim, "hold_compaction", {
+      reason: "waiting on CI run 42",
+      ttl_seconds: 3_600,
+    });
+    assert.equal(set.ok, false, set.text);
+    assert.match(set.text, /copilot-extension/u);
+    // The reason is that nothing could enforce it: Copilot's preCompact only notifies.
+    assert.match(set.text, /preCompact/u);
+    assert.match(set.text, /Nothing was held/u);
+    assert.equal(await holdView(h, shim), null);
+    assert.ok(
+      !h.logs.some((line) => line.includes("compaction.hold_set")),
+      "no hold was logged as set",
+    );
+    // An auto compaction of the session goes ahead as stock.
+    assert.equal((await auto(h)).block, undefined);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("a hold set on a Claude ear stays releasable by its owner after a reload makes the ear Copilot; a new one is refused (#183 review)", async () => {
+  const claude = testConfig();
+  const h = harness(claude, { nonce: "hold-reload" });
+  try {
+    const shim = h.attach("scribe", { sessionId: SESSION });
+    const set = await h.call(shim, "hold_compaction", {
+      reason: "waiting on CI run 42",
+      ttl_seconds: 3_600,
+    });
+    assert.equal(set.ok, true, set.text);
+    // Only the target changes, so the same session stays attached and its hold stands.
+    const copilot = structuredClone(claude);
+    copilot.ears.scribe!.target = "copilot-extension";
+    h.daemon.reloadConfig(copilot);
+    assert.match((await auto(h)).block ?? "", /waiting on CI run 42/u);
+
+    const again = await h.call(shim, "hold_compaction", {
+      reason: "another",
+      ttl_seconds: 3_600,
+    });
+    assert.equal(again.ok, false, again.text);
+    assert.match(again.text, /Nothing was held/u);
+
+    const release = await h.call(shim, "hold_compaction", { release: true });
+    assert.equal(release.ok, true, release.text);
+    assert.match(release.text, /hold released/u);
+    assert.equal(await holdView(h, shim), null);
+    assert.equal((await auto(h)).block, undefined, "stock again");
+  } finally {
+    h.dispose();
   }
 });

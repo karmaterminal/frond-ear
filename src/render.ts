@@ -373,10 +373,10 @@ export function instructionsLayout(
   ].join("\n\n");
   const guidance = [
     'Your transcript does not reach Discord: answer with reply. Pass the event\'s batch_id, copied whole, to reply, react, edit_message, fetch_messages or ack: exactly what you acted on is marked seen, and the whole id proves that events reach you. Leaving it out marks everything delivered so far. ack what you read and chose not to answer; kind="room" events are chatter: answer only what needs it.',
-    'An ear whose events never reach you is silent exactly like a quiet room: after a restart, resume, compaction or long quiet, call ear_status and check your delivery is "confirmed". On kind="detached", stop replying until you know who holds the ear. set_attention is yours: nothing, principals included, breaks a silence you chose.',
+    'A deaf ear is silent exactly like a quiet room: after a restart, resume, compaction or long quiet, call ear_status and check your delivery is "confirmed". On kind="detached", stop replying until you know who holds the ear. set_attention is yours: a silence you chose holds all, principals too, but attach, detached and your own wakes, letters and compactions.',
     ...(canticle
       ? [
-          "A push may end with a local omissions note: records frond-ear itself withheld, each with its reason; one with no records carries only that note. ack each push you read by its whole batch_id, with no chat_id: that, or hear showing a record's text, is how frond-ear knows you heard it. wake_grant opts you in to more wakes.",
+          "A push may end with a local omissions note: records frond-ear itself withheld, each with its reason; one with no records carries only that note. ack each push you read by its whole batch_id, with no chat_id: that, or hear showing a record's text, is how frond-ear knows you heard it.",
         ]
       : []),
   ].join("\n\n");

@@ -24,6 +24,7 @@ import type { StructuredLogger } from "../logger.ts";
 import type { Clock, Timers } from "../types.ts";
 import { systemClock, systemTimers } from "../types.ts";
 import {
+  type ConsumerCoverage,
   JOIN_SNAPSHOT_REQUEST,
   MAX_LINE_BYTES,
   RecordConsumer,
@@ -119,9 +120,10 @@ export class RecordClient {
   ): void {
     const hooks = this.#hooks;
     if (hooks === undefined) return;
-    const taken = this.consumer.takeCoverage() ?? {
+    const taken: ConsumerCoverage = this.consumer.takeCoverage() ?? {
       breaks: [],
       admissions: [],
+      arrivals: [],
     };
     const step: CoverageStep = {
       seq: ++this.#stepSeq,
@@ -131,6 +133,7 @@ export class RecordClient {
       condition: this.coverageCondition(),
       breaks: [...taken.breaks, ...extra],
       admissions: taken.admissions,
+      ...(taken.arrivals.length > 0 ? { arrivals: taken.arrivals } : {}),
       ...(taken.progress !== undefined ? { progress: taken.progress } : {}),
       ...(taken.baseline === true ? { baseline: true as const } : {}),
       ...more,
@@ -239,20 +242,29 @@ export class RecordClient {
     }
   }
 
-  hearView(ear: string): HearView {
+  /**
+   * `extra`: patterns the ear's `canticle.autoTune` rules add (binary-canticle#119), read
+   * from the config as it is now; the live set still admits against the start's tune.
+   */
+  hearView(ear: string, extra: readonly string[] = []): HearView {
     return this.consumer.hearView(
-      this.#options.tune[ear] ?? [],
+      this.#patterns(ear, extra),
       this.#clock.now(),
       this.#state === "connected",
     );
   }
 
-  guideView(ear: string): GuideSourceView {
+  guideView(ear: string, extra: readonly string[] = []): GuideSourceView {
     return this.consumer.guideView(
-      this.#options.tune[ear] ?? [],
+      this.#patterns(ear, extra),
       this.#clock.now(),
       this.#state === "connected",
     );
+  }
+
+  #patterns(ear: string, extra: readonly string[]): readonly string[] {
+    const tune = this.#options.tune[ear] ?? [];
+    return extra.length === 0 ? tune : [...new Set([...tune, ...extra])];
   }
 
   status(): object {

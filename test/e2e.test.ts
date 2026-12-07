@@ -203,6 +203,7 @@ test("dry-run daemon + channel shim + MCP client: inject → <channel> notificat
     "letters",
     "react",
     "reply",
+    "request_compaction",
     "schedule",
     "schedules",
     "set_attention",

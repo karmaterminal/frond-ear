@@ -18,8 +18,8 @@ config field.
 
 An **ear** is a named delivery target in the config (`ears.<name>`): its channels and their modes,
 whether it takes DMs, and its target. One session holds an ear at a time. A new attach supersedes
-the one before (`src/daemon.ts:1786-1790`), gives back every batch the host never confirmed
-(`src/daemon.ts:1791`), and starts a new attach generation.
+the one before (`src/daemon.ts:2318-2322`), gives back every batch the host never confirmed
+(`src/daemon.ts:2323`), and starts a new attach generation.
 
 ## A message in
 
@@ -57,22 +57,38 @@ the one before (`src/daemon.ts:1786-1790`), gives back every batch the host neve
    chat that names a `batch_id` settles that chat's confirmed batches up to that one. A call that
    names none settles up to the latest batch confirmed when it starts, so a batch offered after
    that stays unseen; `ack` without a `chat_id` does this for the whole ear (`seenHorizon`,
-   `src/daemon.ts:3573-3632`; `markSeenThrough`, `src/store.ts:3345-3364`). `inbox` marks seen
-   exactly what it returns (`src/daemon.ts:3837-3846`).
+   `src/daemon.ts:4334-4393`; `markSeenThrough`, `src/store.ts:4255-4271`). `inbox` marks seen
+   exactly what it returns (`src/daemon.ts:4624-4629`), offered events of a batch the host hasn't
+   confirmed included. The read settles those events, not their batch (#196): `inbox` is not the
+   host's word that the push arrived, so the batch stays unconfirmed, and what the read didn't
+   return goes back with it if it is given back.
 
 ## After a gap
 
 **A session away.** The ledger is SQLite, so what waits outlives the session and the daemon.
 Queued, context and stored rows have no time limit; their bounds are under "Not promised". Offered
 events nobody acted on are deleted `limits.retentionMs` (14 days) after they were offered (`prune`,
-`src/store.ts:3427-3437`). When a session attaches (`hello`, `src/daemon.ts:1707-1870`):
+`src/store.ts:4332-4342`). When a session attaches (`hello`, `src/daemon.ts:2239-2434`):
 
 - every batch the host never confirmed goes back to waiting: wake-worthy events as `queued`,
-  context as `context` (`revertUnconfirmed`, `src/store.ts:3267-3274`). It goes out again;
+  context as `context` (`revertUnconfirmed`, `src/store.ts:4136-4150`). What was settled before
+  the give-back stays settled and leaves the batch: an event `inbox` read stays seen and isn't
+  pushed again, and one an overflow dropped stays dropped (#196). Such events still naming their
+  batch, which a crash before the give-back leaves, are cleared as the daemon starts
+  (`repairUnconfirmedSettled`, `src/store.ts:4164-4183`) and logged as
+  `ear.repaired_unconfirmed_batches` with how many batches and events; a build before #196 failed
+  every give-back on them, and so every attach. A detach or a shutdown may have given it back
+  already, and a detach narrows it at once by the chat's choice when it has no ttl, since that
+  stands until the attach (`narrowStanding`); the config is left to the attach.
+  Each event is marked given back, so an overflow drops it before any of its kind nobody was
+  offered (#194);
+- what waits is narrowed to each chat's mode now, as `set_attention` narrows it, before anything
+  flushes (`narrowWaiting`): a silence chosen since the push holds a given-back batch `stored`,
+  and mentions keeps its unaddressed messages as `context` (#193);
 - what an earlier attach was offered but never acted on isn't pushed again. One `digest` event
-  counts it per chat (`src/daemon.ts:1828-1832`; `renderDigest`, `src/render.ts:169-180`), and
+  counts it per chat (`src/daemon.ts:2372-2376`; `renderDigest`, `src/render.ts:169-180`), and
   `inbox` reads it until the session's next tool call in that chat settles it with the rest;
-- what is queued and due flushes (`src/daemon.ts:1868`).
+- what is queued and due flushes (`src/daemon.ts:2432`).
 
 **A Gateway outage.** When Discord can't resume the session and the daemon starts a fresh one,
 nothing sent in between is replayed. On READY, before the new session's first dispatch, every chat
@@ -91,6 +107,17 @@ and the chats past `catchUpChats` (the first five named, the rest counted; `rend
 `src/render.ts:196-244`). The notice is sent once and has nothing to confirm. If no session holds
 the ear it is saved until one attaches, keeping the last 100 chats (`reportCatchUp`, `src/daemon.ts:1316-1340`), and
 `status` shows the last run until the daemon restarts (`src/daemon.ts:5298-5313`).
+
+**A silence the session chose (#191).** frond-ear's own notices (`digest`, `send_check`,
+`catch_up`, `reload_rejected`, `wake_note`, `letter_note`) obey a `set_attention` silence as a
+message does (`notify` and `silenced`, `src/daemon.ts`): one the silence covers is held in the
+store, per ear, instead of pushed, `inbox` reads it and `ear_status` lists it, and nothing pushes
+it once the silence lifts (`src/held-notices.ts`). A silence for one chat holds what a notice says
+about that chat; only one for everything holds a notice about the whole ear. `attach`, `wake`,
+`letter` and `elective_compaction` come through (`PIERCES_SILENCE`, `src/held-notices.ts:25-30`),
+and `detached` is the shim's own. A held notice goes once what it says no longer holds
+(`heldStillTrue`, `dropOtherSessionNotes`). Canticle's notes keep canticle's mute: a withdrawal note
+for a record already pushed waits it out, for the hour it lives, and goes when it lifts.
 
 ## A message out
 
@@ -132,6 +159,39 @@ hook's `release --hook` hands it back afterwards as `kind="letter"` events under
 - `precompact --hook` also prints the session's own letters into the compaction summary,
   read-only (runbook, "Letters into the compaction summary", #102).
 
+## Elective compaction
+
+A session can ask for its own compaction with `request_compaction`, and direct its summary with
+`focus` (#176; runbook, "Elective compaction"). The daemon arms the request and types
+`/compact <focus>` into the ear's configured tmux pane, but only after that session's `Stop` hook
+(`compact-seam --hook`) reports a seam and the pane reads idle (`ElectiveCompaction`,
+`src/elective.ts`).
+
+- **Off by default, per ear.** `ears.<ear>.compaction.enabled` with an explicit `tmuxTarget`
+  (`parseCompaction`). The tool works on `claude-channel` ears only. Copilot CLI has `/compact` but
+  no post-compaction hook to prove a compaction ran (#177).
+- **Preconditions**: the session holds the ear, has left an unsettled letter since the last
+  release (`freshLetter`, `src/letters.ts`), and has no hold standing. One request is in flight per
+  ear, with a cooldown after it settles (`ELECTIVE_LIMITS`). The focus is one line of at most 500
+  characters, with no control characters and no leading `/` (`normalizeFocus`).
+- **Never mid-turn.** Only after that session's `Stop`, and only when the pane runs the shim's own
+  Claude process (its `pane_pid` is among the shim's ancestor pids) and `paneIdle` finds an empty
+  prompt and no busy marker. The idle check fails closed: a pane that isn't idle stays armed.
+  Discord batches for the ear wait while it types.
+- **Revocable until the first key.** While the pane is read, the request is still armed. A
+  takeover, a hold, a compaction or a cancel settles it, and every condition is checked again just
+  before the text. A proof that lands while `Enter` is still returning is kept. Owed outcomes are
+  kept per session (#178).
+- **One pane, by id.** The target is resolved once per seam to its `%pane_id` and `pane_pid`, and
+  every later tmux command names only that id. The id and the pid are checked again right before
+  the text and before `Enter` (#178). A change before the text sends nothing. A change after it
+  sends no `Enter` and fails as `possible-stranded-draft`, and the session is told.
+- **Literal keys, argv only**: `send-keys -l`, then a separate `Enter`.
+- **Proof**: done only on a `SessionStart` with `source=compact` for the same session (the
+  release hook); otherwise failed, with no retry. The outcome goes to the session as a
+  `kind="elective_compaction"` event, at once or at its next attach.
+- In memory only, like a hold. `ear_status` shows the state under `compaction`, never the focus.
+
 ## Schedules and wakes
 
 - `schedule` (a time, or every N minutes, 5 at least) and `wake_on` (one GitHub target, off by
@@ -157,9 +217,10 @@ is a third gate (binary-canticle#176), checked after those (`src/canticle/delive
 An entry on `wakeKeys` is either a bare key id, which wakes for `alarm` alone, or
 `{ "key": "<id>", "classes": [...] }`, which wakes for exactly the classes it names, `alarm` only if
 named. A class frond-ear doesn't know fails config load (`src/config.ts:444-451`, `463-498`).
-`canticle.wakeClasses` is not a setting: `parseCanticle` derives it from `wakeKeys`
-(`src/config.ts:121-127`, `391-392`). The config has no unknown-key check, so a `wakeClasses`
-written into it is ignored without an error, and its keys stay alarm-only.
+`canticle.wakeClasses` is not a setting: `parseCanticle` derives it from `wakeKeys`. A key the
+config doesn't take fails load, at every depth (#154, `src/config-keys.ts`), so a `wakeClasses`
+written into it is refused with a pointer to `canticle.wakeKeys[].classes`, where it once was
+ignored and its keys stayed alarm-only.
 
 The config's classes are where the gate starts; two things move it
 (`src/canticle/delivery.ts:950-962`). A session's own `wake_grant` widens it: the classes it names,
@@ -219,6 +280,31 @@ These come from the pressure hook, not the daemon, and a seat opts in by install
   `Stop` (`src/pressure.ts:742-751`, `768-778`). The access token goes only to api.anthropic.com
   and is never printed, logged or stored. The refresh token is never used (`src/quota.ts:17-20`).
 
+- **Quota alerts to the room** (off by default, `ears.<ear>.quotaAlert`). This one is the
+  daemon's, because an exhausted seat takes no turn to run a hook. `QuotaAlert`
+  (`src/quota-alert.ts`) reads the seat's usage with the same `readQuota`, every 10 minutes (2
+  while `near` or `exhausted`, one read in flight per ear), and posts one line to the configured
+  channel on a change to `near`, `exhausted`, back, or after 3 unknown reads that follow a known
+  level. It posts through the daemon's reply path (egress gate, send ledger), and keeps what the
+  room last heard in `runtime_state`, so a restart doesn't repeat it (runbook, "Quota alerts to
+  the room").
+
+- **Account flip, dry run** (off by default, `ears.<ear>.accounts` + `accountFlip`, #181).
+  `AccountFlip` (`src/account-flip.ts`) runs inside each quota alert read (`afterRead`). When the
+  account in use (the one whose `accountUuid` the seat's `.claude.json` names; otherwise nothing
+  is said) reads at the trigger level, it reads the other stored accounts in order after it with
+  `readAccountQuota` (their own 0600 file, opened without following symlinks and refused if it is
+  the live file by device and inode, never refreshed) and posts once through the same path
+  which account it would move to, or that every account is exhausted. It swaps nothing yet; only
+  labels leave the config (runbook, "Account flip, dry run").
+- **Account flip, the swap** (built, refused by config until wired, #181). `AccountSwap`
+  (`src/account-swap.ts`) is the per-ear phase machine (armed, stopping, stopped, writing,
+  written; or abandoned, rolled back, halted), written ahead to `runtime_state` and settled by
+  `recover` after a restart. It stops the seat with `SIGTERM` at a seam under the seat's rez
+  hold, replaces the live `.credentials.json` by temp + fsync + rename + dir fsync under a
+  kernel-released lock, and rolls back from its backup once. The daemon does not call it yet
+  (runbook, "Account flip, the swap").
+
 ## What is promised, and what isn't
 
 | Promised                                                                                                                | Kept by                                                                   |
@@ -227,9 +313,10 @@ These come from the pressure hook, not the daemon, and a seat opts in by install
 | Events reach Claude Code as channel events, never as user input.                                                        | `src/shim.ts:683-696`                                                     |
 | The shim agrees only to MCP revisions that keep channel registration; 2026-07-28 breaks it.                             | `src/shim.ts:12-20`, `793-805`                                            |
 | Admission, the anchor, the flush time and the bounds are one transaction.                                               | `src/daemon.ts:1004-1014`, `1027-1105`                                    |
-| Only the holding session's tool activity marks events seen, and never a batch offered after the call began.             | `src/daemon.ts:3573-3632`, `src/store.ts:3345-3364`                       |
-| A batch the host never confirmed waits again and goes out again.                                                        | `src/store.ts:3267-3274`, `src/daemon.ts:1791`                            |
+| Only the holding session's tool activity marks events seen, and never a batch offered after the call began.             | `src/daemon.ts:4334-4393`, `src/store.ts:4255-4271`                       |
+| A batch the host never confirmed goes out again, all but what `inbox` read or an overflow dropped meanwhile.            | `src/store.ts:4136-4150`, `src/daemon.ts:2323`                            |
 | A read-back that couldn't read everything says so in a `catch_up` notice, sent once.                                    | `src/daemon.ts:1161-1274`, `src/render.ts:196-244`                        |
+| A silence the session chose holds frond-ear's own notices too, all but the five kinds the README names and canticle's.  | `src/held-notices.ts:25-30`, `notify` in `src/daemon.ts`                  |
 | Outbound IDs are snowflakes, path segments are encoded, and an edit touches only frond-ear's own message.               | `src/daemon.ts:434-455`, `src/rest.ts:104-108`, `src/daemon.ts:3787-3792` |
 | The bot token stays in the daemon and out of its logs.                                                                  | `src/config.ts:1027-1036`, `src/cli.ts:122-125`                           |
 | A release pushes a letter's text only to the session that left it.                                                      | `src/letters.ts:246-254`                                                  |
@@ -241,11 +328,13 @@ Not promised:
 
 - **Every message.** Past `limits.maxPendingPerEar` (500) unseen events, an ear drops its oldest:
   room context first, then offered events nobody acted on, then silent-channel rows, then queued
-  ones (`capPending`, `src/store.ts:3050-3082`). The drop is counted (`overflow_dropped` in
+  ones (`capPending`, `src/store.ts:3916-3948`). An event given back when its session let go goes
+  before any of its kind nobody was offered: waiting or held, with the offered events; as context,
+  before the rest of the context (#194). The drop is counted (`overflow_dropped` in
   `status`) and logged as `ear.overflow`, but the session gets no event about it
-  (`src/daemon.ts:1096-1103`). A chat keeps `historyLimit` (20) context rows, and older ones expire
-  (`src/daemon.ts:1086-1094`). Offered events nobody acted on are deleted `retentionMs` (14 days)
-  after they were offered (`src/store.ts:3427-3437`). A message's text is cut at `limits.maxMessageChars` (4000)
+  (`src/daemon.ts:1516-1523`). A chat keeps `historyLimit` (20) context rows, and older ones expire
+  (`src/daemon.ts:1506-1515`). Offered events nobody acted on are deleted `retentionMs` (14 days)
+  after they were offered (`src/store.ts:4332-4342`). A message's text is cut at `limits.maxMessageChars` (4000)
   (`messageText`, `src/components.ts:178-187`).
 - **That seen means shown.** A call that settles a batch also settles what the batch didn't show
   for length, and what an earlier attach was offered in that chat; after that `inbox` no longer
@@ -254,8 +343,8 @@ Not promised:
   waiting events (`routing_revoked`; `src/daemon.ts:917-932`, `src/store.ts:2989-3002`). One that
   makes it `silent` keeps them for `inbox` only (`src/store.ts:3004-3014`).
 - **Exactly once.** A batch the host never confirmed goes out again, so a session can see a message
-  twice. A confirmed batch the session never acted on isn't pushed again; the reattach digest only
-  counts it.
+  twice; what `inbox` returned from it before the give-back doesn't go again (#196). A confirmed
+  batch the session never acted on isn't pushed again; the reattach digest only counts it.
 - **Order after an outage.** Messages read back are admitted after the chat's page comes back, so
   they can arrive in a later batch than newer messages heard live meanwhile. Each carries the time
   it was sent.

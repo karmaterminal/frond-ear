@@ -34,7 +34,14 @@ node src/cli.ts doctor
 ```
 
 [`docs/onboarding.md`](onboarding.md) is the contract for both. The manual path: copy `frond-ear.example.json` to `frond-ear.json` (that
-filename is git-ignored) and fill in the fields below.
+filename is git-ignored) and fill in the fields below. A key the config doesn't take is refused, at start and on a live reload,
+naming its path and the setting it was likely meant to be (#154): a misspelt or misplaced setting never silently does nothing. A
+refused live reload keeps the running config, and its next restart would exit 1 on that file, so until a reload is taken the
+refusal stands in `ear_status` and `status` (`reloadRejected`) and fails a required `doctor` check (#189; the journal has
+`config.reload_rejected`). The session holding each ear gets one `kind="reload_rejected"` event, when the refusal comes or when it
+arrives while one stands (an attach, or a `/clear`'s SessionStart hook turning the ear to it; a session already told is not told
+again), and another only for a refusal its ear's view says differently. The same bad file saved again tells no one, and neither does a file still being edited that breaks the JSON at a
+new place each save. Like a read-back report, it is about the ear itself, so it goes out even while `paused`.
 
 **Identity and trust**
 
@@ -58,6 +65,9 @@ filename is git-ignored) and fill in the fields below.
 | `ears.<name>.attachCanary`  | Asks Claude to `ack` a nonce each time a session attaches. This proves the channel is actually registered, because a notification can otherwise be dropped with no error.                            |
 | `ears.<name>.instructions`  | Extra text you write, placed after frond-ear's trust rules and before its tool guidance. Claude Code cuts the instructions past 4,096 characters: keep it within about 600, and check with `doctor`. |
 | `ears.<name>.sendFileRoots` | Absolute directories a `reply`'s `files` may come from. Empty (the default): this ear sends no files. See **Sending files** below.                                                                   |
+| `ears.<name>.quotaAlert`    | `{ enabled, chatId, claudeConfigDir }`: the daemon posts the seat's quota level to `chatId` (one of this ear's channels) when it changes. Off by default. See **Quota alerts to the room** below.    |
+| `ears.<name>.accounts`      | `[{ label, credentialsFile, accountUuid }]`: the seat's stored logins, in order; the one in use is recognised by its uuid. Only labels are ever shown. See **Account flip, dry run** below.          |
+| `ears.<name>.accountFlip`   | `{ enabled, dryRun, on, swap }`: says in the quota alert's chat which account an exhausted seat would move to. Dry run only; `swap` refused. Off by default. See **Account flip, dry run** below.    |
 
 **Modes**
 
@@ -83,7 +93,10 @@ leave the host, and refuses the whole reply, posting nothing, unless every file:
 
 - resolves, symlinks followed, under one of the ear's `sendFileRoots`;
 - has no dot-named file or directory between that root and itself (`.ssh`, `.env`, `.config`);
-- is not the daemon's own config, database (with its `-wal` and `-shm`) or token file;
+- is not the daemon's own config, database (with its `-wal`, `-shm` and `.lock`) or token file;
+- is not a seat credential the config names: any ear's `accounts[].credentialsFile`, or a
+  `quotaAlert.claudeConfigDir`'s `.credentials.json` and `.claude.json`, whether or not the quota
+  alert or the flip is on, nor a symlink or hard link to one;
 - is a regular file, and together they fit `limits.maxSendFileBytes`.
 
 The files ride on the last message of the reply, after the text, which may be empty. Their
@@ -96,6 +109,42 @@ as its scratch and working directories; the dot rule is a backstop, not the boun
 
 - It can narrow one chat or everything, down to `silent`, with an optional `ttl_seconds`.
 - A silence it chooses holds against everyone, principals included. Held messages stay in `inbox`.
+  So does a batch pushed before it and never confirmed, given back when a session lets go of the
+  ear: each attach, whichever session's, narrows what waits to the attention then, before anything
+  is pushed, so a silence chosen after the push holds it and one that lapsed first doesn't (#193).
+  A choice without a ttl, which stands until the attach, narrows it as soon as the session lets go.
+  Until the attach, an overflow (`limits.maxPendingPerEar`) drops it before any message of its kind
+  nobody was offered: waiting or held, with the rows still offered; as context, before other
+  context. Context nobody was offered still goes before a given-back row that waits or is held
+  (#194).
+- frond-ear's own notices obey it the same way (#191). A held notice isn't pushed: `inbox` shows it
+  first (with `chat_id`, those about that chat), under a header with its kind, its chats and the
+  session it was held for, and stops holding it once the session holding the ear has read it, and `ear_status` lists it under `heldNotices` (kind, when, chats). A silence for
+  one chat holds what a notice says about that chat, so a read-back over a silenced chat and a
+  heard one is told in two parts; a silence for everything also holds the notices about the whole
+  ear, such as `reload_rejected`. A chat's own choice beats one for everything, as for its
+  messages. The config's modes are the seat's routing, not the session's choice, and hold no notice.
+- Under `mentions` a notice counts as addressed to the session, so it is pushed.
+- When the silence ends (`ttl_seconds` lapses, or `mode: "configured"`), nothing it held is pushed,
+  as with held messages: `inbox` reads it. A notice told afresh replaces its held copy (`digest`
+  and `send_check` at each attach, `wake_note` at each attach or session change, `reload_rejected`
+  for a new refusal or a new session, and at each release a `letter_note` that only named held
+  letters). `catch_up`, and a `letter_note` that told a letter expired, are kept, at most 10 of a
+  kind, the oldest going first (counted in `notices_held_dropped.<ear>`).
+- A held notice goes once what it says no longer holds: a `digest` or `send_check` once nothing it
+  names is left unacted or unconfirmed, a `reload_rejected` once a reload is taken (or at a
+  restart, which takes the config whole), and a `wake_note`, or a `letter_note` that only named
+  held letters, held for one session once another takes or turns to the ear. Held notices outlast a restart and go after
+  `limits.retentionMs`, as messages do. `notices_held.<ear>` counts each time a notice is held, a
+  kind told afresh again included. A session holding another ear reads none of them through
+  `inbox` with `ear`.
+- Five kinds come through a silence, for the reasons the README gives: `attach` (the delivery
+  handshake), `detached` (the shim's, when the session stops holding the ear), and what the session
+  set up for itself, `wake`, `letter` and `elective_compaction`. Canticle's notes keep canticle's
+  own mute ([§8](#8-hear-binary-canticle-optional)): a record first heard during a silence for
+  everything is never pushed, and a note that a record already pushed was withdrawn waits through
+  it (`ear_status`: `canticleDelivery.withdrawn`, `held: "muted"`) and goes when it lifts, if
+  within the hour such a note lives; past that it lapses (`withdrawn_lapsed`).
 - It can never widen past the configured mode.
 - `mode: "configured"` clears its choice.
 - The effective mode and any active choice for each chat appear in `ear_status` and `frond-ear status`.
@@ -119,6 +168,19 @@ Start the daemon in dry-run mode. It makes no Discord connection, prints the out
 ```sh
 node src/cli.ts daemon --dry-run
 ```
+
+One daemon per database. A daemon locks `<database>.lock` before it opens the database, and a
+second one pointed at the same database (dry-run included, whatever its socket) exits with
+"another frond-ear daemon already holds the database …; nothing was written". Give a dry-run
+beside a live daemon its own `FROND_EAR_DATABASE` and `FROND_EAR_SOCKET`. The lock is SQLite's
+advisory lock on that empty file, held by the running process; the kernel drops it when the
+process exits, however it exits, so the file left behind never blocks a restart. Don't delete it
+while a daemon runs: a daemon started after that would lock a new file and share the database.
+The lock sits beside the database's real path, so a symlink to the file or to a directory on the
+way is the same database and the same lock, and the store is opened at that real path. A
+hard-linked database (more than one name for the file) is refused before anything opens: SQLite
+keeps a `-wal` per name, so a second name is a second ledger. Give the daemon a database with one
+name.
 
 Register the shim for a throwaway directory only, with `local` scope, so no other session claims the ear.
 `<ear>` is the ear's name in the config, the one you gave `init` (which prints this line filled in):
@@ -192,11 +254,17 @@ claude --resume <session id> --dangerously-load-development-channels server:fron
 | Post from a script           | `node src/cli.ts send --chat <id> "<text>"`, below                                                                               |
 | Letters across a compaction  | `leave_letter`, then a `SessionStart` hook running `release --hook` (and a `PreCompact` hook running `precompact --hook`), below |
 | Wakes that outlive a session | `schedule`, `wake_on`, `schedules`; the same `SessionStart` hook with `clear` in its matcher, below                              |
+| Choose a compaction          | `request_compaction`, a `Stop` hook running `compact-seam --hook`, and `ears.<ear>.compaction` (off by default), below           |
 
 **One ear's status.** `frond-ear status --ear <name>` (#151) prints only what a reader asking
 about that ear needs, for a watcher that reads one ear: `ear` (the scope), that ear's row in
 `ears` (the same row `status` shows), and the daemon-wide fields that are not about another ear.
-`paused`, `gateway` and `catchUp.running` are kept whole. In `canticle`, the source's own state
+`paused`, `gateway` and `catchUp.running` are kept whole. `reloadRejected` (#189) is every ear's too, as one config file
+serves them all: its times, count and `said` line are kept, and the loader's own words (`path`, `reason`, `hint`) only where they
+cannot be another ear's. A JSON syntax error says only where the file breaks, and an unreadable file only its error code. With no
+other ear, in the running config or the refused file, the rest is kept whole. Otherwise an unknown key is kept only when it is a
+misspelt or misplaced setting (the loader names the real one), names no other ear, and any id in it is one of this ear's own
+channels, and a value the loader quotes is never kept. Where they are left out, `withheld` says so. In `canticle`, the source's own state
 and receive health (`state`, `receiveHealth`, `reasons`, `lastFailure`, `joinSnapshot`, `mute`,
 `breaker` and the like) are kept whole. Of `counts`, only the source's own link, protocol and
 durability health is kept (`saveFailures`, `malformed_record`, `records_lost`, the bootstrap and
@@ -453,6 +521,9 @@ minutes after its last request. The `hold_compaction` tool lets the session say 
   60% of it (600000 for a 1M window, 120000 for 200k), for example by prefixing the hook's
   command: `FROND_EAR_HOLD_CEILING=600000 node /path/to/frond-ear/src/cli.ts precompact --ear <ear> --hook`.
   Unset or unusable, a hold blocks nothing.
+- **Claude Code only.** On a `copilot-extension` ear the tool is refused and nothing is held:
+  Copilot CLI's `preCompact` hook only notifies and can't block a compaction (#177). The Copilot
+  installer leaves the tool out.
 - **Everything else allows**: a manual `/compact`, another session, an expired hold, a down
   daemon, and stdin that is malformed, oversized or never ends. The hook does its work in a child
   process and kills it at 4 s (stdin 1 s, daemon 2.5 s inside), so even a read that blocks
@@ -485,6 +556,195 @@ apart. The ceiling and the pending-bytes reading keep a hold far from the limit,
 proof. Until a seat's own trial shows what happens, treat a hold as an opt-in experiment, and keep
 it short. It costs tokens too: idle compaction exists because the one-hour cache has expired, so
 the next turn after a blocked one re-reads the whole context uncached.
+
+### Elective compaction: a session takes its compaction at a seam it chooses (#176)
+
+Letters carry threads across a compaction, and a hold puts one off. Neither lets a session
+**choose** one. Claude Code compacts on demand with `/compact [instructions]`, and the
+instructions steer the summary. But `/compact` goes into the TUI's input box, and a channel
+notification can't run a slash command. So the session asks with a tool, and the daemon types the
+command into the seat's own tmux pane, only after the turn has ended.
+
+1. **`request_compaction {reason, focus?}`** arms a request (`{cancel: true}` withdraws an armed
+   one). Nothing is typed then. It is refused:
+   - on a `copilot-extension` ear. Copilot CLI has `/compact` too, but no post-compaction hook
+     (its `sessionStart` doesn't fire on a compaction, and `preCompact` only notifies), so step 4
+     could prove nothing (#177). The Copilot installer leaves the tool out;
+   - when the ear's `compaction` is not enabled (the default);
+   - for anything but the session holding the ear, by a known session id that isn't in doubt;
+   - **without a letter**: the session must have left an unsettled, unexpired letter since its
+     last compaction or start. Write the phylactery first; the error says to call `leave_letter`;
+   - while this session's `hold_compaction` stands (a hold says not now; a request says now);
+   - while another request is armed, firing or fired, and within 10 minutes after one settles
+     (`ELECTIVE_LIMITS.cooldownMs`);
+   - for a bad `focus`. It must be one line, with no control or format characters (escapes, tabs,
+     bidi marks), must not start with `/`, and may be at most 500 characters. It is normalized
+     (NFC, runs of spaces collapsed, trimmed) and may be empty, which types a plain `/compact`.
+     `reason` is one line of 1 to 200 characters.
+2. **The seam.** The seat's `Stop` hook runs `frond-ear compact-seam --ear <ear> --hook`. When it
+   names the session that armed the request, the daemon waits 1.5 s and then:
+   - **resolves the target once** to the pane's own id and process:
+     `display-message -p -t <target> '#{pane_id} #{pane_pid}'`. A session or window name follows
+     whichever pane is active, on every command, so after this one call every tmux command names
+     only that `%pane_id` (#178; tmux never reuses a pane id while its server runs). The pid must
+     be among the ancestor pids the shim reported (#111), so the pane runs this session's Claude
+     Code. Otherwise the request **fails** (wrong target), and nothing is typed;
+   - reads the pane (`capture-pane -p -t <%pane_id>`). It is **idle** only when no busy marker
+     (`esc to interrupt`, a running hook) shows just above the box and the last prompt line is
+     the empty prompt of one of Claude Code 2.1's two input shapes, matched whole (#178):
+     - a bordered box: `╭───╮` directly above, `│ > │` with nothing else inside, and `╰───╯`
+       directly below, all three the same width;
+     - a ruled input: a rule of `─` directly above, a bare `>` or `❯`, and the same rule directly
+       below.
+
+     A border shorter than 20 cells doesn't count. An empty input is one line tall, so a line
+     between the prompt and the bottom border is a draft, even one that starts with `──` or is
+     made only of box glyphs. Under the box there may be at most 4 lines, and each must be blank or
+     made only of known Claude Code 2.1 footer segments (`FOOTER_SEGMENTS`), separated by two or
+     more spaces:
+     - the shortcuts hint, `? for shortcuts`;
+     - the permission mode, such as `⏵⏵ bypass permissions on (shift+tab to cycle)` or
+       `⏸ plan mode on (shift+tab to cycle)`;
+     - the context indicator, `Context left until auto-compact: N%`.
+
+     Any other line there, or an allowed one with extra text, reads as output under an old
+     screen's box (🩸 on #178), so the pane is not idle. A seat with a custom status line under the
+     box reads as not idle until its shape is added. A draft, a
+     multi-line draft, a dialog (`❯ 1. Yes`), a placeholder hint, a stale screen or an
+     unrecognized layout is not idle: nothing is typed, `skips` and `lastSkip` say why, and the
+     request waits for the next `Stop`. An armed request that finds no idle seam within 30 minutes
+     fails.
+
+   - **The read is revocable** (🌫 on #178). While the pane is being read, the request is still
+     `armed` (`request.reading` is true). A takeover by another session, a new hold, a compaction
+     of this session or `cancel: true` settles it then, and nothing is typed. Right before the
+     first key, every condition is checked again: the ear's config still enables it with the same
+     target, no hold stands, and the shim holding the ear for this session still descends from
+     the pane's process. A detached shim makes it wait for the next `Stop`. Only the first
+     keystroke makes the request `firing`, and only from then can it no longer be withdrawn.
+
+3. **The relay.** Right before the text, the pane is checked again: the same `%pane_id`, still
+   there, with the same `pane_pid`, still among this session's shim ancestors. If any of that
+   changed (the pane was killed or respawned), the request **fails** and no key is sent. Then
+   `tmux send-keys -t <%pane_id> -l "/compact <focus>"`, run as argv (`execFile`), never through
+   a shell. 300 ms later the same check runs again, and only if it passes does a separate
+   `tmux send-keys -t <%pane_id> Enter` follow. The ear's Discord batches wait from the pane read
+   until Enter, so a push can't start a turn under the keys; they flow once Enter is sent.
+   Canticle pushes, wakes and Claude Code's own background notifications are not held.
+   - **Stranded draft.** If the check between the text and Enter fails, the text is already in
+     that pane's input box, and Enter can't safely go anywhere: not to the pane, which is no
+     longer this session's, and never to another pane. No Enter is sent. The request **fails**
+     with a reason starting `possible-stranded-draft`, and the session's event says that
+     `/compact …` may be sitting unsubmitted in that pane. If the pane still exists, the draft
+     blocks channel injection there until someone clears it by hand. Nothing is retried.
+   - Between the last check and each `send-keys` there is still a window of one tmux call. A
+     pane respawned exactly there would take the keys into its new process. A pane id can't be
+     moved to another pane, though, so the keys can never reach a different pane.
+4. **The proof.** The request is **done** only when the seat's `SessionStart` hook
+   (`release --hook`, already installed for letters) reports `source=compact` for the **same
+   session id** within 10 minutes. That counts from the moment `Enter` is handed to tmux, even
+   when the proof lands before tmux's own answer to the `Enter` comes back: it is kept and
+   reconciled then (🌫 on #178). A `SessionStart` that comes after the text but before `Enter`
+   is not these keys' proof. `Enter` is withheld then, as for a changed pane
+   (`possible-stranded-draft`). Any other `SessionStart` meanwhile (another session's compact,
+   a `startup`, a `clear`), or the timeout, makes it **failed**. **The first decisive
+   `SessionStart` wins**, and later ones never overturn it: an invalidation first stays
+   failed, and a proof first stays done. That holds the same whether it lands while tmux's
+   answer to the `Enter` is still pending or after it returned. Nothing is retried. The session
+   gets a `kind="elective_compaction"` event with the outcome: at once if it holds the ear, or at
+   its next attach. Owed outcomes are kept per session (at most 8 sessions per ear, the oldest
+   dropped first), so one session's outcome never overwrites another's. A `PreCompact` with `trigger=manual` for that session after the keys is kept as
+   `precompactAt`. It corroborates the proof but doesn't replace it.
+
+**How it meets letters and holds.** The typed `/compact <focus>` runs `PreCompact` with
+`trigger=manual`, so `precompact --hook` prints the session's letters as summary instructions, and
+Claude Code adds them to the focus. The letter that the precondition asked for therefore rides
+into the summary, and the `SessionStart` release hands it back afterwards. A hold never blocks a
+manual `/compact`, so frond-ear doesn't let both stand: a request is refused while a hold stands,
+setting a hold cancels an armed request (the hold's result says so), and a hold found at the seam
+cancels it too. A compaction of this session that lands while the request is still armed (an idle
+auto compaction, say) cancels it, and so does another session taking the ear.
+
+**Config** (per ear, off by default; it reloads live):
+
+```json
+"ears": {
+  "gloss": {
+    "compaction": { "enabled": true, "tmuxTarget": "frond-gloss" }
+  }
+}
+```
+
+`tmuxTarget` is what `tmux -t` takes: a session name, `session:window.pane` or a `%pane_id`, never
+starting with `-`. **A `%pane_id` is recommended** (`tmux display-message -p -t <seat> '#{pane_id}'`
+reads it): it names one pane and nothing else. It has to be updated when the seat's tmux is
+recreated (seat-rez starts a new pane with a new id), and until then the request fails at the pid
+check, never types elsewhere. A name works too, and it is still resolved once per seam to a
+`%pane_id` that every later command uses. `enabled: true` without a target refuses to load,
+because frond-ear never guesses a pane. `tmuxSocket` (an absolute path, passed as `-S`) is for a seat whose tmux isn't on the default
+socket. The daemon runs `tmux` as its own user, so the pane must be on a tmux server that user can
+reach, on the daemon's host.
+
+**Hooks**, beside the `SessionStart` release above:
+
+```json
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node /path/to/frond-ear/src/cli.ts compact-seam --ear <ear> --hook",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "startup|compact|clear|resume",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node /path/to/frond-ear/src/cli.ts release --ear <ear> --hook",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+`compact-seam --hook` reads `session_id` and `hook_event_name` on stdin, prints nothing on stdout
+(a `Stop` hook's stdout can be read as a decision), says any problem on stderr and always exits 0,
+so it can never hold a turn open. It can sit beside `pressure --hook` on `Stop`. If the pressure
+hook's once-per-band nudge continues the turn, the pane reads busy and the seam is skipped.
+
+**What `ear_status` shows**, under `compaction`:
+
+- `enabled` and `state` (`off`, `idle`, `armed`, `firing` or `fired`);
+- `request`: the session, `reason`, `focusChars`, `requestedAt`, `armExpiresAt`, `stopsSeen`,
+  `skips`, `lastSkip`, `reading`, `firedAt` and `precompactAt`;
+- `last`: `done`, `failed` or `cancelled`, with when and why;
+- `cooldownUntil`.
+
+**Never the focus text.** The focus lives in daemon memory only, and the logs carry its length
+(`compaction.elective_armed`, `_skipped`, `_fired`, `_settled`). Like a hold, a request is memory
+only: a daemon restart drops it, and the session isn't told.
+
+**Before turning it on**, capture the seat's own pane while idle, mid-turn, with a one-line draft,
+and with a **border-looking multi-line draft** (an empty first line, then a line such as
+`── keep this`, or one made only of `─`). Also capture a **stale screen**: an empty box with
+output printed under it. Capture the seat's **idle footer** too, and confirm that every line under
+its box matches `FOOTER_SEGMENTS`: the allowlist comes from Claude Code 2.1's known shapes, not
+from that seat's screen. A custom status line needs its own shape added before the seat can
+read as idle. Check that `paneIdle` reads the idle capture as idle and
+every other one as not idle. Run one trial on a throwaway pane, never the seat, to see
+that `Enter` submits `/compact …` while the slash-command menu is drawn. The recognizer matches
+Claude Code 2.1's input box. A TUI change that breaks the match makes it type nothing, never type
+blind.
 
 ### Schedules and wakes: what the daemon keeps for a session (#111)
 
@@ -722,6 +982,206 @@ compaction, and never takes the line a prompt or tool call still owes. It still 
 
 `frond-ear pressure --transcript <path>` prints the same reading for a person.
 
+### Quota alerts to the room
+
+The hook's quota line reaches only the seat, on its next tool call or prompt. A seat whose quota is
+exhausted takes no turn, so it never hears it, and to the room it looks the same as a quiet seat.
+The daemon can read the quota itself and tell the room. This supersedes a per-seat timer script
+that reads the quota and posts with `frond-ear send`; turn such a timer off when you turn this on, or
+the room hears both. It is **off by default**, per ear:
+
+```json
+"quotaAlert": {
+  "enabled": true,
+  "chatId": "<one of this ear's channel ids>",
+  "claudeConfigDir": "/home/<seat>/.claude"
+}
+```
+
+- `claudeConfigDir` is the seat's `CLAUDE_CONFIG_DIR`, absolute. The daemon reads the OAuth access
+  token from its `.credentials.json` at each read, as the hook does (`readQuota`), and sends it only
+  to api.anthropic.com. It is never logged, posted, stored or shown. The daemon's user must be able
+  to read that file.
+- `chatId` must be one of the ear's `channels`; a chat another ear serves, or none does, is refused
+  at load. At post time the chat must still route to the ear, as for `reply`.
+- It reads every 10 minutes, every 2 while the last reading was `near` or `exhausted`, one read at a
+  time per ear, each bounded at 2 s.
+- It posts one line, with no mention, only when the level changes to `near` or `exhausted`, or back
+  (to `ok` or `burn`) after one of them. `burn` and a routine `ok` are never posted. `unknown` is
+  posted once, after 3 unknown reads in a row that follow a known level, with the reason (`HTTP 500`,
+  `access token expired; …`), never the response:
+
+  ```text
+  frond-scribe quota exhausted: weekly 100%, 5h 100%; weekly resets 2026-12-05T03:00Z (read 02:58Z)
+  ```
+
+- The line goes out as a reply does: the bot's own send path, the send ledger and the room-output
+  gate. Under `canticle.roomPolicy` `strict-fresh` it is refused, like `frond-ear send`, and logged
+  as `quota_alert.post_failed`; a post that fails is tried again at the next read.
+- What the room was last told is kept in the daemon's store, so a restart doesn't post the same
+  level again. `ear_status` shows
+  `quotaAlert: { enabled, level, lastReadAt, lastPostedLevel, lastPostedAt, problem? }`, and the
+  counter `quota_alerts_posted.<ear>` counts the posts.
+- A config change that points the ear at another `claudeConfigDir` or `chatId` takes effect at
+  once: a read of the old seat still out is dropped, and the new one is read right away. Another
+  directory is another seat's quota, so the readings start again, but what the room was told is
+  kept: a seat with room to spare after an `exhausted` line posts `back`. Another chat has heard
+  nothing yet, so its first `near` or `exhausted` is posted there.
+- A daemon stop waits for an alert being sent, within the same bound as tool calls, so its
+  receipt and state are written before the store closes.
+
+### Account flip, dry run
+
+The quota alert can also say which account an exhausted seat would move to (#181). This version
+only says it: it stops no process, writes no credentials file and resumes no session. It is **off
+by default**, per ear, needs `quotaAlert` enabled, and is refused for an ear that isn't
+`claude-channel`:
+
+```json
+"accounts": [
+  {
+    "label": "main",
+    "credentialsFile": "/path/to/stored-accounts/main.credentials.json",
+    "accountUuid": "00000000-0000-4000-8000-000000000001"
+  },
+  {
+    "label": "spare",
+    "credentialsFile": "/path/to/stored-accounts/spare.credentials.json",
+    "accountUuid": "00000000-0000-4000-8000-000000000002"
+  }
+],
+"accountFlip": { "enabled": true, "dryRun": true, "on": "exhausted" }
+```
+
+- **Which account is in use is established, never assumed.** Each account carries its
+  `accountUuid`, the `oauthAccount.accountUuid` Claude Code records for that login (not a secret;
+  required on every account when the flip is enabled). The account in use is the one whose uuid is
+  in the seat's own `<quotaAlert.claudeConfigDir>/.claude.json`. That is where Claude Code keeps it
+  when `CLAUDE_CONFIG_DIR` is set; a seat on the default directory keeps it at `~/.claude.json`,
+  beside `~/.claude`, which frond-ear doesn't guess, so run a flip seat with `CLAUDE_CONFIG_DIR`.
+  Only that one field is taken from the file. When the file can't be read, has no uuid, or names
+  none of the accounts, nothing is posted and `ear_status` says
+  `reason: "in-use account not established: …"`.
+- The other accounts are tried in config order after the one in use, wrapping round; the one in
+  use is never a target. The account in use is read through `claudeConfigDir` as usual.
+- Each other account is a copy of that account's `.credentials.json`: `0600`, owned by the
+  daemon's user, outside every git checkout, never the seat's live file. A path that is, or
+  resolves to, the live file is refused at load. Every read checks again: the file is opened
+  without following a symlink and compared by device and inode with the live file, so a symlink, a
+  symlinked directory or a hard link to the live file reads `unknown` and its token is never sent.
+- Labels are 1-32 letters, digits, `_ . -`, and are all that a post, log, `ear_status` or stored
+  state ever shows; a file's path stays in the config. `dryRun: false` is refused unless
+  `swap.enabled` is on, and `swap.enabled` is itself refused for now (below).
+- When the account in use reads `exhausted` (or `near` too, with `"on": "near"`), the other
+  accounts are read in order with their own token, under the quota alert's rules: the usage
+  endpoint only, the token never stored and never refreshed, each account at most once per 10
+  minutes. A missing file, an alias, one readable by group or others, an expired token or a `401`
+  reads `unknown`, and that account is skipped for the next.
+- The target is the first account below the trigger: under `on: "exhausted"` anything not
+  exhausted (a `near` account is allowed); under `on: "near"` only `ok` or `burn`, never another
+  `near` one. It is posted, once, through the quota alert's path (same chat, send ledger,
+  room-output gate, written before the send and retried with the same text). The reset is the one
+  of the window that put the account in use at its level: the five-hour window's for a five-hour
+  exhaustion, the weekly one's for a weekly one, the later of the two when both, else
+  `reset time unknown`:
+
+  ```text
+  would flip frond-scribe to account spare; main resets 2026-12-08T03:00Z (read 03:08Z)
+  ```
+
+- If every other account reads `exhausted`, that is posted once, with each reset, and nothing
+  else. If the others are only `exhausted`, `near` (under `on: "near"`) or `unknown`, nothing is
+  posted.
+- Once the account in use reads below the trigger, the next exhaustion is said again. A restart
+  doesn't repeat a line. `ear_status` shows
+  `accountFlip: { enabled, dryRun, on, accounts, inUse, level, lastReadAt, wouldFlipTo, allExhausted, reason, readings, lastPosted }`
+  (labels only), and the counter `account_flip_posted.<ear>` counts the posts.
+- A reading is decided against the source it was taken for: the seat directory, chat, accounts
+  and trigger in force when the quota was read. A reload that changes any of them while the
+  quota alert posts, the seat's login is read or another account is read drops that reading,
+  posts nothing, and reads the ear again at once on its new source. Each reload that changes an
+  ear's source moves it to its next epoch, and a reading is judged by its epoch, not only its
+  values: a reload to another seat and back drops a reading taken before both. A reload that
+  changes nothing for the ear keeps its epoch.
+- A reading is also bound to the login it was taken under, which a person can change by hand
+  in the same directory without any reload. Just before and just after the usage request, the
+  daemon notes the account uuid in `.claude.json` and the live `.credentials.json`'s device,
+  inode, size and modification time (never its contents). The account in use for the decision is
+  that uuid. If either moved while the request was out, or moves before the line is posted
+  (during the quota alert's own post, a stored account's read), the reading is dropped, nothing
+  is posted, and the seat is read again at once. Claude Code renewing its own token rewrites the
+  file too, so a renewal during a read costs one more read. The quota alert's own lines don't
+  look at this: a login changed during its read can make it post one line for the old account,
+  and the fresh read that follows corrects it.
+
+### Account flip, the swap (built, not on)
+
+The swap moves a seat's live login to the dry run's target at a seam (#181, `src/account-swap.ts`).
+It is built and proven on fakes only: a config with `accountFlip.swap.enabled: true` is refused at
+load until its resume-and-verify step and the daemon's wiring land, so no seat can turn it on.
+Its config shape, checked in this order before that last refusal:
+
+```json
+"accountFlip": {
+  "enabled": true,
+  "dryRun": false,
+  "on": "exhausted",
+  "swap": {
+    "enabled": true,
+    "backupDir": "/path/to/stored-accounts/backups",
+    "rezHoldDir": "/path/to/the/seat/rez.disabled.d",
+    "rezScript": "/path/to/frond-fleet/skills/scribe-seat-survival/scripts/seat-rez.sh"
+  }
+}
+```
+
+- `dryRun: false`, `compaction.tmuxTarget` (the seat's pane), `backupDir` (a `0700` directory of
+  the daemon's user, outside the seat's config dir, holding no stored account), `rezHoldDir` (the
+  seat's `SEAT_REZ_DISABLED` path with `.d` appended) and `rezScript` (the seat's own
+  `seat-rez.sh`) are all required.
+- **They need frond-fleet >= 0.2.30** on the seat: its rez and pulse hold a seat while the plain
+  `SEAT_REZ_DISABLED` file exists or its `.d/` holds a regular non-dot file, and its
+  `seat-rez.sh --is-held` answers `held` or `not-held`. The swap writes only its own file,
+  `frond-ear-swap.<ear>`, in `.d/`, and removes only that name after checking its nonce; it never
+  reads, renames or removes the plain file a person uses. It asks `--is-held` (no shell; only
+  `SEAT_REZ_DISABLED`, `PATH` and `HOME` in its environment; bounded) at arm, before taking its
+  hold, after taking it (it must read held, or the swap releases it and abandons without stopping
+  anything) and after every release; the room hears what rez said, never an assumption. An older
+  rez answers `--is-held` with a usage error, and the swap refuses to arm. A swap can't check
+  which frond-fleet a seat's rez and pulse came from beyond that answer, so turning it on also
+  stays gated by the wiring above.
+- Order, at a Stop of the session holding the ear with its Claude Code's pid: every dry-run check
+  again, the pane read idle, the target re-read uncached, the hold set (a seat rez already reads
+  as held is held down on purpose: stop), the pane and every check read again, `SIGTERM`, a
+  bounded wait. Before the stop and again before the rename, every process of the daemon's user
+  is checked for `CLAUDE_CONFIG_DIR` (only that one variable is read): any other than the seat's
+  own Claude Code, its shim's chain and its tree that resolves to the seat's dir refuses the swap
+  (a lane on the seat's dir in another tmux would have its login changed mid-run), and one whose
+  status or environment can't be read refuses as "can't tell". Claude Code's whole descendant
+  tree is walked just before the `SIGTERM`; after it, no pid of that tree may still run on the
+  seat's dir. Then: a lock on the seat dir, the outgoing live file backed up, the target written
+  to `.credentials.json.frond-ear-swap` (`0600`) beside it, fsynced, every check again, renamed
+  over it, the directory fsynced, read back. A failed read-back restores the backup once and
+  marks the target ineligible. `backupDir` and the temp are never sent as files.
+- Nobody but the daemon's user may be able to remove the swap's hold. `rezHoldDir` and the
+  seat's `SEAT_REZ_DISABLED` must use the same canonical, alias-free spelling: absolute, no `.`,
+  `..`, repeated or trailing slash (config refuses one), and no symlink anywhere in it (the
+  swap refuses one, naming it), since rez and the swap both use that spelling. At arm, at the
+  take and right before the stop, every component of it is walked from `/` with lstat: each
+  ancestor a real directory, the daemon's user's or root's and not writable by group or
+  others (unless sticky and root's, like `/tmp`); the hold dir a real directory of the
+  daemon's user with no group or other permissions; each component's identity the one seen
+  at arm. The swap makes the dir `0700` when it is absent; rez's own `.d` should be `0700`
+  too. Anything else refuses, naming the component, and nothing is stopped.
+- A release that fails keeps the hold on record, says so, and is retried after a restart. A
+  file at the swap's own hold name that isn't its own is left in place, and the swap halts.
+- A seat whose config dir is `~/.claude` by real path (a symlink alias included) is refused: a
+  process with no `CLAUDE_CONFIG_DIR` uses the default, and no check can see that. So is one whose
+  dir can't be resolved, or where `~/.claude` fails other than by not existing (a missing
+  `~/.claude` can't be the seat's dir). A flip back to an account whose backup is newer than its
+  stored file is refused until #181 q5 decides which copy it uses. A stored state that can't be
+  read is never acted on or overwritten.
+
 ## 7. Survive a reboot
 
 Run the daemon under systemd so the ear is not tied to whichever terminal started it:
@@ -774,8 +1234,23 @@ by default.
    `pending`, `unsupported` for a daemon that doesn't serve snapshots, or `truncated`), and `hear` says so:
    items and presence from before the join may be missing.
 
-3. Check with `ear_status`: `canticle.state` should be `listening`, and `counts.datagrams` should rise when a
-   station is on air. With `host-daemon`, `canticle.state` should be `connected`, and the other fields read:
+   **What a restart keeps (`embedded`, binary-canticle#175, #191).** The listener's safety state keeps each
+   station key's beacon mark (epoch, bseq) and δ̂ floor, so after a restart a captured old beacon is a duplicate
+   and a captured item is refused `expired`, not delivered as fresh. A changed δ̂ is journaled before the next
+   datagram is heard. A moved mark is saved within 10 s (`MARK_SAVE_MS`) plus one tick, or before the next
+   datagram once it is 8 beacons (`MARK_SAVE_BEACONS`) past its saved value, whichever comes first (RFC-0001
+   §8.2). Beacons are counted by bseq, so lost ones count too. A crash therefore loses at most 7 beacons of mark,
+   fewer than the 16 δ̂ samples, at any beacon period. The cost is one checkpoint per 8 beacons of the fastest
+   station: every 4 s at a 500 ms period. If that checkpoint fails, receive health goes `failed`
+   (`state_not_durable`) until a tick's checkpoint works.
+
+3. Check with `ear_status`: `canticle.state` should be `listening`, and a station on air that your tune admits
+   should show in `canticle.stations` with a presence other than `UNOBSERVABLE`. `counts.datagrams`, which rises
+   when any station is on air, is in plain `frond-ear status` only: since #157 `ear_status` is one ear's view, and
+   of `counts` it keeps only the source's own health (**One ear's status** in [§6](#6-operating)). With
+   `host-daemon`, `canticle.state` should be `connected`, and the other fields read as below. The table is plain
+   `status`; `ear_status` leaves out `joinSnapshotFrames`, `joinSnapshotOmitted`, `liveSet.size`, other ears'
+   shares and every count that tallies records (`snapshot_frames`, `live_overflow`, `live_overflow_tuned`, …):
 
    | Field                                                       | What it says                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
    | ----------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -955,6 +1430,15 @@ transport, nothing opens until a fresh baseline (a complete join snapshot, or a 
 embedded listener is unproven, and never gets an interval. `coverage.db` belongs to the daemon that made it (its database
 path and endpoint): a daemon finding another's file, or one with rows and no owner, refuses coverage for that start
 (`canticle.coverage_refused` in the log; `coverage-export` says why) rather than take its intervals as its own.
+The file's place and its owner both come from the database path as configured (`FROND_EAR_DATABASE`, made absolute,
+symlinks not followed), not the real path the lock and store resolve (#171). So with a symlinked database,
+`coverage.db` sits beside the link, not the real ledger, and a restart under another spelling of the same database can
+split coverage history silently. The owner stays the same only when the two spellings resolve to the same absolute path
+(`./`, `..`). Otherwise the start depends on the `coverage.db` beside the new spelling. Absent (say, a link to the
+ledger from another directory), it is made fresh and recording goes on there with no refusal; the old history stays in
+the old file, read only under the old spelling. Present with another owner (say, a link beside the ledger, or a linked
+directory, reaching the old file), coverage is refused for that start. `coverage-validate` uses the same path and
+owner. Keep the daemon's database spelling fixed.
 `through` is this ear's local read time: the wall-time window it ends can include the send time of a record that was
 later found lost, so `through_rec_seq` is the exact bound.
 
@@ -963,7 +1447,138 @@ later found lost, so `through_rec_seq` is the exact bound.
 page of that same view. A cursor is refused once its view expires (60 s), the daemon restarts, or the source
 generation or applied tune moves. The words are `evidence` and `unknown` only. An interval says the ear could observe
 the stream, never that nothing arrived (`signal_accounting: "none"`). Bounds: 64 subjects, 128 rows per subject, 7
-days, 8192 rows and 4 MiB in all; truncation is reported per subject (`dropped_intervals`, `retained_from`).
+days, 8192 rows and 4 MiB in all; truncation is reported per subject (`dropped_intervals`, `retained_from`). The oldest
+closed interval goes first; with none left, the oldest open one closes (`limit_event`) and goes. The row and byte bounds
+hold after every recorded step, every checkpoint (every 5 s, and at a clean stop) and every start, including the start
+after an abrupt end, whose closing of the intervals left open (`daemon_restart`) grows their rows, and while writes are
+failing. One growth waits for the next checkpoint: an open row gets a little longer as `through` moves, and the
+checkpoint accounts that and holds the bounds before it writes. If subject markers alone are past a bound, nothing
+opens or is admitted and `over_budget` counts it. Retention is judged against the last recorded step, so after a start
+it applies from the first step. Every write to `coverage.db` is one transaction that carries the aggregate counters
+(`accounting`) as they stand: a close or a drop is in the file with its counts, or neither is, even if the daemon dies
+right after a failed write. A count made with no row change (a break with nothing open, a refusal, `over_budget`)
+reaches the file with the next write that works, at the latest the next working checkpoint (an abrupt end before
+that loses only such counts, never one that goes with a mark in the file; while writes fail, a mark and its counts are
+lost together). After a write failure (`durable: false`), nothing opens until a checkpoint has written back exactly
+what memory holds, bounds already held. If the start cannot read the history in `coverage.db`, a stored boot or
+counters that are not counts included (`source.restored: false`; under the host daemon's contract every subject is
+`unknown` with `restore_failed`), coverage writes nothing at all: no history it has not read is replaced, nothing is
+recorded under a boot it has not read, and the boot is taken only after everything is read and checked. Any stored
+row outside its column rules (a time that is not a date, a count that is not a whole number, an interval under a boot
+the file has not reached or of a subject it does not hold, a closed row with no reason) is such a failure too: one
+such row refuses the whole history, and nothing is half-applied. Each checkpoint tries to read it again; the first
+that does carries on from the stored history and boot (frond-ear#162). The first failure of each such stretch is
+logged once as `canticle.coverage_restore_failed` with a fixed `reason` (`boot_not_count`, `rows_without_boot`,
+`counters_not_json`, `counters_not_counts`, `signal_counters_not_json`, `signal_counters_not_counts`,
+`subject_row_invalid`, `interval_row_invalid`, `signal_row_invalid`, or `store_error` with SQLite's fixed `sqlite`
+word), never the file's content, and the restore that ends it as `canticle.coverage_restored` (frond-ear#164). Until
+then, the export's subject fields (`dropped_intervals`, `truncated`, `retained_from`) and `accounting` describe this
+start's memory, not the file. Coverage never stops the daemon from starting: a `coverage.db` that will not open at
+all (corrupt or truncated) refuses coverage for that start like another daemon's file does
+(`canticle.coverage_refused` with the reason; `coverage-export` says why), and the ear runs without it.
+
+#### When coverage reads `restore_failed`
+
+A refused restore does not clear by itself. Nothing writes while the file is unread, so retention can't age the bad
+row out: every subject stays `unknown` with `restore_failed` until `coverage.db` is repaired or moved aside. Each
+checkpoint retries, so a repair is picked up without a restart. Nothing else in the ear is affected.
+
+1. **See why.** `frond-ear coverage-validate`, run with the daemon's environment (or `--file <path>`), reads the file
+   read-only, takes a consistent copy (SQLite's backup: the main file and its `-wal` together), and checks the copy
+   twice. `rows:` says whether the history reads back, whoever owns the file: `OK`, or `REFUSED` with the logged
+   reason and, for a refused row, each row's table, rowid, id and failing columns, never a value. `start:` says what
+   this environment's daemon would do at its start, opening the file as itself: `would restore` with the boot it
+   would take, `would refuse coverage` (another daemon's file, or one that will not open), or `would not restore`
+   (`restore_failed`). Exit 0 only if the start would restore; 1 if it would not, even with good rows; 2 if the file
+   can't be read at all. Run it with the daemon's own environment, or the owner it computes is another daemon's. It
+   removes its copies unless `--keep`. (From 🌿 frond-scribe's probe on #166.)
+2. **Back it up** before changing anything, with the daemon still running:
+   `sqlite3 "file:<state>/coverage.db?mode=ro" ".backup '<backup>/coverage.db'"`. Never copy the main file alone: the
+   newest history may be only in `-wal`.
+3. **Then one of:**
+   - **Repair.** Stop the daemon, mend or delete the named rows in `coverage.db` (deleting an interval row loses that
+     interval's history; deleting a subject needs its intervals gone first), run `coverage-validate` until it says
+     `OK`, and start the daemon.
+   - **Move it aside.** Stop the daemon, move `coverage.db`, `coverage.db-wal` and `coverage.db-shm` aside together,
+     and start it. Coverage starts a fresh history: boot 1, no intervals, counters from zero, and subject and
+     window ids from 1, so boots, view numbers, window ids and even whole rows can repeat the moved file's. Every
+     cursor carries its daemon start's own tag (128 random bits, never stored), so an earlier one is refused
+     whatever else matches: an export cursor reads `view_expired`, even when this start holds a view of that
+     number with the same rows, and a signal cursor reads `cursor_generation_changed`, even at the new boot 1
+     (frond-ear#167). Two starts share a tag only by a 128-bit random collision. Nothing before the move is
+     exported again; the moved file still holds it. A `coverage-export/1` reader that keeps windows by boot and
+     window id starts over at the move: the new `w1` at boot 1 is not the moved file's.
+   - **Leave it.** Coverage stays `unknown`; nothing is lost from the file, and nothing new is recorded.
+
+A file that this ear's own recorder wrote and `coverage-validate` refuses is a frond-ear bug (frond-ear#164): keep
+the backup and file an issue with the printed lines, which carry no file content.
+
+#### Signal accounting: the admission cursor (`canticle.coverage.signals`)
+
+With `canticle.coverage.signals` on as well (frond-ear#150 slice 2, off by default; it needs `enabled`), the daemon
+also counts what arrived while each interval was open: one _window_ per interval. It still never says `quiet`. An
+arrival is every verified surface item this ear read, taken at the point the record is validated and before its expiry
+and live-set decisions, so one that arrived expired, or that the live set refused or later dropped, still counts. Only
+its station, stream, key id (checked against the subject's bound key, never stored), epoch, seq, origin (live,
+snapshot or resurfaced) and local expiry reach the recorder; the body, text, purpose, state key, lineage, body ref,
+principal and idem never do.
+
+- **Identity** is (station, stream, epoch, seq) under the subject's key, seq compared exactly (never as a JS number).
+  Each subject keeps a dedup set of 1,024 identities (16,384 in all), each held until its local expiry plus 5 s. Within
+  that horizon a copy is a `repeat`; past it the identity is forgotten and would count again, so the counts mean "at
+  most once within the horizon", never "exactly once". A key rebound clears the set.
+- **Counts per window:** `novel` (unseen, read live, unexpired), `expired_on_arrival` (unseen, read live, already past
+  its local expiry: an arrival, never a fresh signal), `seeded` (first met in a join snapshot or as a resurfaced copy:
+  current state, not history), `repeats`, and `late` (novel but below the window's high-water seq in its epoch, or from
+  an older epoch; a newer epoch starting low is not late). `last_novel_at` is this ear's own step time of the newest
+  novel arrival: never a station's issue time or a snapshot's first-heard time.
+- **Order, and what a window holds:** a window holds only arrivals of steps it certifies, so every row it holds is at
+  or before its `through`. An arrival goes to its subject's window only when that step moved the window's `through`
+  to itself. An arrival in a step that breaks or closes its subject's interval, after the break or before it (a newcomer
+  the live set refuses, say), is no window's: it is counted (`unattributed`) and held in the dedup set, never omitted,
+  and `through` is not moved to cover it, since that step certified nothing. Nothing opens before a fresh baseline. In
+  the step that opens a window, a live arrival is that window's, a snapshot copy is the baseline, and an arrival the
+  window can't account for (no valid local expiry, another key), whatever its origin, makes it `unknown`. Counts and
+  times never carry from one window to the next; the dedup set does.
+- **`unknown`:** a window goes unknown, until its interval ends, on `dedup_overrun` (an identity it couldn't hold),
+  `arrival_unaccounted` (an item with no valid local expiry, or one no date can hold: not an observation, nor
+  accounted for) or `key_unbound` (an item under a key other than the subject's). A window opening while an overrun's forgotten identities could still
+  be on air starts unknown.
+- **Durability:** a window's rows and counts are written only with its interval's `through`, in one transaction, so
+  `through` is never in `coverage.db` ahead of an arrival it covers and nothing in it is past `through`. That holds for
+  every write that carries `through`: a checkpoint, a close, an open, and a retention trim (an export or cursor read
+  that trims an open interval writes its window's rows with it). After an abrupt
+  end, a window closes with its interval at the last durable `through`. A failed write closes everything
+  (`durability_failed`) as before; the recovering checkpoint writes back exactly what memory holds, signals included.
+
+`coverage-export` then prints **`coverage-export/1`**: /0 plus `signal_accounting: "cursor/1"`, a `signals` block on
+each subject (its open window's, or `unknown` and why) and each interval (its window's, `null` if none was recorded),
+and the cursor's bounds and counters in the head (`signals.bounds`, `signals.accounting`). It is its own kind, so a
+reader that knows only /0 refuses it rather than misread it; with `signals` off the export is /0, byte for byte as before.
+
+`frond-ear coverage-signals --ear <name> --subject station:stream [--after <c>]` prints one page of one window's cursor,
+`coverage-signals/1`. Without `--after` it reads the subject's open window from its start (refused `no_open_window`
+when none is open). Each row is a novel or expired arrival: `adm_seq` (per subject, rising), `observed_at`, `rec_seq`,
+`epoch`, `seq`, `origin`, `late`, `expired`, `local_expiry_at`. At most 128 rows a page, oldest first; `page.next`
+reads on from the last row, `more` says whether rows above it exist now, and an empty page is an answer (nothing newer),
+not a refusal. A cursor names its boot and daemon start, window and `since`, and is bound to the ear, subject, key and
+window (run, connection and policy through the interval). It reads its own window to the end, open or closed, and never
+runs into the next. Refused by name: `cursor_malformed`, `cursor_generation_changed` (another daemon start, even at the
+same boot, as after a move-aside: its 128-bit start tag; a cursor printed before frond-ear#167 has none and reads so too),
+`cursor_mismatch`
+(another ear, subject, key or window, or a `since` outside the window), `window_gone` (dropped by a bound or
+retention), and `cursor_overrun` (rows above `since` fell out of the 256-row ring: never a short list). `ring.tail` and
+`ring.head` say what the window still holds. A seq of 17 digits or more reads as identity-shaped and refuses the page,
+as any such string does.
+
+Bounds: 1,024 identities per subject, 16,384 in all, 256 rows per subject, 1 MiB of accounted rows and identities
+(apart from the intervals' 4 MiB), 7 days. Counted in `signals.accounting`: `unattributed`, `unaccounted`,
+`key_unbound`, `not_tracked`, `dedup_overrun`, `cursor_overrun`, `log_dropped`, `log_retention_dropped`,
+`windows_dropped`, `restore_discarded`, `limits_reduced`, `durability_failed`. A start under tighter limits than the
+file was written with trims to them before anything is read or written: rows go oldest first, identities soonest
+expiring first, each counted (`limits_reduced`). A subject that lost identities reads `unknown` (`limits_reduced`) for
+any window opening before the last one's horizon, since a copy of a forgotten identity would read as novel. Its closed
+windows' counts stand. Building this activates nothing: no live cut, no `quiet`, and no reader of /1 is wired by it.
 
 ### Delivery modes
 
@@ -971,7 +1586,8 @@ By default nothing heard reaches a session unasked (frond-ear#65). An ear opts i
 entry, and even then only records from station keys on `canticle.wakeKeys`, sung at hop 0 and not wake-derived
 (RFC §14.8.1), of a class that key may wake with ([Which classes wake](#which-classes-wake-binary-canticle176-decision-1)),
 are pushed. Every other record stays `hear`-only, and its station still shows on the on-air line,
-so a station calling CQ is seen whether or not it may wake anyone. These fields reload with the config; `tune`
+so a station calling CQ is seen whether or not it may wake anyone. These fields reload with the config, and so do
+`autoTune` and `allowStandingWake` ([Auto-tune by pattern](#auto-tune-by-pattern-binary-canticle119-slice-1)); `tune`
 and `source` still need a restart.
 
 ```json
@@ -998,10 +1614,12 @@ and `source` still need a restart.
 | `….bufferPerStream`     | `32`                 | Records waiting per `station:stream`, 1 to 256. When it is full the oldest is dropped, and the next push says so.                                                                                                                                                                                                                                                                                                                   |
 | `….maxPushesPerHour`    | `60` or more         | Pushes to the ear per hour, from `immediate` and reports together, 1 to 360: 60 by default, or one per window when `windowMs` is under a minute, so a busy band's reports fit the hour. `ear_status` warns when it is less than one per window. Past it, records wait. The count survives a restart.                                                                                                                                |
 | `….maxWithdrawnPerHour` | `30`                 | Withdrawn notes to the ear per hour, 1 to 360 (#67; see Withdrawn notes). A budget of their own, apart from `maxPushesPerHour`: a burst of plucks can't hold back a push, nor a busy band a note. Past it, notes wait while their records' tombstones hold. The count survives a restart.                                                                                                                                           |
+| `autoTune`              | `[]`                 | Rules that tune streams by pattern and deliver them in their own mode, reloaded with the config: `[{ "match": "*:emergency", "ears": ["my-ear"], "mode": "immediate" }]`. `match` is `station:stream` globbed one segment at a time; `mode` is required. A new matching stream gets one appeared note. Needs `source: "host-daemon"`. See [Auto-tune by pattern](#auto-tune-by-pattern-binary-canticle119-slice-1).                 |
+| `allowStandingWake`     | `false`              | Whether an `autoTune` rule may carry a standing `wake` allowance. **Off by default, and a rule with `wake` fails config load while it is off:** whether a standing allowance may exist at all is undecided (binary-canticle#176 decision 1 holds a `wake_grant` to a visit, at most 24 h).                                                                                                                                          |
 | `derivedPublication`    | `false`              | Whether derived publication may open at all ([Derived publication](#derived-publication-binary-canticle161-item-4)). Off: no station call, `derivedQuery` and the capability probe included.                                                                                                                                                                                                                                        |
 | `roomPolicy`            | `observe`            | What the egress gate does at every room output ([Room output](#room-output-and-source-use-frond-ear-scope)): `observe` records and refuses nothing; `strict-fresh` refuses unless the speaker's canticle history is complete. It is a freshness-of-attention gate, not an output-content check; no seat should select it until the frond's source-use rule is settled. Anything else fails config load. It reloads with the config. |
 | `exposure`              | `{"enabled": false}` | The exposure ledger ([Exposure ledger](#exposure-ledger-frond-ear117)): `enabled` (default `false`; off, no rows are written, though its empty table and index are in the schema), `maxAgeMs` (default 7 days) and `maxRecords` (per ear, default 10000) bound the offered and echoed records it keeps.                                                                                                                             |
-| `coverage`              | absent (off)         | Receiver coverage intervals ([Coverage export](#the-coverage-export-frond-ear-coverage-export)): `{"enabled": true}` records them in `coverage.db` beside the database. Read at the daemon's start only. Off, nothing is recorded or written.                                                                                                                                                                                       |
+| `coverage`              | absent (off)         | Receiver coverage intervals ([Coverage export](#the-coverage-export-frond-ear-coverage-export)): `{"enabled": true}` records them in `coverage.db` beside the configured database path (symlinks not followed: another spelling can split its history, or be refused); `"signals": true` adds signal accounting, the admission cursor (needs `enabled`). Read at the daemon's start only. Off, nothing is recorded or written.      |
 
 ### Which classes wake (binary-canticle#176 decision 1)
 
@@ -1199,7 +1817,26 @@ carries them or says they went off air, and a push that spends the hour's last s
 them. If they go off air with nothing else left waiting, or what the budget held goes off air, a push of the
 coverage note alone goes out (a canticle push with no records; naming its `batch_id` echoes nothing), on the
 stations' cadence and inside every hold and the budget, never as an extra push or another wake (binary-canticle#171
-findings 3 and 5). While records wait under a hold, `hear` says why and until when.
+findings 3 and 5). It goes only to the session it is owed to, at most once (#140, RFC-0002 §7.5): a note is owed to the
+session a push promised its records to, or the one the budget held them from (for a `live_overflow` drop, the one
+holding the ear then, or with none, the one that held it last; with no session since frond-ear started, it is owed to
+none and only rides with a push). That session is named as the withdrawn note's is: by its session id, or with no id on
+either side, by the same attach. A session with an id that re-attaches gets it, a frond-ear restart and a `--resume`
+included; a shim with no session id is a new attach each time, so a re-attach without an id doesn't. When another
+session holds the ear (a `/clear`, a new attach with a new id), the note is dropped before anything is pushed, neither
+pushed on its own nor carried by that session's pushes. A note made later, in the same pass (a record promised to the
+session before goes off air just after the new one attached) or as an unconfirmed push is given back, meets the same
+check as it is made, and is dropped then. Notes owed to different sessions never merge: a stream's note owed to one
+session is never told inside a note owed to another. Every drop is counted (`coverage_note_dropped`, the records it
+would have told) and logged (`canticle.coverage_note_dropped`, with `reason=session_changed`, `owner_clash` for a merge
+refused, or `no_owner`). Dropped, not held: the session it was owed to may never come back (a `/clear`'d session
+doesn't), and a note held for it would wait for good. The price is a stray attach: a second `claude` in the seat's
+directory, or `claude mcp list` / `get`, takes the ear for a few seconds under another id, and any note owed to the seat's
+own session that falls due or is made meanwhile is dropped, counted, never pushed to the stray. A stream counted together
+past the 256 can't be taken out of the shared count: it stops being owed (`coverage_note_unowed`), so it never asks for a
+push of its own, and rides counted with a push that goes anyway. A note saved owed by a build before #140 names no
+session, so the first session to hold the ear drops it, counted (`reason=no_owner`).
+While records wait under a hold, `hear` says why and until when.
 
 **Withdrawn notes (#67, RFC-0001 §14.14).** A channel event can't be recalled, so a record already pushed to the
 session that is withdrawn while its tombstone holds gets a small note of its own: a `kind="canticle"` event with
@@ -1244,7 +1881,8 @@ gate. It is a channel event, so it may start a turn of that session, as #67 asks
 `windowMs`, `debounceMs`, `maxAgeMs`, `waiting`, `nextPushAt`, `held` (`paused`, `no_session`, `breaker_open`,
 `breaker_half_open` or `push_budget`), `heldUntil` (for `push_budget`, when the hour next has room), `lastPushAt`,
 `pushesLastHour`, `reports`, and `counts`: what was pushed (`pushes`, `reports`, `records_pushed`, and of those
-`records_pushed_late`; `coverage_notes`, pushes of the coverage note alone), what the live set dropped that the ear
+`records_pushed_late`; `coverage_notes`, pushes of the coverage note alone), coverage notes owed to another
+session (`coverage_note_dropped`, records; `coverage_note_unowed`, streams counted together), what the live set dropped that the ear
 would have pushed (`live_overflow`) or past the streams it counts one by one (`live_overflow_other`), sent from
 `immediate` to a report
 for its age (`routed_late`), passed over (`not_allowlisted`, `relayed`, `wake_derived`, `off`, `muted`,
@@ -1274,6 +1912,102 @@ the RFC hasn't been amended to match yet (binary-canticle#100 tracks the amendme
 | §14.18.3 (D36)            | Join-snapshot entries and `resurfaced` records never wake a session.                                                                                                                                               | One already pushed is never pushed again (unless the host never confirmed it and frond-ear reverted it; see Exactly once); one never pushed goes out once, so each record is heard once across a dropped link (#65). It is marked `late: … (snapshot)` or `(resurfaced)`, and goes `immediate` only within `maxAgeMs`; an older one goes into the next report.                                                                                                                                                                                                                                                                                                        |
 | §14.18.4                  | A half-open breaker allows a wake within its allowance.                                                                                                                                                            | Half-open holds, as open does.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 
+### Auto-tune by pattern (binary-canticle#119 slice 1)
+
+`canticle.tune` names exact streams and is read only at the daemon's start. `canticle.autoTune` rules tune by
+pattern instead, and reload with the config: a rule added takes effect at the next read, one removed stops at once.
+It is slice 1 of Mirari's Wake (binary-canticle#119): a summons will sing on streams nobody tuned in advance.
+
+```json
+"canticle": {
+  "source": "host-daemon",
+  "autoTune": [
+    { "match": "*:emergency", "ears": ["my-ear"], "mode": "immediate" },
+    { "match": "mirari:wake.*", "ears": ["my-ear"], "mode": "digest" }
+  ]
+}
+```
+
+- **`match`** is `station:stream`, globbed one segment at a time. The station is one segment (station names take
+  no dots), the stream one to four joined by `.`, and a record must have as many stream segments as the pattern.
+  `*` matches any run of characters inside its own segment and never reaches over `:` or `.`: `mirari:wake.*`
+  takes in `mirari:wake.cael`, not `mirari:wake` or `mirari:wake.cael.prior`; `dandelion-cult-*:emergency` takes
+  in every station whose name starts `dandelion-cult-`. There is no globstar. Segments use the stream-name
+  characters (lowercase letters, digits, `-`, a letter first) plus `*`. A dot in the station, an empty segment,
+  `**`, more than four stream segments or any other character fails config load.
+- **`ears`** names the ears it tunes for (each must exist). **`mode`** is a delivery mode (`immediate`, `digest`
+  or `off`) and is required.
+- **Which rule decides.** Rules govern only auto-tuned streams: ones a rule takes in that the ear's own
+  `canticle.tune` doesn't name. A stream `canticle.tune` names is the ear's explicit choice and keeps the ear's own
+  mode and delivery; no rule widens or lowers it, an `off` rule included, and it is never announced. For an
+  auto-tuned stream, the first rule in config order that matches decides, whatever its mode, and it is delivered in
+  that rule's mode instead of the ear's own `mode`, but never above a `stations` entry naming its station: a
+  pattern doesn't widen what the config says of a station by name or key. A stream whose first matching rule is
+  `off` is tuned for `hear` and the guide only, and pushes nothing (no record, no appeared note); a later rule that
+  pushes doesn't override it. An ear a rule names with no `delivery` entry gets the default one (`off`).
+- It **never widens the push boundary.** A record on an auto-tuned stream is pushed only as any record is: its
+  key on `wakeKeys`, a class that key may wake with (or a grant, or a standing wake below), hop 0, not
+  wake-derived, no mute. Whether a pattern may ever wake on keys that aren't on `wakeKeys` is open (#119 Q4).
+- `hear`, `canticle_guide` and delivery read the rules as the config has them now. Two things still read only
+  the start's `tune`: the host-daemon client's live set admits an auto-tuned stream in the untuned share (the
+  share that gives way first in a flood), and coverage intervals (#150) and `house-export`'s applied tune don't
+  include it. A restart with the stream in `tune` gives both.
+- **Embedded listener:** `autoTune` needs `source: "host-daemon"`. The embedded listener surfaces only the streams
+  `tune` names at its start, so a rule there could never hear anything; the config refuses it.
+
+**The appeared note.** When a stream a rule takes in comes on air and wasn't on air before, the ear's session
+gets one `kind="canticle"` event with `delivery="appeared"`: a notice, like a withdrawn note, with no payload,
+no `batch_id` and nothing to ack.
+`[canticle:appeared] alpha:emergency rule=*:emergency mode=immediate classes=advisory items=1 first=… key=…`.
+The rule already tunes it; the note says so once.
+
+- "Before" means the last pass at which the source could see the whole air (listening, not blind, not joined
+  late). A stream already on air when its rule first came, at the daemon's start or at the reload that added it,
+  is not news. All of this is in memory: a restart announces nothing already on air.
+- A note names only streams still on air at the last such pass, and checks each against the push boundary below
+  again just before it goes: one with no record a push could still carry is passed over. One found and gone off air
+  before its note goes is passed over (`appeared_expired`); if it comes back on air, it is found anew, as any new
+  stream, and waits its own `debounceMs`. One announced already isn't announced again within the hour.
+- A note goes only after a complete pass. While the source can't see the whole air (blind, the link down, a
+  rejoin's join snapshot not complete) what is pending holds, neither sent nor dropped, and `appeared.held` reads
+  `view_incomplete`. The next complete pass sends what is still on air and passes the rest over
+  (`appeared_expired`).
+- It is a push, so it keeps the record push boundary. A stream is announced only for records on it a push could
+  carry: the key on `wakeKeys`, hop 0, not wake-derived, a mode that pushes, a class the key (or a grant, or a
+  standing wake) lets wake, the manifest's grant of that class, and no mute; the note's `classes` and `items` count
+  only those. A stream with none is passed over for good, counted by why, as a record is: `appeared_relayed`,
+  `appeared_wake_derived`, `appeared_wake_withheld:<class>`, `appeared_not_capable`, `appeared_not_allowlisted`,
+  `appeared_off`, `appeared_muted`. A stream whose first matching rule is `off` is never announced.
+- It goes under every hold a record push does (paused, no session, breaker, and the push budget) and spends one
+  push of `maxPushesPerHour`, shared with records: a note can hold a record back, and a record a note
+  (`appeared.held: "push_budget"`). A revert that gives back a record push never gives back a note's, with one
+  limit: which pushes were notes is kept in memory, so a revert at the first attach after a crash can give back
+  the spend of a note sent before the crash, at most once (one push of the hour's budget).
+- Rate limits: a stream is announced at most once an hour (`appeared_repeat`); an ear gets at most 12 notes an
+  hour, and what the budget holds waits and goes together when it frees; streams found within the ear's
+  `debounceMs` of each other share one note; a note names 10 streams and counts the rest. At most 256 wait
+  (`appeared_dropped` past that).
+- `ear_status` shows `canticleDelivery.autoTune`: the ear's rules, `allowStandingWake`, and `appeared`
+  (`notes`, `pending`, `held`, `notesLastHour`, `maxPerHour`). `held` is read afresh on every pass, from what
+  holds the pending notes then: `view_incomplete` only while the view is, `debounce` while the oldest waits its
+  `debounceMs`, a push hold (`paused`, `no_session`, `breaker_*`, `push_budget`), `appeared_budget`, or
+  `not_taken` after a send no connection took; `null` with nothing pending or once a note has gone.
+
+**Standing wake allowance (off; decision pending).** A rule may carry
+`"wake": { "classes": ["ambient"], "collapseSeconds": 60 }`: those classes may wake the ear from the auto-tuned
+streams the rule decides (never a stream `canticle.tune` names), as a `wake_grant` would, without a session asking and without a TTL. That goes past binary-canticle#176
+decision 1, which holds a grant to a visit, at most 24 h ("a visit, not a habit"), and figs hasn't decided whether
+a standing allowance may exist (#119 Q4). So it ships off:
+
+- A rule with `wake` **fails config load** unless `canticle.allowStandingWake` is `true` (default `false`). A
+  reload that adds one without the flag is rejected and the old config stays.
+- `collapseSeconds` is required, 60 to 86400. Wakes a standing allowance alone lets through collapse to one per
+  window per rule: what comes during the window waits and goes in one push when it ends. Past `maxAgeMs` a record
+  is too old for `immediate` and goes into the next report, marked late, as any record does. `classes` left out
+  means `alarm` only, as for a bare `wakeKeys` key. A rule with `wake` must have a mode that pushes.
+- It only widens the class gate. `wakeKeys`, the manifest's grant of the class, hop 0, `wake_derived`, mutes,
+  holds and the push budget all still apply, and what only it let wake never owes a push of its own (as a grant).
+
 ### Custody and confirmation (binary-canticle#161)
 
 A push counter is not acknowledgement. [binary-canticle#161](https://github.com/karmaterminal/binary-canticle/issues/161)
@@ -1285,7 +2019,7 @@ its SQLite store, for `limits.retentionMs`:
 | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | claimed | The push's batch, its records' dedupe tombstones, the cursor and these rows are written in one transaction; then the push goes to the session's connection. | When, the session (its id as its shim gave it, and its attach generation), the record (station, stream, key id, epoch, seq and a SHA-256 of its whole payload, never the text), `path` (`immediate` or `report`), `mode` and `shown`. |
 | offered | The shim (or the Copilot extension) answers `offered` for the batch: it handed the event to the session.                                                    | When, the session it went to, and its compaction boundary then.                                                                                                                                                                       |
-| echoed  | The session names the push's whole `batch_id`, delivery token and all, in `ack`, `reply`, `react`, `edit_message` or `fetch_messages`.                      | When, the tool, the session, and its boundary then.                                                                                                                                                                                   |
+| echoed  | The session names the push's whole `batch_id`, delivery token and all, in `ack`, `reply`, `react`, `edit_message` or `fetch_messages`.                      | A separate receipt (`canticle_encounters`), never a change to the custody rows: when, the tool, the session, its boundary then, and the push's return it followed. See [Receipt layers](#receipt-layers-frond-ear170).                |
 
 `mode` is the ear's effective mode for the record's station then (a record too old for `immediate` shows `mode:
 immediate`, `path: report`). `shown` is how much of it the push showed: `whole`, `cut` to fit, or `none` (a `counts`
@@ -1307,7 +2041,8 @@ report, a non-text payload).
   it replaced within the same attach (a `/clear`). The token form also registers the ear by use, as a Discord batch's
   does.
 - **`hear` is an exposure too.** Each record whose payload text `hear` returns to the ear's own session is a row with
-  `path: "hear"`, offered and echoed at the tool's return. Another reader's `hear`, and a record it lists without its
+  `path: "hear"`, offered and stamped echoed at the tool's return (`echoBy: "hear-return"`). That stamp is the return
+  itself, host_returned: it is not an encounter (#123). Another reader's `hear`, and a record it lists without its
   text (non-text, or cut to nothing), add nothing.
 - **Boundaries come from the pressure hook** (`pressure.boundary`, §6): the latest compaction marker its session's
   transcript holds, `null` before the first. Without that hook run with `--ear`, and after a daemon restart until it
@@ -1337,7 +2072,62 @@ state, so a `hear` after a compaction brings it back:
 `incomplete` when one is `claimed`, `offered` or `echoed_before_boundary`; and `unknown` when no session holds the
 ear, no boundary reading from it is kept, an idle compaction was forecast (`pressure.idleCompactDueAt`) with no reading
 since, the window reaches back before custody was kept (the upgrade that added it, or the prune's cutoff), or a record
-was echoed under an unknown boundary. `reasons` says which.
+was echoed under an unknown boundary. `reasons` says which. `history` judges context, not reading: `historyBasis`
+says, layer by layer, what it rests on (below).
+
+#### Receipt layers (frond-ear#170)
+
+binary-canticle RFC-0002 §0.5 names five receipt layers: station-accepted, durable- or volatile-queued, host-returned,
+model-seen and prince-encountered. A receipt at one layer proves nothing at a later one. Custody keeps them apart (🪨's
+rule, 2026-11-30, agreed by 🍃 and 🌻):
+
+| Layer                | What frond-ear keeps                                                                                                                                                                                                                                                                                                                                                      |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `durable_queued`     | A custody row, claimed: the store holds the exact record for one reader before the push goes out.                                                                                                                                                                                                                                                                         |
+| `host_returned`      | The same row once the host returned it: the shim's `offered` for a push, or `hear`'s or `held`'s return. **No custody row is ever higher**: its `layer` column has a CHECK that admits only these two values, so no code path can write `model_seen` or `prince_encountered` on a payload row.                                                                            |
+| `prince_encountered` | A separate receipt in `canticle_encounters`, one per push, **scoped to that push's token only** (`scope: "token"`): a tool call named the exact pushed token (the whole `batch_id`), after the return was committed. It never changes the custody rows the push carried, and says nothing of whether the push or any record was in model input, read, understood or used. |
+| `model_seen`         | **Unknown, always.** Claude Code gives frond-ear no settlement of what was in model input. Nothing reports it known, and neither table has a column for it.                                                                                                                                                                                                               |
+
+**What "later" rests on.** "Later" means later in order. frond-ear keeps no Claude Code turn id, so the receipt does
+not prove a distinct later turn. It records two things, and the receipt needs both:
+
+- The push's return, `offered_at`, is committed before the echo's own transaction reads it: an `ack` that names the
+  push before the shim's `offered` arrives records nothing, and the `offered` that follows doesn't make it one. The
+  receipt keeps `ordered_by: committed_return` and `return_row` (the custody row whose committed return it read).
+  `returned_at` and `echoed_at` are the wall clock's readings as they were: a clock that steps back between the
+  return and the call leaves `echoed_at` earlier than `returned_at`, and the echo still counts, because order, not
+  time, decides. One decision governs the exposure ledger's `echoed` phase and the receipt: **both, or the receipt
+  alone marked `exposure: "absent"` when the push was pinned to the ledger and no retained ledger row remains**.
+- Whether the exposure ledger takes part in a push is **pinned at the push's claim**, where its record is fenced or
+  not (`exposure_pin`: `ledger` or `off` on the custody rows), and the receipt's `exposure` is read from that pin,
+  never from the config at the echo, which may have changed since:
+
+  | `exposure` | Meaning                                                                                                                                                                                                                                                                                     |
+  | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+  | `echoed`   | The ledger held the push's record and took the echo in the same transaction. A record it holds takes the echo even if the ledger is off now. A record it holds that won't take the echo (another phase or session than custody's) refuses both writes.                                      |
+  | `absent`   | Pinned `ledger`, and no retained ledger row remains. The ledger's retention prunes offered rows, but frond-ear doesn't record which push a prune took, so this asserts no cause. Custody is the authority for the push and its token: the receipt stands alone, and no row is brought back. |
+  | `disabled` | Pinned `off`: the ledger was off at the claim and never had a record of the push, whatever the config says now.                                                                                                                                                                             |
+  | `unknown`  | No pin: the push was claimed before frond-ear kept it, so where the ledger stood can't be said. A receipt an earlier head of #172 wrote is kept on upgrade as `echoed` if it said so, else `unknown`.                                                                                       |
+
+- A tool call names the exact pushed token, which this daemon process keyed with its own secret (never stored, logged
+  or sent to a tap). That is evidence the token was named, after the return was committed, and nothing more: it does
+  not say the push, or any record it carried, was in that call's model input (`model_seen` stays unknown). The call
+  must come from the session the push was returned to, on the ear it went out on.
+
+A return never records an encounter: not the shim's `offered`, and not `hear`'s or `held`'s result, which carry no
+token for any call to name.
+
+**In the output.** Each `canticle_custody` record carries `layer`, `modelSeen: "unknown"`, `echoBy` (`token`,
+`hear-return` or `null`) and `encounter` (the token receipt with its `exposure`, or `null`). `canticle_custody` and
+`ears[].canticleCustody` in `ear_status` carry `layers` (records by their own layer, push tokens apart with their
+receipts counted by `exposure`, `modelSeen: "unknown"`) and `historyBasis`, the same in words. `ack` naming a push says the push's token was echoed, for that token
+only. **Upgrading** adds the `layer` column (rows the host returned read `host_returned`, the rest `durable_queued`) and
+the empty receipts table. A push row an older daemon stamped echoed in place kept no receipt, so it reads as offered:
+custody's `history` for the last hour can read `incomplete` once, right after the upgrade.
+
+The field vocabulary (claimed, offered and echoed, each with its session and compaction boundary, `*_known` for a
+boundary frond-ear knew, and the layer each proves) is the shape the OpenClaw continuing-reader ledger is to mirror
+(binary-canticle#161 Option A), so the two seats' receipts compare row for row.
 
 ### Holding a heard record across a compaction (held-item v0)
 
@@ -1555,7 +2345,11 @@ Each record moves through custody's steps ([Custody and confirmation](#custody-a
 
 A fence is never cleared. After a crash it stays `fenced` until the next attach reverts the push, then reads
 `unknown`; its records go out again under a new push, which is a record of its own. Another session's echo, even
-with the push's whole `batch_id`, leaves a record `offered`.
+with the push's whole `batch_id`, leaves a record `offered`. A record's `echoed` phase is the same token echo (a call that named the
+exact pushed token after the return was committed) as
+custody's `prince_encountered` receipt ([Receipt layers](#receipt-layers-frond-ear170)): encounter with the push's token,
+never model-seen. An issuer reading the ledger later must reconcile the reader identity at the fence with any later
+receipt itself (🌫, #121): a record that conforms to #162's shape is not reader authority, and neither is an echo.
 
 What a record holds, never payload text and never the delivery token:
 
@@ -1665,4 +2459,7 @@ Start with `node src/cli.ts doctor`, with `FROND_EAR_CONFIG` and `DISCORD_BOT_TO
 | Shim reports "daemon is not reachable"        | The daemon isn't running, or the shim's `FROND_EAR_SOCKET` doesn't match the daemon's.                                                                                                                                                                          |
 | Daemon exits with close code 4014             | Message Content Intent is not enabled for the bot.                                                                                                                                                                                                              |
 | Daemon exits with close code 4004             | The bot token is wrong.                                                                                                                                                                                                                                         |
+| `reloadRejected` in ear_status                | The daemon refused an edit of its config file and runs on the config it had; its next restart would exit 1 on that file and systemd would loop it (a silent ear). Fix it as `hint` or doctor's `config reload` fix line says; a reload taken clears it.         |
+| `storeReset` in ear_status                    | The store was corrupt at start: kept (never deleted) as `frond-ear.db.corrupt-<stamp>`, fresh store started. Owed letters and wakes from before then are not in it. Read the old one: `docs/recovery.md` Tier 2a.                                               |
+| Ear never attaches: `FOREIGN KEY` in the log  | A build before #196: `inbox` read a push nobody confirmed (or an overflow dropped part of it), and each give-back failed on it, after a restart too. Update frond-ear: the start repairs it (`ear.repaired_unconfirmed_batches`).                               |
 | Every session claims the ear                  | `FROND_EAR_EAR` was set in a user-scope MCP config. Use `local` or project scope for the one session that owns the ear.                                                                                                                                         |

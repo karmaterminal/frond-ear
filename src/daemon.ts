@@ -46,7 +46,21 @@ import {
 } from "./canticle/derived.ts";
 import { canticleStatusFor } from "./canticle/ear-scope.ts";
 import { messageText } from "./components.ts";
-import { CANTICLE_KEY_ID, CANTICLE_STATION, type Config } from "./config.ts";
+import {
+  autoTunePatterns,
+  CANTICLE_KEY_ID,
+  CANTICLE_STATION,
+  seatCredentialPaths,
+  type Config,
+} from "./config.ts";
+import {
+  refusalNotice,
+  refusalView,
+  refusalWords,
+  type ConfigRefusal,
+  type RefusalView,
+  type StandingRefusal,
+} from "./config-reload.ts";
 import {
   RoomEgress,
   RoomRefused,
@@ -56,7 +70,22 @@ import {
   type RoomPermit,
   type SpeakerCustody,
 } from "./egress.ts";
+import { ElectiveCompaction, systemTmux, type TmuxRunner } from "./elective.ts";
+import {
+  HeldNotices,
+  PIERCES_SILENCE,
+  renderHeldNotices,
+  SESSION_NOTES,
+  type HeldNotice,
+} from "./held-notices.ts";
 import type { StructuredLogger } from "./logger.ts";
+import {
+  AccountFlip,
+  readLiveAccount,
+  readLiveGeneration,
+} from "./account-flip.ts";
+import { QuotaAlert } from "./quota-alert.ts";
+import { readAccountQuota, readQuota, type QuotaFetch } from "./quota.ts";
 import {
   WakeLimiter,
   classify,
@@ -100,6 +129,7 @@ import {
 import { CLASS_BY_NAME } from "./canticle/ids.ts";
 import {
   COPY_UNCHECKED,
+  freshLetter,
   LETTER_LIMITS,
   leaveLetter,
   listLetters,
@@ -151,6 +181,8 @@ import type {
   HeardRef,
   ReplyPart,
 } from "./store.ts";
+import { isDateTime, timeText, type StoreReset } from "./store-recovery.ts";
+import { targetCannot } from "./targets.ts";
 import type {
   BatchKind,
   Clock,
@@ -179,12 +211,15 @@ export interface DaemonOptions {
    * What an ear hears on its tuned canticle streams, when a receptor runs: the `hear`
    * tool reads it, and so do the delivery modes that push to a session (frond-ear#65).
    */
-  canticleHear?: (ear: string) => HearView;
+  canticleHear?: (ear: string, autoTune?: readonly string[]) => HearView;
   /**
    * The same records as `canticleHear`, metadata only (binary-canticle RFC-0002 §3.3):
    * `canticle_guide` reads this, so a guide call touches no payload in any source.
    */
-  canticleGuide?: (ear: string) => GuideSourceView;
+  canticleGuide?: (
+    ear: string,
+    autoTune?: readonly string[],
+  ) => GuideSourceView;
   /**
    * One page of coverage-export/0 (#150), when the daemon records coverage. It changes no
    * evidence and serves pages from an in-memory view, but capturing a view (a first page)
@@ -196,6 +231,15 @@ export interface DaemonOptions {
     ear: string;
     subject?: string;
     cursor?: string;
+  }) => { ok: boolean; text: string };
+  /**
+   * One page of a window's admission cursor (coverage-signals/1, #150 slice 2), when the daemon
+   * records coverage with signals. Like a first export page, it applies retention at its cut.
+   */
+  canticleSignals?: (request: {
+    ear: string;
+    subject: string;
+    after?: string;
   }) => { ok: boolean; text: string };
   /** Directory for `fetch_attachment` (one subdirectory per ear). Absent: the tool is off. */
   attachmentsDir?: string;
@@ -221,6 +265,16 @@ export interface DaemonOptions {
   githubFetch?: (url: string, init: RequestInit) => Promise<Response>;
   /** The daemon's read-only GitHub token, from FROND_EAR_GITHUB_TOKEN_FILE. Never logged. */
   githubToken?: string;
+  /**
+   * How elective compaction (#176) runs tmux: the real tmux by default; tests pass a
+   * fake. Only ever called for an ear whose config enables it, with its own tmuxTarget.
+   */
+  tmux?: TmuxRunner;
+  /**
+   * The usage read of quota alerts (`ears.<ear>.quotaAlert`): the global fetch by default;
+   * tests pass a fake. Only ever called by `readQuota`, with GET to QUOTA_URL.
+   */
+  quotaFetch?: QuotaFetch;
 }
 
 interface Client {
@@ -327,6 +381,9 @@ export const HOLD_LIMITS = {
   maxCeiling: 10_000_000,
 } as const;
 
+/** Sessions per ear an elective outcome can be owed to at once (#176). */
+const ELECTIVE_OWED_PER_EAR = 8;
+
 /** Discord's enforce_nonce window is "a few minutes"; stay inside it. */
 const SEND_DEDUPE_WINDOW_MS = 5 * 60 * 1_000;
 /**
@@ -351,6 +408,9 @@ const UNROUTED = new Set(["channel_not_bound", "dm_not_routed"]);
 
 /** Read-back entries kept for an ear whose session has not attached since. */
 const CATCH_UP_KEPT = 100;
+
+/** Held notices that say something true only while what they name is unsettled (#191). */
+const SETTLED_KINDS = ["digest", "send_check"];
 
 /** A saved read-back report, or undefined when the row is not one the daemon wrote. */
 function parsePendingCatchUp(
@@ -668,6 +728,15 @@ function replyFailure(
 
 export class Daemon {
   private config: Config;
+  /** When the config in force was loaded: the daemon's start, or the reload that took it. */
+  private configLoadedAt: number;
+  /** Reloads the loader refused since then (#189); undefined for none. */
+  private refusal: StandingRefusal | undefined;
+  /** What each ear's holder was told of that refusal (refusalWords), and which session it was. */
+  private readonly refusalTold = new Map<
+    string,
+    { session: string | null; words: string }
+  >();
   private readonly store: EventStore;
   /** Discord reads. Every write goes through `egress`, the room-output gate (#161). */
   private readonly rest: DiscordReads;
@@ -698,10 +767,29 @@ export class Daemon {
    * ran), owed to that session once, on its next PostToolUse or UserPromptSubmit
    * pressure report (#107): its tool result still says "held".
    */
+  /** Elective compaction (#176): requests, their seams and proofs, in memory only. */
+  private readonly elective: ElectiveCompaction;
+  /** Quota alerts to the room (`ears.<ear>.quotaAlert`), off unless an ear enables them. */
+  private readonly quotaAlert: QuotaAlert;
+  /** Account flip (#181), dry run: rides on the quota alert's reads, says what it would do. */
+  private readonly accountFlip: AccountFlip;
+  /** Ears whose pane the daemon is typing into: their Discord batches wait (#176). */
+  private readonly typing = new Set<string>();
+  /**
+   * Elective outcomes owed to sessions that weren't attached to hear them, per ear and
+   * per session (🌫 on #178: one slot per ear let one session's outcome overwrite
+   * another's), at most ELECTIVE_OWED_PER_EAR sessions each, the oldest dropped first.
+   */
+  private readonly electiveNotices = new Map<
+    string,
+    Map<string, { state: string; text: string }>
+  >();
   private readonly holdNotices = new Map<
     string,
     { sessionId: string; text: string }
   >();
+  /** Daemon notices a session's set_attention silence held (#191), per ear, in the store. */
+  private readonly heldNotices: HeldNotices;
   /**
    * Keys the delivery token in a pushed batch_id (#21). Never stored, logged or sent
    * to a tap, so only the push itself carries a token.
@@ -745,20 +833,148 @@ export class Daemon {
 
   public constructor(options: DaemonOptions) {
     const { rest, ...kept } = options;
-    this.options = kept;
+    // Every read of an ear's canticle view takes in what its `canticle.autoTune` rules
+    // match as the config has them now, so a reload retunes at once (binary-canticle#119).
+    const { canticleHear, canticleGuide } = kept;
+    this.options = {
+      ...kept,
+      ...(canticleHear
+        ? {
+            canticleHear: (ear: string) =>
+              canticleHear(ear, autoTunePatterns(this.config.canticle, ear)),
+          }
+        : {}),
+      ...(canticleGuide
+        ? {
+            canticleGuide: (ear: string) =>
+              canticleGuide(ear, autoTunePatterns(this.config.canticle, ear)),
+          }
+        : {}),
+    };
     this.config = options.config;
     this.store = options.store;
     this.rest = rest;
     this.logger = options.logger;
     this.clock = options.clock ?? systemClock;
     this.timers = options.timers ?? systemTimers;
+    this.configLoadedAt = this.clock.now();
     this.egress = new RoomEgress(rest, this.store, this.clock);
+    this.heldNotices = new HeldNotices({
+      store: this.store,
+      clock: this.clock,
+      logger: this.logger,
+      retentionMs: () => this.config.limits.retentionMs,
+    });
+    this.elective = new ElectiveCompaction({
+      clock: this.clock,
+      timers: this.timers,
+      tmux: options.tmux ?? systemTmux,
+      log: (level, event, fields) => this.logger.log(level, event, fields),
+      config: (ear) => this.config.ears[ear],
+      holdActive: (ear, sessionId) => {
+        const hold = this.holds.get(ear);
+        return (
+          hold !== undefined &&
+          hold.sessionId === sessionId &&
+          this.clock.now() < hold.expiresAt
+        );
+      },
+      hostPids: (ear, sessionId) => {
+        const client = this.attached.get(ear);
+        return client && client.sessionId === sessionId && !client.wakeDoubt
+          ? (client.hostPids ?? [])
+          : undefined;
+      },
+      tell: (ear, sessionId, state, text) =>
+        this.tellElective(ear, sessionId, state, text),
+      typing: (ear, on) => {
+        if (on) {
+          this.typing.add(ear);
+          return;
+        }
+        if (this.typing.delete(ear) && !this.stopped) {
+          this.tick();
+        }
+      },
+    });
+    this.accountFlip = new AccountFlip({
+      clock: this.clock,
+      config: (ear) => {
+        const config = this.config.ears[ear];
+        return config === undefined
+          ? undefined
+          : {
+              target: config.target,
+              accounts: config.accounts,
+              accountFlip: config.accountFlip,
+              chatId: config.quotaAlert.enabled
+                ? config.quotaAlert.chatId
+                : null,
+              claudeConfigDir: config.quotaAlert.enabled
+                ? config.quotaAlert.claudeConfigDir
+                : null,
+            };
+      },
+      // A stored account's own file, never the seat's live one under another name;
+      // readAccountQuota sends its token to the usage endpoint only.
+      read: (credentialsFile, claudeConfigDir, now) =>
+        readAccountQuota(
+          credentialsFile,
+          join(claudeConfigDir, ".credentials.json"),
+          now,
+          options.quotaFetch,
+        ),
+      // Only oauthAccount.accountUuid is taken from the seat's .claude.json.
+      liveAccount: (claudeConfigDir) => readLiveAccount(claudeConfigDir),
+      // The live credentials file's device, inode, size and mtime: never its contents.
+      liveGeneration: (claudeConfigDir) => readLiveGeneration(claudeConfigDir),
+      // A reading dropped because its source changed: the quota alert reads again at once.
+      reread: (ear) => this.quotaAlert.rereadSoon(ear),
+      // The quota alert's own path: the same gate, ledger and route check.
+      post: (ear, chatId, text) =>
+        this.postQuotaAlert(ear, chatId, text, "account_flip_posted"),
+      load: (ear) => this.store.runtimeState(`account_flip.${ear}`),
+      save: (ear, value) =>
+        this.store.setRuntimeState(`account_flip.${ear}`, value),
+      log: (level, event, fields) => this.logger.log(level, event, fields),
+    });
+    this.quotaAlert = new QuotaAlert({
+      clock: this.clock,
+      timers: this.timers,
+      ears: () => Object.keys(this.config.ears),
+      config: (ear) => this.config.ears[ear]?.quotaAlert,
+      // The seat's own config directory; readQuota reads its token and sends it nowhere else.
+      read: (claudeConfigDir, now) =>
+        readQuota(
+          { CLAUDE_CONFIG_DIR: claudeConfigDir },
+          now,
+          options.quotaFetch,
+        ),
+      post: (ear, chatId, text) => this.postQuotaAlert(ear, chatId, text),
+      load: (ear) => this.store.runtimeState(`quota_alert.${ear}`),
+      save: (ear, value) =>
+        this.store.setRuntimeState(`quota_alert.${ear}`, value),
+      log: (level, event, fields) => this.logger.log(level, event, fields),
+      // Captured as each reading is taken, and handed back with it.
+      origin: (ear) => this.accountFlip.origin(ear),
+      // Which login a reading is of: taken on both sides of the usage request.
+      provenance: (ear) => this.accountFlip.provenance(ear),
+      afterRead: (ear, reading, at, origin, provenance) =>
+        this.accountFlip.afterRead(ear, reading, at, origin, provenance),
+    });
     this.botLimiter = new WakeLimiter(options.config.botLoop);
     this.ambientLimiter = new WakeLimiter(options.config.ambientWake);
     this.batchesBefore = this.store.batchHighWater();
     const repaired = this.store.repairUnscheduled(this.clock.now());
     if (repaired > 0) {
       this.logger.log("warn", "ear.repaired_unscheduled", { repaired });
+    }
+    // Rows an inbox read or an overflow settled while their batch was unconfirmed leave it now,
+    // as its give-back would leave them (#196): a crash before the give-back leaves such rows,
+    // and a build before #196 failed every give-back, and so every attach, on them.
+    const settled = this.store.repairUnconfirmedSettled();
+    if (settled.rows > 0) {
+      this.logger.log("warn", "ear.repaired_unconfirmed_batches", settled);
     }
     // No publish of this process owns a row yet: one left issuing never reached the station.
     const released = this.store.releaseIssuingDerived(this.clock.now());
@@ -774,8 +990,13 @@ export class Daemon {
     // persisted queue against current routing and modes before any session
     // can attach and flush.
     this.reconcileRouting();
+    // A refusal lives in memory only, and a start takes its config whole: a held notice of a
+    // refusal from before it no longer stands (#191).
+    for (const ear of Object.keys(this.config.ears)) {
+      this.heldNotices.drop(ear, ["reload_rejected"]);
+    }
     this.sweepAttachments();
-    const hear = options.canticleHear;
+    const hear = this.options.canticleHear;
     this.canticle = hear
       ? new CanticleDelivery({
           config: () => this.config,
@@ -796,16 +1017,16 @@ export class Daemon {
           },
           push: (ear, batchId, notification) =>
             this.pushCanticle(ear, batchId, notification),
+          // Canticle keeps its own rule for a silence over everything (a mute, for good), so
+          // its notes go out as they always have, never through the hold below (#191).
           notice: (ear, notification) => this.pushNotice(ear, notification),
-          silenced: (ear) =>
-            this.store
-              .attentionOverrides(ear, this.clock.now())
-              .some((item) => item.scope === "*" && item.mode === "silent"),
+          silenced: (ear) => this.silenced(ear, []),
         })
       : undefined;
     this.canticle?.start();
     // Schedules that came due while the daemon was down are owed now, coalesced.
     this.wakeTick();
+    this.quotaAlert.start();
   }
 
   /**
@@ -828,6 +1049,74 @@ export class Daemon {
       }
     }
     return taken;
+  }
+
+  /**
+   * Whether the session's own set_attention silence covers a notice about `chats` (#191): a
+   * silence for one chat holds what is about that chat, as it holds the chat's messages, and a
+   * chat's own choice beats one for every chat ("*"). A notice about the whole ear (no chats)
+   * is held only by a silence for every chat, the one that mutes canticle too. The config's
+   * modes are the seat's routing, not the session's choice, and hold no notice.
+   */
+  private silenced(ear: string, chats: readonly string[]): boolean {
+    const now = this.clock.now();
+    if (chats.length === 0) {
+      return this.store
+        .attentionOverrides(ear, now)
+        .some((item) => item.scope === "*" && item.mode === "silent");
+    }
+    return chats.every(
+      (chatId) => this.store.attentionFor(ear, chatId, now) === "silent",
+    );
+  }
+
+  /** `items` split by whether the session's silence covers the chat each one is about. */
+  private byAttention<T>(
+    ear: string,
+    items: readonly T[],
+    chatOf: (item: T) => string,
+  ): { heard: T[]; held: T[] } {
+    const heard: T[] = [];
+    const held: T[] = [];
+    for (const item of items) {
+      (this.silenced(ear, [chatOf(item)]) ? held : heard).push(item);
+    }
+    return { heard, held };
+  }
+
+  /**
+   * A daemon notice to `ear`'s session, through `send` (its own path's: to the session alone,
+   * or to its taps too), or held while the session's silence covers it (#191): a silence holds
+   * frond-ear's notices as it holds messages, all but the kinds PIERCES_SILENCE names. A held
+   * notice waits in inbox and ear_status, and is never pushed later. Under mentions a notice
+   * counts as addressed to the session, so it goes. Returns whether it was sent or held:
+   * false only when `send` didn't take it.
+   */
+  private notify(
+    ear: string,
+    notification: Notification,
+    send: (notification: Notification) => boolean,
+    chats: readonly string[] = [],
+    refs: readonly string[] = [],
+  ): boolean {
+    const kind = notification.meta.kind ?? "";
+    if (PIERCES_SILENCE.has(kind) || !this.silenced(ear, chats)) {
+      return send(notification);
+    }
+    this.heldNotices.hold(
+      ear,
+      notification,
+      chats,
+      this.attached.get(ear)?.sessionId ?? null,
+      refs,
+    );
+    this.store.increment(`notices_held.${ear}`);
+    this.logger.log("info", "ear.notice_held", {
+      ear,
+      kind,
+      chats: chats.length,
+    });
+    return true;
   }
 
   /**
@@ -904,7 +1193,19 @@ export class Daemon {
   }
 
   public reloadConfig(config: Config): void {
+    const before = Object.keys(this.config.ears);
+    const refused = this.refusal !== undefined;
     this.config = config;
+    // A refused reload stood only while the config it failed to replace was in force (#189).
+    this.configLoadedAt = this.clock.now();
+    this.refusal = undefined;
+    this.refusalTold.clear();
+    // A held notice of it goes with it (#191): ear_status no longer shows it standing.
+    if (refused) {
+      for (const ear of new Set([...before, ...Object.keys(config.ears)])) {
+        this.heldNotices.drop(ear, ["reload_rejected"]);
+      }
+    }
     this.botLimiter = new WakeLimiter(config.botLoop);
     this.ambientLimiter = new WakeLimiter(config.ambientWake);
     for (const [ear, client] of this.attached) {
@@ -925,8 +1226,66 @@ export class Daemon {
     this.prune();
     this.tick();
     this.canticle?.reconfigured();
+    // Before the quota alert reads under the new config: an ear whose flip source changed
+    // moves to its next epoch, so a reading from before is stale even if it changes back.
+    this.accountFlip.reconfigured(Object.keys(config.ears));
+    this.quotaAlert.reconfigured();
     // An ear back in the config, or a lifted pause: what it is owed goes out now.
     this.wakeTick();
+  }
+
+  /**
+   * A live reload the loader refused (#189): the config in force stays, and the refusal stands
+   * in ear_status, `status` and doctor until a reload is taken. Each attached session is told,
+   * as its ear's view says it, unless it was told those very words: the same bad file saved
+   * twice, or refusals its view can't tell apart, are counted, not told again. Returns how many
+   * sessions were told: a notice their silence held (#191) is told, into their inbox.
+   */
+  public reloadRejected(refusal: ConfigRefusal): number {
+    const previous = this.refusal;
+    const now = this.clock.now();
+    this.refusal = {
+      refusal,
+      at: now,
+      since: previous?.since ?? now,
+      refusals: (previous?.refusals ?? 0) + 1,
+    };
+    let told = 0;
+    for (const ear of this.attached.keys()) {
+      if (this.tellRefusal(ear, (notice) => this.pushNotice(ear, notice))) {
+        told += 1;
+      }
+    }
+    return told;
+  }
+
+  /**
+   * Tells `ear`'s holder of the standing refusal through `send`, or holds it under the session's
+   * silence (#191), unless it was told these words already. A send that didn't go out is not
+   * counted as told.
+   */
+  private tellRefusal(
+    ear: string,
+    send: (notice: Notification) => boolean,
+  ): boolean {
+    const view = this.reloadRejectedView(ear).reloadRejected;
+    if (view === undefined) {
+      return false;
+    }
+    const words = refusalWords(view);
+    if (this.refusalTold.get(ear)?.words === words) {
+      return false;
+    }
+    // The refusal standing now says all a held notice of an earlier telling did.
+    this.heldNotices.drop(ear, ["reload_rejected"]);
+    if (!this.notify(ear, refusalNotice(view), send)) {
+      return false;
+    }
+    this.refusalTold.set(ear, {
+      session: this.attached.get(ear)?.sessionId ?? null,
+      words,
+    });
+    return true;
   }
 
   /** Prunes against the *current* retention policy (it can change on reload). */
@@ -966,8 +1325,8 @@ export class Daemon {
   /**
    * Re-validates undelivered events against the current routing. A chat that
    * is no longer bound to the ear holding its events is revoked (dropped, never
-   * delivered to the old ear); a chat that became silent keeps its events as
-   * inbox-only. Other mode changes do not reclassify rows already admitted.
+   * delivered to the old ear); the rest are narrowed to the chat's mode, so one
+   * that became silent keeps its events as inbox-only. Nothing is promoted.
    */
   private reconcileRouting(): void {
     for (const { ear, chatId } of this.store.pendingChats()) {
@@ -980,9 +1339,21 @@ export class Daemon {
           revoked,
         });
       } else {
-        // Narrow waiting rows to the effective mode (configured, further
-        // narrowed by the session's own attention); never promote.
-        const effective = this.effectiveMode(ear, chatId);
+        // The configured mode, further narrowed by the session's own attention.
+        // For an ear nobody holds, a choice with a ttl governing the chat (its
+        // own, else the one for every chat) may lapse before the next attach,
+        // which narrows by the attention then (#193): until then only the config
+        // narrows it, so a silence that lapses first holds nothing given back
+        // (an overflow meanwhile still drops those rows as offered, #194). A
+        // choice without a ttl stands until a session holds the ear.
+        const governing = this.governingChoice(ear, chatId);
+        const lapses =
+          !this.attached.has(ear) &&
+          governing !== undefined &&
+          governing.expiresAt !== null;
+        const effective = lapses
+          ? this.chatMode(chatId)
+          : this.effectiveMode(ear, chatId);
         if (effective && effective !== "room") {
           this.store.narrowPending(ear, chatId, effective);
         }
@@ -1369,7 +1740,9 @@ export class Daemon {
     skipped: string[],
   ): void {
     if (this.attached.has(ear)) {
-      this.pushNotice(ear, renderCatchUp(chats, skipped));
+      this.tellCatchUp(ear, chats, skipped, (notice) =>
+        this.pushNotice(ear, notice),
+      );
       this.logger.log("info", "ear.catch_up_told", {
         ear,
         chats: chats.length,
@@ -1385,6 +1758,31 @@ export class Daemon {
         skipped: [...pending.skipped, ...skipped].slice(-CATCH_UP_KEPT),
       }),
     );
+  }
+
+  /**
+   * A read-back report through `send`, each chat's part as its attention says (#191): what is
+   * about chats the session's silence covers is held, the rest is sent, each a catch_up notice.
+   */
+  private tellCatchUp(
+    ear: string,
+    chats: CatchUpChat[],
+    skipped: string[],
+    send: (notice: Notification) => boolean,
+  ): void {
+    const read = this.byAttention(ear, chats, (chat) => chat.chatId);
+    const left = this.byAttention(ear, skipped, (chatId) => chatId);
+    for (const [part, past] of [
+      [read.heard, left.heard],
+      [read.held, left.held],
+    ] as const) {
+      if (part.length > 0 || past.length > 0) {
+        this.notify(ear, renderCatchUp(part, past), send, [
+          ...part.map((chat) => chat.chatId),
+          ...past,
+        ]);
+      }
+    }
   }
 
   /**
@@ -1422,6 +1820,11 @@ export class Daemon {
     if (!this.config.paused) {
       const now = this.clock.now();
       for (const [ear, client] of this.attached) {
+        if (this.typing.has(ear)) {
+          // The daemon is typing /compact into this ear's pane (#176): a push now could
+          // start a turn under the keys. Its end ticks again.
+          continue;
+        }
         for (const chatId of this.store.dueChats(ear, now)) {
           // Defence in depth: never flush a chat this ear no longer owns.
           if (this.earForChat(chatId) !== ear) {
@@ -1444,6 +1847,9 @@ export class Daemon {
     }
     let next: number | undefined;
     for (const ear of this.attached.keys()) {
+      if (this.typing.has(ear)) {
+        continue;
+      }
       const due = this.store.nextDue(ear);
       if (due !== undefined && (next === undefined || due < next)) {
         next = due;
@@ -1569,6 +1975,7 @@ export class Daemon {
       // back to be closed; shutdown already reverted unconfirmed batches.
       if (!this.stopped) {
         const reverted = this.revertUnconfirmed(ear);
+        this.narrowStanding(ear);
         this.logger.log("info", "ear.detached", { ear, reverted });
         this.armWakes();
       }
@@ -1686,6 +2093,19 @@ export class Daemon {
               }),
         });
         return;
+      case "compact_seam":
+        // The Stop hook's seam (#176) comes as a CLI client, like a release.
+        client.connection.send({
+          type: "result",
+          id: message.id,
+          ...(client.role === "cli"
+            ? this.compactSeamRequest(message)
+            : {
+                ok: false,
+                text: `only a CLI client (frond-ear compact-seam --hook, from a Stop hook) can report a seam, not a ${client.role ?? "client"}`,
+              }),
+        });
+        return;
       case "session":
         if (client.ear && typeof message.sessionId === "string") {
           this.turnSession(client, client.ear, message.sessionId);
@@ -1736,6 +2156,27 @@ export class Daemon {
                   : {}),
                 ...(typeof message.cursor === "string"
                   ? { cursor: message.cursor }
+                  : {}),
+              })),
+        });
+        return;
+      }
+      case "coverage_signals": {
+        const signals = this.options.canticleSignals;
+        client.connection.send({
+          type: "result",
+          id: message.id,
+          ...(signals === undefined
+            ? {
+                ok: false,
+                text: "signal accounting is not enabled (canticle.coverage.signals, read at the daemon's start)",
+              }
+            : signals({
+                ear: typeof message.ear === "string" ? message.ear : "",
+                subject:
+                  typeof message.subject === "string" ? message.subject : "",
+                ...(typeof message.after === "string"
+                  ? { after: message.after }
                   : {}),
               })),
         });
@@ -1880,6 +2321,11 @@ export class Daemon {
       this.detach(previous);
     }
     this.revertUnconfirmed(ear);
+    // What was given back, here or when a session let go, went back by the wake it came in
+    // with (a detach narrows it by a choice without a ttl, #194): it is narrowed to the
+    // attention now, before anything flushes, so a silence or mentions chosen after its push
+    // holds it as it holds what comes in (#193).
+    this.narrowWaiting(ear);
     const nonce = this.config.ears[ear]?.attachCanary
       ? (this.options.nonce ?? (() => randomBytes(6).toString("hex")))()
       : null;
@@ -1899,6 +2345,7 @@ export class Daemon {
     if (this.holdNotices.get(ear)?.sessionId !== client.sessionId) {
       this.holdNotices.delete(ear);
     }
+    this.elective.sessionChanged(ear, client.sessionId);
     client.ear = ear;
     client.attachedAs = ear;
     client.attachGeneration = record.generation;
@@ -1916,30 +2363,50 @@ export class Daemon {
       generation: record.generation,
       instructions: channelInstructions(this.config, ear),
     });
-    const unseen = this.store.unseenFromEarlierAttaches(ear, record.generation);
-    if (unseen.length > 0) {
-      const digest = renderDigest(unseen);
-      client.connection.send({ type: "event", batchId: null, ...digest });
+    // What the attach tells, each part as the session's attention says (#191).
+    const send = (notice: Notification) =>
+      client.connection.send({ type: "event", batchId: null, ...notice });
+    // Each attach tells the digest and the unconfirmed sends afresh: a held copy says less.
+    this.heldNotices.drop(ear, ["digest", "send_check"]);
+    this.dropOtherSessionNotes(ear, client.sessionId);
+    const unseen = this.byAttention(
+      ear,
+      this.store.unseenFromEarlierAttaches(ear, record.generation),
+      (chat) => chat.chatId,
+    );
+    for (const part of [unseen.heard, unseen.held]) {
+      if (part.length > 0) {
+        this.notify(
+          ear,
+          renderDigest(part),
+          send,
+          part.map((chat) => chat.chatId),
+        );
+      }
     }
     // Only sends this ear's sessions made (#49): a script's is no session's and
     // shows in status alone, and another ear's session's goes to that ear.
-    const ambiguous = this.store
-      .ambiguousSends(this.sendsInFlight)
-      .filter((send) => send.sessionEar === ear);
-    if (ambiguous.length > 0) {
-      client.connection.send({
-        type: "event",
-        batchId: null,
-        ...renderAmbiguousSends(ambiguous),
-      });
+    const ambiguous = this.byAttention(
+      ear,
+      this.store
+        .ambiguousSends(this.sendsInFlight)
+        .filter((sent) => sent.sessionEar === ear),
+      (sent) => sent.chatId,
+    );
+    for (const part of [ambiguous.heard, ambiguous.held]) {
+      if (part.length > 0) {
+        this.notify(
+          ear,
+          renderAmbiguousSends(part),
+          send,
+          [...new Set(part.map((sent) => sent.chatId))],
+          part.map((sent) => sent.nonce),
+        );
+      }
     }
     const caughtUp = this.pendingCatchUp(ear);
     if (caughtUp.chats.length > 0 || caughtUp.skipped.length > 0) {
-      client.connection.send({
-        type: "event",
-        batchId: null,
-        ...renderCatchUp(caughtUp.chats, caughtUp.skipped),
-      });
+      this.tellCatchUp(ear, caughtUp.chats, caughtUp.skipped, send);
       this.store.clearRuntimeState(`catch_up.pending.${ear}`);
       this.logger.log("info", "ear.catch_up_told", {
         ear,
@@ -1947,9 +2414,15 @@ export class Daemon {
         skipped: caughtUp.skipped.length,
       });
     }
+    this.tellArrivingRefusal(ear, client);
     if (nonce) {
-      const canary = renderCanary(ear, record.generation, nonce);
-      client.connection.send({ type: "event", batchId: null, ...canary });
+      this.notify(ear, renderCanary(ear, record.generation, nonce), send);
+    }
+    const owedTo = this.electiveNotices.get(ear);
+    const owed = client.sessionId ? owedTo?.get(client.sessionId) : undefined;
+    if (owedTo && owed && client.sessionId) {
+      owedTo.delete(client.sessionId);
+      this.sendElective(ear, client, owed.state, owed.text);
     }
     // Every wake owed to this session comes back, one event per schedule; another
     // session's are only named (#111).
@@ -1977,6 +2450,8 @@ export class Daemon {
       if (this.holdNotices.get(ear)?.sessionId !== sessionId) {
         this.holdNotices.delete(ear);
       }
+      this.dropOtherSessionNotes(ear, sessionId);
+      this.elective.sessionChanged(ear, sessionId);
     }
     const changed = client.sessionId !== sessionId;
     // The session leaving held the ear until now, and the one arriving holds it from now.
@@ -1994,7 +2469,47 @@ export class Daemon {
       });
       this.deliverWakes(ear, { all: true, held: true });
       this.armWakes();
+      this.tellArrivingRefusal(ear, client);
     }
+  }
+
+  /**
+   * A refused reload standing (#189), told to a session arriving at the ear (an attach, or a
+   * turn such as a /clear's SessionStart hook) unless that very session was told. A holder
+   * with no session id can't be known again, so it is told each time it arrives.
+   */
+  private tellArrivingRefusal(ear: string, client: Client): void {
+    const told = this.refusalTold.get(ear);
+    if (
+      told === undefined ||
+      told.session === null ||
+      told.session !== client.sessionId
+    ) {
+      this.refusalTold.delete(ear);
+    }
+    this.tellRefusal(ear, (notice) =>
+      client.connection.send({ type: "event", batchId: null, ...notice }),
+    );
+  }
+
+  /**
+   * A note held for another session than `sessionId` (SESSION_NOTES) speaks of "this session"
+   * as that one: it goes once `sessionId` holds the ear, whose own notes are told it (#191). A
+   * note held for, or arriving at, a session whose id frond-ear doesn't know goes too. A letter
+   * note that told a letter expired stays: that letter is gone, so nothing would tell it again,
+   * and an expiry is no one session's news.
+   */
+  private dropOtherSessionNotes(
+    ear: string,
+    sessionId: string | undefined,
+  ): void {
+    this.heldNotices.drop(
+      ear,
+      SESSION_NOTES,
+      (item) =>
+        (item.session === null || item.session !== sessionId) &&
+        !(item.kind === "letter_note" && item.meta.expired !== "0"),
+    );
   }
 
   // ---- letters (#88) -----------------------------------------------------------------
@@ -2029,6 +2544,13 @@ export class Daemon {
         text: "the release named no session (a SessionStart hook passes session_id on stdin); nothing released",
       };
     }
+    // An elective compaction's proof (#176), or what cancels or fails it: read before
+    // the holder checks below, since a SessionStart naming another session fails it too.
+    this.elective.sessionStart(
+      ear,
+      sessionId,
+      typeof message.source === "string" ? message.source : undefined,
+    );
     const client = this.attached.get(ear);
     if (!client) {
       this.store.setRuntimeState(
@@ -2198,6 +2720,7 @@ export class Daemon {
     idleFloor?: unknown;
     event?: unknown;
     boundaryAt?: unknown;
+    unknown?: unknown;
     hostPid?: unknown;
   }): { ok: boolean; text: string; notice?: string } {
     const ear = typeof message.ear === "string" ? message.ear : "";
@@ -2306,7 +2829,7 @@ export class Daemon {
         typeof message.boundaryAt === "number" &&
         Number.isFinite(message.boundaryAt)
           ? message.boundaryAt
-          : tokens === null
+          : tokens === null && message.unknown !== true
             ? (at as number)
             : undefined;
       if (
@@ -2442,6 +2965,7 @@ export class Daemon {
       };
     }
     const now = this.clock.now();
+    this.elective.precompact(ear, sessionId, message.trigger);
     const block = this.holdBlocks(ear, sessionId, message, now);
     return {
       ok: true,
@@ -2565,6 +3089,20 @@ export class Daemon {
     if (args.release !== undefined && args.release !== false) {
       throw new Error("release must be true");
     }
+    // Setting, not releasing: a target whose pre-compaction hook can't block would be told
+    // "held" for a hold nothing enforces (#177 C2). Release stays open to the owner on any
+    // target, so a hold set before a reload changed the ear's target can still be lifted
+    // (#183 review).
+    const target = this.config.ears[ear]?.target;
+    if (target === undefined) {
+      throw new Error(`unknown ear ${ear}; nothing was held`);
+    }
+    const cannot = targetCannot(target, "holdCompaction");
+    if (cannot !== null) {
+      throw new Error(
+        `hold_compaction needs an ear whose pre-compaction hook can block; ear ${ear} is ${target}. ${cannot}. Nothing was held`,
+      );
+    }
     const reason = stringArg(args, "reason", true).trim();
     if (reason === "" || reason.length > HOLD_LIMITS.maxReason) {
       throw new Error(
@@ -2597,13 +3135,126 @@ export class Daemon {
     };
     this.holds.set(ear, hold);
     this.holdNotices.delete(ear);
+    const cancelled = this.elective.holdSet(ear, client.sessionId);
     this.logger.log("info", "compaction.hold_set", {
       ear,
       session: client.sessionId.slice(0, 8),
       ttlS: ttl,
       expiresAt: hold.expiresAt,
     });
-    return `compaction held until ${new Date(hold.expiresAt).toISOString()}, then allowed again. Until then the PreCompact hook (frond-ear precompact --hook) blocks an auto compaction while the context is under the seat's FROND_EAR_HOLD_CEILING; with no ceiling set it blocks nothing. A manual /compact still runs, and the next compaction (any kind) ends the hold. Release it with release: true when the wait is over.`;
+    return `${cancelled ? "Your armed elective compaction (request_compaction) is cancelled: a hold says not now. " : ""}compaction held until ${new Date(hold.expiresAt).toISOString()}, then allowed again. Until then the PreCompact hook (frond-ear precompact --hook) blocks an auto compaction while the context is under the seat's FROND_EAR_HOLD_CEILING; with no ceiling set it blocks nothing. A manual /compact still runs, and the next compaction (any kind) ends the hold. Release it with release: true when the wait is over.`;
+  }
+
+  /**
+   * request_compaction (#176): this session asks for its own compaction at its next idle
+   * seam. Only the holder, for itself, with a known session id not in doubt; the rest
+   * (the ear's target and config, a fresh letter, no hold, one at a time, the cooldown,
+   * the focus) is ElectiveCompaction's.
+   */
+  private requestCompaction(
+    client: Client,
+    args: Record<string, unknown>,
+  ): string {
+    const ear = this.requireHolder(client, "request its compaction");
+    if (!client.sessionId) {
+      throw new Error(
+        "frond-ear does not know this session's id (its shim had no CLAUDE_CODE_SESSION_ID), so no hook could prove a compaction of it; nothing was armed",
+      );
+    }
+    const sessionId = this.requireWakeSession(client, "arm a compaction");
+    return this.elective.request({
+      ear,
+      sessionId,
+      args,
+      letterReady: freshLetter(this.store, ear, sessionId, this.clock.now()),
+    });
+  }
+
+  /**
+   * The Stop hook's seam (#176). Fails closed on the session: the hook must name the
+   * session that holds the ear now, by its own id, and the event must be a Stop.
+   */
+  private compactSeamRequest(message: {
+    ear: unknown;
+    sessionId?: unknown;
+    event?: unknown;
+  }): { ok: boolean; text: string } {
+    const ear = typeof message.ear === "string" ? message.ear : "";
+    if (!this.config.ears[ear]) {
+      return { ok: false, text: `unknown ear ${ear || "(none)"}` };
+    }
+    const sessionId =
+      typeof message.sessionId === "string" && message.sessionId
+        ? message.sessionId
+        : undefined;
+    if (!sessionId) {
+      return {
+        ok: false,
+        text: "the seam named no session (a Stop hook passes session_id on stdin)",
+      };
+    }
+    if (message.event !== "Stop") {
+      return {
+        ok: false,
+        text: `only a Stop hook reports a seam, not ${typeof message.event === "string" ? cleanName(message.event) : "an unnamed event"}`,
+      };
+    }
+    const client = this.attached.get(ear);
+    if (!client || client.sessionId !== sessionId || client.wakeDoubt) {
+      return {
+        ok: false,
+        text: `ear ${ear} is not held by session ${sessionId.slice(0, 8)}; no seam`,
+      };
+    }
+    return { ok: true, text: this.elective.stop(ear, sessionId) };
+  }
+
+  /** An elective outcome to its session: now if it holds the ear, else at its next attach. */
+  private tellElective(
+    ear: string,
+    sessionId: string,
+    state: string,
+    text: string,
+  ): void {
+    const client = this.attached.get(ear);
+    if (
+      client &&
+      client.sessionId === sessionId &&
+      this.sendElective(ear, client, state, text)
+    ) {
+      this.electiveNotices.get(ear)?.delete(sessionId);
+      return;
+    }
+    const owed = this.electiveNotices.get(ear) ?? new Map();
+    // The latest outcome for that session replaces its older one, and moves to the end.
+    owed.delete(sessionId);
+    owed.set(sessionId, { state, text });
+    while (owed.size > ELECTIVE_OWED_PER_EAR) {
+      const oldest = owed.keys().next().value;
+      if (oldest === undefined) {
+        break;
+      }
+      owed.delete(oldest);
+    }
+    this.electiveNotices.set(ear, owed);
+  }
+
+  /**
+   * To the session only, never to taps, like a letter; through a silence too, as the outcome
+   * of the session's own request (PIERCES_SILENCE).
+   */
+  private sendElective(
+    ear: string,
+    client: Client,
+    state: string,
+    text: string,
+  ): boolean {
+    return this.notify(
+      ear,
+      { content: text, meta: { kind: "elective_compaction", state } },
+      (notice) =>
+        client.connection.send({ type: "event", batchId: null, ...notice }),
+    );
   }
 
   /**
@@ -2654,9 +3305,19 @@ export class Daemon {
       this.options.nonce ?? (() => randomBytes(6).toString("hex")),
     );
     // To the session only, never to taps: a tap is another reader, and a letter
-    // is for the session that left it.
+    // is for the session that left it. A letter comes through a silence, as the session's
+    // own; a note of others' letters is held by one (#191). Each release names the letters
+    // held from this session afresh, so a held note that told only that goes; one that told a
+    // letter expired is kept, since that is told once.
+    this.heldNotices.drop(
+      ear,
+      ["letter_note"],
+      (item) => item.meta.expired === "0",
+    );
     for (const notification of release.notifications) {
-      client.connection.send({ type: "event", batchId: null, ...notification });
+      this.notify(ear, notification, (notice) =>
+        client.connection.send({ type: "event", batchId: null, ...notice }),
+      );
     }
     this.logger.log("info", "letters.released", {
       ear,
@@ -3180,6 +3841,8 @@ export class Daemon {
     const now = this.clock.now();
     const session = this.wakeSession(client);
     const owed = this.store.wakes.owed(ear);
+    const send = (notice: Notification) =>
+      client.connection.send({ type: "event", batchId: null, ...notice });
     if (session !== null) {
       const bySchedule = new Map<number, Wake[]>();
       for (const wake of owed) {
@@ -3215,12 +3878,15 @@ export class Daemon {
           },
           now,
         );
-        client.connection.send({
-          type: "event",
-          batchId: null,
-          content: notification.content,
-          meta: { ...notification.meta, ear },
-        });
+        // The session's own wake comes through a silence (PIERCES_SILENCE).
+        this.notify(
+          ear,
+          {
+            content: notification.content,
+            meta: { ...notification.meta, ear },
+          },
+          send,
+        );
         this.logger.log("info", "wake.delivered", {
           ear,
           scheduleId,
@@ -3229,17 +3895,18 @@ export class Daemon {
       }
     }
     if (options.held) {
+      // Told afresh at each attach and session change: a held copy says less (#191).
+      this.heldNotices.drop(ear, ["wake_note"]);
       const held = renderHeld(
         owed.filter((wake) => session === null || wake.setter !== session),
         session !== null ? session : client.wakeDoubt ? "in-doubt" : "unknown",
       );
       if (held) {
-        client.connection.send({
-          type: "event",
-          batchId: null,
-          content: held.content,
-          meta: { ...held.meta, ear },
-        });
+        this.notify(
+          ear,
+          { content: held.content, meta: { ...held.meta, ear } },
+          send,
+        );
       }
     }
   }
@@ -3821,7 +4488,11 @@ export class Daemon {
           ear,
           roots: this.config.ears[ear]?.sendFileRoots ?? [],
           maxBytes: this.config.limits.maxSendFileBytes,
-          protectedPaths: this.options.protectedPaths ?? [],
+          // The daemon's own files, and every seat credential the config names now.
+          protectedPaths: [
+            ...(this.options.protectedPaths ?? []),
+            ...seatCredentialPaths(this.config),
+          ],
         });
         // Superseded sessions included; null for a script or a tools-only shim.
         const sessionEar = client.attachedAs ?? null;
@@ -3932,13 +4603,31 @@ export class Daemon {
         const ear = this.readableEar(client, args);
         const chatId = snowflakeArg(args, "chat_id");
         const limit = numberArg(args, "limit", 30, 200);
+        // Notices the session's silence held (#191), with chat_id those about that chat: read
+        // here, and no longer held once the session holding the ear has read them. They are the
+        // ear's own, as ear_status is (#155): a session holding another ear reads none of them.
+        // Taken before this read marks anything seen, so a digest shows beside what it names.
+        const holder = this.isAttachedSession(client, ear);
+        const stillTrue = this.heldStillTrue(ear);
+        if (holder) {
+          this.heldNotices.drop(
+            ear,
+            SETTLED_KINDS,
+            (notice) => !stillTrue(notice),
+          );
+        }
+        const notices = holder
+          ? this.heldNotices.take(ear, chatId)
+          : client.ear === undefined || client.ear === ear
+            ? this.heldNotices.list(ear, chatId).filter(stillTrue)
+            : [];
         const events = this.store.unseen(ear, chatId, limit);
         const marked = this.markSeen(
           client,
           ear,
           events.map((event) => event.id),
         );
-        if (events.length === 0) {
+        if (events.length === 0 && notices.length === 0) {
           return this.withDeliveryWarning(
             client,
             "inbox empty: nothing unseen",
@@ -3955,9 +4644,20 @@ export class Daemon {
           ([chat, chatEvents]) =>
             `chat_id ${chat}:\n\n${chatEvents.map((event) => renderEvent(event, this.config)).join("\n\n")}`,
         );
+        if (notices.length > 0) {
+          sections.unshift(renderHeldNotices(notices, timeText));
+        }
+        const read = [
+          ...(marked > 0 ? [`${marked} marked seen`] : []),
+          ...(holder && notices.length > 0
+            ? [
+                `${notices.length} held notice${notices.length === 1 ? "" : "s"} read`,
+              ]
+            : []),
+        ];
         const note =
-          marked > 0
-            ? `(${marked} marked seen)`
+          read.length > 0
+            ? `(${read.join("; ")})`
             : "(read-only: this session is not the ear's attached session)";
         return this.withDeliveryWarning(
           client,
@@ -4002,7 +4702,7 @@ export class Daemon {
           return seen.refused !== undefined
             ? `0 canticle records echoed: ${CANTICLE_REFUSED[seen.refused]}`
             : seen.echoed > 0
-              ? `${seen.echoed} canticle record${seen.echoed === 1 ? "" : "s"} echoed as heard`
+              ? `${seen.echoed} canticle record${seen.echoed === 1 ? "'s" : "s'"} push token echoed: prince_encountered for that token only, never for a record it carried; model_seen unknown`
               : seen.note === true
                 ? "0 canticle records echoed: that push was a coverage note and carried no record"
                 : "0 canticle records echoed: already echoed, or the push was never confirmed delivered to this session";
@@ -4026,7 +4726,7 @@ export class Daemon {
           throw new Error("stream must be station:stream (station may be *)");
         }
         // A read, not a wake: it marks no Discord event seen. What it shows this ear's
-        // own session is custody, an exposure echoed at its return (#161).
+        // own session is custody, an exposure host_returned at its return (#161, #170).
         const { text, heard } = hearResult(this.options.canticleHear(ear), {
           stream,
           limit: numberArg(args, "limit", 10, 50),
@@ -4046,6 +4746,8 @@ export class Daemon {
         return this.fetchAttachment(args);
       case "hold_compaction":
         return this.holdCompaction(client, args);
+      case "request_compaction":
+        return this.requestCompaction(client, args);
       case "leave_letter": {
         const ear = this.requireHolder(client, "leave a letter");
         if (!client.sessionId) {
@@ -4278,16 +4980,7 @@ export class Daemon {
       this.store.setAttention(ear, scope, requested as Mode, expiresAt);
     }
     // Rows already waiting are narrowed too, so the choice takes effect now.
-    let narrowed = 0;
-    for (const pending of this.store.pendingChats()) {
-      if (pending.ear !== ear) {
-        continue;
-      }
-      const effective = this.effectiveMode(ear, pending.chatId);
-      if (effective) {
-        narrowed += this.store.narrowPending(ear, pending.chatId, effective);
-      }
-    }
+    const narrowed = this.narrowWaiting(ear);
     this.store.increment("attention_changes");
     this.logger.log("info", "ear.attention", { ear, scope, mode: requested });
     this.tick();
@@ -4474,7 +5167,7 @@ export class Daemon {
     return text;
   }
 
-  /** `hear` showed these payloads to the ear's own session: custody, echoed at the return. */
+  /** `hear` showed these payloads to the ear's own session: custody, host_returned at the return. */
   private recordHear(
     client: Client,
     ear: string,
@@ -4524,7 +5217,9 @@ export class Daemon {
     const missing =
       since < custodySince
         ? [
-            `custody is kept only from ${iso(custodySince)}, after the window starts`,
+            // A boundary outside the Date range (an old bad reset row) is shown, never
+            // thrown on (🌫's review of cb3ce22).
+            `custody is kept only from ${isDateTime(custodySince) ? iso(custodySince) : timeText(custodySince)}, after the window starts`,
           ]
         : [];
     return {
@@ -4589,6 +5284,8 @@ export class Daemon {
             boundary === undefined ? null : (reading?.receivedAt ?? null),
         },
         counts: view.counts,
+        layers: view.layers,
+        historyBasis: view.historyBasis,
         records: newest.slice(0, limit).map(custodyEntry),
         ...(newest.length > limit ? { omitted: newest.length - limit } : {}),
         publication: gate.open
@@ -4645,7 +5342,7 @@ export class Daemon {
    * through here, so it is checked again; an earlier allow is never reused.
    */
   private async roomOutput<T>(
-    client: Client,
+    client: Client | undefined,
     chatEar: string,
     output: RoomOutput,
     write: (permit: RoomPermit) => Promise<T>,
@@ -4687,12 +5384,15 @@ export class Daemon {
    * is judged as canticle_custody and ear_status judge it, over the last CUSTODY_WINDOW_MS.
    * A session it superseded, or whose ear was removed, keeps the exposures of its own
    * attach, but frond-ear can't place them against a boundary; a CLI or tools-only
-   * connection has none. Both read as unknown.
+   * connection has none, nor has the daemon speaking for itself (no client: a quota alert). Both read as unknown.
    */
-  private speakerCustody(client: Client, chatEar: string): SpeakerCustody {
-    const sessionId = client.sessionId ?? null;
+  private speakerCustody(
+    client: Client | undefined,
+    chatEar: string,
+  ): SpeakerCustody {
+    const sessionId = client?.sessionId ?? null;
     if (
-      client.ear !== undefined &&
+      client?.ear !== undefined &&
       this.isAttachedSession(client, client.ear)
     ) {
       const { view, since } = this.custodyOver(client.ear, CUSTODY_WINDOW_MS);
@@ -4713,7 +5413,7 @@ export class Daemon {
       idleCompactDueAt: null,
       now,
     };
-    if (client.attachedAs === undefined) {
+    if (client === undefined || client.attachedAs === undefined) {
       return {
         ear: chatEar,
         speaker: "other",
@@ -4751,6 +5451,8 @@ export class Daemon {
       history: view.history,
       reasons: view.reasons,
       counts: view.counts,
+      layers: view.layers,
+      historyBasis: view.historyBasis,
     };
   }
 
@@ -5268,6 +5970,55 @@ export class Daemon {
         );
   }
 
+  /** The session's choice that governs `chatId`: the chat's own, else the one for every chat. */
+  private governingChoice(
+    ear: string,
+    chatId: string,
+  ): { scope: string; mode: Mode; expiresAt: number | null } | undefined {
+    const overrides = this.store.attentionOverrides(ear, this.clock.now());
+    return (
+      overrides.find((item) => item.scope === chatId) ??
+      overrides.find((item) => item.scope === "*")
+    );
+  }
+
+  /**
+   * For an ear nobody holds: narrows what waits in each chat by its governing choice, when that
+   * choice has no ttl. Such a choice stands until a session holds the ear, so what a detach gave
+   * back waits, and overflows, as that choice has it (#194). Nothing else is applied here: one
+   * with a ttl may lapse first (#193), and a reload may widen the config again, so the attach
+   * narrows by both as they are then.
+   */
+  private narrowStanding(ear: string): void {
+    for (const pending of this.store.pendingChats()) {
+      if (pending.ear !== ear) {
+        continue;
+      }
+      const governing = this.governingChoice(ear, pending.chatId);
+      if (governing !== undefined && governing.expiresAt === null) {
+        this.store.narrowPending(ear, pending.chatId, governing.mode);
+      }
+    }
+  }
+
+  /**
+   * Narrows every row waiting for `ear` to its chat's effective mode now (silent: inbox only;
+   * mentions: the unaddressed as context), never promoting one. Returns how many rows.
+   */
+  private narrowWaiting(ear: string): number {
+    let narrowed = 0;
+    for (const pending of this.store.pendingChats()) {
+      if (pending.ear !== ear) {
+        continue;
+      }
+      const effective = this.effectiveMode(ear, pending.chatId);
+      if (effective) {
+        narrowed += this.store.narrowPending(ear, pending.chatId, effective);
+      }
+    }
+    return narrowed;
+  }
+
   private attentionView(ear: string): {
     overrides: Array<{ scope: string; mode: Mode; expiresAt: number | null }>;
     chats: Record<string, { ceiling: Mode; effective: Mode }>;
@@ -5299,6 +6050,77 @@ export class Daemon {
         .map(({ scope, mode, expiresAt }) => ({ scope, mode, expiresAt })),
       chats,
     };
+  }
+
+  /**
+   * Whether a held notice still says something true (#191). A digest names messages an earlier
+   * attach was offered and nobody acted on, and an unconfirmed-sends check names sends not yet
+   * confirmed: once none of its chats has any left (an ack, a reply, a resent reply settled
+   * them), it says nothing that holds, and it goes as a held message settled would. A check is
+   * true of the very sends it names (its refs), not of their chats; one being resent is still
+   * unconfirmed until that resend is.
+   */
+  private heldStillTrue(ear: string): (notice: HeldNotice) => boolean {
+    let unacted: Set<string> | undefined;
+    let unconfirmed: Set<string> | undefined;
+    return (notice) => {
+      if (notice.kind === "digest") {
+        unacted ??= new Set(
+          this.store
+            .unseenFromEarlierAttaches(
+              ear,
+              this.attached.get(ear)?.attachGeneration ??
+                this.store.ear(ear)?.generation ??
+                0,
+            )
+            .map((chat) => chat.chatId),
+        );
+        return notice.chats.some((chatId) => unacted!.has(chatId));
+      }
+      if (notice.kind === "send_check") {
+        unconfirmed ??= new Set(
+          this.store
+            .ambiguousSends(new Set())
+            .filter((sent) => sent.sessionEar === ear)
+            .map((sent) => sent.nonce),
+        );
+        return notice.refs.some((nonce) => unconfirmed!.has(nonce));
+      }
+      return true;
+    };
+  }
+
+  /**
+   * A quota alert (quota-alert.ts): one line from the daemon itself, through the same path
+   * a reply takes, the egress gate (as a speaker with no session, like `frond-ear send`),
+   * the write-ahead send ledger and the bot's REST client. Only to a chat that routes to
+   * this ear now (`earForChat`, the rule `reply` keeps). Throws when nothing was posted.
+   * The account flip's dry-run line (#181) goes the same way, counted on its own.
+   */
+  private async postQuotaAlert(
+    ear: string,
+    chatId: string,
+    text: string,
+    counter = "quota_alerts_posted",
+  ): Promise<void> {
+    if (this.closing || this.stopped) {
+      throw new Error("the daemon is shutting down");
+    }
+    if (this.earForChat(chatId) !== ear) {
+      throw new Error(`chat ${chatId} does not route to ear ${ear}`);
+    }
+    await this.roomOutput(
+      undefined,
+      ear,
+      {
+        tool: "reply",
+        chatId,
+        replyTo: undefined,
+        identity: replyKey(chatId, undefined, text, []),
+      },
+      (permit) => this.sendReply(permit, chatId, text, undefined, null),
+    );
+    this.store.increment(`${counter}.${ear}`);
   }
 
   /**
@@ -5596,6 +6418,71 @@ export class Daemon {
     };
   }
 
+  /**
+   * A corrupt store set aside at start (#115), said plainly: what is not in the live
+   * store, since when, and where the old file is kept. Said for as long as the fresh
+   * store holds the record.
+   */
+  private storeResetView(): {
+    storeReset?: {
+      said: string;
+      resets: Array<StoreReset & { atIso: string }>;
+    };
+  } {
+    const resets = this.store.storeResets();
+    const latest = resets.at(-1);
+    if (latest === undefined) {
+      return {};
+    }
+    // timeText, not toISOString: a stored time outside the Date range (an old bad row)
+    // reads as not valid and never makes ear_status throw (🌫's review of cb3ce22).
+    const at = timeText(latest.at);
+    // Deep Dive No. 2 §08: the start that set it aside never recorded it; a later one
+    // did, from the marker left beside it before anything moved.
+    const started =
+      latest.recoveredFrom === undefined
+        ? "frond-ear started a fresh store then."
+        : `the fresh store that start began did not complete, and this record was read back from ${latest.recoveredFrom} at ${timeText(latest.recoveredAt ?? latest.at)}.`;
+    const earlier =
+      resets.length > 1
+        ? ` It has been set aside ${resets.length} times; resets lists each.`
+        : "";
+    return {
+      storeReset: {
+        said: `the ledger store was corrupt at start and was set aside at ${at}; ${started} Owed letters and wakes from before ${at} (and everything else the store held: queued events, schedules, canticle custody) are not in the live store. The old file is kept, never deleted, at ${latest.keptAt}; an owner can read it by hand (sqlite3 .recover, docs/recovery.md).${earlier}`,
+        resets: resets.map((reset) => ({
+          ...reset,
+          atIso: timeText(reset.at),
+        })),
+      },
+    };
+  }
+
+  /**
+   * A refused reload standing (#189): whole, or as `ear`'s view says it, leaving out the
+   * loader's words where they could be another ear's (refusalView says which).
+   */
+  private reloadRejectedView(onlyEar?: string): {
+    reloadRejected?: RefusalView;
+  } {
+    if (this.refusal === undefined) {
+      return {};
+    }
+    return {
+      reloadRejected: refusalView(
+        this.refusal,
+        this.configLoadedAt,
+        onlyEar === undefined
+          ? undefined
+          : {
+              ear: onlyEar,
+              ears: Object.keys(this.config.ears),
+              channels: Object.keys(this.config.ears[onlyEar]?.channels ?? {}),
+            },
+      ),
+    };
+  }
+
   public status(onlyEar?: string): object {
     const ears = Object.entries(this.config.ears)
       .filter(([name]) => onlyEar === undefined || name === onlyEar)
@@ -5631,10 +6518,21 @@ export class Daemon {
           lastEventAt: this.store.lastEventAt(name),
           nextFlushAt: this.store.nextDue(name) ?? null,
           attention: this.attentionView(name),
+          heldNotices: this.heldNotices
+            .list(name)
+            .filter(this.heldStillTrue(name))
+            .map((notice) => ({
+              kind: notice.kind,
+              at: timeText(notice.at),
+              ...(notice.chats.length > 0 ? { chats: notice.chats } : {}),
+            })),
           letters: this.lettersView(name),
           schedules: this.schedulesView(name),
           pressure: this.pressureView(name),
           hold: this.holdView(name),
+          compaction: this.elective.view(name),
+          quotaAlert: this.quotaAlert.view(name),
+          accountFlip: this.accountFlip.view(name),
           ...(canticleDelivery ? { canticleDelivery } : {}),
           ...(canticleCustody ? { canticleCustody } : {}),
           ...(canticleExposure ? { canticleExposure } : {}),
@@ -5649,6 +6547,8 @@ export class Daemon {
         };
       });
     return {
+      ...this.storeResetView(),
+      ...this.reloadRejectedView(onlyEar),
       paused: this.config.paused,
       gateway: this.options.gatewayStatus?.() ?? { state: "disabled" },
       canticle: this.options.canticleStatus?.() ?? { state: "disabled" },
@@ -5683,7 +6583,12 @@ export class Daemon {
    * the very row `status` carries, and of the daemon-wide fields only what isn't about
    * another ear:
    * - kept whole: `paused` (one switch for every ear), `gateway` (the bot's one Discord
-   *   link) and `catchUp.running` (one read-back for every chat);
+   *   link), `catchUp.running` (one read-back for every chat) and `storeReset` when the
+   *   store was set aside (#115: one ledger for every ear, so each ear's owed letters and
+   *   wakes from before it are gone alike; paths and SQLite's words, no ear's content);
+   * - `reloadRejected` (#189): one config file for every ear, so a refused reload and what a
+   *   restart would do are every ear's; the loader's own words only where they can't be
+   *   another ear's (refusalView says which);
    * - `canticle`: the one source's own state and health whole; what it keeps by station
    *   or `station:stream` for every ear together (`appliedTune`, `stations`, `liveSet`)
    *   cut to this ear's tune; every tally of every station's records left out
@@ -5704,6 +6609,8 @@ export class Daemon {
       return undefined;
     }
     const view = this.status(name) as {
+      storeReset?: object;
+      reloadRejected?: RefusalView;
       paused: boolean;
       gateway: object;
       canticle: object;
@@ -5717,6 +6624,8 @@ export class Daemon {
     const owns = (chatId: string) => this.earForChat(chatId) === name;
     return {
       ear: name,
+      ...(view.storeReset ? { storeReset: view.storeReset } : {}),
+      ...(view.reloadRejected ? { reloadRejected: view.reloadRejected } : {}),
       paused: view.paused,
       gateway: view.gateway,
       canticle: canticleStatusFor(view.canticle, name),
@@ -5765,11 +6674,18 @@ export class Daemon {
       this.wakeTimer = undefined;
     }
     this.canticle?.stop();
+    this.elective.shutdown();
+    this.quotaAlert.shutdown();
+    this.accountFlip.shutdown();
     let drained = true;
-    if (this.inFlight.size > 0) {
+    // Quota alerts run outside any tool call (🌫 on #180): a post in flight is drained with
+    // the calls, under the same bound, so its receipt and state are written before the store
+    // closes.
+    const quotaRuns = this.quotaAlert.running();
+    if (this.inFlight.size > 0 || quotaRuns.length > 0) {
       let timeout: NodeJS.Timeout | undefined;
       drained = await Promise.race([
-        Promise.allSettled([...this.inFlight]).then(() => true),
+        Promise.allSettled([...this.inFlight, ...quotaRuns]).then(() => true),
         new Promise<boolean>((resolve) => {
           timeout = setTimeout(() => resolve(false), drainMs);
         }),
@@ -5778,9 +6694,12 @@ export class Daemon {
       if (!drained) {
         this.logger.log("warn", "daemon.drain_timeout", {
           inFlight: this.inFlight.size,
+          quotaInFlight: this.quotaAlert.running().length,
         });
       }
     }
+    this.quotaAlert.close();
+    this.accountFlip.close();
     // Return unconfirmed batches to the queue while the store is still open,
     // then stop all further ledger writes before closing connections (their
     // close events arrive asynchronously, after the store may be closed).

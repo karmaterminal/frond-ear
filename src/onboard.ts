@@ -33,6 +33,7 @@ import {
   parseConfig,
   type Config,
 } from "./config.ts";
+import { UnknownConfigKeyError, unknownKeyHint } from "./config-keys.ts";
 import { instructionsLayout, MCP_INSTRUCTIONS_CAP } from "./render.ts";
 import type { Mode } from "./types.ts";
 
@@ -599,6 +600,15 @@ interface StatusEar {
 }
 
 interface Status {
+  /** A live reload the daemon refused (#189), absent from a daemon older than that. */
+  reloadRejected?: {
+    at: string;
+    since: string;
+    refusals: number;
+    runningConfigLoadedAt: string;
+    reason?: string;
+    hint?: string;
+  };
   paused: boolean;
   gateway: { state: string; closeCode?: number };
   ears: StatusEar[];
@@ -718,7 +728,10 @@ function configCheck(
         ok: false,
         required: true,
         detail: `${path} (${from}): ${error instanceof Error ? error.message : String(error)}`,
-        hint: "fix the field named above (docs/onboarding.md lists every field), or re-run `frond-ear init --force`",
+        hint:
+          error instanceof UnknownConfigKeyError
+            ? unknownKeyHint(error)
+            : "fix the field named above (docs/onboarding.md lists every field), or re-run `frond-ear init --force`",
       },
       ears: [],
     };
@@ -1006,6 +1019,25 @@ function earChecks(ear: StatusEar, env: NodeJS.ProcessEnv): Check[] {
   return checks;
 }
 
+/**
+ * A live reload the daemon refused (#189). It still runs on the config it had, so nothing is
+ * broken yet, but its next start reads the same file and exits 1: required, so doctor says so
+ * before a deploy or a reboot does.
+ */
+function reloadCheck(refused: NonNullable<Status["reloadRejected"]>): Check {
+  const when =
+    refused.refusals > 1
+      ? `refused ${refused.refusals} reloads of its config file since ${refused.since}, the latest at ${refused.at}`
+      : `refused a reload of its config file at ${refused.at}`;
+  return {
+    name: "config reload",
+    ok: false,
+    required: true,
+    detail: `the daemon ${when}: ${refused.reason ?? "no reason given"}. It is still running on the config it loaded at ${refused.runningConfigLoadedAt}, but its next restart (a deploy, a reboot, a crash) would exit 1 on the file it reads`,
+    hint: `${refused.hint ?? "fix the file the daemon reads"}. The daemon reloads the file when it changes; this check goes once a reload is taken`,
+  };
+}
+
 function claudeCheck(env: NodeJS.ProcessEnv): Check {
   const found = (env.PATH ?? "")
     .split(":")
@@ -1090,6 +1122,9 @@ export async function doctorChecks(
     });
   }
   if (status) {
+    if (status.reloadRejected) {
+      checks.push(reloadCheck(status.reloadRejected));
+    }
     const state = status.gateway.state;
     const connected = state === "connected";
     if (state === "dry-run" && !token.ok) {

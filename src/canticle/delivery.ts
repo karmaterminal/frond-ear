@@ -55,6 +55,13 @@
 // 256 its place can go to a stream owed a push as they merge; if it gets one back, it has
 // that key again).
 //
+// A note owed a push goes only to the session it is owed to (#140, RFC-0002 §7.5): the one
+// a push promised its records to, or the one holding the ear (or that held it last) when it
+// became owed, by session id, or with no id on either side by attach, as a withdrawn note.
+// Another session holding the ear (a `/clear`, a new attach) drops it, counted, before any
+// push and as each later note is made: it is neither pushed on its own nor carried, and
+// notes owed to different sessions never merge. See `#disown`, `#miss` and `clash`.
+//
 // A record already pushed and offered to the session that its station withdraws while its
 // tombstone holds (plucked, revoked, quarantined; an alarm, also when it runs out on view)
 // gets a withdrawn note of its own, once (#67, RFC-0001 §14.14): one line, no payload, no
@@ -75,6 +82,8 @@
 import { createHash } from "node:crypto";
 
 import {
+  type AutoTuneRule,
+  autoTuneRules,
   canticleDelivers,
   type CanticleConfig,
   type CanticleEarDelivery,
@@ -105,6 +114,7 @@ import { iso, joinedLate, onAir, renderItem, secs, token } from "./hear.ts";
 import { CLASS_BY_NAME } from "./ids.ts";
 import type { HearView, LiveItem } from "./receptor.ts";
 import type { LiveDrop, LiveOmission } from "./records.ts";
+import { globTunes, tunes } from "./tune.ts";
 
 /** How often each delivering ear's view is read. */
 export const POLL_MS = 1_000;
@@ -167,6 +177,55 @@ function aboutOf(
     epoch,
     seq: id.slice(last + 1),
   };
+}
+
+/** Appeared notes (binary-canticle#119 slice 1) an ear may get in an hour. */
+export const APPEARED_PER_HOUR = 12;
+/** A stream announced as appeared isn't announced again for this long. */
+const APPEARED_STREAM_QUIET_MS = 3_600_000;
+/** Appeared streams waiting for a note, per ear; past it, counted and let go. */
+const MAX_APPEARED_PENDING = 256;
+/** Streams an appeared note names; the rest are counted. */
+const APPEARED_NAMED = 10;
+
+/**
+ * An ear's `canticle.autoTune` rules, with its own `canticle.tune`: a stream that names is
+ * the ear's explicit choice, and no rule decides it.
+ */
+interface EarAutoTune {
+  rules: readonly AutoTuneRule[];
+  tune: readonly string[];
+}
+
+const NO_AUTO_TUNE: EarAutoTune = { rules: [], tune: [] };
+
+/** The ear's rules and tune, as the config has them now. */
+function earAutoTune(
+  canticle: CanticleConfig | undefined,
+  ear: string,
+): EarAutoTune {
+  return {
+    rules: autoTuneRules(canticle, ear),
+    tune: canticle?.tune[ear] ?? [],
+  };
+}
+
+/**
+ * The `canticle.autoTune` rule that decides a stream for an ear, or undefined. Rules decide
+ * only auto-tuned streams: one the ear's own `canticle.tune` names keeps the ear's mode and
+ * delivery, and no rule widens or lowers it, an `off` rule included. Of the rest, the first
+ * rule in config order that matches decides, whatever its mode: an `off` rule tunes it for
+ * `hear` and the guide and pushes nothing from it, and a later rule never overrides it.
+ */
+function ruleFor(
+  auto: EarAutoTune,
+  station: string,
+  stream: string,
+): AutoTuneRule | undefined {
+  if (auto.rules.length === 0 || tunes(auto.tune, station, stream)) {
+    return undefined;
+  }
+  return auto.rules.find((rule) => globTunes(rule.match, station, stream));
 }
 
 /** The longest a `wake_grant` may last (binary-canticle#176 decision 1): a visit, not a habit. */
@@ -306,8 +365,11 @@ interface Waiting {
   expiresAt: number;
   /** Too old for `immediate` (`maxAgeMs`): it goes into the next report, marked late. */
   routed?: true;
-  /** A push said it waits for the next one, so a push must say what became of it. */
-  promised?: true;
+  /**
+   * A push said it waits for the next one, so a push must say what became of it: to the
+   * session that push went to (#140), the latest such push's.
+   */
+  promised?: Owner;
   /** The last view didn't show it (retracted, superseded, or the link is down). */
   gone?: true;
   /**
@@ -378,6 +440,64 @@ interface Span {
   to: number;
 }
 
+/**
+ * The session a coverage note is owed to (#140, RFC-0002 §7.5): the one a push promised
+ * its records to, or the one holding the ear (or, with none holding it, the one that held
+ * it last) when the note became owed. By its session id, or with no id, by its attach.
+ */
+interface Owner {
+  sessionId: string | null;
+  generation: number;
+}
+
+/**
+ * Whether `session` is the one `owner` names: the same session id, or with no id on either
+ * side, the same attach (as a withdrawn note's custody check, #134).
+ */
+const sameSession = (owner: Owner | undefined, session: Owner): boolean =>
+  owner !== undefined &&
+  owner.sessionId === session.sessionId &&
+  (owner.sessionId !== null || owner.generation === session.generation);
+
+/** `into` is owed if `from` is; one owed already keeps its session, else it takes `from`'s. */
+function owe(
+  into: { owed: boolean; owedTo?: Owner },
+  from: { owed: boolean; owedTo?: Owner },
+): void {
+  if (!from.owed) return;
+  if (!into.owed) {
+    if (from.owedTo === undefined) delete into.owedTo;
+    else into.owedTo = from.owedTo;
+  }
+  into.owed = true;
+}
+
+/** Whether two owners are the same session (`sameSession`), or both none. */
+const sameOwner = (a: Owner | undefined, b: Owner | undefined): boolean =>
+  a === undefined || b === undefined ? a === b : sameSession(a, b);
+
+/**
+ * Whether `from` and `into` are both owed, to different sessions (#140). Such notes never
+ * merge: a note owed to one session is never told inside a note owed to another.
+ */
+const clash = (
+  into: { owed: boolean; owedTo?: Owner },
+  from: { owed: boolean; owedTo?: Owner },
+): boolean => into.owed && from.owed && !sameOwner(into.owedTo, from.owedTo);
+
+/**
+ * What `addNote` refused to merge because the note clashed with the one there (`clash`):
+ * `dropped`, a note left out whole (its records); `unowed`, a stream a kept `FOLDED`
+ * brought back whose count can't be split, so it stays counted but owed nothing.
+ */
+type Refused = (kind: "dropped" | "unowed", count: number) => void;
+
+/** The records a note tells. */
+const recordsOf = (note: Missed): number =>
+  note.offAir +
+  note.dropped +
+  [...note.withheld.values()].reduce((sum, span) => sum + span.count, 0);
+
 interface Missed {
   /** Left the view (retracted, superseded, the link went) and then went off air unpushed. */
   offAir: number;
@@ -400,6 +520,8 @@ interface Missed {
   asOf?: number;
   /** Owed a push of its own: a push said these wait, or the push budget held them. */
   owed: boolean;
+  /** While owed, the session it is owed to (#140; `Owner`). */
+  owedTo?: Owner;
   /**
    * `FOLDED`'s only: each stream it took in (as many as `MAX_CURSOR_STREAMS`), and whether
    * it took in more than that.
@@ -416,6 +538,8 @@ interface Folded {
   asOf?: number;
   /** Owed a push of its own, as a stream's own entry would be. */
   owed: boolean;
+  /** While owed, the session it is owed to (#140; `Owner`). */
+  owedTo?: Owner;
   /** Its local omissions are in the folded count. */
   withheld: boolean;
   /** So are records of it that went off air unpushed or a full buffer dropped. */
@@ -483,6 +607,20 @@ const blankMissed = (key: string): Missed => ({
   owed: false,
 });
 
+/**
+ * A blank note of `key`'s stream, owed (#140) to `owner` if `owed`. With no session to owe
+ * it to (none has held the ear since frond-ear started) it is owed to none, and rides with
+ * a push that goes anyway, as what went off air while no session held the ear does.
+ */
+const owedNote = (
+  key: string,
+  owed: boolean,
+  owner: Owner | undefined,
+): Missed => ({
+  ...blankMissed(key),
+  ...(owed && owner !== undefined ? { owed: true, owedTo: owner } : {}),
+});
+
 /** A station key, and the push that gave it back (`Missed.asOf`). */
 interface Keyed {
   key: string;
@@ -527,7 +665,7 @@ function addMissed(into: Missed, from: Missed): void {
   for (const [reason, span] of from.withheld) {
     widen(into.withheld, reason, span.count, span.from, span.to);
   }
-  into.owed ||= from.owed;
+  owe(into, from);
 }
 
 /** `FOLDED`, made if need be. */
@@ -584,12 +722,18 @@ function fold(
   note: Missed,
   latest: boolean,
   before?: ReadonlyMap<string, Keyed>,
+  refused?: Refused,
 ): void {
+  const place = folded.streams?.get(stream);
+  if (place !== undefined && clash(place, note)) {
+    refused?.("dropped", recordsOf(note));
+    return;
+  }
   addMissed(folded, note);
   const f = slot(folded, stream, note.owed, before);
   if (f === undefined) return;
   if (latest || later(note, f)) takeKey(f, note);
-  f.owed ||= note.owed;
+  owe(f, note);
   f.withheld ||= note.withheld.size > 0;
   f.missed ||= note.offAir + note.dropped > 0;
 }
@@ -604,7 +748,9 @@ function fold(
  * key) becomes the stream's; merged back in, only if a later push carried it than the key
  * already here (`later`), whatever order pushes are given back in. `before` is the key
  * each stream had (`keysOf`) as a give-back began: one that loses its place as the notes
- * merge, and gets one back, starts from that key again.
+ * merge, and gets one back, starts from that key again. A note owed to another session
+ * than the one the stream's note here is owed to never merges into it (#140, `clash`):
+ * it is left out, and `refused` told.
  */
 function addNote(
   notes: Map<string, Missed>,
@@ -612,9 +758,10 @@ function addNote(
   note: Missed,
   latest: boolean,
   before?: ReadonlyMap<string, Keyed>,
+  refused?: Refused,
 ): void {
   if (stream === FOLDED) {
-    mergeFolded(notes, note, before);
+    mergeFolded(notes, note, before, refused);
     return;
   }
   let entry = notes.get(stream);
@@ -626,11 +773,14 @@ function addNote(
       stream !== OTHER &&
       (folded?.streams?.has(stream) === true || named >= MAX_CURSOR_STREAMS)
     ) {
-      fold(foldedOf(notes), stream, note, latest, before);
+      fold(foldedOf(notes), stream, note, latest, before, refused);
       return;
     }
     notes.set(stream, (entry = blankMissed("")));
     takeKey(entry, before?.get(stream) ?? NO_KEY);
+  } else if (clash(entry, note)) {
+    refused?.("dropped", recordsOf(note));
+    return;
   }
   if (latest || later(note, entry)) takeKey(entry, note);
   addMissed(entry, note);
@@ -641,41 +791,53 @@ function addNote(
  * names keeps or gets a place here, as when it was folded. One that has an entry of its
  * own here now is folded into that place, so no stream is named and kept both; with no
  * place to be had, its entry stays named, owed if either was, so it keeps its push, and
- * its kept records are counted with the streams the count can't name.
+ * its kept records are counted with the streams the count can't name. A kept stream owed
+ * to another session than the one its entry or place here is owed to (#140, `clash`)
+ * can't be taken out of the count it came back in: it comes back owed nothing.
  */
 function mergeFolded(
   notes: Map<string, Missed>,
   from: Missed,
   before?: ReadonlyMap<string, Keyed>,
+  refused?: Refused,
 ): void {
   const folded = foldedOf(notes);
   addMissed(folded, from);
-  for (const [stream, f] of from.streams ?? []) {
+  for (const [stream, kept] of from.streams ?? []) {
+    const here = notes.get(stream) ?? folded.streams?.get(stream);
+    let f = kept;
+    if (here !== undefined && clash(here, kept)) {
+      f = { ...kept, owed: false };
+      delete f.owedTo;
+      refused?.("unowed", 1);
+    }
     const named = notes.get(stream);
     const owed = f.owed || named?.owed === true;
     const mine = slot(folded, stream, owed, before);
     if (mine === undefined) {
       // No place: its entry here, with the later key, is owed as the kept one was.
       if (named !== undefined) {
-        named.owed ||= f.owed;
+        owe(named, f);
         if (later(f, named)) takeKey(named, f);
       }
       continue;
     }
     if (later(f, mine)) takeKey(mine, f);
-    mine.owed ||= f.owed;
+    owe(mine, f);
     mine.withheld ||= f.withheld;
     mine.missed ||= f.missed;
     if (named !== undefined) {
       // The entry here keeps its key, unless the kept one's is the later.
       notes.delete(stream);
-      fold(folded, stream, named, !later(mine, named));
+      fold(folded, stream, named, !later(mine, named), undefined, refused);
     }
   }
   if (from.more === true) folded.more = true;
 }
 
 interface EarState {
+  /** The ear this is the state of. */
+  ear: string;
   /**
    * What the record source's manifest grants each key, from the ear's latest poll (absent
    * where the source can't say): the wake gate's capability check, for `#owes` too.
@@ -693,6 +855,11 @@ interface EarState {
   lastPushAt: number | undefined;
   held: string | undefined;
   missed: Map<string, Missed>;
+  /**
+   * The session holding the ear as of the latest pass, or, with none holding it now, the
+   * one that held it last (in memory only): whom a note becomes owed to (#140).
+   */
+  holder?: Owner;
   /**
    * Per `station:stream` (and `OTHER`), what the record source's live set had dropped of
    * what a push could carry (its entry, that entry's total, and when it last dropped one)
@@ -721,6 +888,47 @@ interface EarState {
   cursor: Cursor;
   /** `missed` (or what an unconfirmed push carried) changed since it was last saved. */
   dirty: boolean;
+  /**
+   * Per standing autoTune rule (by its match), when a push last carried a record only its
+   * wake let wake (#119 slice 1): the next waits out the rule's collapse window. Memory only.
+   */
+  standing: Map<string, number>;
+  /** The appeared notes' state (`#appeared`), in memory only. */
+  appear: {
+    /** Rules (by match) already read at a pass that saw the air: a stream new to one is news. */
+    rules: Set<string>;
+    /** Streams a rule takes in that were on air at the last such pass. */
+    known: Map<string, number>;
+    /** Stream → when it was last announced, for an hour. */
+    announced: Map<string, number>;
+    /** Streams found and not yet announced, oldest first. */
+    pending: Map<string, Appeared>;
+    /** When the oldest stream still pending was found. */
+    since?: number;
+    held?: string;
+    /** When each note of the last hour went out. */
+    sent: number[];
+    notes: number;
+  };
+}
+
+/** A stream an appeared note names (#119 slice 1): metadata only. */
+interface Appeared {
+  station: string;
+  stream: string;
+  key: string;
+  rule: string;
+  mode: DeliveryMode;
+  classes: Set<string>;
+  /** Its items on air that a push could carry (`#passOver` admits them). */
+  items: number;
+  first: number;
+  /** With no such item: why the first one on air is passed over (`#passOver`). */
+  passed?: string;
+  /** Those items, as the last complete pass saw them: read again before every send. */
+  records: LiveItem[];
+  /** When it was found (pending since), for the debounce. */
+  found: number;
 }
 
 /** One stream's missed records as `canticle.withheld.<ear>` saves them. */
@@ -730,6 +938,7 @@ interface SavedMissed {
   withheld: Array<[string, Span]>;
   key: string;
   owed: boolean;
+  owedTo?: Owner;
   streams?: Array<{ stream: string } & Omit<Folded, "asOf">>;
   more?: true;
 }
@@ -746,13 +955,15 @@ const saveMissed = (
         withheld: [...m.withheld],
         key: m.key,
         owed: m.owed,
+        ...(m.owed && m.owedTo !== undefined ? { owedTo: m.owedTo } : {}),
         ...(m.streams !== undefined
           ? {
               streams: [...m.streams].map(
-                ([stream, { key, owed, withheld, missed }]) => ({
+                ([stream, { key, owed, owedTo, withheld, missed }]) => ({
                   stream,
                   key,
                   owed,
+                  ...(owed && owedTo !== undefined ? { owedTo } : {}),
                   withheld,
                   missed,
                 }),
@@ -766,6 +977,21 @@ const saveMissed = (
 
 const isCount = (value: unknown): value is number =>
   Number.isSafeInteger(value) && (value as number) >= 0;
+
+/**
+ * A saved note's session (#140), or undefined when it doesn't read: a note owed with no
+ * session it can name (saved by a build before #140, say) is owed to none, so the next
+ * session to hold the ear drops it, counted, as one owed to another.
+ */
+function loadOwner(saved: unknown): Owner | undefined {
+  const o = saved as Partial<Owner> | null | undefined;
+  return typeof o === "object" &&
+    o !== null &&
+    (o.sessionId === null || typeof o.sessionId === "string") &&
+    Number.isSafeInteger(o.generation)
+    ? { sessionId: o.sessionId, generation: o.generation! }
+    : undefined;
+}
 
 /**
  * Saved missed records back, dropping what doesn't read; past the stream bound, folded
@@ -820,9 +1046,17 @@ function loadMissed(saved: unknown): Map<string, Missed> {
         typeof g.missed === "boolean"
       ) {
         const { key, owed, withheld, missed } = g;
-        streams.set(g.stream, { key, owed, withheld, missed });
+        const owedTo = owed ? loadOwner(g.owedTo) : undefined;
+        streams.set(g.stream, {
+          key,
+          owed,
+          ...(owedTo !== undefined ? { owedTo } : {}),
+          withheld,
+          missed,
+        });
       }
     }
+    const owedTo = m.owed ? loadOwner(m.owedTo) : undefined;
     addNote(
       missed,
       stream,
@@ -832,6 +1066,7 @@ function loadMissed(saved: unknown): Map<string, Missed> {
         withheld,
         key: m.key,
         owed: m.owed,
+        ...(owedTo !== undefined ? { owedTo } : {}),
         ...(stream === FOLDED ? { streams } : {}),
         ...(stream === FOLDED && m.more === true
           ? { more: true as const }
@@ -848,7 +1083,10 @@ function loadMissed(saved: unknown): Map<string, Missed> {
  * (lowercase hex, which outlasts a manifest rename) or by name; one scope as config or
  * the tool spells it; or, undefined, the ear as a whole.
  */
-type Target = { key: string; station: string } | string | undefined;
+type Target =
+  | { key: string; station: string; stream?: string }
+  | string
+  | undefined;
 
 /** The scopes a target answers to. */
 const scopesOf = (target: Target): string[] =>
@@ -862,21 +1100,27 @@ const scopesOf = (target: Target): string[] =>
 class Modes {
   readonly #delivery: CanticleEarDelivery;
   readonly #choices: readonly CanticleChoice[];
+  readonly #rules: EarAutoTune;
   readonly muted: string | undefined;
 
   constructor(
     delivery: CanticleEarDelivery,
     choices: readonly CanticleChoice[],
     muted: string | undefined,
+    rules: EarAutoTune = NO_AUTO_TUNE,
   ) {
     this.#delivery = delivery;
     this.#choices = choices;
     this.muted = muted;
+    this.#rules = rules;
   }
 
   /**
    * A station's ceiling: its entry in `stations`, by key id or by name (the narrower,
-   * when both have one), else the ear's `mode`.
+   * when both have one), else the ear's `mode`. A stream a `canticle.autoTune` rule
+   * decides (an auto-tuned one: not named in the ear's `canticle.tune`) takes the rule's
+   * mode in place of the ear's, never above a `stations` entry: a pattern never widens
+   * what the config says of a station by name or key.
    */
   ceiling(target: Target): CanticleMode {
     let ceiling: CanticleMode | undefined;
@@ -884,6 +1128,15 @@ class Modes {
       if (!Object.hasOwn(this.#delivery.stations, scope)) continue;
       const mode = this.#delivery.stations[scope] ?? "off";
       if (ceiling === undefined || RANK[mode] < RANK[ceiling]) ceiling = mode;
+    }
+    const rule =
+      typeof target === "object" && target.stream !== undefined
+        ? ruleFor(this.#rules, target.station, target.stream)
+        : undefined;
+    if (rule !== undefined) {
+      return ceiling !== undefined && RANK[ceiling] < RANK[rule.mode]
+        ? ceiling
+        : rule.mode;
     }
     return ceiling ?? this.#delivery.mode;
   }
@@ -926,6 +1179,7 @@ class Modes {
     return [
       this.#delivery.mode,
       ...Object.values(this.#delivery.stations),
+      ...this.#rules.rules.map((rule) => rule.mode),
     ].some((mode) => RANK[mode] > 0);
   }
 
@@ -950,15 +1204,45 @@ class Boundary {
   readonly #classes: ReadonlyMap<string, ReadonlySet<string>>;
   readonly #grants: readonly CanticleWakeGrant[];
   readonly #capability: HearView["capability"];
+  /** The ear's autoTune rules, read for their standing wakes only when the config allows. */
+  readonly #rules: EarAutoTune;
 
   constructor(
     canticle: CanticleConfig,
     grants: readonly CanticleWakeGrant[] = [],
     capability?: HearView["capability"],
+    rules: EarAutoTune = NO_AUTO_TUNE,
   ) {
     this.#classes = configuredClasses(canticle);
     this.#grants = grants;
     this.#capability = capability;
+    this.#rules = canticle.allowStandingWake ? rules : NO_AUTO_TUNE;
+  }
+
+  /**
+   * The rule whose standing wake allowance (binary-canticle#119 slice 1) covers this
+   * record's station:stream and class: the rule that decides the stream, if it carries a
+   * wake naming the class. Like a grant, it only widens the class gate; every other gate
+   * still holds, `wakeKeys` first.
+   */
+  standing(
+    item: Pick<LiveItem, "station" | "stream" | "class">,
+  ): AutoTuneRule | undefined {
+    const rule = ruleFor(this.#rules, item.station, item.stream);
+    return rule?.wake?.classes.includes(item.class) ? rule : undefined;
+  }
+
+  /**
+   * The standing rule a record may wake by and nothing else (no `wakeKeys` class, no
+   * grant): its wakes collapse to one per the rule's `collapseMs`.
+   */
+  standingOnly(
+    item: Pick<LiveItem, "station" | "key" | "stream" | "class">,
+  ): AutoTuneRule | undefined {
+    if (this.configured(item.key, item.class) || this.granted(item)) {
+      return undefined;
+    }
+    return this.standing(item);
   }
 
   /** How many keys are on the allowlist. */
@@ -994,7 +1278,11 @@ class Boundary {
   gate(
     item: Pick<LiveItem, "station" | "key" | "stream" | "class">,
   ): string | undefined {
-    return this.#verdict(item.key, item.class, () => this.granted(item));
+    return this.#verdict(
+      item.key,
+      item.class,
+      () => this.granted(item) || this.standing(item) !== undefined,
+    );
   }
 
   /**
@@ -1179,6 +1467,12 @@ export class CanticleDelivery {
       if (state.waiting.size > 0) {
         this.#count(state, "off", state.waiting.size);
       }
+      // Its rules come back read afresh: what is on air then is not news.
+      state.appear.rules.clear();
+      state.appear.known.clear();
+      state.appear.pending.clear();
+      delete state.appear.since;
+      delete state.appear.held;
       state.waiting.clear();
       state.perStream.clear();
       state.due = {};
@@ -1243,10 +1537,21 @@ export class CanticleDelivery {
       canticle,
       this.#grants(ear, state, now),
       view.capability,
+      earAutoTune(canticle, ear),
     );
     // Before anything heard this pass is judged: a refresh of a record withdrawn in the
     // same pass is then news, not a collapse.
     this.#oweWithdrawals(ear, view, state, now);
+    // Before anything is noted or pushed this pass: what is owed to a session other than
+    // the one holding the ear now is dropped (#140), so it is never pushed or carried.
+    const holding = this.#deps.session(ear);
+    if (holding !== undefined) {
+      state.holder = {
+        sessionId: holding.sessionId,
+        generation: holding.generation,
+      };
+      this.#disown(state, state.missed, state.holder);
+    }
 
     for (const [id, seen] of state.seen) {
       if (seen.until <= now) state.seen.delete(id);
@@ -1379,24 +1684,45 @@ export class CanticleDelivery {
     state.held =
       state.waiting.size > 0 || note !== undefined ? hold : undefined;
     for (const cadence of CADENCES) {
-      const group = [...state.waiting.values()].filter(
+      const all = [...state.waiting.values()].filter(
         (waiting) =>
           (waiting.routed === true ? "digest" : modes.of(waiting.item)) ===
           cadence,
       );
-      if (group.length === 0 && note !== cadence) {
+      if (all.length === 0 && note !== cadence) {
         delete state.due[cadence];
         continue;
       }
+      // A record only a standing wake lets wake waits out its rule's collapse window.
+      const collapsedUntil = (waiting: Waiting) => {
+        const rule = keys.standingOnly(waiting.item);
+        if (rule?.wake === undefined) return undefined;
+        const until =
+          (state.standing.get(rule.match) ?? -Infinity) + rule.wake.collapseMs;
+        return until > now ? until : undefined;
+      };
+      const group = all.filter(
+        (waiting) => collapsedUntil(waiting) === undefined,
+      );
       const interval =
         cadence === "immediate" ? delivery.debounceMs : delivery.windowMs;
       const due = (state.due[cadence] ??= now + interval);
       if (now < due) continue;
+      if (group.length === 0 && note !== cadence) {
+        state.due[cadence] = Math.min(
+          ...all.map((waiting) => collapsedUntil(waiting) ?? now + interval),
+        );
+        continue;
+      }
       const held = this.#hold(ear, view, delivery, state, now);
       if (held !== undefined) {
         state.held = held;
         continue;
       }
+      const standing = group.flatMap((waiting) => {
+        const rule = keys.standingOnly(waiting.item);
+        return rule === undefined ? [] : [{ waiting, rule }];
+      });
       const left = this.#push(
         ear,
         cadence,
@@ -1407,15 +1733,260 @@ export class CanticleDelivery {
         state,
         now,
       );
-      if (left > 0) state.due[cadence] = now + interval;
-      else delete state.due[cadence];
+      // A standing wake spent: its rule's window starts now.
+      for (const { waiting, rule } of standing) {
+        if (!state.waiting.has(waiting.id)) state.standing.set(rule.match, now);
+      }
+      if (left > 0 || group.length < all.length) {
+        state.due[cadence] = now + interval;
+      } else delete state.due[cadence];
     }
     // A push this pass may have spent the hour's last, with records still waiting.
     if (state.held === undefined && state.waiting.size > 0) {
       state.held = this.#hold(ear, view, delivery, state, now);
     }
     this.#withdrawals(ear, view, delivery, config, modes, state, now);
+    this.#appeared(ear, view, delivery, config, modes, keys, state, now);
     if (state.dirty) this.#saveWithheld(ear, state);
+  }
+
+  /**
+   * The "station appeared" note (binary-canticle#119 slice 1): a stream one of this ear's
+   * `canticle.autoTune` rules takes in that wasn't on air comes on air. The rule already
+   * tunes it (hear and delivery read it at once); this tells the session so, once.
+   *
+   * Metadata only: station, stream, the rule, the stream's mode here, its classes, how
+   * many items, when first heard and the key. No payload, no batch_id, nothing to ack; a
+   * notice, as a withdrawn note is. It is a push, so it keeps the record push boundary: a
+   * stream is announced only for items on it that `#passOver` admits (the key on
+   * `wakeKeys`, hop 0, not wake-derived, a mode that pushes, a class that may wake, no
+   * mute), and its classes and items count only those. A stream with none is passed over
+   * for good, counted by why (`appeared_<reason>`), as a mute passes over a record. The
+   * note goes under every hold a record push does (`#hold`: pause, no session, breaker,
+   * the push budget) and spends a push of `maxPushesPerHour`, shared with records.
+   *
+   * Only an auto-tuned stream is news (one the ear's `canticle.tune` names is its own
+   * choice, never announced), and only under a rule that pushes: a stream whose first
+   * matching rule is `off` is tuned for `hear` only.
+   *
+   * What counts as new: a stream on air now that wasn't at the last pass the source could
+   * see the whole air (listening, not blind, not joined late). A stream on air when its
+   * rule first came (at the daemon's start or the reload that added it) is not news. A
+   * stream is announced at most once an hour, and the ear gets at most
+   * `APPEARED_PER_HOUR` notes; streams found within `debounceMs` of each other, or while
+   * the budget holds, share one note. A note goes only at a complete pass that shows its streams on
+   * air: while the view is incomplete, what is pending holds (`view_incomplete`), and the
+   * next complete pass passes over what went off air meanwhile (`appeared_expired`). All of this is in memory: a restart announces nothing
+   * already on air.
+   */
+  #appeared(
+    ear: string,
+    view: HearView,
+    delivery: CanticleEarDelivery,
+    config: Config,
+    modes: Modes,
+    keys: Boundary,
+    state: EarState,
+    now: number,
+  ): void {
+    const a = state.appear;
+    const auto = earAutoTune(config.canticle, ear);
+    const rules = auto.rules.filter((rule) => rule.mode !== "off");
+    for (const [stream, at] of a.announced) {
+      if (at <= now - APPEARED_STREAM_QUIET_MS) a.announced.delete(stream);
+    }
+    if (rules.length === 0) {
+      a.rules.clear();
+      a.known.clear();
+      a.pending.clear();
+      delete a.since;
+      delete a.held;
+      return;
+    }
+    // A complete pass: the source could see the whole air (listening, not blind, not
+    // joined late). Only such a pass says what is on air, and only after one does a note go.
+    const complete =
+      view.listening && !view.blind && view.joinedLate === undefined;
+    if (complete) {
+      const onAir = new Map<string, Appeared>();
+      for (const item of liveNow(view)) {
+        // Only an auto-tuned stream is news, and the first matching rule decides it,
+        // whatever its mode: an `off` one announces nothing.
+        const rule = ruleFor(auto, item.station, item.stream);
+        if (rule === undefined || rule.mode === "off") continue;
+        const stream = streamOf(item);
+        let entry = onAir.get(stream);
+        if (entry === undefined) {
+          entry = {
+            station: item.station,
+            stream: item.stream,
+            key: item.key.toLowerCase(),
+            rule: rule.match,
+            mode: modes.of(item),
+            classes: new Set(),
+            items: 0,
+            first: Infinity,
+            records: [],
+            found: now,
+          };
+          onAir.set(stream, entry);
+        }
+        const passed = this.#passOver(item, keys, modes);
+        if (passed !== undefined) {
+          entry.passed ??= passed;
+          continue;
+        }
+        entry.mode = modes.of(item);
+        entry.classes.add(classToken(item.class));
+        entry.items += 1;
+        entry.first = Math.min(entry.first, item.heardAt);
+        entry.records.push(item);
+      }
+      for (const [stream, entry] of onAir) {
+        const known = a.known.has(stream);
+        a.known.set(stream, now);
+        if (known || !a.rules.has(entry.rule)) continue; // not news
+        if (a.pending.has(stream)) continue;
+        if (a.announced.has(stream)) {
+          this.#count(state, "appeared_repeat");
+        } else if (entry.items === 0) {
+          // No record on it a push could carry: passed over for good, as a record is.
+          this.#count(state, `appeared_${entry.passed ?? "off"}`);
+        } else if (a.pending.size >= MAX_APPEARED_PENDING) {
+          this.#count(state, "appeared_dropped");
+        } else {
+          a.pending.set(stream, entry);
+        }
+      }
+      for (const stream of [...a.known.keys()]) {
+        if (!onAir.has(stream)) a.known.delete(stream);
+      }
+      for (const [stream, entry] of a.pending) {
+        const live = onAir.get(stream);
+        if (live === undefined) {
+          // Off air before its note went: not on air now, so nothing to announce. If it
+          // comes back it is news again, found anew, with its own debounce.
+          a.pending.delete(stream);
+          this.#count(state, "appeared_expired");
+        } else if (live.items === 0) {
+          // What could be pushed on it is gone; what is left can't be: passed over.
+          a.pending.delete(stream);
+          this.#count(state, `appeared_${live.passed ?? "off"}`);
+        } else {
+          a.pending.set(stream, {
+            ...live,
+            first: entry.first,
+            found: entry.found,
+          });
+        }
+      }
+      a.rules = new Set(rules.map((rule) => rule.match));
+    }
+    // Before any send, on every pass: a stream goes only while it was on air at the last
+    // complete pass, and only while `#passOver` still admits one of its records then (a
+    // reload that took the key off wakeKeys, a mute, a mode gone off or a grant lapsed
+    // since passes it over for good).
+    for (const [stream, entry] of a.pending) {
+      if (!a.known.has(stream)) {
+        a.pending.delete(stream);
+        this.#count(state, "appeared_expired");
+        continue;
+      }
+      let passed: string | undefined;
+      const admitted = entry.records.filter((item) => {
+        const why = this.#passOver(item, keys, modes);
+        passed ??= why;
+        return why === undefined;
+      });
+      if (admitted.length === 0) {
+        a.pending.delete(stream);
+        this.#count(state, `appeared_${passed ?? "off"}`);
+      } else if (admitted.length < entry.records.length) {
+        entry.records = admitted;
+        entry.items = admitted.length;
+        entry.classes = new Set(admitted.map((item) => classToken(item.class)));
+        entry.first = Math.min(...admitted.map((item) => item.heardAt));
+      }
+    }
+    if (a.pending.size === 0) {
+      delete a.since;
+      delete a.held;
+      return;
+    }
+    a.since = Math.min(...[...a.pending.values()].map((entry) => entry.found));
+    if (!complete) {
+      // Blind, the link down or a rejoin's snapshot not complete: what is on air can't be
+      // told, so nothing pending is sent or dropped. The next complete pass decides: on
+      // air, it may go; off air, it is appeared_expired.
+      a.held = "view_incomplete";
+      return;
+    }
+    // `held` is read afresh on every pass, from what holds the note now.
+    if (now < (a.since ?? now) + delivery.debounceMs) {
+      a.held = "debounce";
+      return;
+    }
+    a.sent = a.sent.filter((at) => at > now - HOUR_MS);
+    // A push's holds, the shared push budget among them, then the notes' own budget.
+    const held =
+      this.#hold(ear, view, delivery, state, now) ??
+      (a.sent.length >= APPEARED_PER_HOUR ? "appeared_budget" : undefined);
+    if (held !== undefined) {
+      a.held = held;
+      return;
+    }
+    const entries = [...a.pending.values()];
+    const notification = renderAppeared(
+      entries,
+      config.limits.maxNotificationChars,
+    );
+    // Spent before it goes, and saved with the cursor, as a record push's claim is: a
+    // restart keeps it in maxPushesPerHour. Given back if no connection takes it.
+    const before = state.cursor.pushes;
+    this.#spendPush(ear, state, [
+      ...before.filter((at) => at > now - HOUR_MS),
+      now,
+    ]);
+    let taken: boolean;
+    try {
+      taken = this.#deps.notice(ear, notification);
+    } catch (error) {
+      taken = false;
+      this.#deps.logger.log("warn", "canticle.appeared_failed", {
+        ear,
+        reason: error instanceof Error ? error.message : String(error),
+      });
+    }
+    if (!taken) {
+      // No session's connection took it: it waits for the next pass, budgets unspent.
+      this.#spendPush(ear, state, before);
+      a.held = "not_taken";
+      this.#count(state, "appeared_unsent");
+      return;
+    }
+    a.sent.push(now);
+    a.notes += 1;
+    for (const entry of entries) {
+      a.announced.set(`${entry.station}:${entry.stream}`, now);
+    }
+    a.pending.clear();
+    delete a.since;
+    delete a.held;
+    this.#count(state, "appeared_notes");
+    this.#count(state, "appeared_streams", entries.length);
+    this.#deps.logger.log("info", "canticle.appeared", {
+      ear,
+      streams: entries.length,
+    });
+  }
+
+  /** Sets the push budget's spends (`cursor.pushes`) and saves them with the cursor. */
+  #spendPush(ear: string, state: EarState, pushes: number[]): void {
+    state.cursor = { ...state.cursor, pushes };
+    this.#deps.store.setRuntimeState(
+      `canticle.cursor.${ear}`,
+      JSON.stringify(state.cursor),
+    );
   }
 
   /**
@@ -1473,7 +2044,11 @@ export class CanticleDelivery {
     const interval = (cadence: Cadence) =>
       cadence === "immediate" ? delivery.debounceMs : delivery.windowMs;
     const cadenceOf = (note: Owed): Cadence | undefined => {
-      const mode = modes.of({ key: note.key, station: note.station });
+      const mode = modes.of({
+        key: note.key,
+        station: note.station,
+        stream: note.stream,
+      });
       return mode === "immediate" || mode === "digest" ? mode : undefined;
     };
     const silent = new Set<string>();
@@ -1486,7 +2061,13 @@ export class CanticleDelivery {
     }
     for (const note of owed.values()) {
       if (cadenceOf(note) === undefined) {
-        silent.add(modes.of({ key: note.key, station: note.station }));
+        silent.add(
+          modes.of({
+            key: note.key,
+            station: note.station,
+            stream: note.stream,
+          }),
+        );
       }
     }
     if (Object.keys(state.notes.due).length === 0) {
@@ -1803,7 +2384,14 @@ export class CanticleDelivery {
           same ? Math.max(o.from, before.at) : o.from,
           o.to,
         );
-        addNote(state.missed, OTHER, note, false);
+        addNote(
+          state.missed,
+          OTHER,
+          note,
+          false,
+          undefined,
+          this.#refused(state),
+        );
       } else {
         const mode = modes.of({ key: o.key, station: o.station });
         if (!keys.has(o.key.toLowerCase()) || mode === "off" || mode === "mute")
@@ -1812,14 +2400,22 @@ export class CanticleDelivery {
         // Owed a push of its own only for a drop known to be of a class the config lets
         // its key wake (#176): an ambient flood's drops, or ones known only by count, ride
         // with a push that goes anyway, and never wake the ear themselves.
-        const note = {
-          ...blankMissed(o.key),
-          owed: fresh.some((d) => this.#owes(state, d)),
-        };
+        const note = owedNote(
+          o.key,
+          fresh.some((d) => this.#owes(state, d)),
+          state.holder,
+        );
         // Dropped after the last pass looked: from then, or this window's start if later.
         const from = same ? Math.max(o.from, before.at) : o.from;
         widen(note.withheld, "live_overflow", told, from, o.to);
-        addNote(state.missed, stream, note, true);
+        addNote(
+          state.missed,
+          stream,
+          note,
+          true,
+          undefined,
+          this.#refused(state),
+        );
       }
       for (const d of fresh) {
         this.#report(state, identity(d), d.until + SETTLE_SKEW_MS);
@@ -1837,12 +2433,20 @@ export class CanticleDelivery {
     this.#count(state, "live_overflow");
     this.#report(state, waiting.id, waiting.expiresAt + SETTLE_SKEW_MS);
     state.seen.delete(waiting.id);
-    const note = {
-      ...blankMissed(waiting.item.key),
-      owed: this.#owes(state, waiting.item),
-    };
+    const note = owedNote(
+      waiting.item.key,
+      this.#owes(state, waiting.item),
+      state.holder,
+    );
     widen(note.withheld, "live_overflow", 1, at, at);
-    addNote(state.missed, waiting.stream, note, true);
+    addNote(
+      state.missed,
+      waiting.stream,
+      note,
+      true,
+      undefined,
+      this.#refused(state),
+    );
     state.dirty = true;
   }
 
@@ -1882,8 +2486,12 @@ export class CanticleDelivery {
     let cadence: Cadence | undefined;
     for (const [stream, key] of owed) {
       if (!keys.has(key.toLowerCase())) continue;
-      const station = stream.slice(0, stream.indexOf(":"));
-      const mode = modes.of({ key, station });
+      const at = stream.indexOf(":");
+      const mode = modes.of({
+        key,
+        station: stream.slice(0, at),
+        stream: stream.slice(at + 1),
+      });
       if (mode === "immediate") return "immediate";
       if (mode === "digest") cadence = "digest";
     }
@@ -2073,8 +2681,14 @@ export class CanticleDelivery {
     // for its return unannounced, as before.
     const offered = new Set(ordered);
     const mine = new Set(group);
+    const promisedTo: Owner = {
+      sessionId: session.sessionId,
+      generation: session.generation,
+    };
     for (const waiting of state.waiting.values()) {
-      if (offered.has(waiting) || !mine.has(waiting)) waiting.promised = true;
+      if (offered.has(waiting) || !mine.has(waiting)) {
+        waiting.promised = promisedTo;
+      }
     }
     this.#keepUnconfirmed(ear, claimed.batchId, rendered.pushed, state.missed);
     state.missed.clear();
@@ -2223,6 +2837,20 @@ export class CanticleDelivery {
     const now = this.#deps.clock.now();
     const state = this.#state(ear);
     state.cursor = this.#loadCursor(ear);
+    // The cursor given back is from before the reverted push; an appeared note sent since
+    // spent a push that no revert gives back, so it stays in the hour's budget.
+    const have = new Map<number, number>();
+    for (const at of state.cursor.pushes) have.set(at, (have.get(at) ?? 0) + 1);
+    const spent = state.appear.sent.filter((at) => {
+      const n = have.get(at) ?? 0;
+      if (n > 0) have.set(at, n - 1);
+      return n === 0 && at > now - HOUR_MS;
+    });
+    if (spent.length > 0) {
+      state.cursor.pushes = [...state.cursor.pushes, ...spent].sort(
+        (x, y) => x - y,
+      );
+    }
     this.#load(now, ear);
     const config = this.#deps.config();
     const delivery = canticleDelivers(config.canticle, ear)
@@ -2236,9 +2864,30 @@ export class CanticleDelivery {
       kept?.delete(batchId);
       records += identities.length;
       // Owed as before: a note pushed on its own is owed again; a note that rode with
-      // records rides with them again.
+      // records rides with them again. One owed to a session other than the one holding
+      // the ear now (or, with none holding it, the one that held it last: a `/clear`
+      // before the connection went) is dropped first (#140), so it never merges into a
+      // note owed to that one.
+      const holding = this.#deps.session(ear);
+      if (holding !== undefined) {
+        state.holder = {
+          sessionId: holding.sessionId,
+          generation: holding.generation,
+        };
+      }
+      if (state.holder !== undefined) {
+        this.#disown(state, state.missed, state.holder);
+        if (push !== undefined) this.#disown(state, push.missed, state.holder);
+      }
       for (const [stream, missed] of push?.missed ?? []) {
-        addNote(state.missed, stream, missed, false, before);
+        addNote(
+          state.missed,
+          stream,
+          missed,
+          false,
+          before,
+          this.#refused(state),
+        );
       }
       for (const id of identities) {
         const waiting = push?.records.find((record) => record.id === id);
@@ -2270,6 +2919,7 @@ export class CanticleDelivery {
     if (state === undefined) {
       const cursor = this.#loadCursor(ear);
       state = {
+        ear,
         seen: new Map(),
         gen: 0,
         waiting: new Map(),
@@ -2285,6 +2935,15 @@ export class CanticleDelivery {
         counts: {},
         cursor,
         dirty: false,
+        standing: new Map(),
+        appear: {
+          rules: new Set(),
+          known: new Map(),
+          announced: new Map(),
+          pending: new Map(),
+          sent: [],
+          notes: 0,
+        },
       };
       this.#ears.set(ear, state);
       this.#loadWithheld(ear, state);
@@ -2327,7 +2986,7 @@ export class CanticleDelivery {
         // Given back already (the first attach after a crash reverts before this
         // reads): the session never got its notes, so they wait again, owed as before.
         for (const [stream, m] of missed)
-          addNote(state.missed, stream, m, false, before);
+          addNote(state.missed, stream, m, false, before, this.#refused(state));
         state.dirty = true;
       } else if (outcome === "unconfirmed" && kept.size < MAX_UNCONFIRMED) {
         // A revert may still give it back; its notes go with it then.
@@ -2416,6 +3075,7 @@ export class CanticleDelivery {
       canticle.delivery[ear]!,
       this.#deps.store.canticleAttention(ear, now),
       muted,
+      earAutoTune(canticle, ear),
     );
   }
 
@@ -2474,7 +3134,14 @@ export class CanticleDelivery {
     if (!reason.startsWith(WAKE_WITHHELD)) return;
     const note = blankMissed(item.key);
     widen(note.withheld, reason, 1, item.heardAt, item.heardAt);
-    addNote(state.missed, streamOf(item), note, true);
+    addNote(
+      state.missed,
+      streamOf(item),
+      note,
+      true,
+      undefined,
+      this.#refused(state),
+    );
     state.dirty = true;
   }
 
@@ -2575,12 +3242,13 @@ export class CanticleDelivery {
     reason?: string,
   ): void {
     this.#count(state, kind === "offAir" ? "off_air_unpushed" : "dropped");
-    const note = {
-      ...blankMissed(waiting.item.key),
-      owed:
-        (waiting.promised === true || reason === "push_budget") &&
+    // Owed to the session a push promised it to, or that the budget held it from.
+    const note = owedNote(
+      waiting.item.key,
+      (waiting.promised !== undefined || reason === "push_budget") &&
         this.#owes(state, waiting.item),
-    };
+      waiting.promised ?? state.holder,
+    );
     if (kind === "dropped") {
       note.dropped = 1;
       this.#report(state, waiting.id, waiting.expiresAt + SETTLE_SKEW_MS);
@@ -2589,8 +3257,102 @@ export class CanticleDelivery {
       const heard = waiting.item.heardAt;
       widen(note.withheld, reason, 1, heard, heard);
     }
-    addNote(state.missed, waiting.stream, note, true);
+    // Owed to a session other than the one holding the ear (or that held it last): decided
+    // here, as it is made, so no pass's push or merge can carry it to that one (#140).
+    if (
+      note.owed &&
+      state.holder !== undefined &&
+      !sameSession(note.owedTo, state.holder)
+    ) {
+      this.#dropNotes(state, "session_changed", 1, 1);
+      return;
+    }
+    addNote(
+      state.missed,
+      waiting.stream,
+      note,
+      true,
+      undefined,
+      this.#refused(state),
+    );
     state.dirty = true;
+  }
+
+  /**
+   * Drops from `notes` what is owed to a session other than `session`, the one holding the
+   * ear now (#140, RFC-0002 §7.5): the coverage note may start a turn on the session it is
+   * owed to only. Dropped, not held: the session it is owed to may never come back (a
+   * `/clear` never does), and a note held for it would wait for good; a drop is counted
+   * (`coverage_note_dropped`, the records it would have told) and logged with its reason:
+   * `session_changed`, or `no_owner` for a note that names no session (saved by a build
+   * before #140). A stream `FOLDED` holds can't be taken out of the count it shares: it
+   * stops being owed, so it never asks for a push of its own (`coverage_note_unowed`),
+   * and its records stay in the count, unnamed, for a push that goes anyway. A note made
+   * after this, in the same pass or a give-back, meets the same check as it is made
+   * (`#miss`), and never merges into one owed to another session (`clash`).
+   */
+  #disown(state: EarState, notes: Map<string, Missed>, session: Owner): void {
+    const dropped = new Map<string, { streams: number; records: number }>();
+    let folded = 0;
+    for (const [stream, missed] of [...notes]) {
+      if (stream === FOLDED) {
+        for (const f of missed.streams?.values() ?? []) {
+          if (!f.owed || sameSession(f.owedTo, session)) continue;
+          f.owed = false;
+          delete f.owedTo;
+          folded += 1;
+        }
+        continue;
+      }
+      if (!missed.owed || sameSession(missed.owedTo, session)) continue;
+      notes.delete(stream);
+      const reason =
+        missed.owedTo === undefined ? "no_owner" : "session_changed";
+      const tally = dropped.get(reason) ?? { streams: 0, records: 0 };
+      tally.streams += 1;
+      tally.records += recordsOf(missed);
+      dropped.set(reason, tally);
+    }
+    for (const [reason, { streams, records }] of dropped) {
+      this.#dropNotes(state, reason, streams, records);
+    }
+    if (folded > 0) this.#unowe(state, "session_changed", folded);
+  }
+
+  /** Notes of `streams` streams dropped (#140): counted, logged, and saved so. */
+  #dropNotes(
+    state: EarState,
+    reason: string,
+    streams: number,
+    records: number,
+  ): void {
+    if (records > 0) this.#count(state, "coverage_note_dropped", records);
+    state.dirty = true;
+    this.#deps.logger.log("info", "canticle.coverage_note_dropped", {
+      ear: state.ear,
+      reason,
+      streams,
+      records,
+    });
+  }
+
+  /** Folded streams that stopped being owed (#140): counted, logged, and saved so. */
+  #unowe(state: EarState, reason: string, folded: number): void {
+    this.#count(state, "coverage_note_unowed", folded);
+    state.dirty = true;
+    this.#deps.logger.log("info", "canticle.coverage_note_unowed", {
+      ear: state.ear,
+      reason,
+      folded,
+    });
+  }
+
+  /** What `addNote` refuses to merge into `state.missed` (`clash`), counted as a drop. */
+  #refused(state: EarState): Refused {
+    return (kind, count) => {
+      if (kind === "dropped") this.#dropNotes(state, "owner_clash", 1, count);
+      else this.#unowe(state, "owner_clash", count);
+    };
   }
 
   #count(state: EarState, name: string, by = 1): void {
@@ -2828,11 +3590,20 @@ export class CanticleDelivery {
    * (binary-canticle#161) and the guide's rows; for the ear as a whole with no station.
    * `off` where the ear has no delivery.
    */
-  modeOf(ear: string, item?: Pick<LiveItem, "key" | "station">): DeliveryMode {
+  modeOf(
+    ear: string,
+    item?: Pick<LiveItem, "key" | "station"> & { stream?: string },
+  ): DeliveryMode {
     const config = this.#deps.config();
     if (config.canticle?.delivery[ear] === undefined) return "off";
     return this.#modes(ear, config, this.#deps.clock.now()).of(
-      item === undefined ? undefined : { key: item.key, station: item.station },
+      item === undefined
+        ? undefined
+        : {
+            key: item.key,
+            station: item.station,
+            ...(item.stream !== undefined ? { stream: item.stream } : {}),
+          },
     );
   }
 
@@ -2873,6 +3644,42 @@ export class CanticleDelivery {
         ...(style !== null ? { style } : {}),
         expiresAt,
       })),
+    };
+  }
+
+  /** For `ear_status`: the ear's autoTune rules and its appeared notes (#119 slice 1). */
+  #autoTuneView(
+    ear: string,
+    config: Config,
+    state: EarState,
+    now: number,
+  ): { autoTune?: object } {
+    const rules = autoTuneRules(config.canticle, ear);
+    if (rules.length === 0) return {};
+    const a = state.appear;
+    return {
+      autoTune: {
+        rules: rules.map((rule) => ({
+          match: rule.match,
+          mode: rule.mode,
+          ...(rule.wake !== undefined
+            ? {
+                wake: {
+                  classes: rule.wake.classes,
+                  collapseSeconds: rule.wake.collapseMs / 1_000,
+                },
+              }
+            : {}),
+        })),
+        allowStandingWake: config.canticle!.allowStandingWake,
+        appeared: {
+          notes: a.notes,
+          pending: a.pending.size,
+          held: a.held ?? null,
+          notesLastHour: a.sent.filter((at) => at > now - HOUR_MS).length,
+          maxPerHour: APPEARED_PER_HOUR,
+        },
+      },
     };
   }
 
@@ -2993,6 +3800,7 @@ export class CanticleDelivery {
         .length,
       maxPushesPerHour: delivery.maxPushesPerHour,
       reports: state.cursor.report,
+      ...this.#autoTuneView(ear, config, state, now),
       counts: { ...state.counts },
       withdrawn: {
         owed: this.#owed.get(ear)?.size ?? 0,
@@ -3062,6 +3870,39 @@ function renderWithdrawn(
   return {
     content: text(named),
     meta: { kind: "canticle", delivery: "withdrawn", count: String(n) },
+  };
+}
+
+/**
+ * An appeared note's text (#119 slice 1): the daemon's header, then one line per stream,
+ * naming up to `APPEARED_NAMED` (as few as fit `maxChars`) and counting the rest.
+ * Metadata only: never a payload.
+ */
+function renderAppeared(
+  entries: readonly Appeared[],
+  maxChars: number,
+): Notification {
+  const sorted = [...entries].sort((a, b) => {
+    const [x, y] = [`${a.station}:${a.stream}`, `${b.station}:${b.stream}`];
+    return x < y ? -1 : x > y ? 1 : 0;
+  });
+  const n = sorted.length;
+  const head = `canticle: ${plural(n, "stream")} matching this ear's canticle.autoTune rules came on air and ${n === 1 ? "is" : "are"} tuned now (a note frond-ear writes: metadata only, no payload, nothing to ack; hear reads the items).`;
+  const line = (e: Appeared) =>
+    `[canticle:appeared] ${token(e.station)}:${token(e.stream)} rule=${e.rule} mode=${e.mode} classes=${[...e.classes].sort().join(",")} items=${e.items} first=${iso(e.first)} key=${token(e.key)}`;
+  const text = (named: number) =>
+    [
+      head,
+      ...sorted.slice(0, named).map(line),
+      ...(named < n
+        ? [`(and ${n - named} more; canticle_guide lists them.)`]
+        : []),
+    ].join("\n");
+  let named = Math.min(n, APPEARED_NAMED);
+  while (named > 0 && text(named).length > maxChars) named -= 1;
+  return {
+    content: text(named),
+    meta: { kind: "canticle", delivery: "appeared", count: String(n) },
   };
 }
 

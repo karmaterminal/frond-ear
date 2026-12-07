@@ -412,7 +412,10 @@ test("settlement: a canticle batch_id echoes through ack, reply, react, edit_mes
       .at(-1)!;
     await shim.send({ type: "offered", batchId: later.batchId! });
     const acked = await h.call(shim, "ack", { batch_id: a.meta.batch_id });
-    assert.equal(acked.text, "1 canticle record echoed as heard");
+    assert.equal(
+      acked.text,
+      "1 canticle record's push token echoed: prince_encountered for that token only, never for a record it carried; model_seen unknown",
+    );
     const events = (
       h.daemon.status("scribe") as {
         ears: Array<{ events: Record<string, number> }>;
@@ -866,6 +869,21 @@ test("status: ear_status carries the custody summary for the last hour, and cant
         offered: 1,
         claimed: 0,
       },
+      layers: {
+        durableQueued: 0,
+        hostReturned: 1,
+        princeEncountered: {
+          tokens: 0,
+          scope: "token",
+          exposure: { echoed: 0, absent: 0, disabled: 0, unknown: 0 },
+        },
+        modelSeen: "unknown",
+      },
+      historyBasis: [
+        "each record's own receipt is host_returned at most: 1 host_returned, 0 durable_queued (claimed, never returned)",
+        "no push token named by a tool call after its return: no prince_encountered receipt",
+        "model_seen is unknown for every record: frond-ear has no settlement of what was in model input",
+      ],
     });
     const bad = await h.call(shim, "canticle_custody", { stream: "nope" });
     assert.equal(bad.ok, false);
@@ -1526,7 +1544,7 @@ test("echo: a custody echo needs the whole batch_id its push carried: a forged t
     const again = h.attach("scribe", { sessionId: SESSION });
     assert.equal(
       (await h.call(again, "ack", { batch_id: a.meta.batch_id })).text,
-      "1 canticle record echoed as heard",
+      "1 canticle record's push token echoed: prince_encountered for that token only, never for a record it carried; model_seen unknown",
     );
     await h.call(again, "reply", {
       chat_id: CHANNEL,
@@ -1738,7 +1756,7 @@ test("revert: a reverted push's id still names a canticle push: it echoes nothin
     await second.send({ type: "offered", batchId: again.batchId! });
     assert.equal(
       (await h.call(second, "ack", { batch_id: again.meta.batch_id })).text,
-      "1 canticle record echoed as heard",
+      "1 canticle record's push token echoed: prince_encountered for that token only, never for a record it carried; model_seen unknown",
     );
     assert.equal(unseen(), 1);
   } finally {

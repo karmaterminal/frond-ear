@@ -3,7 +3,17 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 import { CLASS_BY_NAME } from "./canticle/ids.ts";
+import { refuseUnknownKeys } from "./config-keys.ts";
 import { ROOM_POLICIES, type RoomPolicy } from "./egress.ts";
+import {
+  parseAccountFlip,
+  parseAccounts,
+  type AccountConfig,
+  type AccountFlipConfig,
+} from "./account-flip.ts";
+import { RELABEL_TEMP_NAME, SWAP_TEMP_NAME } from "./account-swap.ts";
+import { parseCompaction, type CompactionConfig } from "./elective.ts";
+import { parseQuotaAlert, type QuotaAlertConfig } from "./quota-alert.ts";
 import type { Mode } from "./types.ts";
 
 export interface ChannelConfig {
@@ -34,6 +44,48 @@ export interface EarConfig {
    * default: this ear sends no files.
    */
   sendFileRoots: string[];
+  /**
+   * Elective compaction (#176): the pane frond-ear may type `/compact <focus>` into, at a
+   * turn's end, when the session asks. Off by default; never a guessed pane.
+   */
+  compaction: CompactionConfig;
+  /**
+   * Quota alerts to the room: the daemon reads the seat's Claude subscription usage and posts
+   * one line to `chatId` (one of this ear's channels) when the level changes. Off by default.
+   */
+  quotaAlert: QuotaAlertConfig;
+  /**
+   * The seat's stored accounts (#181), in order, the first being the one it is on now. Their
+   * labels are all anyone sees; a credentialsFile path stays in the config.
+   */
+  accounts: AccountConfig[];
+  /** Account flip (#181), dry run only: says in the quotaAlert chat which account it would move to. */
+  accountFlip: AccountFlipConfig;
+}
+
+/**
+ * Seat credentials frond-ear knows of, never sent as a reply's file (🌫 on #182): every ear's
+ * stored accounts' `credentialsFile`, and each named seat directory's live `.credentials.json`
+ * and `.claude.json`, whether or not the quota alert or the flip is on. Derived from the config
+ * now, so a reload that adds an account protects its file at once. The swap's names too
+ * (#181): its `backupDir` (a directory: everything under it), and the temp a target is
+ * written to beside the live file before its rename.
+ */
+export function seatCredentialPaths(config: Config): string[] {
+  const paths = new Set<string>();
+  for (const ear of Object.values(config.ears)) {
+    for (const account of ear.accounts) paths.add(account.credentialsFile);
+    const dir = ear.quotaAlert.claudeConfigDir;
+    if (dir !== null) {
+      paths.add(join(dir, ".credentials.json"));
+      paths.add(join(dir, ".claude.json"));
+      paths.add(join(dir, SWAP_TEMP_NAME));
+      paths.add(join(dir, RELABEL_TEMP_NAME));
+    }
+    const backups = ear.accountFlip.swap.backupDir;
+    if (backups !== null) paths.add(backups);
+  }
+  return [...paths];
 }
 
 export interface Config {
@@ -87,7 +139,7 @@ export interface GithubConfig {
   enabled: boolean;
   /** The one origin the daemon reads (https). Its token goes nowhere else. */
   apiBase: string;
-  /** How often a watch polls; GitHub's x-poll-interval can only lengthen it. */
+  /** How often a watch polls (`pollSeconds`); GitHub's x-poll-interval can only lengthen it. */
   pollMs: number;
   /** HTTP attempts per ear per hour, every one counted (304s and failures included). */
   maxRequestsPerHour: number;
@@ -106,6 +158,20 @@ export interface CanticleConfig {
   /** Per ear, the `station:stream` pairs it hears; `*` matches any station. */
   tune: Record<string, string[]>;
   /**
+   * Rules that tune streams by pattern (binary-canticle#119 slice 1), read again on every
+   * config reload, unlike `tune`. Each takes in what its glob `match` matches, for its
+   * `ears`, delivered in its `mode`; a stream that first comes on air under one gets one
+   * metadata-only "appeared" note. Empty by default.
+   */
+  autoTune: AutoTuneRule[];
+  /**
+   * Whether an `autoTune` rule may carry a standing `wake` allowance. Off by default: the
+   * room hasn't decided whether a standing allowance may exist at all (binary-canticle#176
+   * decision 1 holds a session's `wake_grant` to a visit, at most 24 h), so a rule with a
+   * `wake` is refused unless this is true.
+   */
+  allowStandingWake: boolean;
+  /**
    * `embedded` (default): frond-ear runs its own listener, only where it is the host's
    * one listener (RFC-0001 §14). `host-daemon`: frond-ear binds nothing and reads
    * record v1 from the host daemon's socket (§11.1, §14.18; binary-canticle#65).
@@ -123,6 +189,7 @@ export interface CanticleConfig {
    * decision 1). A bare key in the config is `["alarm"]`; an entry `{ key, classes }` names
    * its own. Necessary, never sufficient: the manifest must grant the key the class, and
    * every other gate still holds. Records of any other class are delivered without a wake.
+   * Derived from `wakeKeys`, not a setting: a config that sets it is refused (#154).
    */
   wakeClasses: Record<string, string[]>;
   /** Global mute: no canticle push to any ear, whatever its delivery says. */
@@ -154,9 +221,11 @@ export interface CanticleConfig {
   /**
    * Receiver coverage intervals (#150): off by default, and off nothing is recorded or
    * written. On, the daemon keeps coverage.db beside its database, read by
-   * `frond-ear coverage-export`. Read at the daemon's start only.
+   * `frond-ear coverage-export`. Read at the daemon's start only. `signals` (#150 slice 2,
+   * needs `enabled`) adds signal accounting, the admission cursor: the export becomes
+   * coverage-export/1, and `frond-ear coverage-signals` reads one window's cursor.
    */
-  coverage?: { enabled: boolean };
+  coverage?: { enabled: boolean; signals?: boolean };
 }
 
 /**
@@ -181,13 +250,7 @@ function parseExposure(value: unknown): CanticleExposureConfig {
   if (!isObject(value)) {
     throw new Error("canticle.exposure must be an object");
   }
-  for (const key of Object.keys(value)) {
-    if (!EXPOSURE_KEYS.includes(key)) {
-      throw new Error(
-        `canticle.exposure.${key}: unknown key (it takes ${EXPOSURE_KEYS.join(", ")})`,
-      );
-    }
-  }
+  refuseUnknownKeys(value, "canticle.exposure", EXPOSURE_KEYS);
   if (value.enabled !== undefined && typeof value.enabled !== "boolean") {
     throw new Error("canticle.exposure.enabled must be true or false");
   }
@@ -252,10 +315,92 @@ export interface CanticleEarDelivery {
 /** RFC-0001 §14.10: wakes are coalesced over at least 5 s. */
 export const CANTICLE_MIN_COALESCE_MS = 5_000;
 
+/** One `canticle.autoTune` rule (binary-canticle#119 slice 1). */
+export interface AutoTuneRule {
+  /** `station:stream`, globbed one segment at a time (canticle/tune.ts). */
+  match: string;
+  /** The ears it tunes for. */
+  ears: string[];
+  /** The delivery mode of what it takes in, as a `canticle.delivery` mode. */
+  mode: CanticleMode;
+  /**
+   * A standing wake allowance: these classes may wake the ear from what the rule takes in,
+   * as a `wake_grant` would, with no TTL, and at most once per `collapseMs` (at least 60 s).
+   * Only with `canticle.allowStandingWake`. Never widens `wakeKeys` or any other gate.
+   */
+  wake?: { classes: string[]; collapseMs: number };
+}
+
+/** The shortest a standing wake allowance may collapse its wakes to. */
+export const STANDING_WAKE_MIN_COLLAPSE_S = 60;
+
+/** The most `canticle.autoTune` rules a config may hold. */
+const MAX_AUTO_TUNE_RULES = 64;
+
+/** The `canticle.autoTune` rules that name this ear, in config order. */
+export function autoTuneRules(
+  canticle: CanticleConfig | undefined,
+  ear: string,
+): AutoTuneRule[] {
+  return (canticle?.autoTune ?? []).filter((rule) => rule.ears.includes(ear));
+}
+
+/**
+ * The patterns this ear's `canticle.autoTune` rules add to its `canticle.tune`, whatever
+ * their mode (an `off` rule tunes for `hear` only). None while canticle is off.
+ */
+export function autoTunePatterns(
+  canticle: CanticleConfig | undefined,
+  ear: string,
+): string[] {
+  if (canticle?.enabled !== true) return [];
+  return [...new Set(autoTuneRules(canticle, ear).map((rule) => rule.match))];
+}
+
+/**
+ * Why a `canticle.autoTune` match is malformed, or undefined. Each segment is a station or
+ * stream name segment (a lowercase letter first, then lowercase letters, digits and -, at
+ * most 31 characters) in which `*` may stand for any run of those characters; the station
+ * is one segment (station names take no dots), the stream one to four.
+ */
+export function autoTuneMatchProblem(match: string): string | undefined {
+  const parts = match.split(":");
+  if (parts.length !== 2) {
+    return "must be station:stream, with one :";
+  }
+  const [station, stream] = parts as [string, string];
+  if (station.includes(".")) {
+    return "has a dot in the station: station names take no dots (one segment)";
+  }
+  const streamSegments = stream.split(".");
+  if (streamSegments.length > 4) {
+    return "has more than 4 segments in the stream";
+  }
+  for (const seg of [station, ...streamSegments]) {
+    if (seg === "") return "has an empty segment";
+    if (seg.includes("**")) {
+      return "has **: there is no globstar; * matches inside one segment";
+    }
+    if (!/^[a-z0-9*-]+$/u.test(seg)) {
+      return `segment ${JSON.stringify(seg)} must be lowercase letters, digits, - and *`;
+    }
+    if (!/^[a-z*]/u.test(seg)) {
+      return `segment ${JSON.stringify(seg)} must start with a letter (or *)`;
+    }
+    if (seg.replace(/\*/gu, "").length > 31) {
+      return `segment ${JSON.stringify(seg)} is longer than 31 characters`;
+    }
+  }
+  return undefined;
+}
+
 /** The most pushes an ear may get in an hour, from `immediate` and reports together. */
 const CANTICLE_MAX_PUSHES_PER_HOUR = 360;
 
-/** Whether this ear has any canticle delivery other than `off` in its config. */
+/**
+ * Whether this ear has any canticle delivery other than `off` in its config: its
+ * `canticle.delivery` entry, or a `canticle.autoTune` rule for it in a mode that pushes.
+ */
 export function canticleDelivers(
   canticle: CanticleConfig | undefined,
   ear: string,
@@ -267,7 +412,8 @@ export function canticleDelivers(
   return (
     delivery !== undefined &&
     (delivery.mode !== "off" ||
-      Object.values(delivery.stations).some((mode) => mode !== "off"))
+      Object.values(delivery.stations).some((mode) => mode !== "off") ||
+      autoTuneRules(canticle, ear).some((rule) => rule.mode !== "off"))
   );
 }
 
@@ -342,6 +488,9 @@ function parseCanticle(
   if (!isObject(value)) {
     throw new Error("canticle must be an object");
   }
+  refuseUnknownKeys(value, "canticle", CANTICLE_KEYS, {
+    wakeClasses: "canticle.wakeKeys[].classes",
+  });
   const enabled = value.enabled === true;
   if (typeof value.manifestPath !== "string" || value.manifestPath === "") {
     if (enabled && value.source !== "host-daemon") {
@@ -429,6 +578,25 @@ function parseCanticle(
     }
     delivery[ear] = parseDelivery(input, `canticle.delivery.${ear}`);
   }
+  if (
+    value.allowStandingWake !== undefined &&
+    typeof value.allowStandingWake !== "boolean"
+  ) {
+    throw new Error("canticle.allowStandingWake must be true or false");
+  }
+  const allowStandingWake = value.allowStandingWake === true;
+  const autoTune = parseAutoTune(value.autoTune, ears, allowStandingWake);
+  if (autoTune.length > 0 && source !== "host-daemon") {
+    throw new Error(
+      "canticle.autoTune needs canticle.source host-daemon: the embedded listener surfaces only the streams canticle.tune names at its start",
+    );
+  }
+  // An ear only a rule names gets the default entry (mode off): the rule is its ceiling.
+  for (const rule of autoTune) {
+    for (const ear of rule.ears) {
+      delivery[ear] ??= parseDelivery("off", `canticle.delivery.${ear}`);
+    }
+  }
   return {
     enabled,
     manifestPath:
@@ -437,6 +605,8 @@ function parseCanticle(
     port,
     binding,
     tune,
+    autoTune,
+    allowStandingWake,
     source,
     hostSocket,
     wakeKeys,
@@ -452,17 +622,139 @@ function parseCanticle(
   };
 }
 
-function parseCoverage(value: unknown): { enabled: boolean } {
-  if (!isObject(value)) throw new Error("canticle.coverage must be an object");
-  for (const key of Object.keys(value)) {
-    if (key !== "enabled")
-      throw new Error(
-        `canticle.coverage.${key}: unknown key (it takes enabled)`,
-      );
+const AUTO_TUNE_KEYS = ["match", "ears", "mode", "wake"];
+
+/** `canticle.autoTune`: an array of `{ match, ears, mode, wake? }` (binary-canticle#119). */
+function parseAutoTune(
+  value: unknown,
+  ears: Record<string, EarConfig>,
+  allowStandingWake: boolean,
+): AutoTuneRule[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) {
+    throw new Error(
+      "canticle.autoTune must be an array of { match, ears, mode, wake? } rules",
+    );
   }
+  if (value.length > MAX_AUTO_TUNE_RULES) {
+    throw new Error(
+      `canticle.autoTune holds at most ${MAX_AUTO_TUNE_RULES} rules`,
+    );
+  }
+  return (value as unknown[]).map((input, i) => {
+    const name = `canticle.autoTune[${i}]`;
+    if (!isObject(input)) {
+      throw new Error(`${name} must be an object { match, ears, mode, wake? }`);
+    }
+    refuseUnknownKeys(input, name, AUTO_TUNE_KEYS);
+    if (typeof input.match !== "string") {
+      throw new Error(`${name}.match must be a station:stream pattern`);
+    }
+    const problem = autoTuneMatchProblem(input.match);
+    if (problem !== undefined) {
+      throw new Error(
+        `${name}.match ${JSON.stringify(input.match)} ${problem}`,
+      );
+    }
+    const earList = stringArray(input.ears, `${name}.ears`);
+    if (earList.length === 0) {
+      throw new Error(`${name}.ears must name at least one ear`);
+    }
+    for (const ear of earList) {
+      if (!Object.hasOwn(ears, ear)) {
+        throw new Error(`${name}.ears: no such ear ${JSON.stringify(ear)}`);
+      }
+    }
+    if (input.mode === undefined) {
+      throw new Error(`${name}.mode is required (off, digest or immediate)`);
+    }
+    const mode = canticleMode(input.mode, `${name}.mode`);
+    const rule: AutoTuneRule = {
+      match: input.match,
+      ears: [...new Set(earList)],
+      mode,
+    };
+    if (input.wake !== undefined) {
+      if (!allowStandingWake) {
+        throw new Error(
+          `${name}.wake needs canticle.allowStandingWake: true. A standing wake allowance is off by default: whether one may exist is undecided (binary-canticle#176 decision 1 holds a wake_grant to a visit, at most 24 h)`,
+        );
+      }
+      if (mode === "off") {
+        throw new Error(
+          `${name}.wake needs a mode that pushes (digest or immediate)`,
+        );
+      }
+      rule.wake = parseStandingWake(input.wake, `${name}.wake`);
+    }
+    return rule;
+  });
+}
+
+function parseStandingWake(
+  value: unknown,
+  name: string,
+): { classes: string[]; collapseMs: number } {
+  if (!isObject(value)) {
+    throw new Error(`${name} must be an object { classes?, collapseSeconds }`);
+  }
+  refuseUnknownKeys(value, name, ["classes", "collapseSeconds"], {
+    collapseMs: `${name}.collapseSeconds`,
+  });
+  if (value.collapseSeconds === undefined) {
+    throw new Error(
+      `${name}.collapseSeconds is required (at least ${STANDING_WAKE_MIN_COLLAPSE_S})`,
+    );
+  }
+  const collapseSeconds = integer(
+    value.collapseSeconds,
+    STANDING_WAKE_MIN_COLLAPSE_S,
+    `${name}.collapseSeconds`,
+    STANDING_WAKE_MIN_COLLAPSE_S,
+  );
+  if (collapseSeconds > 86_400) {
+    throw new Error(`${name}.collapseSeconds must be at most 86400`);
+  }
+  const classes =
+    value.classes === undefined
+      ? [...WAKE_DEFAULT_CLASSES]
+      : stringArray(value.classes, `${name}.classes`);
+  if (classes.length === 0) {
+    throw new Error(
+      `${name}.classes must name at least one class (left out: alarm only)`,
+    );
+  }
+  for (const cls of classes) {
+    if (!CLASS_BY_NAME.has(cls)) {
+      throw new Error(
+        `${name}.classes: unknown class ${JSON.stringify(cls)} (one of ${[...CLASS_BY_NAME.keys()].join(", ")})`,
+      );
+    }
+  }
+  return {
+    classes: [...new Set(classes)].sort(),
+    collapseMs: collapseSeconds * 1_000,
+  };
+}
+
+function parseCoverage(value: unknown): {
+  enabled: boolean;
+  signals?: boolean;
+} {
+  if (!isObject(value)) throw new Error("canticle.coverage must be an object");
+  refuseUnknownKeys(value, "canticle.coverage", ["enabled", "signals"]);
   if (value.enabled !== undefined && typeof value.enabled !== "boolean")
     throw new Error("canticle.coverage.enabled must be true or false");
-  return { enabled: value.enabled === true };
+  if (value.signals !== undefined && typeof value.signals !== "boolean")
+    throw new Error("canticle.coverage.signals must be true or false");
+  if (value.signals === true && value.enabled !== true)
+    throw new Error(
+      "canticle.coverage.signals needs canticle.coverage.enabled: signal accounting rides on the intervals",
+    );
+  return {
+    enabled: value.enabled === true,
+    ...(value.signals !== undefined ? { signals: value.signals === true } : {}),
+  };
 }
 
 /** A station key id: SHA-256(public key)[0:8] in hex, the `key=` of a banner (§5.1). */
@@ -485,21 +777,17 @@ function parseWakeKeys(value: unknown): Record<string, string[]> {
     );
   }
   const out = new Map<string, Set<string>>();
-  for (const entry of value as unknown[]) {
+  for (const [index, entry] of (value as unknown[]).entries()) {
     let key: unknown;
     let classes: readonly unknown[];
     if (typeof entry === "string") {
       key = entry;
       classes = WAKE_DEFAULT_CLASSES;
     } else if (isObject(entry)) {
-      const extra = Object.keys(entry).filter(
-        (field) => field !== "key" && field !== "classes",
-      );
-      if (extra.length > 0) {
-        throw new Error(
-          `canticle.wakeKeys: an entry has only key and classes, not ${extra.join(", ")}`,
-        );
-      }
+      refuseUnknownKeys(entry, `canticle.wakeKeys[${index}]`, [
+        "key",
+        "classes",
+      ]);
       key = entry.key;
       if (!Array.isArray(entry.classes) || entry.classes.length === 0) {
         throw new Error(
@@ -544,6 +832,7 @@ function canticleMode(value: unknown, name: string): CanticleMode {
 
 /** One ear's `canticle.delivery` entry; a bare string is its `mode`. */
 function parseDelivery(value: unknown, name: string): CanticleEarDelivery {
+  if (isObject(value)) refuseUnknownKeys(value, name, DELIVERY_KEYS);
   const input = isObject(value) ? value : { mode: value };
   const stationsInput = input.stations ?? {};
   if (!isObject(stationsInput)) {
@@ -626,13 +915,14 @@ function parseDelivery(value: unknown, name: string): CanticleEarDelivery {
 }
 
 function parseChannel(value: unknown, name: string): ChannelConfig {
+  if (isObject(value)) refuseUnknownKeys(value, name, CHANNEL_KEYS);
   const candidate = isObject(value) ? value : { mode: value };
   const mode = candidate.mode ?? "mentions";
   if (mode !== "silent" && mode !== "mentions" && mode !== "room") {
     throw new Error(`${name}.mode must be silent, mentions or room`);
   }
   const channel: ChannelConfig = { mode };
-  for (const key of ["quietWindowMs", "maxDelayMs", "historyLimit"] as const) {
+  for (const key of CHANNEL_TIMINGS) {
     if (candidate[key] !== undefined) {
       channel[key] = integer(candidate[key], 0, `${name}.${key}`);
     }
@@ -640,10 +930,148 @@ function parseChannel(value: unknown, name: string): ChannelConfig {
   return channel;
 }
 
+/** The keys each part of the config takes (#154): any other is refused, never ignored. */
+const CONFIG_KEYS = [
+  "botUserId",
+  "principals",
+  "peerAgents",
+  "labels",
+  "mentionPatterns",
+  "ears",
+  "defaults",
+  "botLoop",
+  "ambientWake",
+  "limits",
+  "paused",
+  "canticle",
+  "github",
+];
+const EAR_KEYS = [
+  "target",
+  "channels",
+  "dms",
+  "dmMode",
+  "attachCanary",
+  "instructions",
+  "sendFileRoots",
+  "compaction",
+  "quotaAlert",
+  "accounts",
+  "accountFlip",
+];
+const CHANNEL_TIMINGS = [
+  "quietWindowMs",
+  "maxDelayMs",
+  "historyLimit",
+] as const;
+const CHANNEL_KEYS = ["mode", ...CHANNEL_TIMINGS];
+const DEFAULTS_KEYS = [
+  "quietWindowMs",
+  "maxDelayMs",
+  "priorityQuietMs",
+  "historyLimit",
+];
+const BUDGET_KEYS = ["maxEvents", "windowMs", "cooldownMs"];
+const LIMITS_KEYS = [
+  "maxMessageChars",
+  "maxNotificationChars",
+  "maxAttachmentBytes",
+  "maxSendFileBytes",
+  "maxPendingPerEar",
+  "retentionMs",
+  "catchUpMessages",
+  "catchUpChats",
+];
+const CANTICLE_KEYS = [
+  "enabled",
+  "manifestPath",
+  "bindHost",
+  "port",
+  "binding",
+  "tune",
+  "autoTune",
+  "allowStandingWake",
+  "source",
+  "hostSocket",
+  "wakeKeys",
+  "muted",
+  "delivery",
+  "derivedPublication",
+  "roomPolicy",
+  "exposure",
+  "coverage",
+];
+const DELIVERY_KEYS = [
+  "mode",
+  "stations",
+  "windowMs",
+  "debounceMs",
+  "maxAgeMs",
+  "style",
+  "maxItems",
+  "bufferPerStream",
+  "maxPushesPerHour",
+  "maxWithdrawnPerHour",
+];
+const GITHUB_KEYS = [
+  "enabled",
+  "apiBase",
+  "pollSeconds",
+  "maxRequestsPerHour",
+  "repos",
+];
+
+/**
+ * Where a top-level key that is not a setting really is: a setting of one section written at
+ * the top (one only that section takes), or a value the loader derives.
+ */
+const CONFIG_ELSEWHERE: Record<string, string> = {
+  ...settingsOneLevelDown([
+    ["defaults", DEFAULTS_KEYS],
+    ["limits", LIMITS_KEYS],
+    ["ears.<ear>", EAR_KEYS],
+    ["canticle", CANTICLE_KEYS],
+    ["github", GITHUB_KEYS],
+  ]),
+  mentionMatchers: "mentionPatterns",
+  dmEar: "ears.<ear>.dms",
+  wakeClasses: "canticle.wakeKeys[].classes",
+};
+
+function settingsOneLevelDown(
+  sections: [string, readonly string[]][],
+): Record<string, string> {
+  const owners = new Map<string, string[]>();
+  for (const [section, keys] of sections) {
+    for (const key of keys)
+      owners.set(key, [...(owners.get(key) ?? []), section]);
+  }
+  const out: Record<string, string> = {};
+  for (const [key, [section, ...others]] of owners) {
+    if (others.length === 0) out[key] = `${section}.${key}`;
+  }
+  return out;
+}
+
+/** A section of fixed keys: left out, `{}` (every default), else an object of only those. */
+function keyedSection(
+  value: unknown,
+  name: string,
+  keys: readonly string[],
+): Record<string, unknown> {
+  if (value === undefined) return {};
+  if (!isObject(value)) {
+    throw new Error(`${name} must be an object`);
+  }
+  refuseUnknownKeys(value, name, keys);
+  return value;
+}
+
 export function parseConfig(candidate: unknown): Config {
   if (!isObject(candidate)) {
     throw new Error("config must be a JSON object");
   }
+  refuseUnknownKeys(candidate, "", CONFIG_KEYS, CONFIG_ELSEWHERE);
   if (
     typeof candidate.botUserId !== "string" ||
     !SNOWFLAKE.test(candidate.botUserId)
@@ -674,7 +1102,11 @@ export function parseConfig(candidate: unknown): Config {
     }
   });
 
-  const defaultsInput = isObject(candidate.defaults) ? candidate.defaults : {};
+  const defaultsInput = keyedSection(
+    candidate.defaults,
+    "defaults",
+    DEFAULTS_KEYS,
+  );
   const defaults = {
     quietWindowMs: integer(
       defaultsInput.quietWindowMs,
@@ -716,6 +1148,18 @@ export function parseConfig(candidate: unknown): Config {
     if (!isObject(value)) {
       throw new Error(`ears.${name} must be an object`);
     }
+    // A per-ear setting of another section, or a channel's, written on the ear is pointed at
+    // its place (`mode` is a channel's, not `dmMode`, which spelling alone would suggest).
+    refuseUnknownKeys(value, `ears.${name}`, EAR_KEYS, {
+      ...Object.fromEntries(
+        CHANNEL_KEYS.map((key) => [key, `ears.${name}.channels.<id>.${key}`]),
+      ),
+      delivery: `canticle.delivery.${name}`,
+      tune: `canticle.tune.${name}`,
+      repos: `github.repos.${name}`,
+      wakeKeys: "canticle.wakeKeys",
+      wakeClasses: "canticle.wakeKeys[].classes",
+    });
     const target = value.target ?? "claude-channel";
     if (typeof target === "string" && RESERVED_TARGETS.has(target)) {
       throw new Error(
@@ -781,6 +1225,13 @@ export function parseConfig(candidate: unknown): Config {
         `ears.${name}.sendFileRoots must be an array of absolute directories (not /, no ..)`,
       );
     }
+    const quotaAlert = parseQuotaAlert(value.quotaAlert, name, channels);
+    const accounts = parseAccounts(
+      value.accounts,
+      name,
+      quotaAlert.claudeConfigDir,
+    );
+    const compaction = parseCompaction(value.compaction, name);
     ears[name] = {
       target: target as EarTarget,
       channels,
@@ -789,6 +1240,16 @@ export function parseConfig(candidate: unknown): Config {
       attachCanary: value.attachCanary !== false,
       instructions: (value.instructions as string | undefined) ?? "",
       sendFileRoots: [...(sendFileRoots as string[])],
+      compaction,
+      quotaAlert,
+      accounts,
+      accountFlip: parseAccountFlip(value.accountFlip, name, {
+        target,
+        accounts,
+        quotaAlertEnabled: quotaAlert.enabled,
+        claudeConfigDir: quotaAlert.claudeConfigDir,
+        tmuxTarget: compaction.tmuxTarget,
+      }),
     };
   }
 
@@ -797,7 +1258,7 @@ export function parseConfig(candidate: unknown): Config {
     name: string,
     fallback: WakeBudget,
   ): WakeBudget => {
-    const values = isObject(input) ? input : {};
+    const values = keyedSection(input, name, BUDGET_KEYS);
     return {
       maxEvents: integer(
         values.maxEvents,
@@ -818,7 +1279,7 @@ export function parseConfig(candidate: unknown): Config {
       ),
     };
   };
-  const limitsInput = isObject(candidate.limits) ? candidate.limits : {};
+  const limitsInput = keyedSection(candidate.limits, "limits", LIMITS_KEYS);
   // Discord returns at most 100 messages per history request, and a read-back is one request
   // per chat.
   const catchUpMessages = integer(
@@ -838,10 +1299,19 @@ export function parseConfig(candidate: unknown): Config {
   if (catchUpChats > 100) {
     throw new Error("limits.catchUpChats must be at most 100");
   }
+  const principals = snowflakes(candidate.principals, "principals");
+  const peerAgents = snowflakes(candidate.peerAgents, "peerAgents");
+  // After principals and peerAgents, whose own error names a malformed ID's list first. Like
+  // theirs, it doesn't echo the key: one that isn't an ID may be a mangled one.
+  if (Object.keys(labels).some((id) => !SNOWFLAKE.test(id))) {
+    throw new Error(
+      "labels keys must be Discord user IDs: a label names the author with that ID, so any other key labels nobody",
+    );
+  }
   return {
     botUserId: candidate.botUserId,
-    principals: snowflakes(candidate.principals, "principals"),
-    peerAgents: snowflakes(candidate.peerAgents, "peerAgents"),
+    principals,
+    peerAgents,
     labels,
     mentionPatterns,
     mentionMatchers,
@@ -916,6 +1386,9 @@ function parseGithub(
   if (!isObject(value)) {
     throw new Error("github must be an object");
   }
+  refuseUnknownKeys(value, "github", GITHUB_KEYS, {
+    pollMs: "github.pollSeconds",
+  });
   if (value.enabled !== undefined && typeof value.enabled !== "boolean") {
     throw new Error("github.enabled must be true or false");
   }
@@ -978,8 +1451,13 @@ function canticleField(canticle: CanticleConfig | undefined): {
   return canticle ? { canticle } : {};
 }
 
+/** A config file read and parsed as JSON, not yet checked: what `parseConfig` is given. */
+export function readConfigDocument(path: string): unknown {
+  return JSON.parse(readFileSync(path, "utf8")) as unknown;
+}
+
 export function loadConfigFile(path: string): Config {
-  return parseConfig(JSON.parse(readFileSync(path, "utf8")) as unknown);
+  return parseConfig(readConfigDocument(path));
 }
 
 export interface RuntimeOptions {

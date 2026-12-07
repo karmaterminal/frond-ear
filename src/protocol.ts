@@ -33,6 +33,14 @@ export type ClientMessage =
       subject?: string;
       cursor?: string;
     }
+  /** `frond-ear coverage-signals` (#150 slice 2): one page of a window's admission cursor. */
+  | {
+      type: "coverage_signals";
+      id: number;
+      ear: string;
+      subject: string;
+      after?: string;
+    }
   | { type: "inject"; id: number; message: unknown }
   | { type: "session"; sessionId: string; source?: string }
   /** A seat's SessionStart hook: release the ear's letters (#88). */
@@ -61,6 +69,18 @@ export type ClientMessage =
       ceiling?: number;
     }
   /**
+   * A seat's Stop hook (`frond-ear compact-seam --hook`, #176): this session's turn
+   * ended, the seam an armed elective compaction waits for. `event` is the hook's own
+   * hook_event_name; only "Stop" is a seam.
+   */
+  | {
+      type: "compact_seam";
+      id: number;
+      ear: string;
+      sessionId?: string;
+      event?: string;
+    }
+  /**
    * A seat's pressure hook: its latest context reading, for ear_status (#98).
    * `tokens` is null right after a compaction with no usage since; `band` the
    * highest band reached (null under the first); `boundary` the latest compaction
@@ -81,6 +101,8 @@ export type ClientMessage =
       idleFloor?: number;
       /** The hook event that read it; only PostToolUse and UserPromptSubmit can show a notice (#107). */
       event?: string;
+      /** tokens is null because the newest usage was invalid, not because a compaction ran (#109). */
+      unknown?: true;
       /** The hook's CLAUDE_PID, as on a release (#111). */
       hostPid?: number;
     };

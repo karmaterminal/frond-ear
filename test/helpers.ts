@@ -7,6 +7,7 @@ import { join } from "node:path";
 
 import { parseConfig, type Config } from "../src/config.ts";
 import { Daemon } from "../src/daemon.ts";
+import type { TmuxRunner } from "../src/elective.ts";
 import type { GatewaySocket } from "../src/gateway.ts";
 import { StructuredLogger } from "../src/logger.ts";
 import type {
@@ -15,6 +16,7 @@ import type {
   DaemonMessage,
 } from "../src/protocol.ts";
 import { RecordingRest } from "../src/rest.ts";
+import type { QuotaFetch } from "../src/quota.ts";
 import { EventStore } from "../src/store.ts";
 import type { Clock, DiscordMessage, Timers } from "../src/types.ts";
 
@@ -200,9 +202,13 @@ export function harness(
   options: {
     nonce?: string;
     path?: string;
-    canticleHear?: (ear: string) => HearView;
+    /** `autoTune`: the patterns the ear's canticle.autoTune rules add (binary-canticle#119). */
+    canticleHear?: (ear: string, autoTune?: readonly string[]) => HearView;
     /** The metadata-only view `canticle_guide` reads (RFC-0002 §3.3). */
-    canticleGuide?: (ear: string) => GuideSourceView;
+    canticleGuide?: (
+      ear: string,
+      autoTune?: readonly string[],
+    ) => GuideSourceView;
     /**
      * A canticle source on the daemon's own store, read through `canticleViews` as cli.ts
      * wires it (#138), in place of `canticleHear` and `canticleGuide`.
@@ -215,6 +221,12 @@ export function harness(
       ear: string;
       subject?: string;
       cursor?: string;
+    }) => { ok: boolean; text: string };
+    /** One page of a window's admission cursor (#150 slice 2). */
+    canticleSignals?: (request: {
+      ear: string;
+      subject: string;
+      after?: string;
     }) => { ok: boolean; text: string };
     gatewayStatus?: () => { state: string; closeCode?: number };
     env?: NodeJS.ProcessEnv;
@@ -229,9 +241,15 @@ export function harness(
     /** A fake GitHub for wake_on (#111), and the token the daemon sends it. */
     githubFetch?: (url: string, init: RequestInit) => Promise<Response>;
     githubToken?: string;
+    /** Where the fake clock starts (default FakeClock's), for a store opened on real times. */
+    now?: number;
+    /** A fake tmux for elective compaction (#176); tests never reach a real pane. */
+    tmux?: TmuxRunner;
+    /** A fake usage endpoint for quota alerts; tests never reach the real one. */
+    quotaFetch?: QuotaFetch;
   } = {},
 ): Harness {
-  const clock = new FakeClock();
+  const clock = new FakeClock(options.now);
   const timers = new FakeTimers(clock);
   const directory = mkdtempSync(join(tmpdir(), "frond-ear-test-"));
   const store = new EventStore(
@@ -260,6 +278,9 @@ export function harness(
     ...(options.canticleCoverage
       ? { canticleCoverage: options.canticleCoverage }
       : {}),
+    ...(options.canticleSignals
+      ? { canticleSignals: options.canticleSignals }
+      : {}),
     attachmentsDir: join(directory, "attachments"),
     ...(options.env ? { env: options.env } : {}),
     ...(options.token ? { token: options.token } : {}),
@@ -269,6 +290,14 @@ export function harness(
     ...(options.derivedRoute ? { derivedRoute: options.derivedRoute } : {}),
     ...(options.githubFetch ? { githubFetch: options.githubFetch } : {}),
     ...(options.githubToken ? { githubToken: options.githubToken } : {}),
+    // Never the real tmux in a test: a harness without a fake gets one that refuses.
+    tmux: options.tmux ?? (async () => ({ code: 1, stdout: "" })),
+    // Never the real usage endpoint in a test: a harness without a fake gets one that fails.
+    quotaFetch:
+      options.quotaFetch ??
+      (async () => {
+        throw new Error("no quota fetch in this test");
+      }),
   });
   let callId = 0;
   const flush = () => new Promise<void>((resolve) => setImmediate(resolve));

@@ -40,6 +40,7 @@ export function connectToDaemon(env: NodeJS.ProcessEnv): () => Socket {
 export type CliRequest =
   | { type: "status"; ear?: string }
   | { type: "coverage_export"; ear: string; subject?: string; cursor?: string }
+  | { type: "coverage_signals"; ear: string; subject: string; after?: string }
   | { type: "inject"; message: DiscordMessage }
   | { type: "call"; tool: string; args: Record<string, unknown> }
   | { type: "release"; ear: string; source?: string; sessionId?: string }
@@ -51,6 +52,7 @@ export type CliRequest =
       tokens?: number;
       ceiling?: number;
     }
+  | { type: "compact_seam"; ear: string; sessionId?: string; event?: string }
   | {
       type: "pressure";
       ear: string;
@@ -62,6 +64,7 @@ export type CliRequest =
       boundaryAt?: number;
       idleFloor?: number;
       event?: string;
+      unknown?: true;
       /** The hook's CLAUDE_PID, as on a release (#111). */
       hostPid?: number;
     };

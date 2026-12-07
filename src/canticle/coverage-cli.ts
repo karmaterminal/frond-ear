@@ -14,6 +14,13 @@
 // - The vocabulary is `evidence` and `unknown`. Any other coverage word in the document
 //   refuses it whole: nothing here says `quiet`, and `signal_accounting: none` says that an
 //   interval is not a claim that nothing arrived.
+// - With `canticle.coverage.signals` on (slice 2) the daemon serves `coverage-export/1`: /0
+//   plus `signal_accounting: "cursor/1"`, each subject's and interval's `signals`, and the
+//   cursor's bounds and counters. It is its own kind, so a reader that knows only /0 refuses
+//   it (fail closed). `signals.state` is `evidence` or `unknown` too, and the word `quiet`
+//   anywhere refuses a document.
+// `frond-ear coverage-signals --ear <name> --subject station:stream [--after <c>]` prints one
+// page of one window's admission cursor (`coverage-signals/1`), under the same checks.
 
 import { parseArgs } from "node:util";
 
@@ -22,7 +29,11 @@ import {
   request as daemonRequest,
   type CliRequest,
 } from "../client.ts";
-import { COVERAGE_EXPORT_KIND } from "./coverage.ts";
+import {
+  COVERAGE_EXPORT_KIND,
+  COVERAGE_EXPORT_KIND_SIGNALS,
+  COVERAGE_SIGNALS_KIND,
+} from "./coverage.ts";
 import { identityIn } from "./house-cli.ts";
 
 export interface CoverageIo {
@@ -37,10 +48,12 @@ const USAGE =
 const DAEMON_TIMEOUT_MS = 10_000;
 const WORDS = new Set(["evidence", "unknown"]);
 const CONTRACTS = new Set(["host-daemon/1", "unproven"]);
+const ACCOUNTING = new Set(["none", "cursor/1"]);
 
 /** A coverage word outside the vocabulary anywhere in `doc`, or null. */
 export function offVocabulary(doc: unknown): string | null {
   const walk = (value: unknown, at: string): string | null => {
+    if (typeof value === "string") return /^quiet$/iu.test(value) ? at : null;
     if (Array.isArray(value)) {
       for (let i = 0; i < value.length; i++) {
         const found = walk(value[i], `${at}[${i}]`);
@@ -62,6 +75,19 @@ export function offVocabulary(doc: unknown): string | null {
             return place;
           continue;
         }
+        // A signals block's state is in the same vocabulary (slice 2).
+        if (
+          key === "signals" &&
+          typeof item === "object" &&
+          item !== null &&
+          "state" in item &&
+          !(
+            typeof (item as { state: unknown }).state === "string" &&
+            WORDS.has((item as { state: string }).state)
+          )
+        )
+          return `${place}.state`;
+        if (typeof item === "string" && /^quiet$/iu.test(item)) return place;
         const found = walk(item, place);
         if (found !== null) return found;
       }
@@ -71,9 +97,55 @@ export function offVocabulary(doc: unknown): string | null {
   return walk(doc, "");
 }
 
+const SIGNALS_USAGE =
+  "usage: frond-ear coverage-signals --ear <name> --subject station:stream [--after <c>]\n";
+
+/** `frond-ear coverage-signals` (slice 2): one page of a window's admission cursor. */
+export async function runCoverageSignals(
+  argv: string[],
+  io: CoverageIo,
+): Promise<number> {
+  let values: { ear?: string; subject?: string; after?: string };
+  try {
+    ({ values } = parseArgs({
+      args: argv,
+      options: {
+        ear: { type: "string" },
+        subject: { type: "string" },
+        after: { type: "string" },
+      },
+    }));
+  } catch {
+    io.stderr.write(SIGNALS_USAGE);
+    return 2;
+  }
+  if (!values.ear || !values.subject) {
+    io.stderr.write(SIGNALS_USAGE);
+    return 2;
+  }
+  return await ask(
+    "coverage-signals",
+    {
+      type: "coverage_signals",
+      ear: values.ear,
+      subject: values.subject,
+      ...(values.after !== undefined ? { after: values.after } : {}),
+    },
+    [COVERAGE_SIGNALS_KIND],
+    io,
+  );
+}
+
+/** The kinds `coverage-export` prints; a reader made before /1 knew only /0. */
+export const EXPORT_KINDS: readonly string[] = [
+  COVERAGE_EXPORT_KIND,
+  COVERAGE_EXPORT_KIND_SIGNALS,
+];
+
 export async function runCoverageExport(
   argv: string[],
   io: CoverageIo,
+  accept: readonly string[] = EXPORT_KINDS,
 ): Promise<number> {
   let values: { ear?: string; subject?: string; cursor?: string };
   try {
@@ -93,26 +165,40 @@ export async function runCoverageExport(
     io.stderr.write(USAGE);
     return 2;
   }
-  const ask =
-    io.request ??
-    ((message: CliRequest) =>
-      daemonRequest(message, io.env, DAEMON_TIMEOUT_MS));
-  let result: { ok: boolean; text: string };
-  try {
-    result = await ask({
+  return await ask(
+    "coverage-export",
+    {
       type: "coverage_export",
       ear: values.ear,
       ...(values.subject !== undefined ? { subject: values.subject } : {}),
       ...(values.cursor !== undefined ? { cursor: values.cursor } : {}),
-    });
+    },
+    accept,
+    io,
+  );
+}
+
+/** Ask the daemon, then print its document only if every check passes; otherwise nothing. */
+async function ask(
+  command: string,
+  message: CliRequest,
+  accept: readonly string[],
+  io: CoverageIo,
+): Promise<number> {
+  const send =
+    io.request ??
+    ((m: CliRequest) => daemonRequest(m, io.env, DAEMON_TIMEOUT_MS));
+  let result: { ok: boolean; text: string };
+  try {
+    result = await send(message);
   } catch (error) {
     io.stderr.write(
-      `frond-ear coverage-export: daemon not reached (${error instanceof DaemonTimeoutError ? "timeout" : "unreachable"}); nothing was printed\n`,
+      `frond-ear ${command}: daemon not reached (${error instanceof DaemonTimeoutError ? "timeout" : "unreachable"}); nothing was printed\n`,
     );
     return 1;
   }
   if (!result.ok) {
-    io.stderr.write(`frond-ear coverage-export: ${result.text}\n`);
+    io.stderr.write(`frond-ear ${command}: ${result.text}\n`);
     return 1;
   }
   let doc: unknown;
@@ -124,23 +210,34 @@ export async function runCoverageExport(
   if (
     typeof doc !== "object" ||
     doc === null ||
-    (doc as { kind?: unknown }).kind !== COVERAGE_EXPORT_KIND
+    !accept.includes((doc as { kind?: unknown }).kind as string)
   ) {
     io.stderr.write(
-      "frond-ear coverage-export: refused: the daemon's answer is not coverage-export/0; nothing was printed\n",
+      `frond-ear ${command}: refused: the daemon's answer is not ${accept.join(" or ")}; nothing was printed\n`,
     );
     return 1;
   }
   const word = offVocabulary(doc);
   if (word !== null) {
     io.stderr.write(
-      `frond-ear coverage-export: refused: a coverage word outside evidence/unknown at ${word}; nothing was printed\n`,
+      `frond-ear ${command}: refused: a coverage word outside evidence/unknown at ${word}; nothing was printed\n`,
     );
     return 1;
   }
-  // The kind and the source contract are this format's own constants (both carry a `/`):
-  // checked against their closed lists, and only then left out of the identity pass.
-  const { kind: _kind, ...rest } = doc as Record<string, unknown>;
+  // The kind, the source contract and the accounting word are this format's own constants
+  // (each carries a `/`): checked against their closed lists, and only then left out of the
+  // identity pass.
+  const {
+    kind: _kind,
+    signal_accounting: accounting,
+    ...rest
+  } = doc as Record<string, unknown>;
+  if (accounting !== undefined && !ACCOUNTING.has(accounting as string)) {
+    io.stderr.write(
+      `frond-ear ${command}: refused: an unknown signal_accounting; nothing was printed\n`,
+    );
+    return 1;
+  }
   const source = rest.source as Record<string, unknown> | undefined;
   if (source !== undefined) {
     if (
@@ -149,7 +246,7 @@ export async function runCoverageExport(
       !CONTRACTS.has(source.contract as string)
     ) {
       io.stderr.write(
-        "frond-ear coverage-export: refused: an unknown source contract; nothing was printed\n",
+        `frond-ear ${command}: refused: an unknown source contract; nothing was printed\n`,
       );
       return 1;
     }
@@ -159,7 +256,7 @@ export async function runCoverageExport(
   const found = identityIn(rest);
   if (found.length > 0) {
     io.stderr.write(
-      `frond-ear coverage-export: refused: identity-shaped output at ${found.map((f) => `${f.at} (${f.reason})`).join(", ")}; nothing was printed\n`,
+      `frond-ear ${command}: refused: identity-shaped output at ${found.map((f) => `${f.at} (${f.reason})`).join(", ")}; nothing was printed\n`,
     );
     return 1;
   }

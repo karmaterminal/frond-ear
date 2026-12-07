@@ -19,6 +19,7 @@ import {
   readGithubToken,
   runtimeOptions,
 } from "./config.ts";
+import { reloadConfigFile } from "./config-reload.ts";
 import { watchConfigFile } from "./config-watch.ts";
 import {
   canticleViews,
@@ -31,13 +32,18 @@ import {
   CoverageRecorder,
   CoverageStore,
 } from "./canticle/coverage.ts";
-import { runCoverageExport } from "./canticle/coverage-cli.ts";
+import {
+  runCoverageExport,
+  runCoverageSignals,
+} from "./canticle/coverage-cli.ts";
+import { runCoverageValidate } from "./canticle/coverage-validate.ts";
 import { runExposure } from "./canticle/exposure-cli.ts";
 import { runHeldExport } from "./canticle/held-cli.ts";
 import { identityShape, runHouseExport } from "./canticle/house-cli.ts";
 import { Manifest } from "./canticle/manifest.ts";
 import { runConnectorEcho } from "./connector/echo.ts";
 import { Daemon } from "./daemon.ts";
+import { databaseLockPath, lockDatabase } from "./db-lock.ts";
 import { LETTER_HINT, hookInput } from "./letters.ts";
 import { DiscordGateway } from "./gateway.ts";
 import { watchdogOutcome } from "./watchdog.ts";
@@ -57,7 +63,9 @@ import { runSend } from "./send.ts";
 import { runStatus } from "./status-cli.ts";
 import { listenTcp, listenUnix } from "./server.ts";
 import { ancestorPids, ChannelShim, TOOLS } from "./shim.ts";
+import { toolsForTarget } from "./targets.ts";
 import { EventStore } from "./store.ts";
+import { timeText } from "./store-recovery.ts";
 import type { DiscordMessage } from "./types.ts";
 
 const USAGE = `frond-ear — Discord Gateway ear for long-running Claude Code sessions
@@ -98,6 +106,12 @@ usage:
                                       stdin, prints nothing on any failure and exits 0, except exit 2 when
                                       the session's hold_compaction blocks an auto compaction under
                                       FROND_EAR_HOLD_CEILING tokens (#107; unset: never blocks)
+  frond-ear compact-seam --ear <name> --hook
+                                      for a Stop hook (#176): tells the daemon this session's turn ended, the
+                                      seam an armed request_compaction waits for (it then reads the ear's own
+                                      configured tmux pane and types /compact only when it reads idle). Reads
+                                      session_id and hook_event_name on stdin; prints nothing on stdout;
+                                      always exits 0. Without --hook: --session <id> names the session
   frond-ear pressure --hook [--ear <name>] [--bands 150k,200k,300k,450k,650k]
                                       context pressure for a PostToolUse / UserPromptSubmit / Stop hook: reads
                                       the transcript's latest token usage and adds one line to the session's
@@ -127,7 +141,18 @@ usage:
                                       print one page (128 rows) of an ear's canticle receiver coverage (#150;
                                       config canticle.coverage, off by default) as coverage-export/0: intervals
                                       this ear could observe each tuned station:stream, at one captured cut T.
-                                      evidence or unknown only, never quiet; times, reasons and counters only
+                                      evidence or unknown only, never quiet; times, reasons and counters only.
+                                      With canticle.coverage.signals, coverage-export/1: /0 plus signal accounting
+  frond-ear coverage-signals --ear <name> --subject station:stream [--after <c>]
+                                      print one page (128 rows) of one window's admission cursor (#150 slice 2;
+                                      canticle.coverage.signals) as coverage-signals/1: each novel or expired
+                                      arrival's identity metadata, never payload; a dropped row refuses the page
+  frond-ear coverage-validate [--file <coverage.db>] [--keep]
+                                      would coverage.db restore at this daemon's next start? Copies it read-only
+                                      (SQLite backup, -wal included) and checks the copy: rows (OK, or REFUSED with
+                                      each refused row's table, rowid, id and columns, never a value) and start (as
+                                      this environment's daemon: would restore, or would refuse and why) (#164).
+                                      Exit 0 the start would restore, 1 it would not, 2 unreadable
   frond-ear inject --chat <id> --author <id> [--guild <id>] [--name <n>] [--bot] [--mention] <text…>
                                       push a synthetic MESSAGE_CREATE (dry-run or FROND_EAR_ALLOW_INJECT=1)
   frond-ear connector-echo [--public-url https://<host>] [--auth none|bearer|oauth] …
@@ -155,7 +180,44 @@ async function runDaemon(argv: string[]): Promise<void> {
   // wake_on's read-only token (#111): only in the daemon, never logged or passed on.
   const githubToken = readGithubToken(env);
   const logger = new StructuredLogger(undefined, token ? [token] : []);
-  const store = new EventStore(runtime.databasePath);
+  // Before the first write (F1): opening the store migrates, prunes, and the daemon
+  // repairs and reconciles. A second daemon must refuse here, not at the socket.
+  const databaseLock = lockDatabase(runtime.databasePath);
+  // The real path the lock was taken for: the store, its sidecars and the lock agree on
+  // one name for the ledger.
+  const databasePath = databaseLock?.database ?? runtime.databasePath;
+  // #115: the store opens (and a corrupt one is set aside, and pending reset markers are
+  // read) only under the lock, at the locked canonical path: the quarantine and its
+  // marker sit beside the database the lock names, and no second daemon can race the
+  // set-aside or record the same reset.
+  const store = new EventStore(databasePath);
+  if (store.reset) {
+    // #115: said once here, and in ear_status for as long as the record stands.
+    logger.log("warn", "store.set_aside", {
+      keptAt: store.reset.keptAt,
+      moved: store.reset.moved,
+      // SQLite's own words or quick_check's page findings, never ledger text ("error"
+      // is a key the logger redacts wholesale).
+      found: store.reset.error,
+    });
+  }
+  if (store.ignoredMarkers.length > 0) {
+    // Pending reset markers not believed (malformed, or naming no moved database):
+    // reported, never acted on, and they never stop a healthy store's start.
+    logger.log("warn", "store.reset_markers_ignored", {
+      count: store.ignoredMarkers.length,
+      markers: store.ignoredMarkers,
+    });
+  }
+  for (const reset of store.recovered) {
+    // A reset an earlier start set aside but never recorded, read back from its marker.
+    logger.log("warn", "store.reset_recovered", {
+      keptAt: reset.keptAt,
+      marker: reset.recoveredFrom,
+      setAsideAt: timeText(reset.at),
+      found: reset.error,
+    });
+  }
   const pruned = store.prune(config.limits.retentionMs);
 
   let gateway: DiscordGateway | undefined;
@@ -175,7 +237,7 @@ async function runDaemon(argv: string[]): Promise<void> {
   // file beside the database; the source's ordered steps are its only input.
   const coveragePath = join(dirname(runtime.databasePath), "coverage.db");
   let coverage: CoverageRecorder | undefined;
-  /** Why coverage was refused at this start, when its file belongs to another daemon. */
+  /** Why coverage was refused at this start: its file is another daemon's, or won't open. */
   let coverageRefused: string | undefined;
   if (canticle && config.canticle?.coverage?.enabled) {
     // The file is this daemon's alone (🌿 on #152): its database and endpoint name it.
@@ -186,23 +248,39 @@ async function runDaemon(argv: string[]): Promise<void> {
         ? `${endpointTcp.host}:${endpointTcp.port}`
         : runtime.socketPath,
     });
+    // Coverage never stops the daemon from starting (🌿's P3 on #163): a file another daemon
+    // owns, or one that can't be opened (corrupt, truncated, unreadable), refuses coverage for
+    // this start, says why, and the ear runs without it. A file that opens but whose history
+    // can't be read is the recorder's own case: it refuses writes and says `restore_failed`.
     let coverageStore: CoverageStore | undefined;
     try {
       coverageStore = new CoverageStore(coveragePath, owner);
-    } catch (error) {
-      if (!(error instanceof CoverageOwnerError)) throw error;
-      coverageRefused = error.message;
-      logger.log("error", "canticle.coverage_refused", {
-        reason: error.message,
-      });
-    }
-    if (coverageStore !== undefined) {
       coverage = new CoverageRecorder({
         store: coverageStore,
         contract: canticle.coverageContract,
         ears: Object.keys(config.ears),
         withhold: (name) => identityShape(name) !== null,
+        signals: config.canticle?.coverage?.signals === true,
+        logger,
       });
+    } catch (error) {
+      coverage = undefined;
+      try {
+        coverageStore?.close();
+      } catch {
+        // Already closed, or never opened: nothing more to release.
+      }
+      coverageRefused =
+        error instanceof CoverageOwnerError
+          ? error.message
+          : // SQLite's fixed word for the result code, never its message: a message can quote
+            // the file (a trigger's text, a table's name; 🌿 on #166, frond-ear#164).
+            `coverage.db could not be opened (${coverageErrorWord(error)})`;
+      logger.log("error", "canticle.coverage_refused", {
+        reason: coverageRefused,
+      });
+    }
+    if (coverage !== undefined) {
       canticle.setCoverageHooks(coverage);
       coverage.start();
     }
@@ -248,6 +326,11 @@ async function runDaemon(argv: string[]): Promise<void> {
       runtime.databasePath,
       `${runtime.databasePath}-wal`,
       `${runtime.databasePath}-shm`,
+      databaseLockPath(runtime.databasePath),
+      ...(databasePath === runtime.databasePath
+        ? []
+        : [databasePath, `${databasePath}-wal`, `${databasePath}-shm`]),
+      ...(databaseLock ? [databaseLock.path] : []),
       coveragePath,
       `${coveragePath}-wal`,
       `${coveragePath}-shm`,
@@ -280,6 +363,20 @@ async function runDaemon(argv: string[]): Promise<void> {
             cursor?: string;
           }) => {
             const result = coverage!.exportPage(request);
+            return result.ok
+              ? { ok: true, text: JSON.stringify(result.doc) }
+              : { ok: false, text: result.text };
+          },
+        }
+      : {}),
+    ...(coverage?.signals
+      ? {
+          canticleSignals: (request: {
+            ear: string;
+            subject: string;
+            after?: string;
+          }) => {
+            const result = coverage!.signalsPage(request);
             return result.ok
               ? { ok: true, text: JSON.stringify(result.doc) }
               : { ok: false, text: result.text };
@@ -340,16 +437,12 @@ async function runDaemon(argv: string[]): Promise<void> {
   let reloadTimer: NodeJS.Timeout | undefined;
   const watcher = watchConfigFile(runtime.configPath, () => {
     clearTimeout(reloadTimer);
-    reloadTimer = setTimeout(() => {
-      try {
-        daemon.reloadConfig(loadConfigFile(runtime.configPath));
-        logger.log("info", "config.reloaded");
-      } catch (error) {
-        logger.log("error", "config.reload_rejected", {
-          reason: error instanceof Error ? error.message : "unknown",
-        });
-      }
-    }, 250);
+    // A refused file leaves the running config in force, and says so where the session and
+    // doctor look until a reload is taken (#189).
+    reloadTimer = setTimeout(
+      () => reloadConfigFile(daemon, runtime.configPath, logger),
+      250,
+    );
   });
   const pruneTimer = setInterval(() => daemon.prune(), 60 * 60 * 1_000);
   pruneTimer.unref();
@@ -370,6 +463,7 @@ async function runDaemon(argv: string[]): Promise<void> {
     server.close();
     void daemon.shutdown().then(({ drained }) => {
       store.close();
+      databaseLock?.release();
       logger.log("info", "daemon.stopped", { code, drained });
       process.exitCode = code;
       setTimeout(() => process.exit(code), 500).unref();
@@ -592,6 +686,80 @@ async function runPrecompact(argv: string[]): Promise<void> {
     process.exitCode = hook ? 0 : 1;
   }
 }
+
+/**
+ * A Stop hook's seam (#176): this session's turn ended. Under --hook it reads the hook's
+ * JSON on stdin, prints nothing on stdout (a Stop hook's stdout could be read as a
+ * decision), says any problem on stderr, and always exits 0, so it can never hold a
+ * turn open or block one. The daemon decides everything else.
+ */
+async function runCompactSeam(argv: string[]): Promise<void> {
+  const hookRequested = argv.includes("--hook");
+  let values: { ear?: string; session?: string; hook?: boolean };
+  try {
+    ({ values } = parseArgs({
+      args: argv,
+      options: {
+        ear: { type: "string" },
+        session: { type: "string" },
+        hook: { type: "boolean" },
+      },
+    }));
+  } catch (error) {
+    process.stderr.write(
+      `frond-ear compact-seam: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+    process.exitCode = hookRequested ? 0 : 1;
+    return;
+  }
+  const hook = values.hook === true;
+  let sessionId = hook ? undefined : values.session;
+  let event = hook ? undefined : "Stop";
+  if (hook && !process.stdin.isTTY) {
+    try {
+      const raw = await readStdin(64 * 1024, SEAM_STDIN_MS);
+      sessionId = hookInput(raw).sessionId;
+      const parsed = JSON.parse(raw) as { hook_event_name?: unknown };
+      event =
+        typeof parsed.hook_event_name === "string"
+          ? parsed.hook_event_name
+          : undefined;
+    } catch {
+      // Unreadable stdin names no session; the daemon takes no seam without one.
+    }
+  }
+  const ear = values.ear ?? process.env.FROND_EAR_EAR;
+  try {
+    if (!ear) {
+      throw new Error("compact-seam needs --ear <name> (or FROND_EAR_EAR)");
+    }
+    const result = await request(
+      {
+        type: "compact_seam",
+        ear,
+        ...(sessionId ? { sessionId } : {}),
+        ...(event ? { event } : {}),
+      },
+      process.env,
+      SEAM_DAEMON_MS,
+    );
+    if (!hook || !result.ok) {
+      process.stderr.write(`frond-ear compact-seam: ${result.text}\n`);
+    }
+    process.exitCode = result.ok || hook ? 0 : 1;
+  } catch (error) {
+    process.stderr.write(
+      `frond-ear compact-seam: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+    process.exitCode = hook ? 0 : 1;
+  }
+  if (hook) {
+    // Our own stdin may never end; nothing else is left to wait for.
+    process.stdin.destroy();
+  }
+}
+const SEAM_STDIN_MS = 1_000;
+const SEAM_DAEMON_MS = 2_000;
 
 /** The PreCompact hook's whole run, its stdin read and its daemon ask (#107). */
 const PRECOMPACT_DEADLINE_MS = 4_000;
@@ -938,7 +1106,7 @@ function runCopilotExtension(argv: string[]): void {
   const tcp = tcpTarget(env);
   const config = {
     ear,
-    tools: TOOLS,
+    tools: toolsForTarget("copilot-extension", TOOLS),
     ...(tcp
       ? {
           tcp,
@@ -959,6 +1127,13 @@ function runCopilotExtension(argv: string[]): void {
     `installed frond-ear Copilot extension for ear "${ear}" in ${dir}\n` +
       `set ears.${ear}.target to "copilot-extension" in the daemon config, then start: copilot --experimental\n`,
   );
+}
+
+/** What a coverage open failure may say: SQLite's fixed word, or the error's kind. Never its text. */
+function coverageErrorWord(error: unknown): string {
+  const errstr = (error as { errstr?: unknown } | null)?.errstr;
+  if (typeof errstr === "string") return `sqlite: ${errstr}`;
+  return error instanceof Error ? error.name : "error";
 }
 
 async function main(): Promise<void> {
@@ -1008,6 +1183,9 @@ async function main(): Promise<void> {
       return;
     case "precompact":
       await runPrecompact(rest);
+      return;
+    case "compact-seam":
+      await runCompactSeam(rest);
       return;
     case "pressure":
       process.exitCode = await runPressureCommand(rest, {
@@ -1059,6 +1237,20 @@ async function main(): Promise<void> {
       return;
     case "coverage-export":
       process.exitCode = await runCoverageExport(rest, {
+        stdout: process.stdout,
+        stderr: process.stderr,
+        env: process.env,
+      });
+      return;
+    case "coverage-signals":
+      process.exitCode = await runCoverageSignals(rest, {
+        stdout: process.stdout,
+        stderr: process.stderr,
+        env: process.env,
+      });
+      return;
+    case "coverage-validate":
+      process.exitCode = await runCoverageValidate(rest, {
         stdout: process.stdout,
         stderr: process.stderr,
         env: process.env,

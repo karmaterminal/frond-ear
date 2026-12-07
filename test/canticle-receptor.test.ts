@@ -8,12 +8,18 @@ import test from "node:test";
 
 import * as cbor from "../src/canticle/cbor.ts";
 import { streamId } from "../src/canticle/ids.ts";
+import {
+  MARK_SAVE_BEACONS,
+  MARK_SAVE_MS,
+  OFFSET_SAMPLES,
+  type SafetyState,
+} from "../src/canticle/listener.ts";
 import { Manifest } from "../src/canticle/manifest.ts";
 import { CanticleReceptor, type StateStore } from "../src/canticle/receptor.ts";
 import { parseConfig, type CanticleConfig } from "../src/config.ts";
 import { StructuredLogger } from "../src/logger.ts";
 import { EventStore } from "../src/store.ts";
-import { KIND_ITEM, SIGN_DOMAIN } from "../src/canticle/wire.ts";
+import { KIND_BEACON, KIND_ITEM, SIGN_DOMAIN } from "../src/canticle/wire.ts";
 
 const vectors = JSON.parse(
   readFileSync(
@@ -136,6 +142,8 @@ const config = (over: Partial<CanticleConfig> = {}): CanticleConfig => ({
   port: 0, // tests bind an ephemeral port
   binding: "lan",
   tune: { gloss: ["*:chatter"], other: ["test2:chatter"] },
+  autoTune: [],
+  allowStandingWake: false,
   source: "embedded",
   hostSocket: "/nonexistent/canticle.sock",
   wakeKeys: [],
@@ -278,6 +286,9 @@ test("config: canticle defaults and validation", () => {
     port: 9999,
     binding: "lan",
     tune: { gloss: ["*:ops.fleet"] },
+    // binary-canticle#119 slice 1: no rules, and no standing wake allowance, unless set.
+    autoTune: [],
+    allowStandingWake: false,
     source: "embedded",
     hostSocket: c.canticle!.hostSocket,
     wakeKeys: [],
@@ -763,4 +774,210 @@ test("receptor: stop() survives a failing store; live() ignores prototype keys",
   assert.doesNotThrow(() => receptor.stop());
   for (const ear of ["__proto__", "constructor", "toString"])
     assert.deepEqual(receptor.live(ear), []);
+});
+
+// ---- binary-canticle#191 (RFC-0001 §8.2): a moved beacon mark is saved within MARK_SAVE_MS plus
+// one tick, or before the next datagram once it is MARK_SAVE_BEACONS past its saved value,
+// whichever comes first. Counted by bseq distance, so beacons lost on the way count too.
+
+const HOUR = 3_600_000;
+const TICK = 1_000; // the receptor's TICK_MS
+const STATE = "canticle.listener_state";
+const KID = kid.toString("hex");
+
+function beacon(bseq: number, wallclock: number, periodMs = 1_000): Uint8Array {
+  const m: cbor.CborMap = new Map();
+  const fields: Record<number, cbor.CborValue | number> = {
+    1: 1,
+    2: bseq,
+    3: wallclock,
+    4: periodMs,
+    5: "canticle-regulation/1",
+    6: [],
+    8: 16_000,
+  };
+  for (const [k, v] of Object.entries(fields))
+    m.set(BigInt(k), typeof v === "number" ? BigInt(v) : v);
+  const unsigned = Buffer.concat([
+    Buffer.from([0x42, 0x43, 2, KIND_BEACON]),
+    kid,
+    cbor.encode(m),
+  ]);
+  const sig = sign(null, Buffer.concat([SIGN_DOMAIN, unsigned]), sk);
+  return new Uint8Array(Buffer.concat([unsigned, sig]));
+}
+
+interface Durable {
+  value: string | undefined;
+  journal: string[];
+}
+const durable = (s: MemoryStore): Durable => ({
+  value: s.values.get(STATE),
+  journal: s.runtimeJournal(STATE),
+});
+function storeFrom(d: Durable): MemoryStore {
+  const s = new MemoryStore();
+  if (d.value !== undefined) s.values.set(STATE, d.value);
+  if (d.journal.length > 0) s.journals.set(STATE, [...d.journal]);
+  return s;
+}
+
+/**
+ * A station beaconing every `periodMs` into a receptor, polled every `pollMs` and ticked every
+ * TICK_MS, as the daemon runs it. Returns the moment with the most beacons heard since the store
+ * was last written, the store as it was then, those beacons, and the writes (journal appends and
+ * checkpoints) and beacons in the run.
+ */
+function worstCrash(periodMs: number, runMs = 40_000, pollMs = 50) {
+  const store = new MemoryStore();
+  const now = { t: T0 };
+  const { receptor, tick } = harness(store, now);
+  let writes = 0;
+  let beacons = 0;
+  let bseq = 0;
+  let next = T0;
+  let seen = 0;
+  let window: Uint8Array[] = [];
+  let worst = { t: T0, state: durable(store), lost: [] as Uint8Array[] };
+  const check = () => {
+    const w = store.appends + store.checkpoints;
+    if (w !== seen) {
+      writes += w - seen;
+      seen = w;
+      window = [];
+    } else if (window.length > worst.lost.length) {
+      worst = { t: now.t, state: durable(store), lost: [...window] };
+    }
+  };
+  for (let t = T0; t < T0 + runMs; t += TICK) {
+    for (let u = t; u < t + TICK; u += pollMs) {
+      now.t = u;
+      for (; next <= u; next += periodMs) {
+        const f = beacon(++bseq, u, periodMs);
+        receptor.receive(f);
+        window.push(f);
+        beacons += 1;
+        check();
+      }
+    }
+    now.t = t + TICK - 1;
+    tick();
+    check();
+  }
+  return { ...worst, writes, beacons };
+}
+
+/**
+ * Crash at the worst moment of `worstCrash`, restart from the store as it was, and play the
+ * beacons it lost plus an item sung at the crash and captured, all an hour later.
+ */
+function crashAndReplay(periodMs: number) {
+  const { t, state, lost } = worstCrash(periodMs);
+  const store = storeFrom(state);
+  const { receptor } = harness(store, { t: t + HOUR });
+  for (const f of [...lost, item({ seq: 10_000, issued: t })])
+    receptor.receive(f);
+  const { items } = (receptor.status() as { counts: { items: number } }).counts;
+  receptor.stop();
+  const saved = JSON.parse(store.values.get(STATE)!) as SafetyState;
+  return { lost: lost.length, items, floor: saved.beacons![KID]![2] };
+}
+
+test("#191: a crash at a 500 ms beacon period cannot roll the δ̂ floor out", () => {
+  // §8.3 allows 500 ms. With a mark saved only every MARK_SAVE_MS, a crash just before a save
+  // loses 16 or more beacons; played back an hour later they replace every kept δ̂ sample, and a
+  // captured item lands as fresh. The count bound (MARK_SAVE_BEACONS < 16) keeps an honest one.
+  const r = crashAndReplay(500);
+  const seen = `lost ${r.lost} beacons, δ̂ floor ${r.floor} ms`;
+  assert.equal(r.items, 0, `the captured item landed (${seen})`);
+  assert.ok(r.lost < OFFSET_SAMPLES, seen);
+  assert.equal(r.floor, 0, seen);
+});
+
+test("#191: a crash at longer beacon periods cannot roll the δ̂ floor out", () => {
+  for (const period of [1_000, 625]) {
+    const r = crashAndReplay(period);
+    const seen = `${period} ms: lost ${r.lost} beacons, δ̂ floor ${r.floor} ms`;
+    assert.equal(r.items, 0, `the captured item landed (${seen})`);
+    assert.equal(r.floor, 0, seen);
+  }
+});
+
+test("#191: marks are not saved on every beacon", () => {
+  // The count bound costs one save per MARK_SAVE_BEACONS of a key's mark, not one per beacon.
+  for (const period of [500, 1_000]) {
+    const { lost, writes, beacons } = worstCrash(period, 60_000);
+    const k = MARK_SAVE_BEACONS;
+    assert.ok(lost.length <= k - 1, `${period} ms: ${lost.length} unsaved`);
+    assert.ok(
+      writes <= Math.floor(beacons / k) + 60_000 / MARK_SAVE_MS + 2,
+      `${period} ms: ${writes} writes for ${beacons} beacons`,
+    );
+    assert.ok(writes < beacons / 2, `${period} ms: ${writes} writes`);
+  }
+});
+
+test("#191: a burst of beacons with no tick between saves the mark every K", () => {
+  // The daemon hears datagrams one at a time, but nothing ticks inside a burst: the count bound
+  // must hold there too, not wait for the next tick.
+  const store = new MemoryStore();
+  const now = { t: T0 };
+  const saved: number[] = [];
+  const append = store.appendRuntimeJournal.bind(store);
+  const checkpoint = store.checkpointRuntimeState.bind(store);
+  const markOf = (v: string) => {
+    const m = (JSON.parse(v) as SafetyState).beacons?.[KID];
+    if (m !== undefined) saved.push(Number(m[1]));
+  };
+  store.appendRuntimeJournal = (name: string, value: string) => {
+    markOf(value);
+    append(name, value);
+  };
+  store.checkpointRuntimeState = (name: string, value: string) => {
+    markOf(value);
+    checkpoint(name, value);
+  };
+  const { receptor } = harness(store, now);
+  for (let n = 1; n <= 20; n += 1) {
+    now.t = T0 + n;
+    receptor.receive(beacon(n, T0 + n, 500));
+  }
+  const k = MARK_SAVE_BEACONS;
+  const marks = [...saved, 20]; // what was saved, then where the mark is now
+  const gaps = marks.map((b, i) => b - (i === 0 ? 0 : marks[i - 1]!));
+  assert.ok(Math.max(...gaps) <= k, `saved at ${saved.join(",")}`);
+  assert.ok(20 - saved.at(-1)! < k, "the rest waits for MARK_SAVE_MS, under K");
+  assert.ok(saved.length < 20 / 2, "not a save per beacon");
+});
+
+test("#191: a count-bound save that fails fails closed, and the next tick recovers it", () => {
+  const store = new MemoryStore();
+  const now = { t: T0 };
+  const checkpoint = store.checkpointRuntimeState.bind(store);
+  let failing = true;
+  let tries = 0;
+  store.checkpointRuntimeState = (name: string, value: string) => {
+    tries += 1;
+    if (failing) throw new Error("disk full");
+    checkpoint(name, value);
+  };
+  const { receptor, tick } = harness(store, now);
+  for (let n = 1; n < MARK_SAVE_BEACONS; n += 1)
+    receptor.receive(beacon(n, T0 + n, 500));
+  assert.deepEqual(receptor.health(), { state: "ok" }, "nothing due yet");
+  receptor.receive(beacon(MARK_SAVE_BEACONS, T0 + MARK_SAVE_BEACONS, 500));
+  assert.equal(receptor.health().state, "failed");
+  assert.equal(tries, 1);
+  for (let n = MARK_SAVE_BEACONS + 1; n <= 20; n += 1)
+    receptor.receive(beacon(n, T0 + n, 500));
+  assert.equal(
+    tries,
+    1,
+    "a failing store is retried by the tick, not per datagram",
+  );
+  failing = false;
+  tick();
+  assert.deepEqual(receptor.health(), { state: "ok" });
+  const saved = JSON.parse(store.values.get(STATE)!) as SafetyState;
+  assert.equal(saved.beacons![KID]![1], "20");
 });
