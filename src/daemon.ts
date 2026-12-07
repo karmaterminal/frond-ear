@@ -1337,8 +1337,8 @@ export class Daemon {
         // own, else the one for every chat) may lapse before the next attach,
         // which narrows by the attention then (#193): until then only the config
         // narrows it, so a silence that lapses first holds nothing given back
-        // (and an overflow meanwhile counts those rows as the config has them).
-        // A choice without a ttl stands until a session holds the ear.
+        // (an overflow meanwhile still drops those rows as offered, #194). A
+        // choice without a ttl stands until a session holds the ear.
         const overrides = this.store.attentionOverrides(ear, this.clock.now());
         const governing =
           overrides.find((item) => item.scope === chatId) ??
