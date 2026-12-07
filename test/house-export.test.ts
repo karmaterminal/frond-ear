@@ -187,7 +187,6 @@ function setup(
     canticle: {
       enabled: true,
       source: "host-daemon",
-      state: "connected",
       hostSocket: "/nonexistent/canticle.sock",
       manifestPath,
       tune: { [ear]: tune },
