@@ -1318,8 +1318,8 @@ export class Daemon {
   /**
    * Re-validates undelivered events against the current routing. A chat that
    * is no longer bound to the ear holding its events is revoked (dropped, never
-   * delivered to the old ear); a chat that became silent keeps its events as
-   * inbox-only. Other mode changes do not reclassify rows already admitted.
+   * delivered to the old ear); the rest are narrowed to the chat's mode, so one
+   * that became silent keeps its events as inbox-only. Nothing is promoted.
    */
   private reconcileRouting(): void {
     for (const { ear, chatId } of this.store.pendingChats()) {
@@ -1332,9 +1332,21 @@ export class Daemon {
           revoked,
         });
       } else {
-        // Narrow waiting rows to the effective mode (configured, further
-        // narrowed by the session's own attention); never promote.
-        const effective = this.effectiveMode(ear, chatId);
+        // The configured mode, further narrowed by the session's own attention.
+        // For an ear nobody holds, a choice with a ttl governing the chat (its
+        // own, else the one for every chat) may lapse before the next attach,
+        // which narrows by the attention then (#193): until then only the config
+        // narrows it, so a silence that lapses first holds nothing given back
+        // (an overflow meanwhile still drops those rows as offered, #194). A
+        // choice without a ttl stands until a session holds the ear.
+        const governing = this.governingChoice(ear, chatId);
+        const lapses =
+          !this.attached.has(ear) &&
+          governing !== undefined &&
+          governing.expiresAt !== null;
+        const effective = lapses
+          ? this.chatMode(chatId)
+          : this.effectiveMode(ear, chatId);
         if (effective && effective !== "room") {
           this.store.narrowPending(ear, chatId, effective);
         }
@@ -1956,6 +1968,7 @@ export class Daemon {
       // back to be closed; shutdown already reverted unconfirmed batches.
       if (!this.stopped) {
         const reverted = this.revertUnconfirmed(ear);
+        this.narrowStanding(ear);
         this.logger.log("info", "ear.detached", { ear, reverted });
         this.armWakes();
       }
@@ -2301,6 +2314,11 @@ export class Daemon {
       this.detach(previous);
     }
     this.revertUnconfirmed(ear);
+    // What was given back, here or when a session let go, went back by the wake it came in
+    // with (a detach narrows it by a choice without a ttl, #194): it is narrowed to the
+    // attention now, before anything flushes, so a silence or mentions chosen after its push
+    // holds it as it holds what comes in (#193).
+    this.narrowWaiting(ear);
     const nonce = this.config.ears[ear]?.attachCanary
       ? (this.options.nonce ?? (() => randomBytes(6).toString("hex")))()
       : null;
@@ -4955,16 +4973,7 @@ export class Daemon {
       this.store.setAttention(ear, scope, requested as Mode, expiresAt);
     }
     // Rows already waiting are narrowed too, so the choice takes effect now.
-    let narrowed = 0;
-    for (const pending of this.store.pendingChats()) {
-      if (pending.ear !== ear) {
-        continue;
-      }
-      const effective = this.effectiveMode(ear, pending.chatId);
-      if (effective) {
-        narrowed += this.store.narrowPending(ear, pending.chatId, effective);
-      }
-    }
+    const narrowed = this.narrowWaiting(ear);
     this.store.increment("attention_changes");
     this.logger.log("info", "ear.attention", { ear, scope, mode: requested });
     this.tick();
@@ -5952,6 +5961,55 @@ export class Daemon {
           ceiling,
           this.store.attentionFor(ear, chatId, this.clock.now()),
         );
+  }
+
+  /** The session's choice that governs `chatId`: the chat's own, else the one for every chat. */
+  private governingChoice(
+    ear: string,
+    chatId: string,
+  ): { scope: string; mode: Mode; expiresAt: number | null } | undefined {
+    const overrides = this.store.attentionOverrides(ear, this.clock.now());
+    return (
+      overrides.find((item) => item.scope === chatId) ??
+      overrides.find((item) => item.scope === "*")
+    );
+  }
+
+  /**
+   * For an ear nobody holds: narrows what waits in each chat by its governing choice, when that
+   * choice has no ttl. Such a choice stands until a session holds the ear, so what a detach gave
+   * back waits, and overflows, as that choice has it (#194). Nothing else is applied here: one
+   * with a ttl may lapse first (#193), and a reload may widen the config again, so the attach
+   * narrows by both as they are then.
+   */
+  private narrowStanding(ear: string): void {
+    for (const pending of this.store.pendingChats()) {
+      if (pending.ear !== ear) {
+        continue;
+      }
+      const governing = this.governingChoice(ear, pending.chatId);
+      if (governing !== undefined && governing.expiresAt === null) {
+        this.store.narrowPending(ear, pending.chatId, governing.mode);
+      }
+    }
+  }
+
+  /**
+   * Narrows every row waiting for `ear` to its chat's effective mode now (silent: inbox only;
+   * mentions: the unaddressed as context), never promoting one. Returns how many rows.
+   */
+  private narrowWaiting(ear: string): number {
+    let narrowed = 0;
+    for (const pending of this.store.pendingChats()) {
+      if (pending.ear !== ear) {
+        continue;
+      }
+      const effective = this.effectiveMode(ear, pending.chatId);
+      if (effective) {
+        narrowed += this.store.narrowPending(ear, pending.chatId, effective);
+      }
+    }
+    return narrowed;
   }
 
   private attentionView(ear: string): {
