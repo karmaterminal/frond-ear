@@ -3909,13 +3909,14 @@ export class EventStore {
    * Oldest context goes first, then offered rows the model already received
    * but never acted on, then silent-channel rows, then queued, so wake-worthy
    * traffic that has not been delivered is the last to be dropped. A row given
-   * back that waits `queued` again (or `stored`, once a silence holds it) was
-   * offered all the same: it goes with the offered rows, before any never offered
-   * (#194).
+   * back was offered all the same, so it goes before any row of its kind never
+   * offered (#194): waiting `queued` again (or `stored`, once a silence holds
+   * it), with the offered rows; as `context`, before the rest of the context.
    */
   public capPending(ear: string, max: number): number {
     let dropped = 0;
     for (const tier of [
+      "state = 'context' AND given_back = 1",
       "state = 'context'",
       "(state = 'offered' OR (given_back = 1 AND state IN ('queued', 'stored')))",
       "state = 'stored'",

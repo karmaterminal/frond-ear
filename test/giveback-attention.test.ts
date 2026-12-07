@@ -583,11 +583,12 @@ test("a silence that lapsed before the give-back narrows nothing: the batch goes
 
 // ---- under overflow ---------------------------------------------------------------------
 
-// A given-back row was offered once. An overflow drops it as it drops a row still offered: after
-// ambient context, before any stored or queued row nobody was offered, whatever state it waits in
-// until the attach narrows it. 🌊's review of #194 found a silence without a ttl left it `queued`
+// A given-back row was offered once. An overflow drops it before any row of its kind nobody was
+// offered: `queued` or `stored`, it goes with the rows still offered; as `context`, before the
+// context nobody was offered. 🌊's review of #194 found a silence without a ttl left it `queued`
 // after a detach, so an overflow dropped a newer message nobody had been offered first, a
-// `stored` one; with a ttl (J2) it waits `queued` by design, since the silence may lapse first.
+// `stored` one. A choice without a ttl now narrows it at the detach, as a reload does; with a ttl
+// (J2) it waits by its wake for the attach, since the choice may lapse first.
 
 /** Two messages heard in ROOM while nobody holds the ear: one more than the cap of 3 holds. */
 function overflow(h: Harness): void {
@@ -616,6 +617,131 @@ async function assertGivenBackDropped(h: Harness, shim: Shim): Promise<void> {
     "the overflow took the oldest row the session was offered",
   );
 }
+
+// What the detach leaves waiting: narrowed by the choice that governs the chat (its own, else the
+// one for every chat) when that choice has no ttl, as a reload while nobody holds the ear does;
+// left by its wake for the attach when it has one.
+for (const [label, choices, expected] of [
+  ["a silence for every chat without a ttl", [{ mode: "silent" }], "stored"],
+  [
+    "a silence for every chat with a ttl",
+    [{ mode: "silent", ttl_seconds: 60 }],
+    "queued",
+  ],
+  ["mentions for every chat without a ttl", [{ mode: "mentions" }], "context"],
+  [
+    "mentions for every chat with a ttl",
+    [{ mode: "mentions", ttl_seconds: 60 }],
+    "queued",
+  ],
+  [
+    "the chat's own silence without a ttl, under mentions with a ttl for every chat",
+    [
+      { mode: "mentions", ttl_seconds: 60 },
+      { chat_id: ROOM, mode: "silent" },
+    ],
+    "stored",
+  ],
+  [
+    "the chat's own silence with a ttl, under a silence without one for every chat",
+    [{ mode: "silent" }, { chat_id: ROOM, mode: "silent", ttl_seconds: 60 }],
+    "queued",
+  ],
+] as const) {
+  test(`under ${label}, the detach leaves the given-back chatter ${expected} (#194)`, async () => {
+    const h = harness();
+    try {
+      const first = h.attach("scribe", { sessionId: A });
+      pushChatter(h, first);
+      for (const choice of choices) {
+        await h.call(first, "set_attention", { ...choice });
+      }
+      first.close();
+      const counts = h.store.stateCounts("scribe");
+      assert.deepEqual(
+        {
+          queued: counts.queued,
+          context: counts.context,
+          stored: counts.stored,
+        },
+        { queued: 0, context: 0, stored: 0, [expected]: 2 },
+      );
+    } finally {
+      h.dispose();
+    }
+  });
+}
+
+// Under mentions the given-back chatter is context at the next attach. Without a ttl it is
+// narrowed at the detach, so it overflows with context, before the context nobody was offered,
+// whether or not a reload came first (the independent review's F1 on #194).
+for (const [label, choice] of [
+  ["mentions for every chat without a ttl", { mode: "mentions" }],
+  [
+    "the chat's own mentions without a ttl",
+    { chat_id: ROOM, mode: "mentions" },
+  ],
+] as const) {
+  for (const reload of [false, true]) {
+    test(`under ${label}, an overflow after a detach${reload ? " and a reload" : ""} drops given-back chatter before chatter nobody was offered (#194)`, async () => {
+      const config = testConfig({ limits: { maxPendingPerEar: 3 } });
+      const h = harness(config);
+      try {
+        const first = h.attach("scribe", { sessionId: A });
+        pushChatter(h, first);
+        await h.call(first, "set_attention", { ...choice });
+        first.close();
+        if (reload) {
+          h.daemon.reloadConfig(config);
+        }
+        for (const index of [1, 2]) {
+          // Unaddressed under mentions: context, and nobody was offered it.
+          h.daemon.ingest(
+            message({ channel_id: ROOM, content: `ambient ${index}` }),
+          );
+        }
+        assert.equal(h.store.stateCounts("scribe").dropped, 1);
+        const next = h.attach("scribe", { sessionId: B });
+        h.timers.advance(60_000);
+        assert.deepEqual(batches(next), [], "nothing addressed: nothing wakes");
+        const inbox = await h.call(next, "inbox", {});
+        assert.match(inbox.text, /ambient 1/u, "nobody was offered it");
+        assert.match(inbox.text, /ambient 2/u);
+        assert.match(inbox.text, /chatter two/u);
+        assert.doesNotMatch(inbox.text, /chatter one/u);
+      } finally {
+        h.dispose();
+      }
+    });
+  }
+}
+
+test("mentions with a ttl leaves the give-back to the attach: queued, it outlasts chatter nobody was offered, and goes again when the choice lapses (#194)", async () => {
+  const h = harness(testConfig({ limits: { maxPendingPerEar: 3 } }));
+  try {
+    const first = h.attach("scribe", { sessionId: A });
+    pushChatter(h, first);
+    await h.call(first, "set_attention", { mode: "mentions", ttl_seconds: 60 });
+    first.close();
+    for (const index of [1, 2]) {
+      h.daemon.ingest(
+        message({ channel_id: ROOM, content: `ambient ${index}` }),
+      );
+    }
+    // Ambient context goes first, as before a row still offered: the chatter may wake again.
+    assert.equal(h.store.stateCounts("scribe").dropped, 1);
+    h.clock.advance(61_000);
+    const next = h.attach("scribe", { sessionId: B });
+    const pushed = batches(next);
+    assert.equal(pushed.length, 1, "the chatter goes again, the choice lapsed");
+    const content = pushed[0]?.content ?? "";
+    assert.match(content, /New for you:[\s\S]*chatter one[\s\S]*chatter two/u);
+    assert.match(content, /ambient 2/u, "context rides along");
+    assert.doesNotMatch(content, /ambient 1/u);
+  } finally {
+    h.dispose();
+  }
+});
 
 for (const [label, choice] of [
   ["a silence for every chat without a ttl", { mode: "silent" }],
@@ -777,6 +903,45 @@ for (const reload of [false, true]) {
   });
 }
 
+test("context read back after the give-back, older than it, outlasts given-back chatter narrowed to context (#194)", async () => {
+  const anchor = message({ author: { id: BOT } });
+  const missed = message({ content: "missed in the outage" }); // unaddressed in a mentions chat
+  const channel: DiscordMessage[] = [anchor];
+  const h = harness(testConfig({ limits: { maxPendingPerEar: 3 } }), {
+    history: (channelId, limit) =>
+      [...(channelId === CHANNEL ? channel : [])]
+        .reverse()
+        .slice(0, limit)
+        .map(({ guild_id: _unused, ...item }) => item),
+  });
+  try {
+    assert.equal(h.daemon.ingest(anchor), "rejected", "its own: heard only");
+    const first = h.attach("scribe", { sessionId: A });
+    pushChatter(h, first); // newer than the message missed in CHANNEL
+    await h.call(first, "set_attention", { mode: "mentions" });
+    first.close(); // the chatter waits as context, given back
+    channel.push(missed);
+    h.daemon.gatewayReady();
+    for (let index = 0; index < 10; index += 1) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    assert.equal(h.store.counters().catch_up_read, 1, "read back");
+    h.daemon.ingest(message({ channel_id: ROOM, content: "ambient, live" }));
+    assert.equal(h.store.stateCounts("scribe").dropped, 1);
+    const inbox = await h.call(
+      h.attach("scribe", { sessionId: B }),
+      "inbox",
+      {},
+    );
+    assert.match(inbox.text, /missed in the outage/u, "nobody was offered it");
+    assert.match(inbox.text, /ambient, live/u);
+    assert.match(inbox.text, /chatter two/u);
+    assert.doesNotMatch(inbox.text, /chatter one/u);
+  } finally {
+    h.dispose();
+  }
+});
+
 test("with no choice at all, an overflow drops given-back chatter before a silent channel's message nobody was offered (#194)", async () => {
   const h = harness(testConfig({ limits: { maxPendingPerEar: 3 } }));
   try {
@@ -828,9 +993,14 @@ test("ambient context still overflows before what was given back, as it does bef
 test("a store from before the mark opens with it: its rows read as never given back (#194)", async () => {
   const h = harness();
   const path = join(h.directory, "unmarked.db");
-  const config = testConfig({ limits: { maxPendingPerEar: 3 } });
+  const config = testConfig({ limits: { maxPendingPerEar: 4 } });
   try {
     const before = harness(config, { path });
+    for (const index of [1, 2]) {
+      before.daemon.ingest(
+        message({ channel_id: SILENT, content: `held before ${index}` }),
+      );
+    }
     before.daemon.shutdown();
     before.store.close();
     const database = new DatabaseSync(path);
@@ -861,13 +1031,23 @@ test("a store from before the mark opens with it: its rows read as never given b
       }
       const first = after.attach("scribe", { sessionId: A });
       pushChatter(after, first);
-      await after.call(first, "set_attention", { mode: "silent" });
-      first.close();
-      overflow(after);
-      await assertGivenBackDropped(
-        after,
-        after.attach("scribe", { sessionId: B }),
+      first.close(); // given back `queued`, marked
+      after.daemon.ingest(
+        message({ channel_id: ROOM, content: "never offered" }),
       );
+      assert.equal(after.store.stateCounts("scribe").dropped, 1);
+      const inbox = await after.call(
+        after.attach("scribe", { sessionId: B }),
+        "inbox",
+        {},
+      );
+      assert.match(
+        inbox.text,
+        /held before 1/u,
+        "held before the mark, never offered: unmarked",
+      );
+      assert.match(inbox.text, /held before 2/u);
+      assert.doesNotMatch(inbox.text, /chatter one/u);
     } finally {
       after.daemon.shutdown();
       after.store.close();

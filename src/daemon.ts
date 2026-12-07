@@ -1339,10 +1339,7 @@ export class Daemon {
         // narrows it, so a silence that lapses first holds nothing given back
         // (an overflow meanwhile still drops those rows as offered, #194). A
         // choice without a ttl stands until a session holds the ear.
-        const overrides = this.store.attentionOverrides(ear, this.clock.now());
-        const governing =
-          overrides.find((item) => item.scope === chatId) ??
-          overrides.find((item) => item.scope === "*");
+        const governing = this.governingChoice(ear, chatId);
         const lapses =
           !this.attached.has(ear) &&
           governing !== undefined &&
@@ -1971,6 +1968,7 @@ export class Daemon {
       // back to be closed; shutdown already reverted unconfirmed batches.
       if (!this.stopped) {
         const reverted = this.revertUnconfirmed(ear);
+        this.narrowStanding(ear);
         this.logger.log("info", "ear.detached", { ear, reverted });
         this.armWakes();
       }
@@ -5962,6 +5960,40 @@ export class Daemon {
           ceiling,
           this.store.attentionFor(ear, chatId, this.clock.now()),
         );
+  }
+
+  /** The session's choice that governs `chatId`: the chat's own, else the one for every chat. */
+  private governingChoice(
+    ear: string,
+    chatId: string,
+  ): { scope: string; mode: Mode; expiresAt: number | null } | undefined {
+    const overrides = this.store.attentionOverrides(ear, this.clock.now());
+    return (
+      overrides.find((item) => item.scope === chatId) ??
+      overrides.find((item) => item.scope === "*")
+    );
+  }
+
+  /**
+   * For an ear nobody holds: narrows what waits in each chat whose governing choice has no ttl,
+   * as `reconcileRouting` does at a reload. Such a choice stands until a session holds the ear,
+   * so what a detach gave back waits, and overflows, as that choice has it (#194). One with a
+   * ttl may lapse first, so it is left to the attach (#193).
+   */
+  private narrowStanding(ear: string): void {
+    for (const pending of this.store.pendingChats()) {
+      if (pending.ear !== ear) {
+        continue;
+      }
+      const governing = this.governingChoice(ear, pending.chatId);
+      if (governing === undefined || governing.expiresAt !== null) {
+        continue;
+      }
+      const effective = this.effectiveMode(ear, pending.chatId);
+      if (effective) {
+        this.store.narrowPending(ear, pending.chatId, effective);
+      }
+    }
   }
 
   /**
