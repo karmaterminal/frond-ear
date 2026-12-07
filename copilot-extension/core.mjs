@@ -165,8 +165,9 @@ export async function start(joinSession, config, deps = {}) {
 
   /**
    * Events are delivered one at a time, in order. `offered` is sent only once the
-   * session accepted the message: an event the session never took stays unseen in the
-   * daemon's ledger and comes back as a digest on the next attach.
+   * session accepted the message: the batch of an event the session never took stays
+   * unconfirmed, and the daemon gives it back when this session lets go of the ear and
+   * pushes it again, all but what `inbox` read meanwhile (#196).
    * @param {EarEvent} event
    */
   const deliver = (event) => {

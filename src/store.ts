@@ -4155,10 +4155,11 @@ export class EventStore {
 
   /**
    * Events settled while their batch was still unconfirmed (an `inbox` read marked them seen,
-   * or an overflow dropped them) leave that batch, as its give-back leaves them (#196). Before
-   * that, the give-back failed on them, and every attach after it: a store an older build left
-   * so is repaired here as the daemon starts. The batch itself waits for the next attach's
-   * give-back. Returns how many events, from how many batches.
+   * or an overflow dropped them) leave that batch, as its give-back leaves them (#196). The
+   * daemon runs this as it starts, so the store is whole before any attach: a crash before the
+   * give-back leaves such events, and a build before #196 failed every give-back, and so every
+   * attach, on them. The give-back alone would clear them too; this logs it. The batch itself
+   * waits for the next attach's give-back. Returns how many events, from how many batches.
    */
   public repairUnconfirmedSettled(): { batches: number; rows: number } {
     return this.transaction(() => {

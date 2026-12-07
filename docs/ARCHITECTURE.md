@@ -18,8 +18,8 @@ config field.
 
 An **ear** is a named delivery target in the config (`ears.<name>`): its channels and their modes,
 whether it takes DMs, and its target. One session holds an ear at a time. A new attach supersedes
-the one before (`src/daemon.ts:2317-2321`), gives back every batch the host never confirmed
-(`src/daemon.ts:2322`), and starts a new attach generation.
+the one before (`src/daemon.ts:2318-2322`), gives back every batch the host never confirmed
+(`src/daemon.ts:2323`), and starts a new attach generation.
 
 ## A message in
 
@@ -57,8 +57,8 @@ the one before (`src/daemon.ts:2317-2321`), gives back every batch the host neve
    chat that names a `batch_id` settles that chat's confirmed batches up to that one. A call that
    names none settles up to the latest batch confirmed when it starts, so a batch offered after
    that stays unseen; `ack` without a `chat_id` does this for the whole ear (`seenHorizon`,
-   `src/daemon.ts:4333-4392`; `markSeenThrough`, `src/store.ts:4254-4270`). `inbox` marks seen
-   exactly what it returns (`src/daemon.ts:4623-4628`), offered events of a batch the host hasn't
+   `src/daemon.ts:4334-4393`; `markSeenThrough`, `src/store.ts:4255-4271`). `inbox` marks seen
+   exactly what it returns (`src/daemon.ts:4624-4629`), offered events of a batch the host hasn't
    confirmed included. The read settles those events, not their batch (#196): `inbox` is not the
    host's word that the push arrived, so the batch stays unconfirmed, and what the read didn't
    return goes back with it if it is given back.
@@ -68,26 +68,27 @@ the one before (`src/daemon.ts:2317-2321`), gives back every batch the host neve
 **A session away.** The ledger is SQLite, so what waits outlives the session and the daemon.
 Queued, context and stored rows have no time limit; their bounds are under "Not promised". Offered
 events nobody acted on are deleted `limits.retentionMs` (14 days) after they were offered (`prune`,
-`src/store.ts:4331-4341`). When a session attaches (`hello`, `src/daemon.ts:2238-2433`):
+`src/store.ts:4332-4342`). When a session attaches (`hello`, `src/daemon.ts:2239-2434`):
 
 - every batch the host never confirmed goes back to waiting: wake-worthy events as `queued`,
   context as `context` (`revertUnconfirmed`, `src/store.ts:4136-4150`). What was settled before
   the give-back stays settled and leaves the batch: an event `inbox` read stays seen and isn't
-  pushed again, and one an overflow dropped stays dropped (#196). A store an older build left with
-  such events still naming their batch failed every give-back and so every attach; the daemon
-  repairs it as it starts (`repairUnconfirmedSettled`, `src/store.ts:4163-4182`) and logs
-  `ear.repaired_unconfirmed_batches` with how many batches and events. A detach or a shutdown
-  may have given it back already, and a detach narrows it at once by the chat's choice when it has
-  no ttl, since that stands until the attach (`narrowStanding`); the config is left to the attach.
+  pushed again, and one an overflow dropped stays dropped (#196). Such events still naming their
+  batch, which a crash before the give-back leaves, are cleared as the daemon starts
+  (`repairUnconfirmedSettled`, `src/store.ts:4164-4183`) and logged as
+  `ear.repaired_unconfirmed_batches` with how many batches and events; a build before #196 failed
+  every give-back on them, and so every attach. A detach or a shutdown may have given it back
+  already, and a detach narrows it at once by the chat's choice when it has no ttl, since that
+  stands until the attach (`narrowStanding`); the config is left to the attach.
   Each event is marked given back, so an overflow drops it before any of its kind nobody was
   offered (#194);
 - what waits is narrowed to each chat's mode now, as `set_attention` narrows it, before anything
   flushes (`narrowWaiting`): a silence chosen since the push holds a given-back batch `stored`,
   and mentions keeps its unaddressed messages as `context` (#193);
 - what an earlier attach was offered but never acted on isn't pushed again. One `digest` event
-  counts it per chat (`src/daemon.ts:2371-2375`; `renderDigest`, `src/render.ts:169-180`), and
+  counts it per chat (`src/daemon.ts:2372-2376`; `renderDigest`, `src/render.ts:169-180`), and
   `inbox` reads it until the session's next tool call in that chat settles it with the rest;
-- what is queued and due flushes (`src/daemon.ts:2431`).
+- what is queued and due flushes (`src/daemon.ts:2432`).
 
 **A Gateway outage.** When Discord can't resume the session and the daemon starts a fresh one,
 nothing sent in between is replayed. On READY, before the new session's first dispatch, every chat
@@ -312,8 +313,8 @@ These come from the pressure hook, not the daemon, and a seat opts in by install
 | Events reach Claude Code as channel events, never as user input.                                                        | `src/shim.ts:683-696`                                                     |
 | The shim agrees only to MCP revisions that keep channel registration; 2026-07-28 breaks it.                             | `src/shim.ts:12-20`, `793-805`                                            |
 | Admission, the anchor, the flush time and the bounds are one transaction.                                               | `src/daemon.ts:1004-1014`, `1027-1105`                                    |
-| Only the holding session's tool activity marks events seen, and never a batch offered after the call began.             | `src/daemon.ts:4333-4392`, `src/store.ts:4254-4270`                       |
-| A batch the host never confirmed goes out again, all but what `inbox` read or an overflow dropped meanwhile.            | `src/store.ts:4136-4150`, `src/daemon.ts:2322`                            |
+| Only the holding session's tool activity marks events seen, and never a batch offered after the call began.             | `src/daemon.ts:4334-4393`, `src/store.ts:4255-4271`                       |
+| A batch the host never confirmed goes out again, all but what `inbox` read or an overflow dropped meanwhile.            | `src/store.ts:4136-4150`, `src/daemon.ts:2323`                            |
 | A read-back that couldn't read everything says so in a `catch_up` notice, sent once.                                    | `src/daemon.ts:1161-1274`, `src/render.ts:196-244`                        |
 | A silence the session chose holds frond-ear's own notices too, all but the five kinds the README names and canticle's.  | `src/held-notices.ts:25-30`, `notify` in `src/daemon.ts`                  |
 | Outbound IDs are snowflakes, path segments are encoded, and an edit touches only frond-ear's own message.               | `src/daemon.ts:434-455`, `src/rest.ts:104-108`, `src/daemon.ts:3787-3792` |
@@ -331,9 +332,9 @@ Not promised:
   before any of its kind nobody was offered: waiting or held, with the offered events; as context,
   before the rest of the context (#194). The drop is counted (`overflow_dropped` in
   `status`) and logged as `ear.overflow`, but the session gets no event about it
-  (`src/daemon.ts:1515-1522`). A chat keeps `historyLimit` (20) context rows, and older ones expire
-  (`src/daemon.ts:1505-1514`). Offered events nobody acted on are deleted `retentionMs` (14 days)
-  after they were offered (`src/store.ts:4331-4341`). A message's text is cut at `limits.maxMessageChars` (4000)
+  (`src/daemon.ts:1516-1523`). A chat keeps `historyLimit` (20) context rows, and older ones expire
+  (`src/daemon.ts:1506-1515`). Offered events nobody acted on are deleted `retentionMs` (14 days)
+  after they were offered (`src/store.ts:4332-4342`). A message's text is cut at `limits.maxMessageChars` (4000)
   (`messageText`, `src/components.ts:178-187`).
 - **That seen means shown.** A call that settles a batch also settles what the batch didn't show
   for length, and what an earlier attach was offered in that chat; after that `inbox` no longer
