@@ -8,6 +8,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -637,24 +638,47 @@ test("doctor: a copilot-extension ear gets Copilot advice, never Claude setup", 
   });
 });
 
-/** A Copilot home whose frond-ear extension recorded `allowIn`, and the permissions Copilot keeps. */
+/**
+ * A Copilot home whose lane dirs `--allow-in` recorded for `ear` (in the home's
+ * frond-ear/allow-in.json, and, as 7fc8d904 did, in the extension's config.json), and the
+ * permissions Copilot keeps. Lane names are made real dirs under the home's temp root.
+ */
 function copilotLaneHome(
   ear: string,
-  allowIn: string[] | undefined,
+  recorded: string[] | undefined,
   allowed: string[],
-): { home: string; dispose(): void } {
-  const home = temp();
+  make: (root: string) => void = (root) => {
+    for (const name of [...(recorded ?? []), ...allowed]) {
+      mkdirSync(join(root, name), { recursive: true });
+    }
+  },
+): { home: string; at(name: string): string; dispose(): void } {
+  const root = realpathSync(temp());
+  const home = join(root, "copilot-home");
+  const at = (name: string) => join(root, name);
+  make(root);
   mkdirSync(join(home, "extensions", "frond-ear"), { recursive: true });
   writeFileSync(
     join(home, "extensions", "frond-ear", "config.json"),
-    JSON.stringify({ ear, tools: [], ...(allowIn ? { allowIn } : {}) }),
+    JSON.stringify({
+      ear,
+      tools: [],
+      ...(recorded ? { allowIn: recorded.map(at) } : {}),
+    }),
   );
+  if (recorded) {
+    mkdirSync(join(home, "frond-ear"), { recursive: true });
+    writeFileSync(
+      join(home, "frond-ear", "allow-in.json"),
+      JSON.stringify({ ears: { [ear]: recorded.map(at) } }),
+    );
+  }
   writeFileSync(
     join(home, "permissions-config.json"),
     JSON.stringify({
       locations: Object.fromEntries(
-        allowed.map((dir) => [
-          dir,
+        allowed.map((name) => [
+          at(name),
           {
             tool_approvals: [
               { kind: "shell", command: "ls" },
@@ -670,36 +694,57 @@ function copilotLaneHome(
   );
   return {
     home,
-    dispose: () => rmSync(home, { recursive: true, force: true }),
+    at,
+    dispose: () => rmSync(root, { recursive: true, force: true }),
   };
 }
 
-test("doctor: a copilot ear's recorded lane dir without the launch allow is an advisory (#198)", async () => {
-  const config = {
-    ...CONFIG_JSON,
-    ears: {
-      scribe: { ...CONFIG_JSON.ears.scribe, target: "copilot-extension" },
+const COPILOT_CONFIG = {
+  ...CONFIG_JSON,
+  ears: {
+    scribe: { ...CONFIG_JSON.ears.scribe, target: "copilot-extension" },
+  },
+};
+
+async function laneCheck(home: string): Promise<Check | undefined> {
+  let found: Check | undefined;
+  await withDaemon(
+    COPILOT_CONFIG,
+    async (_h, run) => {
+      const report = await run();
+      found = report.checks.find(
+        (item) => item.name === "ear scribe: extension launch pre-allowed",
+      );
     },
-  };
+    () => {},
+    "unix",
+    { COPILOT_HOME: home },
+  );
+  return found;
+}
+
+test("doctor: a copilot ear's recorded lane dir without the launch allow is an advisory (#198)", async () => {
   const lanes = copilotLaneHome(
     "scribe",
-    ["/lanes/beacon", "/lanes/esper"],
-    ["/lanes/beacon", "/elsewhere"],
+    ["beacon", "esper"],
+    ["beacon", "elsewhere"],
   );
   try {
     await withDaemon(
-      config,
+      COPILOT_CONFIG,
       async (_h, run) => {
         const report = await run();
         assert.equal(report.code, 0, "advisory only");
         const check = report.byName("ear scribe: extension launch pre-allowed");
         assert.equal(check.ok, false);
         assert.equal(check.required, false);
-        assert.match(check.detail, /\/lanes\/esper/u);
-        assert.doesNotMatch(check.detail, /\/lanes\/beacon/u);
-        assert.match(
-          check.hint ?? "",
-          /copilot-extension --ear scribe --allow-in \/lanes\/esper/u,
+        assert.ok(check.detail.includes(lanes.at("esper")), check.detail);
+        assert.ok(!check.detail.includes(lanes.at("beacon")), check.detail);
+        assert.ok(
+          (check.hint ?? "").includes(
+            `copilot-extension --ear scribe --allow-in ${lanes.at("esper")}`,
+          ),
+          check.hint,
         );
       },
       () => {},
@@ -712,39 +757,13 @@ test("doctor: a copilot ear's recorded lane dir without the launch allow is an a
 });
 
 test("doctor: a copilot ear whose recorded lane dirs are all allowed passes; none recorded, no check (#198)", async () => {
-  const config = {
-    ...CONFIG_JSON,
-    ears: {
-      scribe: { ...CONFIG_JSON.ears.scribe, target: "copilot-extension" },
-    },
-  };
-  const allowed = copilotLaneHome(
-    "scribe",
-    ["/lanes/beacon"],
-    ["/lanes/beacon"],
-  );
+  const allowed = copilotLaneHome("scribe", ["beacon"], ["beacon"]);
   const unrecorded = copilotLaneHome("scribe", undefined, []);
-  const otherEar = copilotLaneHome("someone", ["/lanes/x"], []);
+  const otherEar = copilotLaneHome("someone", ["x"], []);
   try {
-    for (const [lanes, expect] of [
-      [allowed, true],
-      [unrecorded, undefined],
-      [otherEar, undefined],
-    ] as const) {
-      await withDaemon(
-        config,
-        async (_h, run) => {
-          const report = await run();
-          const check = report.checks.find(
-            (item) => item.name === "ear scribe: extension launch pre-allowed",
-          );
-          assert.equal(check?.ok, expect, JSON.stringify(report.checks));
-        },
-        () => {},
-        "unix",
-        { COPILOT_HOME: lanes.home },
-      );
-    }
+    assert.equal((await laneCheck(allowed.home))?.ok, true);
+    assert.equal(await laneCheck(unrecorded.home), undefined);
+    assert.equal(await laneCheck(otherEar.home), undefined);
     // A claude-channel ear never gets it.
     await withDaemon(
       CONFIG_JSON,
@@ -762,6 +781,69 @@ test("doctor: a copilot ear whose recorded lane dirs are all allowed passes; non
     );
   } finally {
     for (const lanes of [allowed, unrecorded, otherEar]) lanes.dispose();
+  }
+});
+
+test("doctor: a recorded subdir of a git repo is checked under the repo root's key, never its own (#202)", async () => {
+  // Live on Copilot 1.0.122 (#202): a session started in repo/sub reads the key repo, so an
+  // entry under repo/sub (what 7fc8d904 wrote) still prompts. Doctor must not call it in place.
+  const lanes = copilotLaneHome(
+    "scribe",
+    ["repo/sub"],
+    ["repo/sub"],
+    (root) => {
+      mkdirSync(join(root, "repo", "sub"), { recursive: true });
+      spawnSync("git", ["init", "-q", join(root, "repo")]);
+    },
+  );
+  try {
+    const check = await laneCheck(lanes.home);
+    assert.equal(check?.ok, false, JSON.stringify(check));
+    assert.ok(
+      check?.detail.includes(`Copilot reads it as ${lanes.at("repo")}`),
+      check?.detail,
+    );
+  } finally {
+    lanes.dispose();
+  }
+});
+
+test("doctor: lanes allowed by an install with --dir are checked (#202)", async () => {
+  const root = realpathSync(temp());
+  try {
+    const home = join(root, "copilot-home");
+    const lane = join(root, "lane");
+    mkdirSync(lane);
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      HOME: root,
+      COPILOT_HOME: home,
+      FROND_EAR_SOCKET: join(root, "daemon.sock"),
+    };
+    delete env.FROND_EAR_TCP;
+    const install = spawnSync(
+      process.execPath,
+      [
+        resolve(import.meta.dirname, "..", "src", "cli.ts"),
+        "copilot-extension",
+        "--ear",
+        "scribe",
+        "--dir",
+        join(root, "elsewhere", "frond-ear"),
+        "--allow-in",
+        lane,
+      ],
+      { env, encoding: "utf8" },
+    );
+    assert.equal(install.status, 0, install.stderr);
+    assert.equal((await laneCheck(home))?.ok, true);
+    // And it notices when Copilot's file loses the entry.
+    writeFileSync(join(home, "permissions-config.json"), "{}");
+    const lost = await laneCheck(home);
+    assert.equal(lost?.ok, false);
+    assert.ok(lost?.detail.includes(lane), lost?.detail);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });
 

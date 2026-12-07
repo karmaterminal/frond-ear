@@ -7,7 +7,6 @@ import {
   writeFileSync,
 } from "node:fs";
 import { spawn } from "node:child_process";
-import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 
@@ -24,8 +23,12 @@ import {
   allowExtensionIn,
   copilotHome,
   EXTENSION_NAME,
-  resolveLaneDir,
+  laneKey,
+  laneRecordFile,
+  legacyPermissionFiles,
+  recordLanes,
   type AllowResult,
+  type LaneKey,
 } from "./copilot-permissions.ts";
 import { watchConfigFile } from "./config-watch.ts";
 import {
@@ -99,8 +102,9 @@ usage:
                                       (default dir $COPILOT_HOME/extensions/frond-ear; run copilot --experimental).
                                       --allow-in pre-allows its launch in a lane dir, so an unattended
                                       Copilot session doesn't stop at the consent dialog (#198): merged
-                                      into $COPILOT_HOME/permissions-config.json, refused while Copilot
-                                      holds its lock. Tool calls still ask (README)
+                                      into $COPILOT_HOME/permissions-config.json under the key Copilot
+                                      reads (a repository's root for a dir inside one); / and $HOME
+                                      refused. Tool calls still ask (README)
   frond-ear quota [--json]            this Claude seat's subscription quota (CLAUDE_CONFIG_DIR): weekly and
                                       5-hour use, reset, level ok|burn|near|exhausted|unknown; read-only, the
                                       token goes only to api.anthropic.com. The pressure hook says the level
@@ -1106,23 +1110,29 @@ function runCopilotExtension(argv: string[]): void {
     process.exitCode = 2;
     return;
   }
-  const dir =
-    values.dir ??
-    join(
-      env.COPILOT_HOME ?? join(homedir(), ".copilot"),
-      "extensions",
-      "frond-ear",
-    );
-  // --allow-in (#198): pre-allow the extension's launch in each lane dir, before anything
-  // is installed, so a refusal (a non-directory, Copilot's lock, a file it can't merge
-  // into) leaves everything as it was.
+  const home = copilotHome(env);
+  const dir = values.dir ?? join(home, "extensions", "frond-ear");
+  // --allow-in (#198, #202): pre-allow the extension's launch for each lane dir under the key
+  // Copilot reads for it. Everything that can refuse it (a non-directory, / or $HOME, a
+  // legacy file a write would orphan, Copilot holding its lock, a file it can't merge into)
+  // is checked before anything is installed; the grant itself is written last, only once the
+  // extension and its config are in place, so a failed install leaves no grant (🕯 on #202).
   let allowed: AllowResult | undefined;
+  let lanes: LaneKey[] = [];
   try {
-    const lanes = (values["allow-in"] ?? []).map((lane) =>
-      resolveLaneDir(lane),
-    );
+    lanes = (values["allow-in"] ?? []).map((lane) => laneKey(lane));
     if (lanes.length > 0) {
-      allowed = allowExtensionIn(copilotHome(env), lanes);
+      const legacy = legacyPermissionFiles(home, env);
+      if (legacy.length > 0) {
+        throw new Error(
+          `${legacy.join(", ")}: a legacy Copilot permissions file a new ${join(home, "permissions-config.json")} would orphan (Copilot skips migrating it once that exists); start Copilot once so it migrates it, or move its approvals into permissions-config.json yourself, then run this again; nothing written`,
+        );
+      }
+      allowExtensionIn(
+        home,
+        lanes.map((lane) => lane.key),
+        { dryRun: true },
+      );
     }
   } catch (error) {
     process.stderr.write(
@@ -1131,70 +1141,82 @@ function runCopilotExtension(argv: string[]): void {
     process.exitCode = 1;
     return;
   }
-  const source = join(import.meta.dirname, "..", "copilot-extension");
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  for (const file of ["core.mjs", "extension.mjs"]) {
-    copyFileSync(join(source, file), join(dir, file));
-  }
-  const tcp = tcpTarget(env);
   const configFile = join(dir, "config.json");
-  // Lane dirs recorded by earlier installs stay recorded: doctor checks each (#198).
-  const allowIn = [
-    ...new Set([
-      ...recordedAllowIn(configFile),
-      ...(allowed ? [...allowed.added, ...allowed.already] : []),
-    ]),
-  ];
-  const config = {
-    ear,
-    tools: toolsForTarget("copilot-extension", TOOLS),
-    ...(allowIn.length > 0 ? { allowIn } : {}),
-    ...(tcp
-      ? {
-          tcp,
-          ...(env.FROND_EAR_TOKEN_FILE
-            ? { tokenFile: env.FROND_EAR_TOKEN_FILE }
-            : {}),
-        }
-      : { socket: defaultSocketPath(env) }),
-  };
-  writeFileSync(configFile, `${JSON.stringify(config, null, 2)}\n`, {
-    mode: 0o600,
-  });
-  // `mode` applies only when the file is created; a reinstall over an older, looser
-  // config.json would keep its mode, so tighten it explicitly.
-  chmodSync(configFile, 0o600);
+  try {
+    const source = join(import.meta.dirname, "..", "copilot-extension");
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    for (const file of ["core.mjs", "extension.mjs"]) {
+      copyFileSync(join(source, file), join(dir, file));
+    }
+    const tcp = tcpTarget(env);
+    const config = {
+      ear,
+      tools: toolsForTarget("copilot-extension", TOOLS),
+      ...(tcp
+        ? {
+            tcp,
+            ...(env.FROND_EAR_TOKEN_FILE
+              ? { tokenFile: env.FROND_EAR_TOKEN_FILE }
+              : {}),
+          }
+        : { socket: defaultSocketPath(env) }),
+    };
+    writeFileSync(configFile, `${JSON.stringify(config, null, 2)}\n`, {
+      mode: 0o600,
+    });
+    // `mode` applies only when the file is created; a reinstall over an older, looser
+    // config.json would keep its mode, so tighten it explicitly.
+    chmodSync(configFile, 0o600);
+  } catch (error) {
+    process.stderr.write(
+      `frond-ear copilot-extension: install in ${dir} failed (${error instanceof Error ? error.message : String(error)})${lanes.length > 0 ? "; no launch allow written" : ""}\n`,
+    );
+    process.exitCode = 1;
+    return;
+  }
+  if (lanes.length > 0) {
+    try {
+      allowed = allowExtensionIn(
+        home,
+        lanes.map((lane) => lane.key),
+      );
+      // Recorded in the Copilot home, whatever --dir the extension went to: doctor reads it
+      // from there, next to the permissions it checks (#202).
+      recordLanes(
+        home,
+        ear,
+        lanes.map((lane) => lane.key),
+      );
+    } catch (error) {
+      process.stderr.write(
+        `frond-ear copilot-extension: the extension is installed in ${dir}, but ${allowed ? `the launch allow, written, was not recorded for doctor in ${laneRecordFile(home)}` : "the launch allow was not written"}: ${error instanceof Error ? error.message : String(error)}\n`,
+      );
+      process.exitCode = 1;
+      return;
+    }
+  }
   process.stdout.write(
     `installed frond-ear Copilot extension for ear "${ear}" in ${dir}\n` +
       `set ears.${ear}.target to "copilot-extension" in the daemon config, then start: copilot --experimental\n`,
   );
   if (allowed) {
-    for (const lane of allowed.added) {
-      process.stdout.write(`allowed ${EXTENSION_NAME} to launch in ${lane}\n`);
+    for (const lane of lanes) {
+      if (lane.why) {
+        process.stdout.write(`${lane.dir}: ${lane.why}, ${lane.key}\n`);
+      }
     }
-    for (const lane of allowed.already) {
+    for (const key of allowed.added) {
+      process.stdout.write(`allowed ${EXTENSION_NAME} to launch in ${key}\n`);
+    }
+    for (const key of allowed.already) {
       process.stdout.write(
-        `already allowed ${EXTENSION_NAME} to launch in ${lane}\n`,
+        `already allowed ${EXTENSION_NAME} to launch in ${key}\n`,
       );
     }
     process.stdout.write(
       `read back from ${allowed.file}:\n${JSON.stringify(allowed.readBack, null, 2)}\n` +
         "tool calls still ask for approval: see the README's Copilot section for unattended lanes\n",
     );
-  }
-}
-
-/** The lane dirs an earlier install recorded in this config.json, if it reads. */
-function recordedAllowIn(configFile: string): string[] {
-  try {
-    const recorded = (
-      JSON.parse(readFileSync(configFile, "utf8")) as { allowIn?: unknown }
-    ).allowIn;
-    return Array.isArray(recorded)
-      ? recorded.filter((item): item is string => typeof item === "string")
-      : [];
-  } catch {
-    return [];
   }
 }
 

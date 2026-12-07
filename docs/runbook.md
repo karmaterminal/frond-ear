@@ -606,13 +606,13 @@ node src/cli.ts copilot-extension --ear <name> --allow-in /path/to/lane [--allow
 ```
 
 This merges the entry that Copilot's own "always allow in this repo" option writes into
-`$COPILOT_HOME/permissions-config.json`. It was read off a live 1.0.122 on #198, and with it the
-extension launched with no prompt in that directory:
+`$COPILOT_HOME/permissions-config.json`, under the key Copilot reads for that dir. It was read off a
+live 1.0.122 on #198 and #202, and with it the extension launched with no prompt:
 
 ```json
 {
   "locations": {
-    "/path/to/lane": {
+    "/path/to/repo-root": {
       "tool_approvals": [
         {
           "kind": "extension-permission-access",
@@ -624,25 +624,53 @@ extension launched with no prompt in that directory:
 }
 ```
 
-- **Only the dirs named.** Never "any folder". Each `<dir>` is resolved to its absolute real
-  path (symlinks followed), and anything that isn't a directory is refused. Pass the directory the
-  lane starts Copilot in. If that is inside a git repository, Copilot may look the allow up by the
-  repository's root, as the dialog's "this repo" suggests; check it live, and pass the root if so.
+- **The key Copilot reads, not the dir given (#202).** Live on 1.0.122, Copilot keys a session
+  started inside a git repository by the repository's main root, real path: from a subdir, from a
+  linked worktree (the main checkout's root, not the worktree's), and through a symlink alike. An
+  entry under the subdir itself is never read, and the launch still prompts. Outside any repository
+  the key is the dir itself. So `<dir>` is resolved to its real path and then to that key, and the
+  command prints the mapping when they differ. A repository whose git dir isn't a `.git` in its
+  checkout (a submodule, `--separate-git-dir`) is refused: its key wasn't observed. One consequence:
+  every lane inside one repository shares one key, so the allow covers the whole repository.
+- **Never `/` or `$HOME`.** A key of `/` or `$HOME` is refused, including a lane whose repository
+  root is `$HOME` (a dotfiles repository), because every session that maps there would launch the
+  extension unasked.
 - **A merge, never an overwrite.** Other locations, other approval kinds and other keys are
   kept. An entry already there isn't added again. A file this command can't read whole (not
   JSON, or not the shape above) is refused rather than rewritten.
-- **Atomic, 0600, read back.** It writes a temp file and renames it over, then reads the file back
-  and prints each lane's location. A dir missing from the readback is an error.
-- **Not while Copilot writes.** While `permissions-config.json.transaction.lock` exists, it refuses
-  with "a Copilot session may be writing; stop it first", before installing anything. It checks
-  again just before the rename.
-- **Recorded for doctor.** The resolved dirs go into the extension's `config.json` (`allowIn`), and
-  a later reinstall keeps them. For a `copilot-extension` ear, `doctor` reads that list and
-  `permissions-config.json` from the same `$COPILOT_HOME`. It reports, as advisory, each recorded
-  dir with no launch entry, with the command that restores it. No dirs recorded, no check.
+- **Copilot's own writes are kept.** Copilot's writer takes `flock(LOCK_EX)` on
+  `permissions-config.json.transaction.lock`, re-reads the file, writes a temp file and renames it
+  over (strace on 1.0.122, #202). The lock file stays after every run, so it alone means nothing.
+  Node can't take a flock, so this command waits (up to 3 s, then refuses) while Linux's
+  `/proc/locks` shows the lock held, and renames its temp file over only if the file still has the
+  bytes it merged into; otherwise it merges again from what is there now (5 tries). What's left is
+  the moment between that last compare and the rename; elsewhere than Linux, the compare alone.
+- **One frond-ear writer at a time.** Two `--allow-in` runs at once would otherwise merge from
+  the same bytes and one grant would vanish while both exit 0 (🕯's repro on #202). Each run holds
+  `permissions-config.json.frond-ear.lock` (created exclusively, holding its pid) from the read to
+  the rename; another run waits up to 15 s, then refuses. A lock whose pid is gone is taken over.
+- **The grant is written last.** The lane keys, the legacy files and the permissions file's shape
+  are checked first, then the extension and its `config.json` are installed, and only then is the
+  grant written and recorded. A failed install leaves no grant behind (🕯 on #202). A grant that
+  fails after the install leaves a plain install, and says so.
+- **Legacy files.** At start, Copilot moves `$XDG_CONFIG_HOME/.copilot/permissions-config[.json]`
+  into `~/.copilot`, but skips it if `~/.copilot` already has either name. So for the default home,
+  an unmigrated legacy file there is refused (a new `permissions-config.json` would orphan its
+  approvals), as is an extensionless `permissions-config` in the home itself. Start Copilot once so
+  it migrates, or move the approvals over yourself.
+- **Atomic, 0600, read back.** It prints each key's location as read back from the file. A key
+  missing from the readback is an error.
+- **Recorded for doctor.** The keys go into `$COPILOT_HOME/frond-ear/allow-in.json`, per ear, in
+  the same home as the permissions they need, whatever `--dir` the extension went to. A later
+  install keeps them. For a `copilot-extension` ear, `doctor` reads that file and
+  `permissions-config.json` from the same `$COPILOT_HOME`, keys each recorded dir again the way
+  Copilot would now, and reports, as advisory, each one with no launch entry, with the command that
+  restores it. No dirs recorded, no check.
 
 **Tool approvals: no narrow pre-approval exists.** Each extension tool's first call in a
-session asks ("Run extension tool `ack`"). It offers only _Yes_ or _Yes, and approve for the rest
+session asks ("Run extension tool `ack`"), the launch allow above notwithstanding: live on
+1.0.122 (#202), a launch it let through with no prompt still asked at the first `ack`, and again
+at the first `ear_status`. It offers only _Yes_ or _Yes, and approve for the rest
 of the session_, and neither is saved. `copilot help permissions` documents only `shell(…)`,
 `write(…)`, `read(…)` and `url(…)` patterns, and none of `--allow-tool ack`,
 `--allow-tool 'frond-ear(ack)'` or `--allow-tool 'extension(user:frond-ear)'` stopped the prompt

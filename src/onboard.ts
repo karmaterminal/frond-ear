@@ -38,6 +38,7 @@ import { UnknownConfigKeyError, unknownKeyHint } from "./config-keys.ts";
 import {
   copilotHome,
   laneDirsWithoutLaunch,
+  laneRecordFile,
   permissionsFile,
   recordedLaneDirs,
 } from "./copilot-permissions.ts";
@@ -1032,10 +1033,11 @@ function earChecks(ear: StatusEar, env: NodeJS.ProcessEnv): Check[] {
 }
 
 /**
- * A copilot-extension ear's lane dirs (#198): the ones `copilot-extension --allow-in`
- * recorded in this host's extension config.json, each of which needs the launch entry in
- * Copilot's permissions-config.json, or an unattended session there stops at the consent
- * dialog. Advisory, and only for dirs an install recorded: none recorded, no check.
+ * A copilot-extension ear's lane dirs (#198, #202): the ones `copilot-extension --allow-in`
+ * recorded in this Copilot home (whatever `--dir` the extension went to), each of which needs
+ * the launch entry, under the key Copilot reads for it now, in Copilot's
+ * permissions-config.json, or an unattended session there stops at the consent dialog.
+ * Advisory, and only for dirs an install recorded: none recorded, no check.
  */
 function laneLaunchCheck(
   ear: StatusEar,
@@ -1049,24 +1051,36 @@ function laneLaunchCheck(
   if (!lanes) {
     return undefined;
   }
-  const { missing, unreadable } = laneDirsWithoutLaunch(home, lanes);
+  const { missing, unreadable } = laneDirsWithoutLaunch(home, lanes, env);
   const name = `ear ${ear.name}: extension launch pre-allowed`;
   if (missing.length === 0) {
     return {
       name,
       ok: true,
       required: false,
-      detail: `Copilot launches the extension with no prompt in ${lanes.length} recorded lane dir${lanes.length === 1 ? "" : "s"}`,
+      detail: `Copilot launches the extension with no prompt in ${lanes.length} lane dir${lanes.length === 1 ? "" : "s"} recorded in ${laneRecordFile(home)}`,
     };
   }
+  const said = missing.map((lane) =>
+    lane.reason
+      ? `${lane.dir} (${lane.reason})`
+      : lane.key && lane.key !== lane.dir
+        ? `${lane.dir} (Copilot reads it as ${lane.key})`
+        : lane.dir,
+  );
+  const fixable = missing.filter((lane) => !lane.reason);
   return {
     name,
     ok: false,
     required: false,
-    detail: `no launch allow in ${permissionsFile(home)} for ${missing.join(", ")}${unreadable ? ` (${unreadable})` : ""}: an unattended Copilot session there stops at the "Launch extension" dialog and never attaches`,
+    detail: `no launch allow in ${permissionsFile(home)} for ${said.join(", ")}${unreadable ? ` (${unreadable})` : ""}: an unattended Copilot session there stops at the "Launch extension" dialog and never attaches`,
     // The installer's own transport env (a reinstall without it could disconnect a TCP ear,
     // #40), and this home, so the allow lands where doctor read.
-    hint: `stop any Copilot session using ${home}, then: ${env.COPILOT_HOME ? `COPILOT_HOME=${shellWord(env.COPILOT_HOME)} ` : ""}${installerEnv(env)}${shellWord(process.execPath)} ${shellWord(CLI)} copilot-extension --ear ${ear.name}${missing.map((dir) => ` --allow-in ${shellWord(dir)}`).join("")}`,
+    ...(fixable.length > 0
+      ? {
+          hint: `stop any Copilot session using ${home}, then: ${env.COPILOT_HOME ? `COPILOT_HOME=${shellWord(env.COPILOT_HOME)} ` : ""}${installerEnv(env)}${shellWord(process.execPath)} ${shellWord(CLI)} copilot-extension --ear ${ear.name}${fixable.map((lane) => ` --allow-in ${shellWord(lane.dir)}`).join("")}`,
+        }
+      : {}),
   };
 }
 

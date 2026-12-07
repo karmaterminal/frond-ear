@@ -3,44 +3,112 @@
  * asks before it launches an extension, and an unattended lane has nobody to answer. Its
  * "always allow in this repo" option writes one entry into
  * `$COPILOT_HOME/permissions-config.json`, and with it the extension launches with no
- * prompt in that directory (read back live on #198):
+ * prompt there (read back live on #198 and #202):
  *
- *   { "locations": { "<dir>": { "tool_approvals": [
+ *   { "locations": { "<key>": { "tool_approvals": [
  *     { "kind": "extension-permission-access", "extensionName": "user:frond-ear" } ] } } }
  *
- * `allowExtensionIn` merges that same entry for each lane dir: never another location,
- * never "any folder", nothing else dropped. Per-tool approvals have no such entry
- * (#198's readback), so nothing here pre-approves a tool.
+ * The key is not the dir Copilot starts in. Live on 1.0.122 (#202), Copilot keys a dir inside
+ * a git repository by the repository's main root (the dir holding its `.git`), real path,
+ * for a subdir and for a linked worktree alike, and keys a dir outside any repository by the
+ * dir itself. A key for a subdir is never read: the launch still prompts. `laneKey` computes
+ * that key, so `--allow-in` writes it and doctor checks it.
+ *
+ * Copilot's writer takes `flock(LOCK_EX)` on `permissions-config.json.transaction.lock`,
+ * re-reads the file, writes `permissions-config.json.tmp.<uuid>` and renames it over. The
+ * lock file stays after every run, so its existence means nothing. Node can't take a flock,
+ * so `allowExtensionIn` waits while Linux's /proc/locks shows the lock held, and renames only
+ * if the file still has the bytes it merged into; else it merges again.
+ *
+ * Per-tool approvals have no such entry (#198, #202: each tool's first call still asks), so
+ * nothing here pre-approves a tool.
  */
+import { spawnSync } from "node:child_process";
 import {
   chmodSync,
+  closeSync,
   existsSync,
+  lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
   realpathSync,
   renameSync,
   statSync,
   unlinkSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 
 export const EXTENSION_NAME = "user:frond-ear";
 export const LAUNCH_KIND = "extension-permission-access";
-export const LOCK_REFUSAL = "a Copilot session may be writing; stop it first";
+export const LOCK_REFUSAL =
+  "a Copilot session is writing it; try again in a moment";
 
 /** Where Copilot CLI keeps its state: $COPILOT_HOME, else ~/.copilot. */
 export function copilotHome(env: NodeJS.ProcessEnv): string {
-  return env.COPILOT_HOME || join(env.HOME || homedir(), ".copilot");
+  return env.COPILOT_HOME || join(userHome(env), ".copilot");
+}
+
+function userHome(env: NodeJS.ProcessEnv): string {
+  return env.HOME || homedir();
 }
 
 export function permissionsFile(home: string): string {
   return join(home, "permissions-config.json");
 }
 
-/** A lane dir as Copilot keys it: absolute and real (symlinks resolved), and a directory. */
-export function resolveLaneDir(dir: string, cwd = process.cwd()): string {
+/** Where frond-ear records the lane keys it allowed, per ear, for doctor (#198, #202). */
+export function laneRecordFile(home: string): string {
+  return join(home, "frond-ear", "allow-in.json");
+}
+
+export interface LaneKey {
+  /** The dir as given. */
+  dir: string;
+  /** The location key Copilot reads for a session started in `dir`. */
+  key: string;
+  /** Set when `key` isn't `dir`'s own real path: why. */
+  why?: string;
+}
+
+function gitEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const clean = { ...env };
+  for (const name of [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_PREFIX",
+  ]) {
+    delete clean[name];
+  }
+  return clean;
+}
+
+/** Whether `dir` or an ancestor holds a `.git` entry (only for when git itself can't run). */
+function underGitEntry(dir: string): boolean {
+  for (let at = dir; ; at = dirname(at)) {
+    if (existsSync(join(at, ".git"))) return true;
+    if (dirname(at) === at) return false;
+  }
+}
+
+/**
+ * The location key Copilot reads for a session started in `dir` (#202, live on 1.0.122): the
+ * real path of the repository's main root when `dir` is inside a git work tree (the parent of
+ * its common `.git` dir, so a linked worktree maps to the main checkout), else `dir`'s own
+ * real path. Refuses `/` and $HOME: a key there allows the launch in every session that maps
+ * to it, far past one lane. Refuses a layout whose key it can't tell (a submodule, a separate
+ * git dir, a dir inside `.git`, git refusing the repository).
+ */
+export function laneKey(
+  dir: string,
+  cwd = process.cwd(),
+  env: NodeJS.ProcessEnv = process.env,
+): LaneKey {
   let real: string;
   try {
     real = realpathSync(resolve(cwd, dir));
@@ -53,7 +121,104 @@ export function resolveLaneDir(dir: string, cwd = process.cwd()): string {
   if (!statSync(real).isDirectory()) {
     throw new Error(`--allow-in ${dir}: not a directory (${real})`);
   }
-  return real;
+  const git = spawnSync(
+    "git",
+    ["rev-parse", "--is-inside-work-tree", "--git-common-dir"],
+    // git is looked up on this process's PATH: doctor's env is the daemon's, not a shell's.
+    { cwd: real, env: gitEnv(process.env), encoding: "utf8" },
+  );
+  let key = real;
+  let why: string | undefined;
+  if (git.error) {
+    if (underGitEntry(real)) {
+      throw new Error(
+        `--allow-in ${dir}: inside a git repository, and git can't run here (${(git.error as { code?: string }).code ?? git.error.name}) to find the root Copilot keys it by; nothing written`,
+      );
+    }
+  } else if (git.status === 0) {
+    const [inside, common] = git.stdout.trim().split("\n");
+    if (inside !== "true" || !common) {
+      throw new Error(
+        `--allow-in ${dir}: not in a git work tree's checkout (inside a .git dir or a bare repository); nothing written`,
+      );
+    }
+    const commonDir = realpathSync(resolve(real, common));
+    if (basename(commonDir) !== ".git") {
+      throw new Error(
+        `--allow-in ${dir}: this repository's git dir is ${commonDir}, not a .git dir in its checkout (a submodule or a separate git dir), so the key Copilot uses for it is unknown; start Copilot there once and choose "always allow in this repo"; nothing written`,
+      );
+    }
+    key = dirname(commonDir);
+    if (key !== real) {
+      why =
+        "Copilot keys a dir inside a git repository by the repository's root";
+    }
+  } else if (!/not a git repository/u.test(git.stderr)) {
+    throw new Error(
+      `--allow-in ${dir}: git refused it (${git.stderr.trim().split("\n")[0] ?? `exit ${git.status}`}), so the root Copilot keys it by is unknown; nothing written`,
+    );
+  }
+  const home = realHome(env);
+  if (key === "/" || key === home) {
+    throw new Error(
+      `--allow-in ${dir}: Copilot would key it by ${key}${key === "/" ? "" : " ($HOME)"}${why ? ` (${why})` : ""}, which would allow the launch far past one lane; refused`,
+    );
+  }
+  return { dir, key, ...(why ? { why } : {}) };
+}
+
+function realHome(env: NodeJS.ProcessEnv): string | undefined {
+  try {
+    return realpathSync(userHome(env));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Legacy permission files a write here would orphan (#202). Copilot's start-up migration
+ * moves `$XDG_CONFIG_HOME/.copilot/permissions-config[.json]` into `~/.copilot`, but skips it
+ * when `~/.copilot` already has either name; so creating `permissions-config.json` first
+ * drops those approvals. An extensionless `permissions-config` in the home itself is a
+ * migrated legacy file. Either: refuse, and say which.
+ */
+export function legacyPermissionFiles(
+  home: string,
+  env: NodeJS.ProcessEnv,
+): string[] {
+  const found: string[] = [];
+  const present = (path: string): boolean => {
+    try {
+      return !lstatSync(path).isSymbolicLink();
+    } catch {
+      return false;
+    }
+  };
+  if (present(join(home, "permissions-config"))) {
+    found.push(join(home, "permissions-config"));
+  }
+  let isDefaultHome = false;
+  try {
+    isDefaultHome =
+      realpathSync(home) === realpathSync(join(userHome(env), ".copilot"));
+  } catch {
+    // no home yet: compare the paths as given
+    isDefaultHome = resolve(home) === resolve(userHome(env), ".copilot");
+  }
+  if (isDefaultHome) {
+    const xdgDirs = new Set(
+      [env.XDG_CONFIG_HOME, join(userHome(env), ".config")]
+        .filter((dir): dir is string => Boolean(dir))
+        .map((dir) => resolve(dir, ".copilot")),
+    );
+    for (const dir of xdgDirs) {
+      if (resolve(dir) === resolve(home)) continue;
+      for (const name of ["permissions-config.json", "permissions-config"]) {
+        if (present(join(dir, name))) found.push(join(dir, name));
+      }
+    }
+  }
+  return found;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -68,18 +233,30 @@ function isLaunchEntry(value: unknown): boolean {
   );
 }
 
+/** The file's bytes, or undefined when it doesn't exist. */
+function readBytes(file: string): string | undefined {
+  try {
+    return readFileSync(file, "utf8");
+  } catch (error) {
+    if ((error as { code?: unknown }).code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
 /**
- * The file's content, or an empty one when it doesn't exist. Anything that isn't the
- * shape Copilot wrote refuses: a merge into a file it can't read whole would drop
- * someone's entries.
+ * The content, or an empty one when there is none. Anything that isn't the shape Copilot
+ * wrote refuses: a merge into a file it can't read whole would drop someone's entries.
  */
-function readPermissions(file: string): Record<string, unknown> {
-  if (!existsSync(file)) {
+function parsePermissions(
+  file: string,
+  bytes: string | undefined,
+): Record<string, unknown> {
+  if (bytes === undefined) {
     return {};
   }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(readFileSync(file, "utf8"));
+    parsed = JSON.parse(bytes);
   } catch (error) {
     throw new Error(
       `${file} is not JSON this command can merge into (${error instanceof Error ? error.name : "unreadable"}); nothing written`,
@@ -94,10 +271,13 @@ function readPermissions(file: string): Record<string, unknown> {
   return parsed;
 }
 
-/** Which of `dirs` hold the launch entry in `content`. */
-function allowedIn(content: Record<string, unknown>, dir: string): boolean {
+function readPermissions(file: string): Record<string, unknown> {
+  return parsePermissions(file, readBytes(file));
+}
+
+function allowedIn(content: Record<string, unknown>, key: string): boolean {
   const locations = isRecord(content.locations) ? content.locations : {};
-  const location = locations[dir];
+  const location = locations[key];
   return (
     isRecord(location) &&
     Array.isArray(location.tool_approvals) &&
@@ -105,74 +285,251 @@ function allowedIn(content: Record<string, unknown>, dir: string): boolean {
   );
 }
 
+/**
+ * The pids /proc/locks shows holding or waiting on a flock of `lock` (Linux), matched by
+ * inode: /proc/locks names the superblock's device, which a btrfs subvolume's st_dev isn't.
+ * undefined where /proc/locks can't be read (not Linux).
+ */
+export function lockHolders(lock: string): number[] | undefined {
+  let ino: bigint;
+  try {
+    ino = statSync(lock, { bigint: true }).ino;
+  } catch {
+    return [];
+  }
+  let table: string;
+  try {
+    table = readFileSync("/proc/locks", "utf8");
+  } catch {
+    return undefined;
+  }
+  const holders: number[] = [];
+  for (const line of table.split("\n")) {
+    const fields = line.trim().split(/\s+/u);
+    if (!fields.includes("FLOCK")) continue;
+    const at = fields.findIndex((field) =>
+      /^[0-9a-f]+:[0-9a-f]+:\d+$/iu.test(field),
+    );
+    if (at < 1) continue;
+    const inode = fields[at]!.split(":")[2]!;
+    const pid = Number(fields[at - 1]);
+    if (BigInt(inode) === ino && pid !== process.pid) holders.push(pid);
+  }
+  return holders;
+}
+
+function sleepMs(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
 export interface AllowResult {
   file: string;
   added: string[];
   already: string[];
-  /** Each dir's location as read back from the file after the write. */
+  /** Each key's location as read back from the file after the write. */
   readBack: Record<string, unknown>;
 }
 
+export interface AllowOptions {
+  /** Waits for Copilot's lock to come free, in ms (default 3000). */
+  lockWaitMs?: number;
+  /** Waits for another frond-ear writer to finish, in ms (default 15000). */
+  writerWaitMs?: number;
+  /** Check that the merge would go through (file shape, keys), writing nothing. */
+  dryRun?: boolean;
+  /** Merge attempts when the file changes under the merge (default 5). */
+  attempts?: number;
+  /** Test seam: runs after the temp file is written, before the compare and rename. */
+  beforeCommit?: (attempt: number) => void;
+}
+
 /**
- * Merge the launch entry for each of `dirs` (already resolved) into Copilot's
- * permissions-config.json. Refuses while Copilot's transaction lock exists, checked
- * again just before the rename. Writes a temp file at 0600 and renames it over, then
- * reads the file back: a dir the readback doesn't show allowed is an error.
+ * Merge the launch entry for each of `keys` (from `laneKey`) into Copilot's
+ * permissions-config.json without losing anyone's write: hold frond-ear's own writer lock
+ * from the read to the rename (other frond-ear writers wait), wait while Copilot holds its
+ * transaction lock (Linux), merge, write a temp file at 0600, then rename it over only if the
+ * file still has the bytes the merge read, else merge again from what it has now. Reads the
+ * file back: a key the readback doesn't show allowed is an error. `dryRun` checks only.
  */
-export function allowExtensionIn(home: string, dirs: string[]): AllowResult {
-  const file = permissionsFile(home);
-  const lock = `${file}.transaction.lock`;
-  if (existsSync(lock)) {
-    throw new Error(`${lock} exists: ${LOCK_REFUSAL}`);
+export function allowExtensionIn(
+  home: string,
+  keys: string[],
+  options: AllowOptions = {},
+): AllowResult {
+  if (options.dryRun) {
+    return mergeLaunchEntries(home, keys, options);
   }
-  const content = readPermissions(file);
-  const locations: Record<string, unknown> = isRecord(content.locations)
-    ? { ...content.locations }
-    : {};
-  const added: string[] = [];
-  const already: string[] = [];
-  for (const dir of [...new Set(dirs)]) {
-    const location = locations[dir];
-    if (location !== undefined && !isRecord(location)) {
-      throw new Error(
-        `${file}: the location for ${dir} is not an object; nothing written`,
-      );
+  const release = acquireWriterLock(home, options.writerWaitMs ?? 15000);
+  try {
+    return mergeLaunchEntries(home, keys, options);
+  } finally {
+    release();
+  }
+}
+
+/** frond-ear's own writer lock beside Copilot's file: one frond-ear writer at a time (#202). */
+export function writerLockFile(home: string): string {
+  return `${permissionsFile(home)}.frond-ear.lock`;
+}
+
+function lockPid(lock: string): number | undefined {
+  try {
+    const pid = Number(readFileSync(lock, "utf8").trim());
+    return Number.isInteger(pid) && pid > 0 ? pid : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as { code?: unknown }).code !== "ESRCH";
+  }
+}
+
+/**
+ * Take frond-ear's writer lock (an O_EXCL file holding this pid), held from the read to the
+ * rename, so two frond-ear writers never merge from the same bytes (🕯's repro on #202: two
+ * concurrent installs both exited 0 and one grant was gone). A lock whose pid is gone, or an
+ * empty one older than 10 s, is stale and taken over. Returns the release.
+ */
+function acquireWriterLock(home: string, waitMs: number): () => void {
+  const lock = writerLockFile(home);
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  for (let waited = 0; ; waited += 50) {
+    try {
+      const fd = openSync(lock, "wx", 0o600);
+      try {
+        writeSync(fd, `${process.pid}\n`);
+      } finally {
+        closeSync(fd);
+      }
+      return () => {
+        if (lockPid(lock) === process.pid) {
+          try {
+            unlinkSync(lock);
+          } catch {
+            // already gone
+          }
+        }
+      };
+    } catch (error) {
+      if ((error as { code?: unknown }).code !== "EEXIST") throw error;
     }
-    const approvals = location?.tool_approvals;
-    if (approvals !== undefined && !Array.isArray(approvals)) {
-      throw new Error(
-        `${file}: tool_approvals for ${dir} is not a list; nothing written`,
-      );
+    const holder = lockPid(lock);
+    let stale = holder !== undefined && !alive(holder);
+    if (holder === undefined) {
+      try {
+        stale = Date.now() - statSync(lock).mtimeMs > 10_000;
+      } catch {
+        continue; // gone meanwhile: try again
+      }
     }
-    if (approvals?.some(isLaunchEntry)) {
-      already.push(dir);
+    if (stale && lockPid(lock) === holder) {
+      try {
+        unlinkSync(lock);
+      } catch {
+        // someone else took it over first
+      }
       continue;
     }
-    locations[dir] = {
-      ...location,
-      tool_approvals: [
-        ...(approvals ?? []),
-        { kind: LAUNCH_KIND, extensionName: EXTENSION_NAME },
-      ],
-    };
-    added.push(dir);
+    if (waited >= waitMs) {
+      throw new Error(
+        `${lock} is held by another frond-ear (pid ${holder ?? "unknown"}); try again when it is done; nothing written`,
+      );
+    }
+    sleepMs(50);
   }
-  if (added.length > 0) {
+}
+
+function mergeLaunchEntries(
+  home: string,
+  keys: string[],
+  options: AllowOptions,
+): AllowResult {
+  const file = permissionsFile(home);
+  const lock = `${file}.transaction.lock`;
+  const lockWaitMs = options.lockWaitMs ?? 3000;
+  const attempts = options.attempts ?? 5;
+  const waitForLock = (): void => {
+    for (let waited = 0; ; waited += 100) {
+      const holders = lockHolders(lock);
+      if (!holders || holders.length === 0) return;
+      if (waited >= lockWaitMs) {
+        throw new Error(
+          `${lock} is held (pid ${holders.join(", ")}): ${LOCK_REFUSAL}; nothing written`,
+        );
+      }
+      sleepMs(100);
+    }
+  };
+  const unique = [...new Set(keys)];
+  let added: string[] = [];
+  let already: string[] = [];
+  let committed = false;
+  for (let attempt = 1; attempt <= attempts && !committed; attempt++) {
+    waitForLock();
+    const before = readBytes(file);
+    const content = parsePermissions(file, before);
+    const locations: Record<string, unknown> = isRecord(content.locations)
+      ? { ...content.locations }
+      : {};
+    added = [];
+    already = [];
+    for (const key of unique) {
+      const location = locations[key];
+      if (location !== undefined && !isRecord(location)) {
+        throw new Error(
+          `${file}: the location for ${key} is not an object; nothing written`,
+        );
+      }
+      const approvals = location?.tool_approvals;
+      if (approvals !== undefined && !Array.isArray(approvals)) {
+        throw new Error(
+          `${file}: tool_approvals for ${key} is not a list; nothing written`,
+        );
+      }
+      if (approvals?.some(isLaunchEntry)) {
+        already.push(key);
+        continue;
+      }
+      locations[key] = {
+        ...location,
+        tool_approvals: [
+          ...(approvals ?? []),
+          { kind: LAUNCH_KIND, extensionName: EXTENSION_NAME },
+        ],
+      };
+      added.push(key);
+    }
+    if (added.length === 0) {
+      committed = true;
+      break;
+    }
+    if (options.dryRun) {
+      return { file, added, already, readBack: {} };
+    }
     mkdirSync(home, { recursive: true, mode: 0o700 });
     const temp = `${file}.frond-ear.${process.pid}.tmp`;
     writeFileSync(
       temp,
       `${JSON.stringify({ ...content, locations }, null, 2)}\n`,
-      {
-        mode: 0o600,
-      },
+      { mode: 0o600 },
     );
     try {
-      if (existsSync(lock)) {
-        throw new Error(`${lock} exists: ${LOCK_REFUSAL}`);
-      }
       chmodSync(temp, 0o600);
+      options.beforeCommit?.(attempt);
+      waitForLock();
+      if (readBytes(file) !== before) {
+        // Copilot (or anyone) wrote it since the merge read it: merge again from that.
+        unlinkSync(temp);
+        continue;
+      }
       renameSync(temp, file);
+      committed = true;
     } catch (error) {
       try {
         unlinkSync(temp);
@@ -182,62 +539,116 @@ export function allowExtensionIn(home: string, dirs: string[]): AllowResult {
       throw error;
     }
   }
+  if (!committed) {
+    throw new Error(
+      `${file} changed under each of ${attempts} merges: ${LOCK_REFUSAL}; nothing written`,
+    );
+  }
   const after = readPermissions(file);
   const readBack: Record<string, unknown> = {};
-  for (const dir of [...added, ...already]) {
-    if (!allowedIn(after, dir)) {
+  for (const key of [...added, ...already]) {
+    if (!allowedIn(after, key)) {
       throw new Error(
-        `${file} read back without the launch entry for ${dir}; a Copilot session may have rewritten it: stop it and run this again`,
+        `${file} read back without the launch entry for ${key}; a Copilot session may have rewritten it: run this again`,
       );
     }
-    readBack[dir] = (after.locations as Record<string, unknown>)[dir];
+    readBack[key] = (after.locations as Record<string, unknown>)[key];
   }
   return { file, added, already, readBack };
 }
 
 /**
- * Which of `dirs` lack the launch entry, or why the file couldn't be read. For doctor
- * (#198): read-only.
+ * Which recorded lane dirs Copilot would still ask in, and why (#198, #202). Each dir is
+ * keyed again as Copilot keys it now (a dir that became part of a repository maps to its
+ * root), so this never reports a dir allowed when Copilot would prompt there. Read-only.
  */
 export function laneDirsWithoutLaunch(
   home: string,
   dirs: readonly string[],
-): { missing: string[]; unreadable?: string } {
+  env: NodeJS.ProcessEnv = process.env,
+): {
+  missing: { dir: string; key?: string; reason?: string }[];
+  unreadable?: string;
+} {
   let content: Record<string, unknown>;
   try {
     content = readPermissions(permissionsFile(home));
   } catch (error) {
     return {
-      missing: [...dirs],
+      missing: dirs.map((dir) => ({ dir })),
       unreadable: error instanceof Error ? error.message : String(error),
     };
   }
-  return { missing: dirs.filter((dir) => !allowedIn(content, dir)) };
+  const missing: { dir: string; key?: string; reason?: string }[] = [];
+  for (const dir of dirs) {
+    let key: string;
+    try {
+      key = laneKey(dir, "/", env).key;
+    } catch (error) {
+      missing.push({
+        dir,
+        reason: error instanceof Error ? error.message : String(error),
+      });
+      continue;
+    }
+    if (!allowedIn(content, key)) missing.push({ dir, key });
+  }
+  return { missing };
+}
+
+function readLaneRecord(home: string): Record<string, unknown> {
+  try {
+    const parsed = JSON.parse(
+      readFileSync(laneRecordFile(home), "utf8"),
+    ) as unknown;
+    return isRecord(parsed) && isRecord(parsed.ears) ? parsed.ears : {};
+  } catch {
+    return {};
+  }
 }
 
 /**
- * The lane dirs a frond-ear extension install recorded for `ear` (config.json
- * `allowIn`), or undefined when that home's extension is another ear's or recorded none.
+ * Record `keys` as `ear`'s lane dirs in this Copilot home, next to the permissions they
+ * need, whatever `--dir` the extension went to: doctor reads them from the same home. Keeps
+ * earlier keys; atomic, 0600.
  */
+export function recordLanes(home: string, ear: string, keys: string[]): void {
+  const release = acquireWriterLock(home, 15000);
+  try {
+    writeLaneRecord(home, ear, keys);
+  } finally {
+    release();
+  }
+}
+
+function writeLaneRecord(home: string, ear: string, keys: string[]): void {
+  const ears = readLaneRecord(home);
+  const before = Array.isArray(ears[ear])
+    ? (ears[ear] as unknown[]).filter(
+        (item): item is string => typeof item === "string",
+      )
+    : [];
+  const file = laneRecordFile(home);
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  const temp = `${file}.${process.pid}.tmp`;
+  writeFileSync(
+    temp,
+    `${JSON.stringify({ ears: { ...ears, [ear]: [...new Set([...before, ...keys])] } }, null, 2)}\n`,
+    { mode: 0o600 },
+  );
+  chmodSync(temp, 0o600);
+  renameSync(temp, file);
+}
+
+/** The lane dirs recorded for `ear` in this Copilot home, or undefined when none. */
 export function recordedLaneDirs(
   home: string,
   ear: string,
 ): string[] | undefined {
-  try {
-    const config = JSON.parse(
-      readFileSync(
-        join(home, "extensions", "frond-ear", "config.json"),
-        "utf8",
-      ),
-    ) as unknown;
-    if (!isRecord(config) || config.ear !== ear) return undefined;
-    const dirs = config.allowIn;
-    return Array.isArray(dirs) &&
-      dirs.length > 0 &&
-      dirs.every((dir) => typeof dir === "string")
-      ? (dirs as string[])
-      : undefined;
-  } catch {
-    return undefined;
-  }
+  const dirs = readLaneRecord(home)[ear];
+  return Array.isArray(dirs) &&
+    dirs.length > 0 &&
+    dirs.every((dir) => typeof dir === "string")
+    ? (dirs as string[])
+    : undefined;
 }
