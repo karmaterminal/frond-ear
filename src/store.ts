@@ -4062,14 +4062,16 @@ export class EventStore {
 
   /**
    * Gives back every batch of the ear the host never confirmed, in one transaction. A
-   * Discord batch's events are queued again, marked given back, so an overflow still
-   * counts them as offered (#194). A canticle push's claim goes whole, as a
-   * push no connection took gives it back (#161): its custody rows and tombstones go, the
-   * tombstones of refreshes that collapsed into it too, so its records can be pushed
-   * again while they are on air; the delivery cursor goes back to before the first such
-   * push, unless a later push was confirmed since; and its id stays known as a canticle
-   * push's, which names no chat. Returns how many batches it gave back and, for each
-   * canticle push, its record identities and those of the refreshes collapsed into it.
+   * Discord batch's offered events are queued again, marked given back, so an overflow still
+   * counts them as offered (#194); those settled before the give-back (an `inbox` read marked
+   * them seen, or an overflow dropped them) leave the batch as they are (#196). A canticle
+   * push's claim goes whole, as a push no connection took gives it back (#161): its custody
+   * rows and tombstones go, the tombstones of refreshes that collapsed into it too, so its
+   * records can be pushed again while they are on air; the delivery cursor goes back to
+   * before the first such push, unless a later push was confirmed since; and its id stays
+   * known as a canticle push's, which names no chat. Returns how many batches it gave back
+   * and, for each canticle push, its record identities and those of the refreshes collapsed
+   * into it.
    */
   public revertUnconfirmed(ear: string): {
     batches: number;
@@ -4139,9 +4141,43 @@ export class EventStore {
              WHERE batch_id = ? AND state = 'offered'`,
           )
           .run(now, now, batch.id);
+        // What still names the batch was settled before the give-back: an `inbox` read marked
+        // it seen, or an overflow dropped it. It stays so, and leaves the batch, whose delete
+        // would otherwise fail on the foreign key (#196).
+        this.database
+          .prepare("UPDATE events SET batch_id = NULL WHERE batch_id = ?")
+          .run(batch.id);
         this.database.prepare("DELETE FROM batches WHERE id = ?").run(batch.id);
       }
       return { batches: batches.length, canticle };
+    });
+  }
+
+  /**
+   * Events settled while their batch was still unconfirmed (an `inbox` read marked them seen,
+   * or an overflow dropped them) leave that batch, as its give-back leaves them (#196). Before
+   * that, the give-back failed on them, and every attach after it: a store an older build left
+   * so is repaired here as the daemon starts. The batch itself waits for the next attach's
+   * give-back. Returns how many events, from how many batches.
+   */
+  public repairUnconfirmedSettled(): { batches: number; rows: number } {
+    return this.transaction(() => {
+      const found = this.database
+        .prepare(
+          `SELECT COUNT(DISTINCT e.batch_id) AS batches, COUNT(*) AS rows FROM events e
+             JOIN batches b ON b.id = e.batch_id
+            WHERE b.offered_at IS NULL AND e.state <> 'offered'`,
+        )
+        .get() as { batches: number; rows: number };
+      if (found.rows > 0) {
+        this.database
+          .prepare(
+            `UPDATE events SET batch_id = NULL WHERE state <> 'offered'
+               AND batch_id IN (SELECT id FROM batches WHERE offered_at IS NULL)`,
+          )
+          .run();
+      }
+      return { batches: found.batches, rows: found.rows };
     });
   }
 

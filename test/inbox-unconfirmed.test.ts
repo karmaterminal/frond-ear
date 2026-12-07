@@ -293,10 +293,17 @@ test("an overflow that dropped a row of an unconfirmed batch leaves it dropped a
     }
     assert.deepEqual(counts(h), { offered: 1, queued: 2, seen: 0, dropped: 1 });
     const detach = await gaveBack(() => first.close());
+    // Read before the attach pushes what was given back in a batch of its own.
+    const afterDetach = ledger(join(h.directory, "ear.db"));
     const { shim, outcome } = await attachOutcome(h, A);
     assert.deepEqual(
-      { detach, ...outcome },
-      { detach: "ok", welcomed: true, failed: [] },
+      { detach, afterDetach, ...outcome },
+      {
+        detach: "ok",
+        afterDetach: { unconfirmed: {}, foreignKeys: 0 },
+        welcomed: true,
+        failed: [],
+      },
     );
     h.timers.advance(60_000);
     const content = batches(shim)
@@ -305,11 +312,7 @@ test("an overflow that dropped a row of an unconfirmed batch leaves it dropped a
     assert.match(content, /offered and kept/u);
     assert.match(content, /heard after one[\s\S]*heard after two/u);
     assert.doesNotMatch(content, /offered and dropped/u);
-    assert.equal(h.store.stateCounts("scribe").dropped, 1);
-    assert.deepEqual(ledger(join(h.directory, "ear.db")), {
-      unconfirmed: {},
-      foreignKeys: 0,
-    });
+    assert.deepEqual(counts(h), { offered: 3, queued: 0, seen: 0, dropped: 1 });
   } finally {
     h.dispose();
   }
