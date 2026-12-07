@@ -190,9 +190,10 @@ is a third gate (binary-canticle#176), checked after those (`src/canticle/delive
 An entry on `wakeKeys` is either a bare key id, which wakes for `alarm` alone, or
 `{ "key": "<id>", "classes": [...] }`, which wakes for exactly the classes it names, `alarm` only if
 named. A class frond-ear doesn't know fails config load (`src/config.ts:444-451`, `463-498`).
-`canticle.wakeClasses` is not a setting: `parseCanticle` derives it from `wakeKeys`
-(`src/config.ts:121-127`, `391-392`). The config has no unknown-key check, so a `wakeClasses`
-written into it is ignored without an error, and its keys stay alarm-only.
+`canticle.wakeClasses` is not a setting: `parseCanticle` derives it from `wakeKeys`. A key the
+config doesn't take fails load, at every depth (#154, `src/config-keys.ts`), so a `wakeClasses`
+written into it is refused with a pointer to `canticle.wakeKeys[].classes`, where it once was
+ignored and its keys stayed alarm-only.
 
 The config's classes are where the gate starts; two things move it
 (`src/canticle/delivery.ts:950-962`). A session's own `wake_grant` widens it: the classes it names,

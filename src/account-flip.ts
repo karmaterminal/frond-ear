@@ -28,6 +28,7 @@ import { readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
+import { refuseUnknownKeys } from "./config-keys.ts";
 import type { Clock } from "./types.ts";
 import type { QuotaLevel, QuotaReading } from "./quota.ts";
 
@@ -200,13 +201,7 @@ export function parseAccounts(
       throw new Error(`${at} must be an object { label, credentialsFile }`);
     }
     const fields = entry as Record<string, unknown>;
-    for (const key of Object.keys(fields)) {
-      if (!ACCOUNT_KEYS.includes(key)) {
-        throw new Error(
-          `${at}.${key}: unknown key (it takes ${ACCOUNT_KEYS.join(", ")})`,
-        );
-      }
-    }
+    refuseUnknownKeys(fields, at, ACCOUNT_KEYS);
     const label = fields.label;
     if (typeof label !== "string" || !LABEL.test(label)) {
       throw new Error(
@@ -330,13 +325,7 @@ function parseSwap(value: unknown, name: string): SwapConfig {
     throw new Error(`ears.${name}.accountFlip.swap must be an object`);
   }
   const fields = value as Record<string, unknown>;
-  for (const key of Object.keys(fields)) {
-    if (!SWAP_KEYS.includes(key)) {
-      throw new Error(
-        `ears.${name}.accountFlip.swap.${key}: unknown key (it takes ${SWAP_KEYS.join(", ")})`,
-      );
-    }
-  }
+  refuseUnknownKeys(fields, `ears.${name}.accountFlip.swap`, SWAP_KEYS);
   const enabled = fields.enabled ?? false;
   if (typeof enabled !== "boolean") {
     throw new Error(
@@ -426,13 +415,7 @@ export function parseAccountFlip(
     throw new Error(`ears.${name}.accountFlip must be an object`);
   }
   const fields = value as Record<string, unknown>;
-  for (const key of Object.keys(fields)) {
-    if (!FLIP_KEYS.includes(key)) {
-      throw new Error(
-        `ears.${name}.accountFlip.${key}: unknown key (it takes ${FLIP_KEYS.join(", ")})`,
-      );
-    }
-  }
+  refuseUnknownKeys(fields, `ears.${name}.accountFlip`, FLIP_KEYS);
   const enabled = fields.enabled ?? false;
   if (typeof enabled !== "boolean") {
     throw new Error(`ears.${name}.accountFlip.enabled must be true or false`);

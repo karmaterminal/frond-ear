@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 import { CLASS_BY_NAME } from "./canticle/ids.ts";
+import { refuseUnknownKeys } from "./config-keys.ts";
 import { ROOM_POLICIES, type RoomPolicy } from "./egress.ts";
 import {
   parseAccountFlip,
@@ -138,7 +139,7 @@ export interface GithubConfig {
   enabled: boolean;
   /** The one origin the daemon reads (https). Its token goes nowhere else. */
   apiBase: string;
-  /** How often a watch polls; GitHub's x-poll-interval can only lengthen it. */
+  /** How often a watch polls (`pollSeconds`); GitHub's x-poll-interval can only lengthen it. */
   pollMs: number;
   /** HTTP attempts per ear per hour, every one counted (304s and failures included). */
   maxRequestsPerHour: number;
@@ -188,6 +189,7 @@ export interface CanticleConfig {
    * decision 1). A bare key in the config is `["alarm"]`; an entry `{ key, classes }` names
    * its own. Necessary, never sufficient: the manifest must grant the key the class, and
    * every other gate still holds. Records of any other class are delivered without a wake.
+   * Derived from `wakeKeys`, not a setting: a config that sets it is refused (#154).
    */
   wakeClasses: Record<string, string[]>;
   /** Global mute: no canticle push to any ear, whatever its delivery says. */
@@ -248,13 +250,7 @@ function parseExposure(value: unknown): CanticleExposureConfig {
   if (!isObject(value)) {
     throw new Error("canticle.exposure must be an object");
   }
-  for (const key of Object.keys(value)) {
-    if (!EXPOSURE_KEYS.includes(key)) {
-      throw new Error(
-        `canticle.exposure.${key}: unknown key (it takes ${EXPOSURE_KEYS.join(", ")})`,
-      );
-    }
-  }
+  refuseUnknownKeys(value, "canticle.exposure", EXPOSURE_KEYS);
   if (value.enabled !== undefined && typeof value.enabled !== "boolean") {
     throw new Error("canticle.exposure.enabled must be true or false");
   }
@@ -492,6 +488,9 @@ function parseCanticle(
   if (!isObject(value)) {
     throw new Error("canticle must be an object");
   }
+  refuseUnknownKeys(value, "canticle", CANTICLE_KEYS, {
+    wakeClasses: "canticle.wakeKeys[].classes",
+  });
   const enabled = value.enabled === true;
   if (typeof value.manifestPath !== "string" || value.manifestPath === "") {
     if (enabled && value.source !== "host-daemon") {
@@ -647,13 +646,7 @@ function parseAutoTune(
     if (!isObject(input)) {
       throw new Error(`${name} must be an object { match, ears, mode, wake? }`);
     }
-    for (const key of Object.keys(input)) {
-      if (!AUTO_TUNE_KEYS.includes(key)) {
-        throw new Error(
-          `${name}: unknown key ${key} (a rule takes ${AUTO_TUNE_KEYS.join(", ")})`,
-        );
-      }
-    }
+    refuseUnknownKeys(input, name, AUTO_TUNE_KEYS);
     if (typeof input.match !== "string") {
       throw new Error(`${name}.match must be a station:stream pattern`);
     }
@@ -705,13 +698,9 @@ function parseStandingWake(
   if (!isObject(value)) {
     throw new Error(`${name} must be an object { classes?, collapseSeconds }`);
   }
-  for (const key of Object.keys(value)) {
-    if (key !== "classes" && key !== "collapseSeconds") {
-      throw new Error(
-        `${name}: unknown key ${key} (it takes classes and collapseSeconds)`,
-      );
-    }
-  }
+  refuseUnknownKeys(value, name, ["classes", "collapseSeconds"], {
+    collapseMs: `${name}.collapseSeconds`,
+  });
   if (value.collapseSeconds === undefined) {
     throw new Error(
       `${name}.collapseSeconds is required (at least ${STANDING_WAKE_MIN_COLLAPSE_S})`,
@@ -753,12 +742,7 @@ function parseCoverage(value: unknown): {
   signals?: boolean;
 } {
   if (!isObject(value)) throw new Error("canticle.coverage must be an object");
-  for (const key of Object.keys(value)) {
-    if (key !== "enabled" && key !== "signals")
-      throw new Error(
-        `canticle.coverage.${key}: unknown key (it takes enabled and signals)`,
-      );
-  }
+  refuseUnknownKeys(value, "canticle.coverage", ["enabled", "signals"]);
   if (value.enabled !== undefined && typeof value.enabled !== "boolean")
     throw new Error("canticle.coverage.enabled must be true or false");
   if (value.signals !== undefined && typeof value.signals !== "boolean")
@@ -793,21 +777,17 @@ function parseWakeKeys(value: unknown): Record<string, string[]> {
     );
   }
   const out = new Map<string, Set<string>>();
-  for (const entry of value as unknown[]) {
+  for (const [index, entry] of (value as unknown[]).entries()) {
     let key: unknown;
     let classes: readonly unknown[];
     if (typeof entry === "string") {
       key = entry;
       classes = WAKE_DEFAULT_CLASSES;
     } else if (isObject(entry)) {
-      const extra = Object.keys(entry).filter(
-        (field) => field !== "key" && field !== "classes",
-      );
-      if (extra.length > 0) {
-        throw new Error(
-          `canticle.wakeKeys: an entry has only key and classes, not ${extra.join(", ")}`,
-        );
-      }
+      refuseUnknownKeys(entry, `canticle.wakeKeys[${index}]`, [
+        "key",
+        "classes",
+      ]);
       key = entry.key;
       if (!Array.isArray(entry.classes) || entry.classes.length === 0) {
         throw new Error(
@@ -852,6 +832,7 @@ function canticleMode(value: unknown, name: string): CanticleMode {
 
 /** One ear's `canticle.delivery` entry; a bare string is its `mode`. */
 function parseDelivery(value: unknown, name: string): CanticleEarDelivery {
+  if (isObject(value)) refuseUnknownKeys(value, name, DELIVERY_KEYS);
   const input = isObject(value) ? value : { mode: value };
   const stationsInput = input.stations ?? {};
   if (!isObject(stationsInput)) {
@@ -934,13 +915,14 @@ function parseDelivery(value: unknown, name: string): CanticleEarDelivery {
 }
 
 function parseChannel(value: unknown, name: string): ChannelConfig {
+  if (isObject(value)) refuseUnknownKeys(value, name, CHANNEL_KEYS);
   const candidate = isObject(value) ? value : { mode: value };
   const mode = candidate.mode ?? "mentions";
   if (mode !== "silent" && mode !== "mentions" && mode !== "room") {
     throw new Error(`${name}.mode must be silent, mentions or room`);
   }
   const channel: ChannelConfig = { mode };
-  for (const key of ["quietWindowMs", "maxDelayMs", "historyLimit"] as const) {
+  for (const key of CHANNEL_TIMINGS) {
     if (candidate[key] !== undefined) {
       channel[key] = integer(candidate[key], 0, `${name}.${key}`);
     }
@@ -948,10 +930,148 @@ function parseChannel(value: unknown, name: string): ChannelConfig {
   return channel;
 }
 
+/** The keys each part of the config takes (#154): any other is refused, never ignored. */
+const CONFIG_KEYS = [
+  "botUserId",
+  "principals",
+  "peerAgents",
+  "labels",
+  "mentionPatterns",
+  "ears",
+  "defaults",
+  "botLoop",
+  "ambientWake",
+  "limits",
+  "paused",
+  "canticle",
+  "github",
+];
+const EAR_KEYS = [
+  "target",
+  "channels",
+  "dms",
+  "dmMode",
+  "attachCanary",
+  "instructions",
+  "sendFileRoots",
+  "compaction",
+  "quotaAlert",
+  "accounts",
+  "accountFlip",
+];
+const CHANNEL_TIMINGS = [
+  "quietWindowMs",
+  "maxDelayMs",
+  "historyLimit",
+] as const;
+const CHANNEL_KEYS = ["mode", ...CHANNEL_TIMINGS];
+const DEFAULTS_KEYS = [
+  "quietWindowMs",
+  "maxDelayMs",
+  "priorityQuietMs",
+  "historyLimit",
+];
+const BUDGET_KEYS = ["maxEvents", "windowMs", "cooldownMs"];
+const LIMITS_KEYS = [
+  "maxMessageChars",
+  "maxNotificationChars",
+  "maxAttachmentBytes",
+  "maxSendFileBytes",
+  "maxPendingPerEar",
+  "retentionMs",
+  "catchUpMessages",
+  "catchUpChats",
+];
+const CANTICLE_KEYS = [
+  "enabled",
+  "manifestPath",
+  "bindHost",
+  "port",
+  "binding",
+  "tune",
+  "autoTune",
+  "allowStandingWake",
+  "source",
+  "hostSocket",
+  "wakeKeys",
+  "muted",
+  "delivery",
+  "derivedPublication",
+  "roomPolicy",
+  "exposure",
+  "coverage",
+];
+const DELIVERY_KEYS = [
+  "mode",
+  "stations",
+  "windowMs",
+  "debounceMs",
+  "maxAgeMs",
+  "style",
+  "maxItems",
+  "bufferPerStream",
+  "maxPushesPerHour",
+  "maxWithdrawnPerHour",
+];
+const GITHUB_KEYS = [
+  "enabled",
+  "apiBase",
+  "pollSeconds",
+  "maxRequestsPerHour",
+  "repos",
+];
+
+/**
+ * Where a top-level key that is not a setting really is: a setting of one section written at
+ * the top (one only that section takes), or a value the loader derives.
+ */
+const CONFIG_ELSEWHERE: Record<string, string> = {
+  ...settingsOneLevelDown([
+    ["defaults", DEFAULTS_KEYS],
+    ["limits", LIMITS_KEYS],
+    ["ears.<ear>", EAR_KEYS],
+    ["canticle", CANTICLE_KEYS],
+    ["github", GITHUB_KEYS],
+  ]),
+  mentionMatchers: "mentionPatterns",
+  dmEar: "ears.<ear>.dms",
+  wakeClasses: "canticle.wakeKeys[].classes",
+};
+
+function settingsOneLevelDown(
+  sections: [string, readonly string[]][],
+): Record<string, string> {
+  const owners = new Map<string, string[]>();
+  for (const [section, keys] of sections) {
+    for (const key of keys)
+      owners.set(key, [...(owners.get(key) ?? []), section]);
+  }
+  const out: Record<string, string> = {};
+  for (const [key, [section, ...others]] of owners) {
+    if (others.length === 0) out[key] = `${section}.${key}`;
+  }
+  return out;
+}
+
+/** A section of fixed keys: left out, `{}` (every default), else an object of only those. */
+function keyedSection(
+  value: unknown,
+  name: string,
+  keys: readonly string[],
+): Record<string, unknown> {
+  if (value === undefined) return {};
+  if (!isObject(value)) {
+    throw new Error(`${name} must be an object`);
+  }
+  refuseUnknownKeys(value, name, keys);
+  return value;
+}
+
 export function parseConfig(candidate: unknown): Config {
   if (!isObject(candidate)) {
     throw new Error("config must be a JSON object");
   }
+  refuseUnknownKeys(candidate, "", CONFIG_KEYS, CONFIG_ELSEWHERE);
   if (
     typeof candidate.botUserId !== "string" ||
     !SNOWFLAKE.test(candidate.botUserId)
@@ -982,7 +1102,11 @@ export function parseConfig(candidate: unknown): Config {
     }
   });
 
-  const defaultsInput = isObject(candidate.defaults) ? candidate.defaults : {};
+  const defaultsInput = keyedSection(
+    candidate.defaults,
+    "defaults",
+    DEFAULTS_KEYS,
+  );
   const defaults = {
     quietWindowMs: integer(
       defaultsInput.quietWindowMs,
@@ -1024,6 +1148,18 @@ export function parseConfig(candidate: unknown): Config {
     if (!isObject(value)) {
       throw new Error(`ears.${name} must be an object`);
     }
+    // A per-ear setting of another section, or a channel's, written on the ear is pointed at
+    // its place (`mode` is a channel's, not `dmMode`, which spelling alone would suggest).
+    refuseUnknownKeys(value, `ears.${name}`, EAR_KEYS, {
+      ...Object.fromEntries(
+        CHANNEL_KEYS.map((key) => [key, `ears.${name}.channels.<id>.${key}`]),
+      ),
+      delivery: `canticle.delivery.${name}`,
+      tune: `canticle.tune.${name}`,
+      repos: `github.repos.${name}`,
+      wakeKeys: "canticle.wakeKeys",
+      wakeClasses: "canticle.wakeKeys[].classes",
+    });
     const target = value.target ?? "claude-channel";
     if (typeof target === "string" && RESERVED_TARGETS.has(target)) {
       throw new Error(
@@ -1122,7 +1258,7 @@ export function parseConfig(candidate: unknown): Config {
     name: string,
     fallback: WakeBudget,
   ): WakeBudget => {
-    const values = isObject(input) ? input : {};
+    const values = keyedSection(input, name, BUDGET_KEYS);
     return {
       maxEvents: integer(
         values.maxEvents,
@@ -1143,7 +1279,7 @@ export function parseConfig(candidate: unknown): Config {
       ),
     };
   };
-  const limitsInput = isObject(candidate.limits) ? candidate.limits : {};
+  const limitsInput = keyedSection(candidate.limits, "limits", LIMITS_KEYS);
   // Discord returns at most 100 messages per history request, and a read-back is one request
   // per chat.
   const catchUpMessages = integer(
@@ -1163,10 +1299,19 @@ export function parseConfig(candidate: unknown): Config {
   if (catchUpChats > 100) {
     throw new Error("limits.catchUpChats must be at most 100");
   }
+  const principals = snowflakes(candidate.principals, "principals");
+  const peerAgents = snowflakes(candidate.peerAgents, "peerAgents");
+  // After principals and peerAgents, whose own error names a malformed ID's list first. Like
+  // theirs, it doesn't echo the key: one that isn't an ID may be a mangled one.
+  if (Object.keys(labels).some((id) => !SNOWFLAKE.test(id))) {
+    throw new Error(
+      "labels keys must be Discord user IDs: a label names the author with that ID, so any other key labels nobody",
+    );
+  }
   return {
     botUserId: candidate.botUserId,
-    principals: snowflakes(candidate.principals, "principals"),
-    peerAgents: snowflakes(candidate.peerAgents, "peerAgents"),
+    principals,
+    peerAgents,
     labels,
     mentionPatterns,
     mentionMatchers,
@@ -1241,6 +1386,9 @@ function parseGithub(
   if (!isObject(value)) {
     throw new Error("github must be an object");
   }
+  refuseUnknownKeys(value, "github", GITHUB_KEYS, {
+    pollMs: "github.pollSeconds",
+  });
   if (value.enabled !== undefined && typeof value.enabled !== "boolean") {
     throw new Error("github.enabled must be true or false");
   }

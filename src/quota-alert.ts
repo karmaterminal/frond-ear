@@ -19,6 +19,7 @@
  * The OAuth access token is read and sent by `readQuota` alone, only to api.anthropic.com. This
  * module never sees it: it is not in a line, a log, the stored state or ear_status.
  */
+import { refuseUnknownKeys } from "./config-keys.ts";
 import type { Clock, Timers } from "./types.ts";
 import type { QuotaLevel, QuotaReading } from "./quota.ts";
 
@@ -58,13 +59,7 @@ export function parseQuotaAlert(
     throw new Error(`ears.${name}.quotaAlert must be an object`);
   }
   const fields = value as Record<string, unknown>;
-  for (const key of Object.keys(fields)) {
-    if (!KEYS.includes(key)) {
-      throw new Error(
-        `ears.${name}.quotaAlert.${key}: unknown key (it takes ${KEYS.join(", ")})`,
-      );
-    }
-  }
+  refuseUnknownKeys(fields, `ears.${name}.quotaAlert`, KEYS);
   const enabled = fields.enabled ?? false;
   if (typeof enabled !== "boolean") {
     throw new Error(`ears.${name}.quotaAlert.enabled must be true or false`);

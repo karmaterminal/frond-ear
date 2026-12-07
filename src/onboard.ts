@@ -33,6 +33,7 @@ import {
   parseConfig,
   type Config,
 } from "./config.ts";
+import { UnknownConfigKeyError } from "./config-keys.ts";
 import { instructionsLayout, MCP_INSTRUCTIONS_CAP } from "./render.ts";
 import type { Mode } from "./types.ts";
 
@@ -718,11 +719,23 @@ function configCheck(
         ok: false,
         required: true,
         detail: `${path} (${from}): ${error instanceof Error ? error.message : String(error)}`,
-        hint: "fix the field named above (docs/onboarding.md lists every field), or re-run `frond-ear init --force`",
+        hint:
+          error instanceof UnknownConfigKeyError
+            ? unknownKeyHint(error)
+            : "fix the field named above (docs/onboarding.md lists every field), or re-run `frond-ear init --force`",
       },
       ears: [],
     };
   }
+}
+
+/** A key the config doesn't take (#154), in words: what to write instead, or to delete it. */
+function unknownKeyHint(error: UnknownConfigKeyError): string {
+  const fix =
+    error.suggestion === undefined
+      ? `delete ${error.path}, or fix its spelling or its place`
+      : `use ${error.suggestion} instead of ${error.path}, or delete it`;
+  return `frond-ear refuses keys it does not read rather than ignore them: ${fix}. docs/onboarding.md lists every field`;
 }
 
 /**
