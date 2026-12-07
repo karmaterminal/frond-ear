@@ -5976,10 +5976,11 @@ export class Daemon {
   }
 
   /**
-   * For an ear nobody holds: narrows what waits in each chat whose governing choice has no ttl,
-   * as `reconcileRouting` does at a reload. Such a choice stands until a session holds the ear,
-   * so what a detach gave back waits, and overflows, as that choice has it (#194). One with a
-   * ttl may lapse first, so it is left to the attach (#193).
+   * For an ear nobody holds: narrows what waits in each chat by its governing choice, when that
+   * choice has no ttl. Such a choice stands until a session holds the ear, so what a detach gave
+   * back waits, and overflows, as that choice has it (#194). Nothing else is applied here: one
+   * with a ttl may lapse first (#193), and a reload may widen the config again, so the attach
+   * narrows by both as they are then.
    */
   private narrowStanding(ear: string): void {
     for (const pending of this.store.pendingChats()) {
@@ -5987,12 +5988,8 @@ export class Daemon {
         continue;
       }
       const governing = this.governingChoice(ear, pending.chatId);
-      if (governing === undefined || governing.expiresAt !== null) {
-        continue;
-      }
-      const effective = this.effectiveMode(ear, pending.chatId);
-      if (effective) {
-        this.store.narrowPending(ear, pending.chatId, effective);
+      if (governing !== undefined && governing.expiresAt === null) {
+        this.store.narrowPending(ear, pending.chatId, governing.mode);
       }
     }
   }

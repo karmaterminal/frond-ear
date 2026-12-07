@@ -112,10 +112,11 @@ as its scratch and working directories; the dot rule is a backstop, not the boun
   So does a batch pushed before it and never confirmed, given back when a session lets go of the
   ear: each attach, whichever session's, narrows what waits to the attention then, before anything
   is pushed, so a silence chosen after the push holds it and one that lapsed first doesn't (#193).
-  A choice without a ttl narrows it as soon as the session lets go, as a reload does. Until the
-  attach, an overflow (`limits.maxPendingPerEar`) drops it before any message of its kind nobody
-  was offered: waiting or held, with the rows still offered; as context, before other context.
-  Context nobody was offered still goes before a given-back row that waits or is held (#194).
+  A choice without a ttl, which stands until the attach, narrows it as soon as the session lets go.
+  Until the attach, an overflow (`limits.maxPendingPerEar`) drops it before any message of its kind
+  nobody was offered: waiting or held, with the rows still offered; as context, before other
+  context. Context nobody was offered still goes before a given-back row that waits or is held
+  (#194).
 - frond-ear's own notices obey it the same way (#191). A held notice isn't pushed: `inbox` shows it
   first (with `chat_id`, those about that chat), under a header with its kind, its chats and the
   session it was held for, and stops holding it once the session holding the ear has read it, and `ear_status` lists it under `heldNotices` (kind, when, chats). A silence for

@@ -672,6 +672,42 @@ for (const [label, choices, expected] of [
   });
 }
 
+// Only the choice stands until the attach: the config can change by a reload, so the detach leaves
+// the ceiling to the attach (the independent review's G1 on #194).
+for (const narrowed of ["mentions", "silent"]) {
+  test(`a ceiling narrowed to ${narrowed} while the ear was held, and widened again before the attach, holds nothing given back under a choice without a ttl (#194)`, async () => {
+    const config = (mode: string) =>
+      testConfig({
+        ears: {
+          scribe: {
+            attachCanary: false,
+            channels: {
+              [CHANNEL]: { mode: "mentions" },
+              [ROOM]: { mode },
+              [SILENT]: { mode: "silent" },
+            },
+          },
+        },
+      });
+    const h = harness(config("room"));
+    try {
+      const first = h.attach("scribe", { sessionId: A });
+      pushChatter(h, first);
+      await h.call(first, "set_attention", { chat_id: ROOM, mode: "room" });
+      h.daemon.reloadConfig(config(narrowed)); // the batch is still unconfirmed
+      first.close();
+      h.daemon.reloadConfig(config("room")); // widened again before anyone attaches
+      const next = h.attach("scribe", { sessionId: B });
+      h.timers.advance(60_000);
+      const pushed = batches(next);
+      assert.equal(pushed.length, 1, "config and choice both say room now");
+      assert.match(pushed[0]?.content ?? "", /chatter one[\s\S]*chatter two/u);
+    } finally {
+      h.dispose();
+    }
+  });
+}
+
 // Under mentions the given-back chatter is context at the next attach. Without a ttl it is
 // narrowed at the detach, so it overflows with context, before the context nobody was offered,
 // whether or not a reload came first (the independent review's F1 on #194).

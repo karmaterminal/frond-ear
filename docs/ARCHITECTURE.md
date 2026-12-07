@@ -69,9 +69,10 @@ events nobody acted on are deleted `limits.retentionMs` (14 days) after they wer
 
 - every batch the host never confirmed goes back to waiting: wake-worthy events as `queued`,
   context as `context` (`revertUnconfirmed`, `src/store.ts:4134-4142`). A detach or a shutdown
-  may have given it back already, and a detach narrows it at once by a choice without a ttl, as a
-  reload does (`narrowStanding`). Each event is marked given back, so an overflow drops it before
-  any of its kind nobody was offered (#194);
+  may have given it back already, and a detach narrows it at once by the chat's choice when it has
+  no ttl, since that stands until the attach (`narrowStanding`); the config is left to the attach.
+  Each event is marked given back, so an overflow drops it before any of its kind nobody was
+  offered (#194);
 - what waits is narrowed to each chat's mode now, as `set_attention` narrows it, before anything
   flushes (`narrowWaiting`): a silence chosen since the push holds a given-back batch `stored`,
   and mentions keeps its unaddressed messages as `context` (#193);
