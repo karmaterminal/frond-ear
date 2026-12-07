@@ -1333,20 +1333,20 @@ export class Daemon {
         });
       } else {
         // The configured mode, further narrowed by the session's own attention.
-        // For an ear nobody holds, a choice with a ttl may lapse before the next
-        // attach, which narrows by the attention then (#193): until then only the
-        // config narrows the chat, so a silence that lapses first holds nothing
-        // given back. A choice without one stands until a session holds the ear.
-        const now = this.clock.now();
+        // For an ear nobody holds, a choice with a ttl governing the chat (its
+        // own, else the one for every chat) may lapse before the next attach,
+        // which narrows by the attention then (#193): until then only the config
+        // narrows it, so a silence that lapses first holds nothing given back
+        // (and an overflow meanwhile counts those rows as the config has them).
+        // A choice without a ttl stands until a session holds the ear.
+        const overrides = this.store.attentionOverrides(ear, this.clock.now());
+        const governing =
+          overrides.find((item) => item.scope === chatId) ??
+          overrides.find((item) => item.scope === "*");
         const lapses =
           !this.attached.has(ear) &&
-          this.store
-            .attentionOverrides(ear, now)
-            .some(
-              (item) =>
-                item.expiresAt !== null &&
-                (item.scope === chatId || item.scope === "*"),
-            );
+          governing !== undefined &&
+          governing.expiresAt !== null;
         const effective = lapses
           ? this.chatMode(chatId)
           : this.effectiveMode(ear, chatId);

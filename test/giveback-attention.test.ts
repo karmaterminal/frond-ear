@@ -300,66 +300,81 @@ test("a reload while nobody holds the ear, with the silence still in force at th
   }
 });
 
-test("a choice without a ttl still narrows at a reload while nobody holds the ear: an overflow drops what was had first (#193)", async () => {
-  const config = (roomMode: string) =>
-    testConfig({
-      limits: { maxPendingPerEar: 4 },
-      ears: {
-        scribe: {
-          attachCanary: false,
-          channels: { [CHANNEL]: "mentions", [ROOM]: roomMode },
+// A choice without a ttl can change only by a session that holds the ear, so a reload narrows by
+// it as on main; only one with a ttl that governs the chat waits for the attach.
+for (const [governs, choices] of [
+  ["a silence for every chat without a ttl", [{ mode: "silent" }]],
+  [
+    "the chat's own silence without a ttl, under a ttl'd mentions for every chat",
+    [
+      { chat_id: ROOM, mode: "silent" },
+      { mode: "mentions", ttl_seconds: 3_600 },
+    ],
+  ],
+] as const) {
+  test(`${governs} still narrows at a reload while nobody holds the ear: an overflow drops what was had first (#193)`, async () => {
+    const config = (roomMode: string) =>
+      testConfig({
+        limits: { maxPendingPerEar: 4 },
+        ears: {
+          scribe: {
+            attachCanary: false,
+            channels: { [CHANNEL]: "mentions", [ROOM]: roomMode },
+          },
         },
-      },
-    });
-  const h = harness(config("room"));
-  try {
-    const first = h.attach("scribe", { sessionId: A });
-    // A message the session was handed and confirmed, not yet acted on.
-    h.daemon.ingest(
-      message({
-        author: { id: PRINCIPAL },
-        mentions: [{ id: BOT }],
-        content: "had already",
-      }),
-    );
-    h.timers.advance(1_000);
-    await first.send({
-      type: "offered",
-      batchId: batches(first)[0]?.batchId as number,
-    });
-    pushChatter(h, first);
-    await h.call(first, "set_attention", { mode: "silent" });
-    first.close();
-    h.daemon.reloadConfig(config("mentions")); // ROOM's ceiling narrows while nobody holds the ear
-    assert.equal(
-      h.store.stateCounts("scribe").stored,
-      2,
-      "the session's silence, which cannot lapse, still narrows the given-back chatter",
-    );
-    for (const index of [1, 2]) {
+      });
+    const h = harness(config("room"));
+    try {
+      const first = h.attach("scribe", { sessionId: A });
+      // A message the session was handed and confirmed, not yet acted on.
       h.daemon.ingest(
         message({
           author: { id: PRINCIPAL },
-          content: `heard in the silence ${index}`,
+          mentions: [{ id: BOT }],
+          content: "had already",
         }),
       );
+      h.timers.advance(1_000);
+      await first.send({
+        type: "offered",
+        batchId: batches(first)[0]?.batchId as number,
+      });
+      pushChatter(h, first);
+      for (const choice of choices) {
+        await h.call(first, "set_attention", { ...choice });
+      }
+      first.close();
+      h.daemon.reloadConfig(config("mentions")); // ROOM's ceiling narrows while nobody holds the ear
+      assert.equal(
+        h.store.stateCounts("scribe").stored,
+        2,
+        "the silence, which cannot lapse, still narrows the given-back chatter",
+      );
+      for (const index of [1, 2]) {
+        h.daemon.ingest(
+          message({
+            channel_id: ROOM,
+            content: `heard in the silence ${index}`,
+          }),
+        );
+      }
+      const counts = h.store.stateCounts("scribe");
+      assert.deepEqual(
+        { offered: counts.offered, dropped: counts.dropped },
+        { offered: 0, dropped: 1 },
+        "the overflow drops the message the session had, before any it never received",
+      );
+      const inbox = await h.call(
+        h.attach("scribe", { sessionId: A }),
+        "inbox",
+        {},
+      );
+      assert.match(inbox.text, /chatter one[\s\S]*chatter two/u);
+    } finally {
+      h.dispose();
     }
-    const counts = h.store.stateCounts("scribe");
-    assert.deepEqual(
-      { offered: counts.offered, dropped: counts.dropped },
-      { offered: 0, dropped: 1 },
-      "the overflow drops the message the session had, before any it never received",
-    );
-    const inbox = await h.call(
-      h.attach("scribe", { sessionId: A }),
-      "inbox",
-      {},
-    );
-    assert.match(inbox.text, /chatter one[\s\S]*chatter two/u);
-  } finally {
-    h.dispose();
-  }
-});
+  });
+}
 
 test("a restart while the silence holds leaves it to the first attach: lapsed by then, it holds nothing (#193)", async () => {
   const h = harness();
