@@ -1106,7 +1106,8 @@ export class EventStore {
         due_at INTEGER,
         batch_id INTEGER REFERENCES batches(id),
         created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
+        updated_at INTEGER NOT NULL,
+        given_back INTEGER NOT NULL DEFAULT 0 CHECK (given_back IN (0, 1))
       );
       CREATE INDEX IF NOT EXISTS events_chat_state ON events (ear, chat_id, state, created_at);
       CREATE INDEX IF NOT EXISTS events_due ON events (state, due_at);
@@ -1356,6 +1357,20 @@ export class EventStore {
         CUSTODY_SINCE,
         String(exposedBefore.used === 1 ? this.clock.now() : 0),
       );
+    // An event given back once was offered once, and overflows as offered (#194). A store
+    // made before the mark can't say which were: its rows read as never given back.
+    const eventColumns = new Set(
+      (
+        this.database.prepare("PRAGMA table_info(events)").all() as Array<{
+          name: string;
+        }>
+      ).map((column) => column.name),
+    );
+    if (!eventColumns.has("given_back")) {
+      this.database.exec(
+        "ALTER TABLE events ADD COLUMN given_back INTEGER NOT NULL DEFAULT 0 CHECK (given_back IN (0, 1))",
+      );
+    }
     // A reset recorded from a marker says so (Deep Dive No. 2 §08); a store made before
     // that has none of those.
     const resetColumns = new Set(
@@ -3893,11 +3908,18 @@ export class EventStore {
    * Per-ear bound on everything not yet acted on (pending and offered).
    * Oldest context goes first, then offered rows the model already received
    * but never acted on, then silent-channel rows, then queued, so wake-worthy
-   * traffic that has not been delivered is the last to be dropped.
+   * traffic that has not been delivered is the last to be dropped. A row given
+   * back waits `queued` or `stored` again, but it was offered: it goes with the
+   * offered rows, before anything waiting that was never offered (#194).
    */
   public capPending(ear: string, max: number): number {
     let dropped = 0;
-    for (const state of ["context", "offered", "stored", "queued"] as const) {
+    for (const tier of [
+      "state = 'context'",
+      "(state = 'offered' OR (given_back = 1 AND state IN ('queued', 'stored')))",
+      "state = 'stored'",
+      "state = 'queued'",
+    ]) {
       const count = (
         this.database
           .prepare(
@@ -3913,11 +3935,11 @@ export class EventStore {
         .prepare(
           `UPDATE events SET state = 'dropped', due_at = NULL, updated_at = ?
            WHERE id IN (
-             SELECT id FROM events WHERE ear = ? AND state = ?
+             SELECT id FROM events WHERE ear = ? AND ${tier}
              ORDER BY ${OLDEST_FIRST} LIMIT ?
            )`,
         )
-        .run(this.clock.now(), ear, state, excess);
+        .run(this.clock.now(), ear, excess);
       dropped += Number(result.changes);
     }
     return dropped;
@@ -4038,7 +4060,8 @@ export class EventStore {
 
   /**
    * Gives back every batch of the ear the host never confirmed, in one transaction. A
-   * Discord batch's events are queued again. A canticle push's claim goes whole, as a
+   * Discord batch's events are queued again, marked given back, so an overflow still
+   * counts them as offered (#194). A canticle push's claim goes whole, as a
    * push no connection took gives it back (#161): its custody rows and tombstones go, the
    * tombstones of refreshes that collapsed into it too, so its records can be pushed
    * again while they are on air; the delivery cursor goes back to before the first such
@@ -4109,7 +4132,8 @@ export class EventStore {
         this.database
           .prepare(
             `UPDATE events SET state = CASE WHEN wake = 1 THEN 'queued' ELSE 'context' END,
-               due_at = CASE WHEN wake = 1 THEN ? ELSE NULL END, batch_id = NULL, updated_at = ?
+               due_at = CASE WHEN wake = 1 THEN ? ELSE NULL END, batch_id = NULL, updated_at = ?,
+               given_back = 1
              WHERE batch_id = ? AND state = 'offered'`,
           )
           .run(now, now, batch.id);

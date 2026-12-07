@@ -7,6 +7,7 @@
 // and with no narrowing, a lapsed silence included, it goes again as before.
 import assert from "node:assert/strict";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
 import {
@@ -15,6 +16,7 @@ import {
   DM,
   PRINCIPAL,
   ROOM,
+  SILENT,
   harness,
   message,
   testConfig,
@@ -573,6 +575,245 @@ test("a silence that lapsed before the give-back narrows nothing: the batch goes
     assert.equal(batches(again).length, 2);
     assert.match(contents, /a mention never confirmed/u);
     assert.match(contents, /a dm never confirmed/u);
+  } finally {
+    h.dispose();
+  }
+});
+
+// ---- under overflow ---------------------------------------------------------------------
+
+// A given-back row was offered once. An overflow drops it as it drops a row still offered: after
+// ambient context, before any stored or queued row nobody was offered, whatever state it waits in
+// until the attach narrows it. 🌊's review of #194 found a silence without a ttl left it `queued`
+// after a detach, so an overflow dropped a newer message nobody had been offered first, a
+// `stored` one; with a ttl (J2) it waits `queued` by design, since the silence may lapse first.
+
+/** Two messages heard in ROOM while nobody holds the ear: one more than the cap of 3 holds. */
+function overflow(h: Harness): void {
+  for (const index of [1, 2]) {
+    h.daemon.ingest(
+      message({ channel_id: ROOM, content: `never offered ${index}` }),
+    );
+  }
+  assert.equal(h.store.stateCounts("scribe").dropped, 1, "one row overflowed");
+  assert.equal(
+    h.store.counters().overflow_dropped,
+    1,
+    "and its drop is counted",
+  );
+}
+
+/** What survived: both messages nobody was offered and the newer chatter; the older went. */
+async function assertGivenBackDropped(h: Harness, shim: Shim): Promise<void> {
+  const inbox = await h.call(shim, "inbox", {});
+  assert.match(inbox.text, /never offered 1/u, "nobody was offered it");
+  assert.match(inbox.text, /never offered 2/u);
+  assert.match(inbox.text, /chatter two/u);
+  assert.doesNotMatch(
+    inbox.text,
+    /chatter one/u,
+    "the overflow took the oldest row the session was offered",
+  );
+}
+
+for (const [label, choice] of [
+  ["a silence for every chat without a ttl", { mode: "silent" }],
+  [
+    "a silence for every chat with a ttl (J2)",
+    { mode: "silent", ttl_seconds: 3_600 },
+  ],
+  ["the chat's own silence without a ttl", { chat_id: ROOM, mode: "silent" }],
+  [
+    "the chat's own silence with a ttl",
+    { chat_id: ROOM, mode: "silent", ttl_seconds: 3_600 },
+  ],
+] as const) {
+  for (const reload of [false, true]) {
+    test(`under ${label}, an overflow after a detach${reload ? " and a reload" : ""} drops what was given back before what nobody was offered (#194)`, async () => {
+      const h = harness(testConfig({ limits: { maxPendingPerEar: 3 } }));
+      try {
+        const first = h.attach("scribe", { sessionId: A });
+        pushChatter(h, first);
+        await h.call(first, "set_attention", { ...choice });
+        first.close(); // both chatter rows are given back
+        if (reload) {
+          h.daemon.reloadConfig(
+            testConfig({ limits: { maxPendingPerEar: 3 } }),
+          );
+        }
+        overflow(h);
+        const next = h.attach("scribe", { sessionId: B });
+        h.timers.advance(60_000);
+        assert.deepEqual(
+          next.connection.events(),
+          [],
+          "the silence still holds at the attach",
+        );
+        await assertGivenBackDropped(h, next);
+      } finally {
+        h.dispose();
+      }
+    });
+  }
+}
+
+test("a silence with a ttl that lapses after the overflow: the newer given-back row goes again, and what nobody was offered stays in inbox (J2, #194)", async () => {
+  const h = harness(testConfig({ limits: { maxPendingPerEar: 3 } }));
+  try {
+    const first = h.attach("scribe", { sessionId: A });
+    pushChatter(h, first);
+    await h.call(first, "set_attention", { mode: "silent", ttl_seconds: 60 });
+    first.close();
+    overflow(h);
+    h.clock.advance(61_000);
+    const next = h.attach("scribe", { sessionId: B });
+    h.timers.advance(60_000);
+    const pushed = batches(next);
+    assert.equal(pushed.length, 1, "the given-back chatter goes again");
+    assert.match(pushed[0]?.content ?? "", /chatter two/u);
+    assert.doesNotMatch(pushed[0]?.content ?? "", /chatter one/u);
+    assert.doesNotMatch(
+      pushed[0]?.content ?? "",
+      /never offered/u,
+      "heard in the silence: held, not pushed when it lapses",
+    );
+    await next.send({
+      type: "offered",
+      batchId: pushed[0]?.batchId as number,
+    });
+    await assertGivenBackDropped(h, next);
+  } finally {
+    h.dispose();
+  }
+});
+
+for (const [label, choice] of [
+  ["without a ttl", { mode: "silent" }],
+  ["with a ttl", { mode: "silent", ttl_seconds: 3_600 }],
+] as const) {
+  test(`what a shutdown gave back under a silence ${label} still drops first after the restart (#194)`, async () => {
+    const h = harness();
+    const path = join(h.directory, "overflow-restart.db");
+    const config = testConfig({ limits: { maxPendingPerEar: 3 } });
+    try {
+      const before = harness(config, { path });
+      const first = before.attach("scribe", { sessionId: A });
+      pushChatter(before, first);
+      await before.call(first, "set_attention", { ...choice });
+      before.daemon.shutdown(); // gives the chatter back
+      before.store.close();
+      const after = harness(config, { path, now: before.clock.now() + 1_000 });
+      try {
+        overflow(after); // before any session attaches
+        const next = after.attach("scribe", { sessionId: A });
+        after.timers.advance(60_000);
+        assert.deepEqual(next.connection.events(), []);
+        await assertGivenBackDropped(after, next);
+      } finally {
+        after.daemon.shutdown();
+        after.store.close();
+      }
+    } finally {
+      h.dispose();
+    }
+  });
+}
+
+test("with no choice at all, an overflow drops given-back chatter before a silent channel's message nobody was offered (#194)", async () => {
+  const h = harness(testConfig({ limits: { maxPendingPerEar: 3 } }));
+  try {
+    const first = h.attach("scribe", { sessionId: A });
+    pushChatter(h, first);
+    first.close(); // given back `queued`, by its wake
+    for (const index of [1, 2]) {
+      h.daemon.ingest(
+        message({ channel_id: SILENT, content: `never offered ${index}` }),
+      );
+    }
+    assert.equal(h.store.stateCounts("scribe").dropped, 1);
+    const next = h.attach("scribe", { sessionId: B });
+    h.timers.advance(60_000);
+    const pushed = batches(next);
+    assert.equal(pushed.length, 1, "the newer chatter goes again");
+    assert.match(pushed[0]?.content ?? "", /chatter two/u);
+    assert.doesNotMatch(pushed[0]?.content ?? "", /chatter one/u);
+    const inbox = await h.call(next, "inbox", { chat_id: SILENT });
+    assert.match(inbox.text, /never offered 1[\s\S]*never offered 2/u);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("ambient context still overflows before what was given back, as it does before what is still offered (#194)", async () => {
+  const h = harness(testConfig({ limits: { maxPendingPerEar: 3 } }));
+  try {
+    const first = h.attach("scribe", { sessionId: A });
+    pushChatter(h, first);
+    first.close();
+    for (const index of [1, 2]) {
+      // Unaddressed in a mentions chat: context, history that historyLimit bounds anyway.
+      h.daemon.ingest(message({ content: `ambient ${index}` }));
+    }
+    assert.equal(h.store.stateCounts("scribe").dropped, 1);
+    const next = h.attach("scribe", { sessionId: B });
+    const pushed = batches(next);
+    assert.equal(pushed.length, 1);
+    assert.match(pushed[0]?.content ?? "", /chatter one[\s\S]*chatter two/u);
+    const inbox = await h.call(next, "inbox", { chat_id: CHANNEL });
+    assert.doesNotMatch(inbox.text, /ambient 1/u);
+    assert.match(inbox.text, /ambient 2/u);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("a store from before the mark opens with it: its rows read as never given back (#194)", async () => {
+  const h = harness();
+  const path = join(h.directory, "unmarked.db");
+  const config = testConfig({ limits: { maxPendingPerEar: 3 } });
+  try {
+    const before = harness(config, { path });
+    before.daemon.shutdown();
+    before.store.close();
+    const database = new DatabaseSync(path);
+    const columns = () =>
+      (
+        database.prepare("PRAGMA table_info(events)").all() as Array<{
+          name: string;
+        }>
+      ).map((column) => column.name);
+    if (columns().includes("given_back")) {
+      database.exec("ALTER TABLE events DROP COLUMN given_back");
+    }
+    database.close();
+    const after = harness(config, { path });
+    try {
+      const reopened = new DatabaseSync(path, { readOnly: true });
+      try {
+        assert.ok(
+          (
+            reopened.prepare("PRAGMA table_info(events)").all() as Array<{
+              name: string;
+            }>
+          ).some((column) => column.name === "given_back"),
+          "the open adds the mark",
+        );
+      } finally {
+        reopened.close();
+      }
+      const first = after.attach("scribe", { sessionId: A });
+      pushChatter(after, first);
+      await after.call(first, "set_attention", { mode: "silent" });
+      first.close();
+      overflow(after);
+      await assertGivenBackDropped(
+        after,
+        after.attach("scribe", { sessionId: B }),
+      );
+    } finally {
+      after.daemon.shutdown();
+      after.store.close();
+    }
   } finally {
     h.dispose();
   }
