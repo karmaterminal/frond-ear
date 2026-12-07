@@ -47,7 +47,7 @@ const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
  * @typedef {{ ear: string; tools: ToolSpec[]; socket?: string;
  *   tcp?: { host: string; port: number }; tokenFile?: string }} ExtensionConfig
  * @typedef {{ status: "off" | "waiting" | "watching" | "stopped"; reason?: string;
- *   releases: number; lastRelease?: { attemptId: string; ok: boolean; text: string } }} LettersStatus
+ *   releases: number; lastRelease?: { attemptId: string; ok: boolean | null; text: string } }} LettersStatus
  * @typedef {{ sessionId?: string;
  *   send(options: { prompt: string; source?: string; mode?: string }): Promise<unknown>;
  *   log(message: string, options?: { level?: string; ephemeral?: boolean }): Promise<unknown> }} Session
@@ -467,6 +467,18 @@ export async function start(joinSession, config, deps = {}) {
         ? "this session no longer holds the ear (not attached on a live daemon connection); nothing sent"
         : null;
     const refused = allowed();
+    if (refused === null) {
+      // Recorded before the request goes out: the daemon pushes the letters before it
+      // answers, so ear_status says "requested" rather than nothing in between.
+      letters = {
+        ...letters,
+        lastRelease: {
+          attemptId,
+          ok: null,
+          text: "release requested; the daemon has not answered yet",
+        },
+      };
+    }
     const result =
       refused !== null
         ? { ok: false, text: refused }
@@ -594,7 +606,11 @@ export async function start(joinSession, config, deps = {}) {
   const handle = (message) => {
     switch (message.type) {
       case "welcome":
+        // Only a fresh attached welcome for this ear watches; any other welcome, a
+        // refused one included, stops the watcher (🌊 on #199).
         if (message.error) {
+          state.attached = false;
+          unwatchLetters("the daemon refused this session's attach");
           void log(message.error, "error");
           return;
         }
@@ -602,10 +618,14 @@ export async function start(joinSession, config, deps = {}) {
         welcomes += 1;
         state.attached = message.attached;
         state.generation = message.generation ?? 0;
-        // Only a fresh attached welcome watches; anything else stops it (🌊 on #199).
-        if (message.attached) watchLetters();
-        else
-          unwatchLetters("the daemon did not attach this session to the ear");
+        if (
+          message.attached &&
+          (message.ear === undefined || message.ear === config.ear)
+        ) {
+          watchLetters();
+        } else {
+          unwatchLetters("the daemon did not attach this session to its ear");
+        }
         return;
       case "event":
         deliver(message);

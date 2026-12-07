@@ -29,7 +29,7 @@ interface LettersStatus {
   status: "off" | "waiting" | "watching" | "stopped";
   reason?: string;
   releases: number;
-  lastRelease?: { attemptId: string; ok: boolean; text: string };
+  lastRelease?: { attemptId: string; ok: boolean | null; text: string };
 }
 interface Ext {
   stop(): void;
@@ -419,7 +419,10 @@ test("copilot letters: a refused release is reported, not retried", async (t) =>
   await watching(ext);
   appendFileSync(file, complete("attempt-1"));
   await waitFor(
-    () => ext.status().letters.lastRelease,
+    () =>
+      ext.status().letters.lastRelease?.ok === null
+        ? undefined
+        : ext.status().letters.lastRelease,
     "release outcome recorded",
   );
   await quiet();
@@ -500,7 +503,10 @@ test("copilot letters: a release in flight when the connection drops is never se
   own.emit("close");
   for (const welcome of daemon.heldWelcomes) welcome();
   await waitFor(
-    () => ext.status().letters.lastRelease,
+    () =>
+      ext.status().letters.lastRelease?.ok === null
+        ? undefined
+        : ext.status().letters.lastRelease,
     "release outcome recorded",
   );
   await quiet();
@@ -510,6 +516,77 @@ test("copilot letters: a release in flight when the connection drops is never se
     ext.status().letters.lastRelease?.text ?? "",
     /no longer holds|not attached/u,
   );
+});
+
+for (const [name, welcome] of [
+  ["a welcome that doesn't attach", { attached: false }],
+  ["a refused welcome", { attached: false, error: "unknown ear" }],
+  ["a welcome for another ear", { attached: true, ear: "someone-else" }],
+] as const) {
+  test(`copilot letters: ${name} on a live connection stops the watcher (🌊 on #199)`, async (t) => {
+    const { home, events } = copilotHome(t);
+    const file = events("sess-a");
+    const { ext, daemon, own } = await attached(t, { home });
+    await watching(ext);
+    own.line({ type: "welcome", protocol: 1, instructions: "", ...welcome });
+    await waitFor(
+      () => (ext.status().letters.status === "stopped" ? true : undefined),
+      "watcher stopped",
+    );
+    appendFileSync(file, start("attempt-1") + complete("attempt-1"));
+    await quiet();
+    assert.equal(daemon.releases.length, 0);
+  });
+}
+
+test("copilot letters: 🌊's path: attached, disconnected, reconnected unattached, then a compaction releases nothing", async (t) => {
+  const { home, events } = copilotHome(t);
+  const file = events("sess-a");
+  const { ext, daemon, own } = await attached(t, { home, reconnectMs: 5 });
+  await watching(ext);
+  own.emit("close");
+  const again = await waitFor(
+    () =>
+      daemon.sockets.find(
+        (socket, index) =>
+          index > 0 &&
+          socket.written.some((m) => m.type === "hello" && m.role === "shim"),
+      ),
+    "reconnect hello",
+  );
+  // Another session took the ear meanwhile: the reconnect isn't attached.
+  again.line({
+    type: "welcome",
+    protocol: 1,
+    attached: false,
+    instructions: "",
+  });
+  await quiet();
+  appendFileSync(file, start("attempt-1") + complete("attempt-1"));
+  await quiet();
+  assert.equal(daemon.releases.length, 0);
+  assert.equal(ext.status().letters.status, "stopped");
+});
+
+test("copilot letters: ear_status shows a release in flight as requested before the daemon answers", async (t) => {
+  const { home, events } = copilotHome(t);
+  const file = events("sess-a");
+  const { ext, daemon } = await attached(t, { home, holdWelcome: true });
+  await watching(ext);
+  appendFileSync(file, complete("attempt-1"));
+  await waitFor(() => daemon.heldWelcomes[0], "release connection hello");
+  assert.deepEqual(ext.status().letters.lastRelease, {
+    attemptId: "attempt-1",
+    ok: null,
+    text: "release requested; the daemon has not answered yet",
+  });
+  assert.equal(ext.status().letters.releases, 0);
+  for (const welcome of daemon.heldWelcomes) welcome();
+  await waitFor(
+    () => (ext.status().letters.releases === 1 ? true : undefined),
+    "release counted",
+  );
+  assert.equal(ext.status().letters.lastRelease?.ok, true);
 });
 
 test("copilot letters: only a whole applied compaction_complete row names a compaction", async () => {
@@ -625,8 +702,15 @@ test("copilot letters end to end: a real daemon releases a left letter as a kind
   );
   assert.match(letter, /source="compact"/u);
   assert.match(letter, /apple and quince/u);
+  // The daemon pushes the letter on the extension's own connection before it answers
+  // the release on the CLI one, so the push is no completion point for the counter:
+  // wait for the release's own result (CI raced this on Node 22, #199).
+  await waitFor(
+    () => (running.status().letters.releases === 1 ? true : undefined),
+    "release result counted",
+  );
   await running.settled();
-  assert.equal(running.status().letters.releases, 1);
+  assert.equal(running.status().letters.lastRelease?.ok, true);
 
   const status = JSON.parse(
     (await tool("ear_status").handler({})) as string,
