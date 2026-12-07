@@ -34,9 +34,11 @@ node src/cli.ts doctor
 ```
 
 [`docs/onboarding.md`](onboarding.md) is the contract for both. The manual path: copy `frond-ear.example.json` to `frond-ear.json` (that
-filename is git-ignored) and fill in the fields below. A key the config doesn't take is refused, at start and on a live reload (which
-keeps the running config and logs `config.reload_rejected`), naming its path and the setting it was likely meant to be (#154): a
-misspelt or misplaced setting never silently does nothing.
+filename is git-ignored) and fill in the fields below. A key the config doesn't take is refused, at start and on a live reload,
+naming its path and the setting it was likely meant to be (#154): a misspelt or misplaced setting never silently does nothing. A
+refused live reload keeps the running config, and its next restart would exit 1 on that file, so until a reload is taken the
+refusal stands in `ear_status` and `status` (`reloadRejected`) and fails a required `doctor` check, and each attached session is
+told once, with a `kind="reload_rejected"` event (#189; the journal has `config.reload_rejected`).
 
 **Identity and trust**
 
@@ -218,7 +220,11 @@ claude --resume <session id> --dangerously-load-development-channels server:fron
 **One ear's status.** `frond-ear status --ear <name>` (#151) prints only what a reader asking
 about that ear needs, for a watcher that reads one ear: `ear` (the scope), that ear's row in
 `ears` (the same row `status` shows), and the daemon-wide fields that are not about another ear.
-`paused`, `gateway` and `catchUp.running` are kept whole. In `canticle`, the source's own state
+`paused`, `gateway` and `catchUp.running` are kept whole. `reloadRejected` (#189) is every ear's too, as one config file
+serves them all: its times, count and `said` line are kept, and the loader's own words (`path`, `reason`, `hint`) only where they
+cannot be another ear's. An unknown key's path that names no other ear (of the running config or the refused file) is kept; a
+value the loader quotes is kept only when the daemon has no other ear; a JSON syntax error says only where the file breaks, and
+an unreadable file only its error code. Otherwise `withheld` says that they are left out. In `canticle`, the source's own state
 and receive health (`state`, `receiveHealth`, `reasons`, `lastFailure`, `joinSnapshot`, `mute`,
 `breaker` and the like) are kept whole. Of `counts`, only the source's own link, protocol and
 durability health is kept (`saveFailures`, `malformed_record`, `records_lost`, the bootstrap and
@@ -2413,5 +2419,6 @@ Start with `node src/cli.ts doctor`, with `FROND_EAR_CONFIG` and `DISCORD_BOT_TO
 | Shim reports "daemon is not reachable"        | The daemon isn't running, or the shim's `FROND_EAR_SOCKET` doesn't match the daemon's.                                                                                                                                                                          |
 | Daemon exits with close code 4014             | Message Content Intent is not enabled for the bot.                                                                                                                                                                                                              |
 | Daemon exits with close code 4004             | The bot token is wrong.                                                                                                                                                                                                                                         |
+| `reloadRejected` in ear_status                | The daemon refused an edit of its config file and runs on the config it had; its next restart would exit 1 on that file and systemd would loop it (a silent ear). Fix it as `hint` or doctor's `config reload` fix line says; a reload taken clears it.         |
 | `storeReset` in ear_status                    | The store was corrupt at start: kept (never deleted) as `frond-ear.db.corrupt-<stamp>`, fresh store started. Owed letters and wakes from before then are not in it. Read the old one: `docs/recovery.md` Tier 2a.                                               |
 | Every session claims the ear                  | `FROND_EAR_EAR` was set in a user-scope MCP config. Use `local` or project scope for the one session that owns the ear.                                                                                                                                         |
