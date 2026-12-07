@@ -112,6 +112,8 @@ as its scratch and working directories; the dot rule is a backstop, not the boun
   So does a batch pushed before it and never confirmed, given back when a session lets go of the
   ear: each attach, whichever session's, narrows what waits to the attention then, before anything
   is pushed, so a silence chosen after the push holds it and one that lapsed first doesn't (#193).
+  Until then an overflow (`limits.maxPendingPerEar`) drops it as it drops rows still offered:
+  after ambient context, before any held or queued message nobody was offered (#194).
 - frond-ear's own notices obey it the same way (#191). A held notice isn't pushed: `inbox` shows it
   first (with `chat_id`, those about that chat), under a header with its kind, its chats and the
   session it was held for, and stops holding it once the session holding the ear has read it, and `ear_status` lists it under `heldNotices` (kind, when, chats). A silence for
