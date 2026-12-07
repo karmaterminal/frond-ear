@@ -37,7 +37,10 @@ IDs are 17–20 digit snowflakes and are not secret. The token is.
 
 The file is JSON. `init` writes the fields marked **init**; the rest take defaults from
 `parseConfig` and are yours to add later. Every field is validated on load and on live reload; a
-bad value names the field.
+bad value names the field. A key the config doesn't take is refused the same way, never ignored
+([#154](https://github.com/karmaterminal/frond-ear/issues/154)): the error names its path and,
+where there is one, the setting it was likely meant to be, as in `canticle.wakeClasses: unknown
+key, not a setting; did you mean canticle.wakeKeys[].classes?`.
 
 | Field                      | Required | Set by `init` | What it is, and where it comes from                                                                                                                                                                                                                                                                     |
 | -------------------------- | -------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -125,7 +128,7 @@ Bare `doctor` checks what a daemon started in the current directory with no env 
 | Check                 | Required | What passes                                                                                                                                                                                                                                                            |
 | --------------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | node                  | yes      | ≥ 22.18                                                                                                                                                                                                                                                                |
-| config                | yes      | `--config`, else what the daemon loads here: `FROND_EAR_CONFIG`, else `./frond-ear.json` (no `~/.config` fallback); names a home config the daemon would miss                                                                                                          |
+| config                | yes      | `--config`, else what the daemon loads here: `FROND_EAR_CONFIG`, else `./frond-ear.json` (no `~/.config` fallback); names a home config the daemon would miss. A key the config doesn't take fails it, with the setting to use instead                                 |
 | token                 | yes      | `--token-file` / `DISCORD_BOT_TOKEN_FILE` is 0600 and non-empty (never read back), or `DISCORD_BOT_TOKEN` is set; no default path                                                                                                                                      |
 | socket dir / socket   | yes      | 0700 / 0600, path ≤ 107 bytes; skipped in TCP mode                                                                                                                                                                                                                     |
 | daemon                | yes      | answers `status` over the socket                                                                                                                                                                                                                                       |

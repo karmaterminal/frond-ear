@@ -34,7 +34,9 @@ node src/cli.ts doctor
 ```
 
 [`docs/onboarding.md`](onboarding.md) is the contract for both. The manual path: copy `frond-ear.example.json` to `frond-ear.json` (that
-filename is git-ignored) and fill in the fields below.
+filename is git-ignored) and fill in the fields below. A key the config doesn't take is refused, at start and on a live reload (which
+keeps the running config and logs `config.reload_rejected`), naming its path and the setting it was likely meant to be (#154): a
+misspelt or misplaced setting never silently does nothing.
 
 **Identity and trust**
 

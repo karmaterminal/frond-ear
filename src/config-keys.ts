@@ -96,15 +96,21 @@ export function refuseUnknownKeys(
 ): void {
   for (const key of Object.keys(value)) {
     if (keys.includes(key)) continue;
-    const near = nearest(key, keys);
     throw new UnknownConfigKeyError(
       keyPath(section, key),
-      Object.hasOwn(elsewhere, key)
-        ? elsewhere[key]
-        : near === undefined
-          ? undefined
-          : keyPath(section, near),
+      suggestion(key, section, keys, elsewhere),
       `${section === "" ? "the config" : section} takes ${keys.join(", ")}`,
     );
   }
+}
+
+function suggestion(
+  key: string,
+  section: string,
+  keys: readonly string[],
+  elsewhere: Readonly<Record<string, string>>,
+): string | undefined {
+  if (Object.hasOwn(elsewhere, key)) return elsewhere[key];
+  const near = nearest(key, keys);
+  return near === undefined ? undefined : keyPath(section, near);
 }
