@@ -39,8 +39,9 @@ naming its path and the setting it was likely meant to be (#154): a misspelt or 
 refused live reload keeps the running config, and its next restart would exit 1 on that file, so until a reload is taken the
 refusal stands in `ear_status` and `status` (`reloadRejected`) and fails a required `doctor` check (#189; the journal has
 `config.reload_rejected`). The session holding each ear gets one `kind="reload_rejected"` event, when the refusal comes or when it
-attaches while one stands, and another only for a refusal its ear's view says differently; the same bad file saved again tells
-no one. Like a read-back report, it is about the ear itself, so it goes out even while `paused`.
+attaches while one stands (a session already told, reattaching, is not told again), and another only for a refusal its ear's view
+says differently. The same bad file saved again tells no one, and neither does a file still being edited that breaks the JSON at a
+new place each save. Like a read-back report, it is about the ear itself, so it goes out even while `paused`.
 
 **Identity and trust**
 

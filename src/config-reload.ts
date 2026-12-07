@@ -174,8 +174,9 @@ export interface ViewScope {
  *   every id in them is one of this ear's own channels;
  * - a value the loader quotes never (it can be any ear's).
  * Fails closed: a name found anywhere in the words withholds them, even inside another word.
- * What stays open: another ear's own word (a station's name, say) that is itself one edit or
- * so from a real setting, written where that setting goes.
+ * What stays open: another ear's own word (a station's name, say) written as a key, close
+ * enough to a real setting's name for the loader to suggest it: within about a third of its
+ * letters, and at the top level any second-level setting's (a station `labs` gets `labels`).
  */
 export function refusalView(
   standing: StandingRefusal,
@@ -247,15 +248,15 @@ function earWords(refusal: ConfigRefusal, scope: ViewScope): Words {
   }
 }
 
-/** A view's words without its times: what a session told of a refusal was told. */
+/**
+ * What a session told of a refusal was told: its view's words, without the times. A syntax
+ * error is one thing to be told, wherever the file breaks: an editor saving as it goes breaks
+ * it at a new place each save, and ear_status says where it is now.
+ */
 export function refusalWords(view: RefusalView): string {
-  return JSON.stringify([
-    view.kind,
-    view.path,
-    view.reason,
-    view.hint,
-    view.withheld,
-  ]);
+  return view.kind === "syntax"
+    ? "syntax"
+    : JSON.stringify([view.path, view.reason, view.hint, view.withheld]);
 }
 
 /** What a session is told of a standing refusal, as its ear's view says it. */

@@ -722,8 +722,11 @@ export class Daemon {
   private configLoadedAt: number;
   /** Reloads the loader refused since then (#189); undefined for none. */
   private refusal: StandingRefusal | undefined;
-  /** What each ear's holder was told of that refusal: its view's words, without times. */
-  private readonly refusalTold = new Map<string, string>();
+  /** What each ear's holder was told of that refusal (refusalWords), and which session it was. */
+  private readonly refusalTold = new Map<
+    string,
+    { session: string | null; words: string }
+  >();
   private readonly store: EventStore;
   /** Discord reads. Every write goes through `egress`, the room-output gate (#161). */
   private readonly rest: DiscordReads;
@@ -1164,10 +1167,16 @@ export class Daemon {
       return false;
     }
     const words = refusalWords(view);
-    if (this.refusalTold.get(ear) === words || !send(refusalNotice(view))) {
+    if (
+      this.refusalTold.get(ear)?.words === words ||
+      !send(refusalNotice(view))
+    ) {
       return false;
     }
-    this.refusalTold.set(ear, words);
+    this.refusalTold.set(ear, {
+      session: this.attached.get(ear)?.sessionId ?? null,
+      words,
+    });
     return true;
   }
 
@@ -2232,8 +2241,16 @@ export class Daemon {
         skipped: caughtUp.skipped.length,
       });
     }
-    // A refused reload standing (#189): a session new to the ear has not been told.
-    this.refusalTold.delete(ear);
+    // A refused reload standing (#189): a session new to the ear has not been told. A holder
+    // with no session id can't be known again, so it is told at each attach.
+    const told = this.refusalTold.get(ear);
+    if (
+      told === undefined ||
+      told.session === null ||
+      told.session !== client.sessionId
+    ) {
+      this.refusalTold.delete(ear);
+    }
     this.tellRefusal(ear, (notice) =>
       client.connection.send({ type: "event", batchId: null, ...notice }),
     );

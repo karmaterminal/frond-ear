@@ -480,6 +480,7 @@ test("an unknown key that is another ear's channel id or station is withheld fro
         `${what}: ${view}`,
       );
       assert.match(view, /names another ear/u, what);
+      assert.equal(notices(alpha).length, 1, `${what}: alpha is told`);
       for (const notice of notices(alpha)) {
         assert.ok(
           !notice.content.includes(ROOM) && !notice.content.includes("zulu"),
@@ -609,5 +610,63 @@ test("a refusal whose record or notice throws still reaches the journal, and not
     assert.match(events[0]!.reason ?? "", /^pasued: unknown key/u);
   } finally {
     h.dispose();
+  }
+});
+
+// Confirm pass on 97fb15c (#189): who is told again, and what counts as the same words.
+test("a session that takes the ear from one already told is told at its attach, once; the same session reattaching is not told again", () => {
+  const s = setup(ONE);
+  try {
+    const first = s.h.attach("scribe", { sessionId: "session-a" });
+    s.reload({ ...ONE, pasued: true });
+    assert.equal(notices(first).length, 1);
+    const next = s.h.attach("scribe", { sessionId: "session-b" });
+    assert.equal(notices(next).length, 1, "the new holder is told at attach");
+    s.reload({ ...ONE, pasued: true });
+    assert.equal(notices(next).length, 1, "and not again for the same file");
+    // session-b's shim reconnects: the same session, told already.
+    const again = s.h.attach("scribe", { sessionId: "session-b" });
+    assert.equal(notices(again).length, 0);
+    // A holder with no session id can't be known again: told at its attach.
+    const unnamed = s.h.attach("scribe");
+    assert.equal(notices(unnamed).length, 1);
+  } finally {
+    s.h.dispose();
+  }
+});
+
+test("refusals an ear's view says alike are told once, whatever their kind; a file being edited, broken anywhere, is told once", () => {
+  const s = setup(TWO);
+  try {
+    const alpha = s.h.attach("alpha");
+    s.reload({ ...TWO, ears: { ...TWO.ears, bravo: { chanels: {} } } });
+    s.reload({ ...TWO, ears: { ...TWO.ears, bravo: { target: "nope" } } });
+    s.reload({ ...TWO, ears: { ...TWO.ears, bravo: { chanels: {} } } });
+    assert.deepEqual(
+      [whole(s.h)!.kind, whole(s.h)!.refusals],
+      ["unknown_key", 3],
+    );
+    assert.equal(
+      notices(alpha).length,
+      1,
+      "a typo and a bad value, both withheld",
+    );
+  } finally {
+    s.h.dispose();
+  }
+  const t = setup(ONE);
+  try {
+    const session = t.h.attach("scribe");
+    // An editor saving as it goes: broken at a new place each time.
+    t.reload('{"botUserId": ');
+    t.reload('{"botUserId": "1", "ears": {');
+    t.reload('{"botUserId": "1", "ears": {"scribe": {,}}}');
+    assert.equal(earView(t.h, "scribe")!.kind, "syntax");
+    assert.equal(notices(session).length, 1);
+    // A different refusal is news.
+    t.reload({ ...ONE, pasued: true });
+    assert.equal(notices(session).length, 2);
+  } finally {
+    t.h.dispose();
   }
 });
