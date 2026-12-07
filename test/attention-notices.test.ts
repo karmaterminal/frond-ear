@@ -295,6 +295,84 @@ test("a session arriving at a silenced ear is pushed only its attach handshake; 
   }
 });
 
+test("at attach, a silence for one chat holds that chat's part of the digest and of the unconfirmed sends", async () => {
+  const s = setup();
+  try {
+    const a = s.h.attach("scribe", { sessionId: A });
+    for (const chatId of [CHANNEL, ROOM]) {
+      s.h.daemon.ingest(
+        message({
+          channel_id: chatId,
+          author: { id: PRINCIPAL },
+          mentions: [{ id: BOT }],
+          content: `offered in ${chatId}`,
+        }),
+      );
+    }
+    s.h.timers.advance(60_000);
+    for (const batch of of(a, "mention")) {
+      await a.send({ type: "offered", batchId: batch.batchId as number });
+    }
+    const discordSend = s.h.rest.sendMessage.bind(s.h.rest);
+    s.h.rest.sendMessage = async (...args) => {
+      await discordSend(...args);
+      throw new TypeError("fetch failed");
+    };
+    for (const chatId of [CHANNEL, ROOM]) {
+      await s.h.call(a, "reply", {
+        chat_id: chatId,
+        text: `reply in ${chatId}`,
+      });
+    }
+    s.h.rest.sendMessage = discordSend;
+    await s.h.call(a, "set_attention", { chat_id: CHANNEL, mode: "silent" });
+
+    const b = s.h.attach("scribe", { sessionId: B });
+    assert.deepEqual(kinds(b), ["digest", "send_check"]);
+    for (const event of b.connection.events()) {
+      assert.match(event.content, new RegExp(ROOM, "u"));
+      assert.doesNotMatch(
+        event.content,
+        new RegExp(CHANNEL, "u"),
+        event.meta.kind,
+      );
+      assert.equal(event.meta.count, "1");
+    }
+    assert.deepEqual(
+      (await held(s.h, b)).map(({ kind, chats }) => ({ kind, chats })),
+      [
+        { kind: "digest", chats: [CHANNEL] },
+        { kind: "send_check", chats: [CHANNEL] },
+      ],
+    );
+    const inbox = await s.h.call(b, "inbox", { chat_id: CHANNEL });
+    assert.match(inbox.text, new RegExp(`reply in ${CHANNEL}`, "u"));
+    assert.match(inbox.text, new RegExp(`offered in ${CHANNEL}`, "u"));
+  } finally {
+    s.h.dispose();
+  }
+});
+
+test("a held list the daemon can't read is dropped and counted: the attach, the next hold and inbox still work", async () => {
+  const s = setup();
+  try {
+    s.h.store.setRuntimeState("notices.held.scribe", "{torn write");
+    const shim = s.h.attach("scribe", { sessionId: A });
+    await s.h.call(shim, "set_attention", { mode: "silent" });
+    s.reload(refused());
+    assert.deepEqual(kinds(shim), []);
+    assert.deepEqual(
+      (await held(s.h, shim)).map((notice) => notice.kind),
+      ["reload_rejected"],
+    );
+    const inbox = await s.h.call(shim, "inbox", {});
+    assert.match(inbox.text, /kind="reload_rejected"/u);
+    assert.equal(s.h.store.counters()["notices_held_unreadable.scribe"], 1);
+  } finally {
+    s.h.dispose();
+  }
+});
+
 // ---- mentions ------------------------------------------------------------------------------
 
 test("under mentions a daemon notice counts as addressed to the session: it is pushed", async () => {
