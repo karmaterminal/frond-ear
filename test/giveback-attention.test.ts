@@ -269,6 +269,67 @@ test("a silence that lapsed between the give-back and the next attach holds noth
   }
 });
 
+test("a reload while nobody holds the ear leaves the silence to the attach: lapsed by then, it holds nothing (#193)", async () => {
+  const h = harness();
+  try {
+    const first = h.attach("scribe", { sessionId: A });
+    pushUnconfirmed(h, first);
+    await h.call(first, "set_attention", { mode: "silent", ttl_seconds: 60 });
+    first.close();
+    h.clock.advance(10_000);
+    h.daemon.reloadConfig(testConfig()); // while the silence still holds
+    h.clock.advance(51_000);
+    const again = h.attach("scribe", { sessionId: A });
+    assert.equal(batches(again).length, 2, "both go again at the attach");
+  } finally {
+    h.dispose();
+  }
+});
+
+test("a reload while nobody holds the ear, with the silence still in force at the attach, holds (#193)", async () => {
+  const h = harness();
+  try {
+    const first = h.attach("scribe", { sessionId: A });
+    pushUnconfirmed(h, first);
+    await h.call(first, "set_attention", { mode: "silent" });
+    first.close();
+    h.daemon.reloadConfig(testConfig());
+    await assertHeld(h, h.attach("scribe", { sessionId: B }));
+  } finally {
+    h.dispose();
+  }
+});
+
+test("a restart while the silence holds leaves it to the first attach: lapsed by then, it holds nothing (#193)", async () => {
+  const h = harness();
+  const path = join(h.directory, "restart-lapsing.db");
+  try {
+    const before = harness(testConfig(), { path });
+    const first = before.attach("scribe", { sessionId: A });
+    pushUnconfirmed(before, first);
+    await before.call(first, "set_attention", {
+      mode: "silent",
+      ttl_seconds: 60,
+    });
+    before.daemon.shutdown();
+    before.store.close();
+    const after = harness(testConfig(), {
+      path,
+      now: before.clock.now() + 30_000, // the silence still holds at the start
+    });
+    try {
+      after.clock.advance(31_000);
+      const again = after.attach("scribe", { sessionId: A });
+      assert.equal(batches(again).length, 2, "both go again at the attach");
+    } finally {
+      after.daemon.shutdown();
+      after.store.close();
+    }
+  } finally {
+    h.dispose();
+  }
+});
+
 test("a silence in force at the attach holds a batch given back before it governed the chat (#193)", async () => {
   const h = harness();
   try {

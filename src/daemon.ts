@@ -1332,9 +1332,13 @@ export class Daemon {
           revoked,
         });
       } else {
-        // Narrow waiting rows to the effective mode (configured, further
-        // narrowed by the session's own attention); never promote.
-        const effective = this.effectiveMode(ear, chatId);
+        // Narrow waiting rows to the configured mode, and for an ear a session
+        // holds to its attention too; never promote. An ear nobody holds pushes
+        // nothing, and its next attach narrows what waits by the attention then,
+        // so a silence that lapses first holds nothing given back (#193).
+        const effective = this.attached.has(ear)
+          ? this.effectiveMode(ear, chatId)
+          : this.chatMode(chatId);
         if (effective && effective !== "room") {
           this.store.narrowPending(ear, chatId, effective);
         }
