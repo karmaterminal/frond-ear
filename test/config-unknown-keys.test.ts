@@ -67,6 +67,36 @@ test("config: canticle.wakeClasses is refused, naming its path and where wake cl
     config,
     /^canticle\.wakeClasses: unknown key, not a setting; did you mean canticle\.wakeKeys\[\]\.classes/u,
   );
+  // Near spellings of it, and the same key written on an ear or at the top, are pointed there too.
+  for (const [where, mutate, path] of [
+    [
+      "case",
+      (c: Json) => (c.canticle.wakeclasses = {}),
+      "canticle\\.wakeclasses",
+    ],
+    [
+      "singular",
+      (c: Json) => (c.canticle.wakeClass = {}),
+      "canticle\\.wakeClass",
+    ],
+    [
+      "on an ear",
+      (c: Json) => (c.ears.scribe.wakeClasses = {}),
+      "ears\\.scribe\\.wakeClasses",
+    ],
+    ["at the top", (c: Json) => (c.wakeClasses = {}), "wakeClasses"],
+  ] as const) {
+    const near = withCanticle();
+    mutate(near);
+    throwsMessage(
+      () => parseConfig(near),
+      new RegExp(
+        `^${path}: unknown key, not a setting; did you mean canticle\\.wakeKeys\\[\\]\\.classes\\?`,
+        "u",
+      ),
+      where,
+    );
+  }
   // The setting it names is the one that works.
   const fixed = withCanticle();
   fixed.canticle.wakeKeys = [{ key: KEY, classes: ["advisory", "alarm"] }];
@@ -123,6 +153,27 @@ test("config: an unknown key is refused at every depth, with its path and the ne
       "an ear's per-ear setting kept in another section",
       (c) => (c.ears.scribe.delivery = { mode: "digest" }),
       /^ears\.scribe\.delivery: unknown key, not a setting; did you mean canticle\.delivery\.scribe\?/u,
+    ],
+    [
+      // Spelling alone would say dmMode, a different setting that would then load.
+      "a channel's mode, written on the ear",
+      (c) => (c.ears.scribe.mode = "room"),
+      /^ears\.scribe\.mode: unknown key, not a setting; did you mean ears\.scribe\.channels\.<id>\.mode\?/u,
+    ],
+    [
+      "an ear's tune, written on the ear",
+      (c) => (c.ears.scribe.tune = ["*:ops.fleet"]),
+      /^ears\.scribe\.tune: unknown key, not a setting; did you mean canticle\.tune\.scribe\?/u,
+    ],
+    [
+      "an ear's GitHub repos, written on the ear",
+      (c) => (c.ears.scribe.repos = ["owner/name"]),
+      /^ears\.scribe\.repos: unknown key, not a setting; did you mean github\.repos\.scribe\?/u,
+    ],
+    [
+      "wake keys, written on an ear",
+      (c) => (c.ears.scribe.wakeKeys = [KEY]),
+      /^ears\.scribe\.wakeKeys: unknown key, not a setting; did you mean canticle\.wakeKeys\?/u,
     ],
     [
       "a channel",
@@ -243,8 +294,20 @@ test("config: an unknown key is refused at every depth, with its path and the ne
 
 test("config: labels are keyed by Discord user ID; any other key labels nobody and is refused", () => {
   const config = base();
-  config.labels = { [PRINCIPAL]: "figs", figs: "figs" };
-  refuses(config, /^labels\.figs must be a Discord user ID/u);
+  config.labels = { [PRINCIPAL]: "figs", "figs-label-key": "figs" };
+  refuses(config, /^labels keys must be Discord user IDs/u);
+  assert.throws(
+    () => parseConfig(config),
+    (error: unknown) =>
+      error instanceof Error && !error.message.includes("figs-label-key"),
+    "the key is not echoed: one that isn't an ID may be a mangled one",
+  );
+  // A malformed principal is still named first, as before labels were checked.
+  const mention = `<@${PRINCIPAL}>`;
+  refuses(
+    { ...base(), principals: [mention], labels: { [mention]: "figs" } },
+    /^principals entries must be Discord snowflake IDs/u,
+  );
 });
 
 test("config: a section that takes keys must be an object, not left out silently", () => {
@@ -262,6 +325,11 @@ test("config: a key that is not a plain name is quoted in the path, never writte
   refuses(
     { ...base(), "bad\nkey": 1 },
     /^\["bad\\nkey"\]: unknown key, not a setting/u,
+  );
+  // What JSON.stringify leaves raw is escaped too: a bidi override, DEL, a C1 control, U+2028.
+  refuses(
+    { ...base(), "a\u202Eb\u007Fc\u009Bd\u2028e": 1 },
+    /^\["a\\u202eb\\u007fc\\u009bd\\u2028e"\]: unknown key/u,
   );
   const config = base();
   config.ears.scribe["x".repeat(200)] = 1;
@@ -292,7 +360,7 @@ test("config: the refusal is an UnknownConfigKeyError carrying the path and the 
   );
 });
 
-test("config: loading a file refuses an unknown key, as the daemon's start and live reload do", () => {
+test("config: loadConfigFile, which the daemon's start and its live reload call, refuses an unknown key", () => {
   const dir = mkdtempSync(join(tmpdir(), "frond-ear-config-keys-"));
   const path = join(dir, "frond-ear.json");
   const config = withCanticle();
@@ -451,4 +519,48 @@ test("config: the shipped example and a config with every setting at every depth
   assert.equal(parsed.dmEar, "scribe");
   assert.equal(parsed.mentionMatchers.length, 1);
   assert.equal(parsed.canticle?.autoTune[0]?.wake?.collapseMs, 60_000);
+  // And the loader reads every one of them: a key it takes but never reads would be the same
+  // silent no-op as an unknown one.
+  const read = new Set<string>();
+  parseConfig(recording(every, "", read));
+  assert.deepEqual(
+    keyPaths(every).filter((path) => !read.has(path)),
+    [],
+    "keys the loader takes but never reads",
+  );
 });
+
+/** `value` with each object wrapped to record the paths of the own keys the loader reads. */
+function recording(value: unknown, path: string, read: Set<string>): any {
+  if (typeof value !== "object" || value === null) return value;
+  if (Array.isArray(value)) {
+    return value.map((item, i) => recording(item, `${path}[${i}]`, read));
+  }
+  const at = (key: string) => (path === "" ? key : `${path}.${key}`);
+  const copy = Object.fromEntries(
+    Object.entries(value).map(([key, item]) => [
+      key,
+      recording(item, at(key), read),
+    ]),
+  );
+  return new Proxy(copy, {
+    get(target, key, receiver) {
+      if (typeof key === "string" && Object.hasOwn(target, key)) {
+        read.add(at(key));
+      }
+      return Reflect.get(target, key, receiver);
+    },
+  });
+}
+
+/** Every own key's path in `value`'s objects, as `recording` names them. */
+function keyPaths(value: unknown, path = ""): string[] {
+  if (typeof value !== "object" || value === null) return [];
+  if (Array.isArray(value)) {
+    return value.flatMap((item, i) => keyPaths(item, `${path}[${i}]`));
+  }
+  return Object.entries(value).flatMap(([key, item]) => {
+    const at = path === "" ? key : `${path}.${key}`;
+    return [at, ...keyPaths(item, at)];
+  });
+}

@@ -1371,6 +1371,25 @@ test("house-export: error lines name what failed, never a path, a daemon reply o
     assert.equal(c.code, 1);
     assert.match(c.err, /the config could not be read or parsed/u);
     assert.ok(!c.err.includes(SENTINEL) && !c.err.includes(dir), c.err);
+    // A key the config doesn't take (#154), named by the sentinel: said so, the key not shown.
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        botUserId: BOT,
+        ears: { scribe: { target: "claude-channel" } },
+        [SENTINEL]: true,
+      }),
+    );
+    const u = await run({
+      env: { FROND_EAR_CONFIG: configPath },
+      request: () => Promise.reject(new Error("unused")),
+    });
+    assert.equal(u.code, 1);
+    assert.match(
+      u.err,
+      /the config could not be read or parsed \(a key it doesn't take, which `frond-ear doctor` shows\)/u,
+    );
+    assert.ok(!u.err.includes(SENTINEL) && !u.err.includes(dir), u.err);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

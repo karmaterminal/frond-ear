@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 import { CLASS_BY_NAME } from "./canticle/ids.ts";
-import { keyPath, refuseUnknownKeys } from "./config-keys.ts";
+import { refuseUnknownKeys } from "./config-keys.ts";
 import { ROOM_POLICIES, type RoomPolicy } from "./egress.ts";
 import {
   parseAccountFlip,
@@ -1035,6 +1035,7 @@ const CONFIG_ELSEWHERE: Record<string, string> = {
   ]),
   mentionMatchers: "mentionPatterns",
   dmEar: "ears.<ear>.dms",
+  wakeClasses: "canticle.wakeKeys[].classes",
 };
 
 function settingsOneLevelDown(
@@ -1083,11 +1084,6 @@ export function parseConfig(candidate: unknown): Config {
       throw new Error("labels must be an object of id -> label");
     }
     for (const [id, label] of Object.entries(candidate.labels)) {
-      if (!SNOWFLAKE.test(id)) {
-        throw new Error(
-          `${keyPath("labels", id)} must be a Discord user ID: a label names the author with that ID, so any other key labels nobody`,
-        );
-      }
       if (typeof label !== "string") {
         throw new Error("labels values must be strings");
       }
@@ -1152,11 +1148,17 @@ export function parseConfig(candidate: unknown): Config {
     if (!isObject(value)) {
       throw new Error(`ears.${name} must be an object`);
     }
-    // A per-ear setting of another section, written on the ear, is pointed at its place.
+    // A per-ear setting of another section, or a channel's, written on the ear is pointed at
+    // its place (`mode` is a channel's, not `dmMode`, which spelling alone would suggest).
     refuseUnknownKeys(value, `ears.${name}`, EAR_KEYS, {
+      ...Object.fromEntries(
+        CHANNEL_KEYS.map((key) => [key, `ears.${name}.channels.<id>.${key}`]),
+      ),
       delivery: `canticle.delivery.${name}`,
       tune: `canticle.tune.${name}`,
       repos: `github.repos.${name}`,
+      wakeKeys: "canticle.wakeKeys",
+      wakeClasses: "canticle.wakeKeys[].classes",
     });
     const target = value.target ?? "claude-channel";
     if (typeof target === "string" && RESERVED_TARGETS.has(target)) {
@@ -1297,10 +1299,19 @@ export function parseConfig(candidate: unknown): Config {
   if (catchUpChats > 100) {
     throw new Error("limits.catchUpChats must be at most 100");
   }
+  const principals = snowflakes(candidate.principals, "principals");
+  const peerAgents = snowflakes(candidate.peerAgents, "peerAgents");
+  // After principals and peerAgents, whose own error names a malformed ID's list first. Like
+  // theirs, it doesn't echo the key: one that isn't an ID may be a mangled one.
+  if (Object.keys(labels).some((id) => !SNOWFLAKE.test(id))) {
+    throw new Error(
+      "labels keys must be Discord user IDs: a label names the author with that ID, so any other key labels nobody",
+    );
+  }
   return {
     botUserId: candidate.botUserId,
-    principals: snowflakes(candidate.principals, "principals"),
-    peerAgents: snowflakes(candidate.peerAgents, "peerAgents"),
+    principals,
+    peerAgents,
     labels,
     mentionPatterns,
     mentionMatchers,

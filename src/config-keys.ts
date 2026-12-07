@@ -28,13 +28,25 @@ export class UnknownConfigKeyError extends Error {
 const NAME = /^[A-Za-z0-9_$][A-Za-z0-9_$-]*$/u;
 const MAX_SHOWN = 64;
 
+/** What JSON.stringify leaves raw that a terminal or log may act on: C0/C1, DEL, format, U+2028/9. */
+const UNSAFE = /[\p{Cc}\p{Cf}\u2028\u2029]/gu;
+
 /**
- * `section`'s `key` as a path. A key that isn't a plain name is quoted, so a newline or control
- * character is never written raw into a log; one past 64 characters is cut.
+ * `section`'s `key` as a path. A key that isn't a plain name is quoted, its control and format
+ * characters (bidi overrides among them) escaped, so none is ever written raw into a log; one
+ * past 64 characters is cut.
  */
 export function keyPath(section: string, key: string): string {
   const shown = key.length > MAX_SHOWN ? `${key.slice(0, MAX_SHOWN)}…` : key;
-  if (!NAME.test(shown)) return `${section}[${JSON.stringify(shown)}]`;
+  if (!NAME.test(shown)) {
+    const quoted = JSON.stringify(shown).replace(UNSAFE, (c) => {
+      const code = c.codePointAt(0)!;
+      return code > 0xffff
+        ? `\\u{${code.toString(16)}}`
+        : `\\u${code.toString(16).padStart(4, "0")}`;
+    });
+    return `${section}[${quoted}]`;
+  }
   return section === "" ? shown : `${section}.${shown}`;
 }
 
@@ -63,7 +75,7 @@ function distance(a: string, b: string): number {
   return d[x.length]![y.length]!;
 }
 
-/** The key of `keys` spelled nearest `key`, if it is near enough to be the one meant. */
+/** The one of `keys` spelled nearest `key`, if it is near enough to be the one meant. */
 function nearest(key: string, keys: readonly string[]): string | undefined {
   if (key.length > MAX_SHOWN) return undefined;
   let best: string | undefined;
@@ -104,6 +116,11 @@ export function refuseUnknownKeys(
   }
 }
 
+/**
+ * An `elsewhere` key exactly, else the nearest spelling among this section's keys and then
+ * `elsewhere`'s (so `wakeclasses` still finds where wake classes are set); on a tie, the
+ * section's own key.
+ */
 function suggestion(
   key: string,
   section: string,
@@ -111,6 +128,7 @@ function suggestion(
   elsewhere: Readonly<Record<string, string>>,
 ): string | undefined {
   if (Object.hasOwn(elsewhere, key)) return elsewhere[key];
-  const near = nearest(key, keys);
-  return near === undefined ? undefined : keyPath(section, near);
+  const near = nearest(key, [...keys, ...Object.keys(elsewhere)]);
+  if (near === undefined) return undefined;
+  return keys.includes(near) ? keyPath(section, near) : elsewhere[near];
 }
