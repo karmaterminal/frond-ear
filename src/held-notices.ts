@@ -32,6 +32,13 @@ export const PIERCES_SILENCE: ReadonlySet<string> = new Set([
 /** Held notices kept of one kind per ear; past it the oldest goes, counted. */
 export const HELD_PER_KIND = 10;
 
+/**
+ * Notes that speak of "this session" and "another session" (whose letters or wakes are held from
+ * it): one held for a session goes when another session takes or turns to the ear, which is told
+ * its own.
+ */
+export const SESSION_NOTES: readonly string[] = ["letter_note", "wake_note"];
+
 export interface HeldNotice {
   kind: string;
   /** When it was held. */
@@ -40,6 +47,8 @@ export interface HeldNotice {
   meta: Record<string, string>;
   /** The chats it is about; none for a notice about the whole ear. */
   chats: string[];
+  /** The session holding the ear when it was held, if frond-ear knew its id. */
+  session: string | null;
 }
 
 interface NoticeStore {
@@ -68,7 +77,8 @@ function isHeldNotice(value: unknown): value is HeldNotice {
     item.meta !== null &&
     !Array.isArray(item.meta) &&
     Object.values(item.meta).every((field) => typeof field === "string") &&
-    isStrings(item.chats)
+    isStrings(item.chats) &&
+    (item.session === null || typeof item.session === "string")
   );
 }
 
@@ -91,11 +101,15 @@ export class HeldNotices {
     this.#retentionMs = deps.retentionMs;
   }
 
-  /** Holds `notification` for `ear`'s session, about `chats` (none: the whole ear). */
+  /**
+   * Holds `notification` for `ear`'s session (`session`, when its id is known), about `chats`
+   * (none: the whole ear).
+   */
   public hold(
     ear: string,
     notification: Notification,
     chats: readonly string[],
+    session: string | null,
   ): void {
     const kind = notification.meta.kind ?? "";
     const kept = [
@@ -106,6 +120,7 @@ export class HeldNotices {
         content: notification.content,
         meta: { ...notification.meta },
         chats: [...chats],
+        session,
       },
     ];
     const ofKind = kept.filter((item) => item.kind === kind);
@@ -146,10 +161,19 @@ export class HeldNotices {
     return taken;
   }
 
-  /** Drops what is held of `kinds`: a fresh telling says all a held one of them did. */
-  public drop(ear: string, kinds: readonly string[]): void {
+  /**
+   * Drops what is held of `kinds` (only those `which` picks, when given): a fresh telling says
+   * all a held one did, or what one said no longer holds.
+   */
+  public drop(
+    ear: string,
+    kinds: readonly string[],
+    which: (item: HeldNotice) => boolean = () => true,
+  ): void {
     const all = this.#read(ear);
-    const left = all.filter((item) => !kinds.includes(item.kind));
+    const left = all.filter(
+      (item) => !kinds.includes(item.kind) || !which(item),
+    );
     if (left.length < all.length) this.#write(ear, left);
   }
 

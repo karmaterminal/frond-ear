@@ -120,13 +120,22 @@ as its scratch and working directories; the dot rule is a backstop, not the boun
 - When the silence ends (`ttl_seconds` lapses, or `mode: "configured"`), nothing it held is pushed,
   as with held messages: `inbox` reads it. A notice told afresh replaces its held copy (`digest`
   and `send_check` at each attach, `wake_note` at each attach or session change, `reload_rejected`
-  for a new refusal or a new session); `catch_up` and `letter_note` are kept, at most 10 of a kind,
-  the oldest going first (counted in `notices_held_dropped.<ear>`). Held notices outlast a restart
-  and go after `limits.retentionMs`, as messages do; `notices_held.<ear>` counts them.
+  for a new refusal or a new session, and at each release a `letter_note` that only named held
+  letters). `catch_up`, and a `letter_note` that told a letter expired, are kept, at most 10 of a
+  kind, the oldest going first (counted in `notices_held_dropped.<ear>`).
+- A held notice goes once what it says no longer holds: a `digest` or `send_check` once nothing it
+  names is left unacted or unconfirmed, a `reload_rejected` once a reload is taken (or at a
+  restart, which takes the config whole), and a `letter_note` or `wake_note` held for one session
+  once another takes or turns to the ear. Held notices outlast a restart and go after
+  `limits.retentionMs`, as messages do. `notices_held.<ear>` counts each time a notice is held, a
+  kind told afresh again included. A session holding another ear reads none of them through
+  `inbox` with `ear`.
 - Five kinds come through a silence, for the reasons the README gives: `attach` (the delivery
   handshake), `detached` (the shim's, when the session stops holding the ear), and what the session
-  set up for itself, `wake`, `letter` and `elective_compaction`. Canticle keeps its own rule: a
-  silence for everything mutes its pushes for good ([§8](#8-hear-binary-canticle-optional)).
+  set up for itself, `wake`, `letter` and `elective_compaction`. Canticle's notes keep canticle's
+  own mute ([§8](#8-hear-binary-canticle-optional)): a record first heard during a silence for
+  everything is never pushed, and a note that a record already pushed was withdrawn waits through
+  it (`ear_status`: `canticleDelivery.withdrawn`, `held: "muted"`) and goes when it lifts.
 - It can never widen past the configured mode.
 - `mode: "configured"` clears its choice.
 - The effective mode and any active choice for each chat appear in `ear_status` and `frond-ear status`.

@@ -34,10 +34,10 @@ const notice = (kind: string, content = kind) => ({
 test(`at most ${HELD_PER_KIND} of a kind are kept: the oldest goes, counted, and other kinds stay`, () => {
   const { h, held, logged } = setup();
   try {
-    held.hold("scribe", notice("reload_rejected"), []);
+    held.hold("scribe", notice("reload_rejected"), [], null);
     for (let index = 0; index <= HELD_PER_KIND; index += 1) {
       h.clock.advance(1_000);
-      held.hold("scribe", notice("catch_up", `run ${index}`), [CHANNEL]);
+      held.hold("scribe", notice("catch_up", `run ${index}`), [CHANNEL], null);
     }
     const kept = held.list("scribe");
     assert.equal(kept.length, HELD_PER_KIND + 1);
@@ -74,9 +74,9 @@ test(`at most ${HELD_PER_KIND} of a kind are kept: the oldest goes, counted, and
 test("a held notice older than retention goes, as a held message does", () => {
   const { h, held } = setup(DAY);
   try {
-    held.hold("scribe", notice("catch_up", "old"), [CHANNEL]);
+    held.hold("scribe", notice("catch_up", "old"), [CHANNEL], null);
     h.clock.advance(DAY / 2);
-    held.hold("scribe", notice("catch_up", "newer"), [CHANNEL]);
+    held.hold("scribe", notice("catch_up", "newer"), [CHANNEL], null);
     h.clock.advance(DAY / 2);
     assert.deepEqual(
       held.list("scribe").map((item) => item.content),
@@ -95,11 +95,11 @@ test("a held notice older than retention goes, as a held message does", () => {
 test("take with a chat takes only what is about that chat; drop takes kinds; each ear is its own", () => {
   const { h, held } = setup();
   try {
-    held.hold("scribe", notice("catch_up", "quiet chat"), [CHANNEL]);
-    held.hold("scribe", notice("catch_up", "both"), [CHANNEL, ROOM]);
-    held.hold("scribe", notice("digest", "room only"), [ROOM]);
-    held.hold("scribe", notice("reload_rejected", "the ear"), []);
-    held.hold("other", notice("reload_rejected", "another ear"), []);
+    held.hold("scribe", notice("catch_up", "quiet chat"), [CHANNEL], null);
+    held.hold("scribe", notice("catch_up", "both"), [CHANNEL, ROOM], null);
+    held.hold("scribe", notice("digest", "room only"), [ROOM], null);
+    held.hold("scribe", notice("reload_rejected", "the ear"), [], null);
+    held.hold("other", notice("reload_rejected", "another ear"), [], null);
     assert.deepEqual(
       held.take("scribe", CHANNEL).map((item) => item.content),
       ["quiet chat", "both"],
@@ -122,19 +122,52 @@ test("take with a chat takes only what is about that chat; drop takes kinds; eac
   }
 });
 
+test("a saved list is read back whole, the session it was held for included", () => {
+  const { h, held } = setup();
+  try {
+    held.hold("scribe", notice("wake_note"), [], "session-a");
+    held.hold("scribe", notice("catch_up"), [CHANNEL], null);
+    assert.deepEqual(
+      held
+        .list("scribe")
+        .map(({ kind, chats, session }) => ({ kind, chats, session })),
+      [
+        { kind: "wake_note", chats: [], session: "session-a" },
+        { kind: "catch_up", chats: [CHANNEL], session: null },
+      ],
+    );
+    assert.equal(
+      h.store.counters()["notices_held_unreadable.scribe"],
+      undefined,
+    );
+  } finally {
+    h.dispose();
+  }
+});
+
 test("a saved list that can't be read is dropped and counted, never thrown on; the next hold starts afresh", () => {
   for (const saved of [
     "{not json",
     JSON.stringify({ kind: "catch_up" }),
-    JSON.stringify([
-      { kind: "catch_up", at: "soon", content: "", meta: {}, chats: [] },
-    ]),
-    JSON.stringify([
-      { kind: "catch_up", at: 1, content: "", meta: { n: 1 }, chats: [] },
-    ]),
-    JSON.stringify([
-      { kind: "catch_up", at: 1, content: "", meta: {}, chats: [7] },
-    ]),
+    ...[
+      { at: "soon" },
+      { meta: { n: 1 } },
+      { chats: [7] },
+      { session: 7 },
+      { session: undefined },
+    ].map((bad) =>
+      JSON.stringify([
+        {
+          kind: "catch_up",
+          at: 1,
+          content: "",
+          meta: {},
+          chats: [],
+          session: null,
+          ...bad,
+        },
+      ]),
+    ),
   ]) {
     const { h, held, logged } = setup();
     try {
@@ -143,7 +176,7 @@ test("a saved list that can't be read is dropped and counted, never thrown on; t
       assert.equal(h.store.runtimeState("notices.held.scribe"), undefined);
       assert.equal(h.store.counters()["notices_held_unreadable.scribe"], 1);
       assert.match(logged[0] ?? "", /"event":"ear\.notices_held_unreadable"/u);
-      held.hold("scribe", notice("digest"), [CHANNEL]);
+      held.hold("scribe", notice("digest"), [CHANNEL], null);
       assert.deepEqual(
         held.list("scribe").map((item) => item.kind),
         ["digest"],

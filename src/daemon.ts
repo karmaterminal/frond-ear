@@ -75,6 +75,8 @@ import {
   HeldNotices,
   PIERCES_SILENCE,
   renderHeldNotices,
+  SESSION_NOTES,
+  type HeldNotice,
 } from "./held-notices.ts";
 import type { StructuredLogger } from "./logger.ts";
 import {
@@ -406,6 +408,9 @@ const UNROUTED = new Set(["channel_not_bound", "dm_not_routed"]);
 
 /** Read-back entries kept for an ear whose session has not attached since. */
 const CATCH_UP_KEPT = 100;
+
+/** Held notices that say something true only while what they name is unsettled (#191). */
+const SETTLED_KINDS = ["digest", "send_check"];
 
 /** A saved read-back report, or undefined when the row is not one the daemon wrote. */
 function parsePendingCatchUp(
@@ -978,6 +983,11 @@ export class Daemon {
     // persisted queue against current routing and modes before any session
     // can attach and flush.
     this.reconcileRouting();
+    // A refusal lives in memory only, and a start takes its config whole: a held notice of a
+    // refusal from before it no longer stands (#191).
+    for (const ear of Object.keys(this.config.ears)) {
+      this.heldNotices.drop(ear, ["reload_rejected"]);
+    }
     this.sweepAttachments();
     const hear = this.options.canticleHear;
     this.canticle = hear
@@ -1085,7 +1095,12 @@ export class Daemon {
     if (PIERCES_SILENCE.has(kind) || !this.silenced(ear, chats)) {
       return send(notification);
     }
-    this.heldNotices.hold(ear, notification, chats);
+    this.heldNotices.hold(
+      ear,
+      notification,
+      chats,
+      this.attached.get(ear)?.sessionId ?? null,
+    );
     this.store.increment(`notices_held.${ear}`);
     this.logger.log("info", "ear.notice_held", {
       ear,
@@ -1169,11 +1184,19 @@ export class Daemon {
   }
 
   public reloadConfig(config: Config): void {
+    const before = Object.keys(this.config.ears);
+    const refused = this.refusal !== undefined;
     this.config = config;
     // A refused reload stood only while the config it failed to replace was in force (#189).
     this.configLoadedAt = this.clock.now();
     this.refusal = undefined;
     this.refusalTold.clear();
+    // A held notice of it goes with it (#191): ear_status no longer shows it standing.
+    if (refused) {
+      for (const ear of new Set([...before, ...Object.keys(config.ears)])) {
+        this.heldNotices.drop(ear, ["reload_rejected"]);
+      }
+    }
     this.botLimiter = new WakeLimiter(config.botLoop);
     this.ambientLimiter = new WakeLimiter(config.ambientWake);
     for (const [ear, client] of this.attached) {
@@ -2318,6 +2341,7 @@ export class Daemon {
       client.connection.send({ type: "event", batchId: null, ...notice });
     // Each attach tells the digest and the unconfirmed sends afresh: a held copy says less.
     this.heldNotices.drop(ear, ["digest", "send_check"]);
+    this.dropOtherSessionNotes(ear, client.sessionId);
     const unseen = this.byAttention(
       ear,
       this.store.unseenFromEarlierAttaches(ear, record.generation),
@@ -2395,6 +2419,7 @@ export class Daemon {
       if (this.holdNotices.get(ear)?.sessionId !== sessionId) {
         this.holdNotices.delete(ear);
       }
+      this.dropOtherSessionNotes(ear, sessionId);
       this.elective.sessionChanged(ear, sessionId);
     }
     const changed = client.sessionId !== sessionId;
@@ -2433,6 +2458,22 @@ export class Daemon {
     }
     this.tellRefusal(ear, (notice) =>
       client.connection.send({ type: "event", batchId: null, ...notice }),
+    );
+  }
+
+  /**
+   * A note held for another session than `sessionId` (SESSION_NOTES) speaks of "this session"
+   * as that one: it goes once `sessionId` holds the ear, whose own notes are told it (#191). A
+   * note held for, or arriving at, a session whose id frond-ear doesn't know goes too.
+   */
+  private dropOtherSessionNotes(
+    ear: string,
+    sessionId: string | undefined,
+  ): void {
+    this.heldNotices.drop(
+      ear,
+      SESSION_NOTES,
+      (item) => item.session === null || item.session !== sessionId,
     );
   }
 
@@ -3230,7 +3271,14 @@ export class Daemon {
     );
     // To the session only, never to taps: a tap is another reader, and a letter
     // is for the session that left it. A letter comes through a silence, as the session's
-    // own; a note of others' letters is held by one (#191).
+    // own; a note of others' letters is held by one (#191). Each release names the letters
+    // held from this session afresh, so a held note that told only that goes; one that told a
+    // letter expired is kept, since that is told once.
+    this.heldNotices.drop(
+      ear,
+      ["letter_note"],
+      (item) => item.meta.expired === "0",
+    );
     for (const notification of release.notifications) {
       this.notify(ear, notification, (notice) =>
         client.connection.send({ type: "event", batchId: null, ...notice }),
@@ -4520,18 +4568,30 @@ export class Daemon {
         const ear = this.readableEar(client, args);
         const chatId = snowflakeArg(args, "chat_id");
         const limit = numberArg(args, "limit", 30, 200);
+        // Notices the session's silence held (#191), with chat_id those about that chat: read
+        // here, and no longer held once the session holding the ear has read them. They are the
+        // ear's own, as ear_status is (#155): a session holding another ear reads none of them.
+        // Taken before this read marks anything seen, so a digest shows beside what it names.
+        const holder = this.isAttachedSession(client, ear);
+        const stillTrue = this.heldStillTrue(ear);
+        if (holder) {
+          this.heldNotices.drop(
+            ear,
+            SETTLED_KINDS,
+            (notice) => !stillTrue(notice),
+          );
+        }
+        const notices = holder
+          ? this.heldNotices.take(ear, chatId)
+          : client.ear === undefined || client.ear === ear
+            ? this.heldNotices.list(ear, chatId).filter(stillTrue)
+            : [];
         const events = this.store.unseen(ear, chatId, limit);
         const marked = this.markSeen(
           client,
           ear,
           events.map((event) => event.id),
         );
-        // Notices the session's silence held (#191), with chat_id those about that chat: read
-        // here, and no longer held once the session holding the ear has read them.
-        const holder = this.isAttachedSession(client, ear);
-        const notices = holder
-          ? this.heldNotices.take(ear, chatId)
-          : this.heldNotices.list(ear, chatId);
         if (events.length === 0 && notices.length === 0) {
           return this.withDeliveryWarning(
             client,
@@ -5918,6 +5978,42 @@ export class Daemon {
   }
 
   /**
+   * Whether a held notice still says something true (#191). A digest names messages an earlier
+   * attach was offered and nobody acted on, and an unconfirmed-sends check names sends not yet
+   * confirmed: once none of its chats has any left (an ack, a reply, a resent reply settled
+   * them), it says nothing that holds, and it goes as a held message settled would.
+   */
+  private heldStillTrue(ear: string): (notice: HeldNotice) => boolean {
+    let unacted: Set<string> | undefined;
+    let unconfirmed: Set<string> | undefined;
+    return (notice) => {
+      if (notice.kind === "digest") {
+        unacted ??= new Set(
+          this.store
+            .unseenFromEarlierAttaches(
+              ear,
+              this.attached.get(ear)?.attachGeneration ??
+                this.store.ear(ear)?.generation ??
+                0,
+            )
+            .map((chat) => chat.chatId),
+        );
+        return notice.chats.some((chatId) => unacted!.has(chatId));
+      }
+      if (notice.kind === "send_check") {
+        unconfirmed ??= new Set(
+          this.store
+            .ambiguousSends(this.sendsInFlight)
+            .filter((sent) => sent.sessionEar === ear)
+            .map((sent) => sent.chatId),
+        );
+        return notice.chats.some((chatId) => unconfirmed!.has(chatId));
+      }
+      return true;
+    };
+  }
+
+  /**
    * A quota alert (quota-alert.ts): one line from the daemon itself, through the same path
    * a reply takes, the egress gate (as a speaker with no session, like `frond-ear send`),
    * the write-ahead send ledger and the bot's REST client. Only to a chat that routes to
@@ -6345,11 +6441,14 @@ export class Daemon {
           lastEventAt: this.store.lastEventAt(name),
           nextFlushAt: this.store.nextDue(name) ?? null,
           attention: this.attentionView(name),
-          heldNotices: this.heldNotices.list(name).map((notice) => ({
-            kind: notice.kind,
-            at: timeText(notice.at),
-            ...(notice.chats.length > 0 ? { chats: notice.chats } : {}),
-          })),
+          heldNotices: this.heldNotices
+            .list(name)
+            .filter(this.heldStillTrue(name))
+            .map((notice) => ({
+              kind: notice.kind,
+              at: timeText(notice.at),
+              ...(notice.chats.length > 0 ? { chats: notice.chats } : {}),
+            })),
           letters: this.lettersView(name),
           schedules: this.schedulesView(name),
           pressure: this.pressureView(name),

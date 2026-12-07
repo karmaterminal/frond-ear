@@ -537,8 +537,17 @@ test("the kinds that come through a silence are exactly the named ones, and the 
   }
   assert.match(entry, /`inbox`/u);
   assert.match(entry, /`ear_status`/u);
+  // Canticle's notes keep canticle's own mute, and the docs say what that does (review of c65c347, F1).
+  assert.match(
+    entry,
+    /`kind="canticle"` notes keep canticle's own mute[^\n]*withdrawn[^\n]*goes when it lifts/u,
+  );
   const tool = TOOLS.find((item) => item.name === "set_attention")!;
   assert.match(tool.description, /frond-ear's own notices/u);
+  assert.match(
+    tool.description,
+    /record already pushed to you was withdrawn waits and goes when it lifts/u,
+  );
 });
 
 test("what the session set for itself comes through a silence: its wake and its letter; another session's are held as notes", async () => {
@@ -632,10 +641,15 @@ test("a held notice is the ear's: it outlasts a daemon restart, a tap never sees
   const h = harness();
   const path = join(h.directory, "kept.db");
   try {
-    const s = setup(DOCUMENT, {}, path);
+    const channels: Record<string, DiscordMessage[]> = {};
+    const s = setup(DOCUMENT, channels, path);
     const shim = s.h.attach("scribe", { sessionId: A });
     const tap = s.h.attach("scribe", { role: "tap" });
+    Object.assign(channels, anchor(s.h, CHANNEL));
     await s.h.call(shim, "set_attention", { mode: "silent" });
+    channels[CHANNEL]!.push(message({ content: "sent in the gap" }));
+    s.h.daemon.gatewayReady();
+    await settled();
     s.reload(refused());
     assert.deepEqual(
       kinds(tap),
@@ -648,22 +662,245 @@ test("a held notice is the ear's: it outlasts a daemon restart, a tap never sees
     const after = harness(parseConfig(DOCUMENT), { path });
     const back = after.attach("scribe", { sessionId: A });
     assert.deepEqual(kinds(back), []);
+    // The read-back's notice is kept; the refusal lived in the daemon's memory only, and the
+    // start took its config whole, so the held notice of it went with it.
     assert.deepEqual(
       (await held(after, back)).map((notice) => notice.kind),
-      ["reload_rejected"],
+      ["catch_up"],
     );
     // Another client reads it without taking it.
     const reader = after.attach(undefined, { role: "cli" });
     const peek = await after.call(reader, "inbox", { ear: "scribe" });
-    assert.match(peek.text, /kind="reload_rejected"/u);
+    assert.match(peek.text, /kind="catch_up"/u);
     assert.match(peek.text, /read-only/u);
     assert.equal((await held(after, back)).length, 1);
     const read = await after.call(back, "inbox", {});
-    assert.match(read.text, /kind="reload_rejected"/u);
+    assert.match(read.text, /kind="catch_up"/u);
     assert.deepEqual(await held(after, back), []);
     after.daemon.shutdown();
     after.store.close();
   } finally {
     h.dispose();
+  }
+});
+
+// ---- the independent review of c65c347 (#192) ----------------------------------------------
+
+test("a held refusal goes once a reload is taken: it no longer stands", async () => {
+  const s = setup();
+  try {
+    const shim = s.h.attach("scribe", { sessionId: A });
+    await s.h.call(shim, "set_attention", { mode: "silent" });
+    s.reload(refused());
+    assert.deepEqual(
+      (await held(s.h, shim)).map((notice) => notice.kind),
+      ["reload_rejected"],
+    );
+    s.reload(DOCUMENT);
+    assert.deepEqual(await held(s.h, shim), []);
+    const inbox = await s.h.call(shim, "inbox", {});
+    assert.match(inbox.text, /^inbox empty: nothing unseen/u);
+  } finally {
+    s.h.dispose();
+  }
+});
+
+test("a letter note held for one session goes when another takes the ear; the same session keeps its own", async () => {
+  const s = setup();
+  try {
+    const b = s.h.attach("scribe", { sessionId: B });
+    await s.h.call(b, "leave_letter", { reason: "seam", body: "B's thoughts" });
+    const a = s.h.attach("scribe", { sessionId: A });
+    await s.h.call(a, "set_attention", { mode: "silent" });
+    const cli = s.h.attach(undefined, { role: "cli" });
+    await cli.send({
+      type: "release",
+      id: 1,
+      ear: "scribe",
+      sessionId: A,
+      source: "compact",
+    });
+    assert.deepEqual(
+      (await held(s.h, a)).map((notice) => notice.kind),
+      ["letter_note"],
+    );
+    // A's shim reconnects: the note is still A's, and still true.
+    const again = s.h.attach("scribe", { sessionId: A });
+    assert.deepEqual(
+      (await held(s.h, again)).map((notice) => notice.kind),
+      ["letter_note"],
+    );
+    // B takes the ear: a note telling A that B's letter is held from it is no note for B.
+    const back = s.h.attach("scribe", { sessionId: B });
+    await cli.send({
+      type: "release",
+      id: 2,
+      ear: "scribe",
+      sessionId: B,
+      source: "compact",
+    });
+    assert.deepEqual(kinds(back), ["letter"], "B's own letter");
+    assert.deepEqual(await held(s.h, back), []);
+    const inbox = await s.h.call(back, "inbox", {});
+    assert.doesNotMatch(inbox.text, /left by another session/u);
+  } finally {
+    s.h.dispose();
+  }
+});
+
+test("a wake note held for one session goes when another takes the ear, even while the config is paused", async () => {
+  const s = setup();
+  try {
+    const b = s.h.attach("scribe", { sessionId: B });
+    await s.h.call(b, "schedule", { every: "1h", note: "B's own" });
+    s.h.timers.advance(HOUR);
+    const a = s.h.attach("scribe", { sessionId: A });
+    await s.h.call(a, "set_attention", { mode: "silent" });
+    // A's shim reconnects under its silence: B's wake is named to A, held.
+    const again = s.h.attach("scribe", { sessionId: A });
+    assert.deepEqual(
+      (await held(s.h, again)).map((notice) => notice.kind),
+      ["wake_note"],
+    );
+    s.reload({ ...DOCUMENT, paused: true });
+    const back = s.h.attach("scribe", { sessionId: B });
+    assert.deepEqual(await held(s.h, back), []);
+    const inbox = await s.h.call(back, "inbox", {});
+    assert.doesNotMatch(inbox.text, /owed to other sessions/u);
+  } finally {
+    s.h.dispose();
+  }
+});
+
+test("each release replaces a held note that only named held letters; one that told a letter expired is kept", async () => {
+  const s = setup();
+  try {
+    const a = s.h.attach("scribe", { sessionId: A });
+    await s.h.call(a, "leave_letter", {
+      reason: "short",
+      body: "short-lived",
+      expires_in_seconds: 60,
+    });
+    await s.h.call(a, "leave_letter", { reason: "long", body: "long-lived" });
+    const b = s.h.attach("scribe", { sessionId: B });
+    await s.h.call(b, "set_attention", { mode: "silent" });
+    s.h.clock.advance(120_000);
+    const cli = s.h.attach(undefined, { role: "cli" });
+    for (let index = 0; index < 11; index += 1) {
+      await cli.send({
+        type: "release",
+        id: 10 + index,
+        ear: "scribe",
+        sessionId: B,
+        source: "compact",
+      });
+      s.h.clock.advance(1_000);
+    }
+    assert.deepEqual(
+      (await held(s.h, b)).map((notice) => notice.kind),
+      ["letter_note", "letter_note"],
+      "the one that told the expiry, and the latest",
+    );
+    assert.equal(
+      s.h.store.counters()["notices_held_dropped.scribe"],
+      undefined,
+    );
+    const inbox = await s.h.call(b, "inbox", {});
+    assert.match(inbox.text, /expired unsettled/u);
+  } finally {
+    s.h.dispose();
+  }
+});
+
+test("a held digest goes once nothing it names is left unacted; while some is, it stays", async () => {
+  const s = setup();
+  try {
+    const a = s.h.attach("scribe", { sessionId: A });
+    for (const chatId of [CHANNEL, ROOM]) {
+      s.h.daemon.ingest(
+        message({
+          channel_id: chatId,
+          author: { id: PRINCIPAL },
+          mentions: [{ id: BOT }],
+          content: `hello in ${chatId}`,
+        }),
+      );
+    }
+    s.h.timers.advance(60_000);
+    for (const batch of of(a, "mention")) {
+      await a.send({ type: "offered", batchId: batch.batchId as number });
+    }
+    await s.h.call(a, "set_attention", { mode: "silent" });
+    const again = s.h.attach("scribe", { sessionId: A });
+    assert.deepEqual(
+      (await held(s.h, again)).map(({ kind, chats }) => ({ kind, chats })),
+      [{ kind: "digest", chats: [CHANNEL, ROOM] }],
+    );
+    await s.h.call(again, "ack", { chat_id: CHANNEL });
+    assert.equal((await held(s.h, again)).length, 1, "ROOM's is still unacted");
+    await s.h.call(again, "ack", { chat_id: ROOM });
+    assert.deepEqual(await held(s.h, again), []);
+    const inbox = await s.h.call(again, "inbox", {});
+    assert.doesNotMatch(inbox.text, /kind="digest"/u);
+  } finally {
+    s.h.dispose();
+  }
+});
+
+test("a held check of unconfirmed sends goes once a resent reply confirms them", async () => {
+  const s = setup();
+  try {
+    const a = s.h.attach("scribe", { sessionId: A });
+    await s.h.call(a, "set_attention", { mode: "silent" });
+    const discordSend = s.h.rest.sendMessage.bind(s.h.rest);
+    s.h.rest.sendMessage = async (...args) => {
+      await discordSend(...args);
+      throw new TypeError("fetch failed");
+    };
+    await s.h.call(a, "reply", { chat_id: CHANNEL, text: "on my way" });
+    s.h.rest.sendMessage = discordSend;
+    const again = s.h.attach("scribe", { sessionId: A });
+    assert.deepEqual(
+      (await held(s.h, again)).map((notice) => notice.kind),
+      ["send_check"],
+    );
+    const resent = await s.h.call(again, "reply", {
+      chat_id: CHANNEL,
+      text: "on my way",
+    });
+    assert.equal(resent.ok, true, resent.text);
+    assert.deepEqual(await held(s.h, again), []);
+  } finally {
+    s.h.dispose();
+  }
+});
+
+test("a session holding another ear reads none of this ear's held notices through inbox; a client holding no ear does", async () => {
+  const two = {
+    botUserId: BOT,
+    principals: [PRINCIPAL],
+    ears: {
+      alpha: { attachCanary: false, channels: { [CHANNEL]: "mentions" } },
+      bravo: { attachCanary: false, channels: { [ROOM]: "mentions" } },
+    },
+  };
+  const s = setup(two);
+  try {
+    const alpha = s.h.attach("alpha", { sessionId: A });
+    const bravo = s.h.attach("bravo", { sessionId: B });
+    await s.h.call(bravo, "set_attention", { mode: "silent" });
+    // bravo's own setting, misspelt: alpha's view withholds it (#189), bravo's names it.
+    s.reload({
+      ...two,
+      ears: { ...two.ears, bravo: { ...two.ears.bravo, attachCanery: true } },
+    });
+    assert.equal(of(alpha, "reload_rejected").length, 1);
+    const snoop = await s.h.call(alpha, "inbox", { ear: "bravo" });
+    assert.doesNotMatch(snoop.text, /kind="reload_rejected"|attachCanery/u);
+    const cli = s.h.attach(undefined, { role: "cli" });
+    const host = await s.h.call(cli, "inbox", { ear: "bravo" });
+    assert.match(host.text, /kind="reload_rejected"/u);
+  } finally {
+    s.h.dispose();
   }
 });
