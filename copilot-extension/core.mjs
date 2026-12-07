@@ -32,8 +32,6 @@ const COMPACTION_POLL_MS = 250;
 /** How long a session's events.jsonl may take to appear before the watcher gives up. */
 const EVENTS_FILE_GRACE_MS = 120_000;
 const READ_CHUNK_BYTES = 1024 * 1024;
-/** Compaction attempts remembered for the once-only rule; far more than a session makes. */
-const SEEN_ATTEMPTS = 256;
 /** A session id names one directory under session-state: one path segment, nothing else. */
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
 
@@ -274,7 +272,11 @@ export async function start(joinSession, config, deps = {}) {
   let letters = { status: "off", releases: 0 };
   /** @type {{ stop(): void } | undefined} */
   let watcher;
-  /** Attempt ids already released: a compaction is released once, whatever replays. */
+  /**
+   * Attempt ids already handled, kept for the extension's lifetime: a compaction is
+   * released at most once, whatever replays. A session makes few, so it isn't capped.
+   * @type {Set<string>}
+   */
   const released = new Set();
 
   /** @param {object} message */
@@ -361,10 +363,13 @@ export async function start(joinSession, config, deps = {}) {
   /**
    * One request as a CLI client on its own connection, as `frond-ear release` sends it
    * from a Claude Code SessionStart hook: the daemon's own release path, unchanged.
+   * `allowed` is asked again just before the request is written: a holder state lost
+   * while the connection opened sends nothing.
    * @param {Record<string, unknown>} message
+   * @param {() => string | null} allowed why not, or null to go ahead
    * @returns {Promise<{ ok: boolean; text: string }>}
    */
-  const cliRequest = (message) =>
+  const cliRequest = (message, allowed) =>
     new Promise((resolve) => {
       /** @type {Duplex} */
       let s;
@@ -428,6 +433,11 @@ export async function start(joinSession, config, deps = {}) {
               finish({ ok: false, text: reply.error });
               return;
             }
+            const refused = allowed();
+            if (refused !== null) {
+              finish({ ok: false, text: refused });
+              return;
+            }
             s.write(`${JSON.stringify({ ...message, id: 1 })}\n`);
           } else if (reply.type === "result") {
             finish({ ok: reply.ok === true, text: String(reply.text ?? "") });
@@ -443,19 +453,32 @@ export async function start(joinSession, config, deps = {}) {
       );
     });
 
-  /** @param {string} attemptId */
-  const releaseLetters = async (attemptId) => {
+  /**
+   * @param {string} attemptId
+   * @param {{ stop(): void }} from the watcher that read the row
+   */
+  const releaseLetters = async (attemptId, from) => {
     if (released.has(attemptId)) return;
     released.add(attemptId);
-    if (released.size > SEEN_ATTEMPTS) {
-      released.delete(released.values().next().value);
-    }
-    const result = await cliRequest({
-      type: "release",
-      ear: config.ear,
-      source: "compact",
-      sessionId: session.sessionId,
-    });
+    // Fails closed at send time too: only while this watcher still runs, which it does
+    // only while this session holds the ear on a live connection (🌊 on #199).
+    const allowed = () =>
+      closed || watcher !== from || !state.attached || !connected
+        ? "this session no longer holds the ear (not attached on a live daemon connection); nothing sent"
+        : null;
+    const refused = allowed();
+    const result =
+      refused !== null
+        ? { ok: false, text: refused }
+        : await cliRequest(
+            {
+              type: "release",
+              ear: config.ear,
+              source: "compact",
+              sessionId: session.sessionId,
+            },
+            allowed,
+          );
     letters = {
       ...letters,
       releases: letters.releases + (result.ok ? 1 : 0),
@@ -500,7 +523,7 @@ export async function start(joinSession, config, deps = {}) {
       },
       onCompacted: (attemptId) => {
         if (watcher !== current) return;
-        void releaseLetters(attemptId);
+        void releaseLetters(attemptId, current);
       },
       onStop: (reason) => {
         if (watcher !== current) return;
@@ -519,7 +542,10 @@ export async function start(joinSession, config, deps = {}) {
   const unwatchLetters = (reason) => {
     watcher?.stop();
     watcher = undefined;
-    letters = { ...letters, status: "stopped", reason };
+    // "off" (no usable session id) says more than any later stop could.
+    if (letters.status !== "off") {
+      letters = { ...letters, status: "stopped", reason };
+    }
   };
 
   /** @param {string} message @param {string} [level] */
@@ -576,7 +602,10 @@ export async function start(joinSession, config, deps = {}) {
         welcomes += 1;
         state.attached = message.attached;
         state.generation = message.generation ?? 0;
+        // Only a fresh attached welcome watches; anything else stops it (🌊 on #199).
         if (message.attached) watchLetters();
+        else
+          unwatchLetters("the daemon did not attach this session to the ear");
         return;
       case "event":
         deliver(message);
@@ -655,6 +684,11 @@ export async function start(joinSession, config, deps = {}) {
       connected = false;
       socket = undefined;
       state.attached = false;
+      // Without the connection the extension can't know its session still holds the ear:
+      // stop watching until a fresh attached welcome (🌊 on #199).
+      unwatchLetters(
+        "lost the daemon connection; watching again after a fresh attach",
+      );
       for (const resolve of calls.values()) {
         resolve({ ok: false, text: "frond-ear daemon connection lost" });
       }

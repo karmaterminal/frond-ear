@@ -87,8 +87,14 @@ const complete = (attempt: string, data: Record<string, unknown> = {}) =>
  * A fake daemon on fake sockets: the first connection is the extension's own (the test
  * drives it); every later one is a CLI client the fake answers, recording each release.
  */
-function fakeDaemon(options: { releaseOk?: boolean } = {}) {
+function fakeDaemon(
+  options: { releaseOk?: boolean; holdWelcome?: boolean } = {},
+) {
   const releases: Array<Record<string, unknown>> = [];
+  // The extension's own connections (hello role "shim"): the test drives those.
+  const own = new Set<EventEmitter>();
+  // With holdWelcome, a CLI client's welcome waits until the test lets it go.
+  const heldWelcomes: Array<() => void> = [];
   const hellos: Array<Record<string, unknown>> = [];
   const sockets: Array<
     EventEmitter & {
@@ -106,17 +112,21 @@ function fakeDaemon(options: { releaseOk?: boolean } = {}) {
       write: (text: string) => {
         const message = JSON.parse(text) as Record<string, unknown>;
         written.push(message);
-        if (sockets.indexOf(socket) === 0) return;
+        if (message.type === "hello" && message.role === "shim") {
+          own.add(socket);
+        }
+        if (own.has(socket)) return;
         if (message.type === "hello") {
           hellos.push(message);
-          setImmediate(() =>
+          const welcome = () =>
             socket.line({
               type: "welcome",
               protocol: 1,
               attached: false,
               instructions: "",
-            }),
-          );
+            });
+          if (options.holdWelcome) heldWelcomes.push(welcome);
+          else setImmediate(welcome);
         } else if (message.type === "release") {
           releases.push(message);
           setImmediate(() =>
@@ -134,7 +144,7 @@ function fakeDaemon(options: { releaseOk?: boolean } = {}) {
     setImmediate(() => socket.emit("connect"));
     return socket;
   };
-  return { connect, releases, hellos, sockets };
+  return { connect, releases, hellos, sockets, heldWelcomes };
 }
 
 /** A Copilot home with this session's (and another session's) session-state directory. */
@@ -159,13 +169,18 @@ async function attached(
     home: string;
     sessionId?: string;
     releaseOk?: boolean;
+    holdWelcome?: boolean;
+    reconnectMs?: number;
     tools?: Array<{ name: string }>;
   },
 ) {
   const { start } = await core();
-  const daemon = fakeDaemon(
-    options.releaseOk === undefined ? {} : { releaseOk: options.releaseOk },
-  );
+  const daemon = fakeDaemon({
+    ...(options.releaseOk === undefined
+      ? {}
+      : { releaseOk: options.releaseOk }),
+    ...(options.holdWelcome ? { holdWelcome: true } : {}),
+  });
   let tools: Tool[] = [];
   const ext = await start(
     async (o: { tools: Tool[] }) => {
@@ -186,7 +201,7 @@ async function attached(
     },
     {
       connect: daemon.connect,
-      reconnectMs: 60_000,
+      reconnectMs: options.reconnectMs ?? 60_000,
       copilotHome: options.home,
       compactionPollMs: POLL_MS,
     },
@@ -411,6 +426,90 @@ test("copilot letters: a refused release is reported, not retried", async (t) =>
   assert.equal(daemon.releases.length, 1);
   assert.equal(ext.status().letters.lastRelease?.ok, false);
   assert.equal(ext.status().letters.releases, 0);
+});
+
+test("copilot letters: a lost daemon connection stops the watcher; only a fresh attached welcome starts it again (🌊 on #199)", async (t) => {
+  const { home, events } = copilotHome(t);
+  const file = events("sess-a");
+  const { ext, daemon, own } = await attached(t, { home, reconnectMs: 5 });
+  await watching(ext);
+
+  // The shim's connection drops: it no longer knows its session holds the ear.
+  own.emit("close");
+  await waitFor(
+    () => (ext.status().letters.status === "stopped" ? true : undefined),
+    "watcher stopped on connection loss",
+  );
+  assert.match(ext.status().letters.reason ?? "", /connection/u);
+  appendFileSync(file, start("attempt-1") + complete("attempt-1"));
+  await quiet();
+  assert.equal(daemon.releases.length, 0, "no release while disconnected");
+
+  // The extension reconnects and says hello, but nothing is attached yet.
+  const again = await waitFor(
+    () =>
+      daemon.sockets.find(
+        (socket, index) =>
+          index > 0 &&
+          socket.written.some((m) => m.type === "hello" && m.role === "shim"),
+      ),
+    "reconnect hello",
+  );
+  appendFileSync(file, complete("attempt-2"));
+  await quiet();
+  assert.equal(daemon.releases.length, 0, "no release before the welcome");
+  assert.equal(ext.status().letters.status, "stopped");
+
+  // A welcome that doesn't attach doesn't start it either.
+  again.line({
+    type: "welcome",
+    protocol: 1,
+    attached: false,
+    instructions: "",
+  });
+  await quiet();
+  assert.equal(ext.status().letters.status, "stopped");
+
+  // A fresh attached welcome watches again, from the file's end: rows written while
+  // detached are history, never released late.
+  again.line({
+    type: "welcome",
+    protocol: 1,
+    attached: true,
+    instructions: "",
+  });
+  await watching(ext);
+  await quiet();
+  assert.equal(daemon.releases.length, 0);
+  appendFileSync(file, complete("attempt-3"));
+  await waitFor(() => daemon.releases[0], "release after reattach");
+  await quiet();
+  assert.equal(daemon.releases.length, 1);
+  assert.equal(ext.status().letters.lastRelease?.attemptId, "attempt-3");
+});
+
+test("copilot letters: a release in flight when the connection drops is never sent", async (t) => {
+  const { home, events } = copilotHome(t);
+  const file = events("sess-a");
+  const { ext, daemon, own } = await attached(t, { home, holdWelcome: true });
+  await watching(ext);
+
+  appendFileSync(file, complete("attempt-1"));
+  // The release's own connection said hello; its welcome is held.
+  await waitFor(() => daemon.heldWelcomes[0], "release connection hello");
+  own.emit("close");
+  for (const welcome of daemon.heldWelcomes) welcome();
+  await waitFor(
+    () => ext.status().letters.lastRelease,
+    "release outcome recorded",
+  );
+  await quiet();
+  assert.equal(daemon.releases.length, 0);
+  assert.equal(ext.status().letters.lastRelease?.ok, false);
+  assert.match(
+    ext.status().letters.lastRelease?.text ?? "",
+    /no longer holds|not attached/u,
+  );
 });
 
 test("copilot letters: only a whole applied compaction_complete row names a compaction", async () => {
