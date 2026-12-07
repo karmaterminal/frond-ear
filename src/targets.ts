@@ -3,8 +3,8 @@
  * installer's tool list and by the daemon's refusals. A target that can't do something
  * refuses it with the row's reason rather than pretending to.
  *
- * Planned rows, added when something reads them: how context pressure is read, how quota
- * is read, and what ties a hook to the session's process.
+ * Planned rows, added when something reads them: how quota is read, and what ties a hook
+ * to the session's process.
  *
  * No runtime imports: shim.ts re-exports CLAUDE_ONLY_TOOLS from here, so importing shim.ts
  * here would make a cycle.
@@ -29,11 +29,29 @@ export interface LetterReturn {
   readonly when: string;
 }
 
+export interface PressureSource {
+  /**
+   * Where the readings come from, both sent as the same `pressure` report (#98):
+   * Claude Code's hooks reading its transcript (`frond-ear pressure --hook`), or the
+   * Copilot extension reading its session's events.jsonl compaction rows, plus the
+   * in-process `session.usage_info` when the session offers it (#177 C3).
+   */
+  readonly from: "transcript-hook" | "events-jsonl";
+  /**
+   * Whether `idleCompactDueAt` means anything: Claude Code compacts an idle session on
+   * its one-hour prompt cache (IDLE_COMPACT, src/daemon.ts). Nothing says Copilot CLI
+   * does, so its ears show none rather than Claude's forecast.
+   */
+  readonly idleCompactForecast: boolean;
+}
+
 export interface TargetCapabilities {
   /** How events reach the session: pushed in as they arrive, or pulled by the session. */
   readonly events: "push" | "pull";
   /** How letters (#88) come back after a compaction. */
   readonly letters: LetterReturn;
+  /** How context pressure (#98) is read. */
+  readonly pressure: PressureSource;
   /** hold_compaction (#107): a pre-compaction hook that can block an auto compaction. */
   readonly holdCompaction: Verdict;
   /** request_compaction (#176): a post-compaction hook that proves the compaction ran. */
@@ -49,6 +67,7 @@ export const TARGET_CAPABILITIES: Readonly<
       via: "session-start-hook",
       when: "when the seat's SessionStart hook runs frond-ear release",
     },
+    pressure: { from: "transcript-hook", idleCompactForecast: true },
     holdCompaction: true,
     requestCompaction: true,
   },
@@ -58,6 +77,7 @@ export const TARGET_CAPABILITIES: Readonly<
       via: "events-jsonl-push",
       when: "when the frond-ear Copilot extension reads the compaction's session.compaction_complete row in this session's events.jsonl and asks for the release (Copilot CLI has no post-compaction hook)",
     },
+    pressure: { from: "events-jsonl", idleCompactForecast: false },
     holdCompaction: {
       no: "Copilot CLI's preCompact hook only notifies and can't block a compaction, so nothing could enforce a hold (#177)",
     },
@@ -79,6 +99,13 @@ export function letterReturn(target: EarTarget): string {
     row?.letters.when ??
     `but frond-ear knows no way to release it on target ${String(target)}`
   );
+}
+
+/** Whether an ear on `target` gets Claude Code's idle-compaction forecast; no row, none. */
+export function idleCompactForecast(target: EarTarget): boolean {
+  return Object.hasOwn(TARGET_CAPABILITIES, target)
+    ? TARGET_CAPABILITIES[target].pressure.idleCompactForecast
+    : false;
 }
 
 /** The shim tools that work only where the target has a capability. */

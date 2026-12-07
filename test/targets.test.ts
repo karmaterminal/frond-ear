@@ -8,6 +8,7 @@ import { CLAUDE_ONLY_TOOLS, TOOLS } from "../src/shim.ts";
 import {
   TARGET_CAPABILITIES,
   TOOL_CAPABILITY,
+  idleCompactForecast,
   letterReturn,
   targetCan,
   targetCannot,
@@ -96,4 +97,18 @@ test("targets: letters come back by the SessionStart hook on claude-channel and 
     letterReturn("copilot-sdk" as EarTarget),
     /knows no way to release it on target copilot-sdk/u,
   );
+});
+
+test("targets: pressure comes from the transcript hook on claude-channel and from events.jsonl on copilot-extension, with Claude's idle forecast only for Claude (#177 C3)", () => {
+  assert.deepEqual(TARGET_CAPABILITIES["claude-channel"].pressure, {
+    from: "transcript-hook",
+    idleCompactForecast: true,
+  });
+  assert.deepEqual(TARGET_CAPABILITIES["copilot-extension"].pressure, {
+    from: "events-jsonl",
+    idleCompactForecast: false,
+  });
+  assert.equal(idleCompactForecast("claude-channel"), true);
+  assert.equal(idleCompactForecast("copilot-extension"), false);
+  assert.equal(idleCompactForecast("copilot-sdk" as EarTarget), false);
 });
