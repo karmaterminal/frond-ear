@@ -782,6 +782,44 @@ test("doctor: a config that does not parse, a missing token file, and no claude 
   }
 });
 
+test("doctor: a key the config doesn't take fails the config check, naming it and the real setting (#154)", async () => {
+  const directory = temp();
+  try {
+    const configPath = join(directory, "frond-ear.json");
+    const key = "0123456789abcdef";
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        ...CONFIG_JSON,
+        canticle: {
+          enabled: true,
+          source: "host-daemon",
+          wakeKeys: [key],
+          wakeClasses: { [key]: ["advisory", "alarm"] },
+        },
+      }),
+    );
+    const run = await doctor(
+      ["--config", configPath, "--token-file", join(directory, "nope")],
+      { FROND_EAR_SOCKET: join(directory, "none", "daemon.sock") },
+    );
+    assert.equal(run.code, 1);
+    const config = run.byName("config");
+    assert.equal(config.ok, false);
+    assert.equal(config.required, true);
+    assert.match(
+      config.detail,
+      /canticle\.wakeClasses: unknown key, not a setting; did you mean canticle\.wakeKeys\[\]\.classes\?/u,
+    );
+    assert.match(
+      config.hint ?? "",
+      /^frond-ear refuses keys it does not read rather than ignore them: use canticle\.wakeKeys\[\]\.classes instead of canticle\.wakeClasses, or delete it/u,
+    );
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("doctor resolves config and token exactly as the daemon does, and names a home config the daemon would not load", async () => {
   const directory = temp();
   try {
