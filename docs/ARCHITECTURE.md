@@ -92,6 +92,15 @@ and the chats past `catchUpChats` (the first five named, the rest counted; `rend
 the ear it is saved until one attaches, keeping the last 100 chats (`reportCatchUp`, `src/daemon.ts:1316-1340`), and
 `status` shows the last run until the daemon restarts (`src/daemon.ts:5298-5313`).
 
+**A silence the session chose (#191).** frond-ear's own notices (`digest`, `send_check`,
+`catch_up`, `reload_rejected`, `wake_note`, `letter_note`) obey a `set_attention` silence as a
+message does (`notify` and `silenced`, `src/daemon.ts`): one the silence covers is held in the
+store, per ear, instead of pushed, `inbox` reads it and `ear_status` lists it, and nothing pushes
+it once the silence lifts (`src/held-notices.ts`). A silence for one chat holds what a notice says
+about that chat; only one for everything holds a notice about the whole ear. `attach`, `wake`,
+`letter` and `elective_compaction` come through (`PIERCES_SILENCE`, `src/held-notices.ts:25-30`),
+and `detached` is the shim's own. Canticle's notes keep canticle's mute.
+
 ## A message out
 
 - `reply`, `react` and `edit_message` post. Each goes through one egress gate, which records what
@@ -289,6 +298,7 @@ These come from the pressure hook, not the daemon, and a seat opts in by install
 | Only the holding session's tool activity marks events seen, and never a batch offered after the call began.             | `src/daemon.ts:3573-3632`, `src/store.ts:3345-3364`                       |
 | A batch the host never confirmed waits again and goes out again.                                                        | `src/store.ts:3267-3274`, `src/daemon.ts:1791`                            |
 | A read-back that couldn't read everything says so in a `catch_up` notice, sent once.                                    | `src/daemon.ts:1161-1274`, `src/render.ts:196-244`                        |
+| A silence the session chose holds frond-ear's own notices too, all but the five kinds the README names.                 | `src/held-notices.ts:25-30`, `notify` in `src/daemon.ts`                  |
 | Outbound IDs are snowflakes, path segments are encoded, and an edit touches only frond-ear's own message.               | `src/daemon.ts:434-455`, `src/rest.ts:104-108`, `src/daemon.ts:3787-3792` |
 | The bot token stays in the daemon and out of its logs.                                                                  | `src/config.ts:1027-1036`, `src/cli.ts:122-125`                           |
 | A release pushes a letter's text only to the session that left it.                                                      | `src/letters.ts:246-254`                                                  |

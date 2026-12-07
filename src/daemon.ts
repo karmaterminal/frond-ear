@@ -71,6 +71,11 @@ import {
   type SpeakerCustody,
 } from "./egress.ts";
 import { ElectiveCompaction, systemTmux, type TmuxRunner } from "./elective.ts";
+import {
+  HeldNotices,
+  PIERCES_SILENCE,
+  renderHeldNotices,
+} from "./held-notices.ts";
 import type { StructuredLogger } from "./logger.ts";
 import {
   AccountFlip,
@@ -778,6 +783,8 @@ export class Daemon {
     string,
     { sessionId: string; text: string }
   >();
+  /** Daemon notices a session's set_attention silence held (#191), per ear, in the store. */
+  private readonly heldNotices: HeldNotices;
   /**
    * Keys the delivery token in a pushed batch_id (#21). Never stored, logged or sent
    * to a tap, so only the push itself carries a token.
@@ -847,6 +854,12 @@ export class Daemon {
     this.timers = options.timers ?? systemTimers;
     this.configLoadedAt = this.clock.now();
     this.egress = new RoomEgress(rest, this.store, this.clock);
+    this.heldNotices = new HeldNotices({
+      store: this.store,
+      clock: this.clock,
+      logger: this.logger,
+      retentionMs: () => this.config.limits.retentionMs,
+    });
     this.elective = new ElectiveCompaction({
       clock: this.clock,
       timers: this.timers,
@@ -987,11 +1000,10 @@ export class Daemon {
           },
           push: (ear, batchId, notification) =>
             this.pushCanticle(ear, batchId, notification),
+          // Canticle keeps its own rule for a silence over everything (a mute, for good), so
+          // its notes go out as they always have, never through the hold below (#191).
           notice: (ear, notification) => this.pushNotice(ear, notification),
-          silenced: (ear) =>
-            this.store
-              .attentionOverrides(ear, this.clock.now())
-              .some((item) => item.scope === "*" && item.mode === "silent"),
+          silenced: (ear) => this.silenced(ear, []),
         })
       : undefined;
     this.canticle?.start();
@@ -1020,6 +1032,67 @@ export class Daemon {
       }
     }
     return taken;
+  }
+
+  /**
+   * Whether the session's own set_attention silence covers a notice about `chats` (#191): a
+   * silence for one chat holds what is about that chat, as it holds the chat's messages, and a
+   * chat's own choice beats one for every chat ("*"). A notice about the whole ear (no chats)
+   * is held only by a silence for every chat, the one that mutes canticle too. The config's
+   * modes are the seat's routing, not the session's choice, and hold no notice.
+   */
+  private silenced(ear: string, chats: readonly string[]): boolean {
+    const now = this.clock.now();
+    if (chats.length === 0) {
+      return this.store
+        .attentionOverrides(ear, now)
+        .some((item) => item.scope === "*" && item.mode === "silent");
+    }
+    return chats.every(
+      (chatId) => this.store.attentionFor(ear, chatId, now) === "silent",
+    );
+  }
+
+  /** `items` split by whether the session's silence covers the chat each one is about. */
+  private byAttention<T>(
+    ear: string,
+    items: readonly T[],
+    chatOf: (item: T) => string,
+  ): { heard: T[]; held: T[] } {
+    const heard: T[] = [];
+    const held: T[] = [];
+    for (const item of items) {
+      (this.silenced(ear, [chatOf(item)]) ? held : heard).push(item);
+    }
+    return { heard, held };
+  }
+
+  /**
+   * A daemon notice to `ear`'s session, through `send` (its own path's: to the session alone,
+   * or to its taps too), or held while the session's silence covers it (#191): a silence holds
+   * frond-ear's notices as it holds messages, all but the kinds PIERCES_SILENCE names. A held
+   * notice waits in inbox and ear_status, and is never pushed later. Under mentions a notice
+   * counts as addressed to the session, so it goes. Returns whether it was sent or held:
+   * false only when `send` didn't take it.
+   */
+  private notify(
+    ear: string,
+    notification: Notification,
+    send: (notification: Notification) => boolean,
+    chats: readonly string[] = [],
+  ): boolean {
+    const kind = notification.meta.kind ?? "";
+    if (PIERCES_SILENCE.has(kind) || !this.silenced(ear, chats)) {
+      return send(notification);
+    }
+    this.heldNotices.hold(ear, notification, chats);
+    this.store.increment(`notices_held.${ear}`);
+    this.logger.log("info", "ear.notice_held", {
+      ear,
+      kind,
+      chats: chats.length,
+    });
+    return true;
   }
 
   /**
@@ -1134,7 +1207,7 @@ export class Daemon {
    * in ear_status, `status` and doctor until a reload is taken. Each attached session is told,
    * as its ear's view says it, unless it was told those very words: the same bad file saved
    * twice, or refusals its view can't tell apart, are counted, not told again. Returns how many
-   * sessions were told.
+   * sessions were told: a notice their silence held (#191) is told, into their inbox.
    */
   public reloadRejected(refusal: ConfigRefusal): number {
     const previous = this.refusal;
@@ -1155,8 +1228,9 @@ export class Daemon {
   }
 
   /**
-   * Tells `ear`'s holder of the standing refusal through `send`, unless it was told these words
-   * already. A send that didn't go out is not counted as told.
+   * Tells `ear`'s holder of the standing refusal through `send`, or holds it under the session's
+   * silence (#191), unless it was told these words already. A send that didn't go out is not
+   * counted as told.
    */
   private tellRefusal(
     ear: string,
@@ -1167,10 +1241,12 @@ export class Daemon {
       return false;
     }
     const words = refusalWords(view);
-    if (
-      this.refusalTold.get(ear)?.words === words ||
-      !send(refusalNotice(view))
-    ) {
+    if (this.refusalTold.get(ear)?.words === words) {
+      return false;
+    }
+    // The refusal standing now says all a held notice of an earlier telling did.
+    this.heldNotices.drop(ear, ["reload_rejected"]);
+    if (!this.notify(ear, refusalNotice(view), send)) {
       return false;
     }
     this.refusalTold.set(ear, {
@@ -1620,7 +1696,9 @@ export class Daemon {
     skipped: string[],
   ): void {
     if (this.attached.has(ear)) {
-      this.pushNotice(ear, renderCatchUp(chats, skipped));
+      this.tellCatchUp(ear, chats, skipped, (notice) =>
+        this.pushNotice(ear, notice),
+      );
       this.logger.log("info", "ear.catch_up_told", {
         ear,
         chats: chats.length,
@@ -1636,6 +1714,31 @@ export class Daemon {
         skipped: [...pending.skipped, ...skipped].slice(-CATCH_UP_KEPT),
       }),
     );
+  }
+
+  /**
+   * A read-back report through `send`, each chat's part as its attention says (#191): what is
+   * about chats the session's silence covers is held, the rest is sent, each a catch_up notice.
+   */
+  private tellCatchUp(
+    ear: string,
+    chats: CatchUpChat[],
+    skipped: string[],
+    send: (notice: Notification) => boolean,
+  ): void {
+    const read = this.byAttention(ear, chats, (chat) => chat.chatId);
+    const left = this.byAttention(ear, skipped, (chatId) => chatId);
+    for (const [part, past] of [
+      [read.heard, left.heard],
+      [read.held, left.held],
+    ] as const) {
+      if (part.length > 0 || past.length > 0) {
+        this.notify(ear, renderCatchUp(part, past), send, [
+          ...part.map((chat) => chat.chatId),
+          ...past,
+        ]);
+      }
+    }
   }
 
   /**
@@ -2210,30 +2313,45 @@ export class Daemon {
       generation: record.generation,
       instructions: channelInstructions(this.config, ear),
     });
-    const unseen = this.store.unseenFromEarlierAttaches(ear, record.generation);
-    if (unseen.length > 0) {
-      const digest = renderDigest(unseen);
-      client.connection.send({ type: "event", batchId: null, ...digest });
+    // What the attach tells, each part as the session's attention says (#191).
+    const send = (notice: Notification) =>
+      client.connection.send({ type: "event", batchId: null, ...notice });
+    // Each attach tells the digest and the unconfirmed sends afresh: a held copy says less.
+    this.heldNotices.drop(ear, ["digest", "send_check"]);
+    const unseen = this.byAttention(
+      ear,
+      this.store.unseenFromEarlierAttaches(ear, record.generation),
+      (chat) => chat.chatId,
+    );
+    for (const part of [unseen.heard, unseen.held]) {
+      if (part.length > 0) {
+        this.notify(
+          ear,
+          renderDigest(part),
+          send,
+          part.map((chat) => chat.chatId),
+        );
+      }
     }
     // Only sends this ear's sessions made (#49): a script's is no session's and
     // shows in status alone, and another ear's session's goes to that ear.
-    const ambiguous = this.store
-      .ambiguousSends(this.sendsInFlight)
-      .filter((send) => send.sessionEar === ear);
-    if (ambiguous.length > 0) {
-      client.connection.send({
-        type: "event",
-        batchId: null,
-        ...renderAmbiguousSends(ambiguous),
-      });
+    const ambiguous = this.byAttention(
+      ear,
+      this.store
+        .ambiguousSends(this.sendsInFlight)
+        .filter((sent) => sent.sessionEar === ear),
+      (sent) => sent.chatId,
+    );
+    for (const part of [ambiguous.heard, ambiguous.held]) {
+      if (part.length > 0) {
+        this.notify(ear, renderAmbiguousSends(part), send, [
+          ...new Set(part.map((sent) => sent.chatId)),
+        ]);
+      }
     }
     const caughtUp = this.pendingCatchUp(ear);
     if (caughtUp.chats.length > 0 || caughtUp.skipped.length > 0) {
-      client.connection.send({
-        type: "event",
-        batchId: null,
-        ...renderCatchUp(caughtUp.chats, caughtUp.skipped),
-      });
+      this.tellCatchUp(ear, caughtUp.chats, caughtUp.skipped, send);
       this.store.clearRuntimeState(`catch_up.pending.${ear}`);
       this.logger.log("info", "ear.catch_up_told", {
         ear,
@@ -2243,14 +2361,13 @@ export class Daemon {
     }
     this.tellArrivingRefusal(ear, client);
     if (nonce) {
-      const canary = renderCanary(ear, record.generation, nonce);
-      client.connection.send({ type: "event", batchId: null, ...canary });
+      this.notify(ear, renderCanary(ear, record.generation, nonce), send);
     }
     const owedTo = this.electiveNotices.get(ear);
     const owed = client.sessionId ? owedTo?.get(client.sessionId) : undefined;
     if (owedTo && owed && client.sessionId) {
       owedTo.delete(client.sessionId);
-      this.sendElective(client, owed.state, owed.text);
+      this.sendElective(ear, client, owed.state, owed.text);
     }
     // Every wake owed to this session comes back, one event per schedule; another
     // session's are only named (#111).
@@ -3027,7 +3144,7 @@ export class Daemon {
     if (
       client &&
       client.sessionId === sessionId &&
-      this.sendElective(client, state, text)
+      this.sendElective(ear, client, state, text)
     ) {
       this.electiveNotices.get(ear)?.delete(sessionId);
       return;
@@ -3046,14 +3163,22 @@ export class Daemon {
     this.electiveNotices.set(ear, owed);
   }
 
-  /** To the session only, never to taps, like a letter. */
-  private sendElective(client: Client, state: string, text: string): boolean {
-    return client.connection.send({
-      type: "event",
-      batchId: null,
-      content: text,
-      meta: { kind: "elective_compaction", state },
-    });
+  /**
+   * To the session only, never to taps, like a letter; through a silence too, as the outcome
+   * of the session's own request (PIERCES_SILENCE).
+   */
+  private sendElective(
+    ear: string,
+    client: Client,
+    state: string,
+    text: string,
+  ): boolean {
+    return this.notify(
+      ear,
+      { content: text, meta: { kind: "elective_compaction", state } },
+      (notice) =>
+        client.connection.send({ type: "event", batchId: null, ...notice }),
+    );
   }
 
   /**
@@ -3104,9 +3229,12 @@ export class Daemon {
       this.options.nonce ?? (() => randomBytes(6).toString("hex")),
     );
     // To the session only, never to taps: a tap is another reader, and a letter
-    // is for the session that left it.
+    // is for the session that left it. A letter comes through a silence, as the session's
+    // own; a note of others' letters is held by one (#191).
     for (const notification of release.notifications) {
-      client.connection.send({ type: "event", batchId: null, ...notification });
+      this.notify(ear, notification, (notice) =>
+        client.connection.send({ type: "event", batchId: null, ...notice }),
+      );
     }
     this.logger.log("info", "letters.released", {
       ear,
@@ -3630,6 +3758,8 @@ export class Daemon {
     const now = this.clock.now();
     const session = this.wakeSession(client);
     const owed = this.store.wakes.owed(ear);
+    const send = (notice: Notification) =>
+      client.connection.send({ type: "event", batchId: null, ...notice });
     if (session !== null) {
       const bySchedule = new Map<number, Wake[]>();
       for (const wake of owed) {
@@ -3665,12 +3795,15 @@ export class Daemon {
           },
           now,
         );
-        client.connection.send({
-          type: "event",
-          batchId: null,
-          content: notification.content,
-          meta: { ...notification.meta, ear },
-        });
+        // The session's own wake comes through a silence (PIERCES_SILENCE).
+        this.notify(
+          ear,
+          {
+            content: notification.content,
+            meta: { ...notification.meta, ear },
+          },
+          send,
+        );
         this.logger.log("info", "wake.delivered", {
           ear,
           scheduleId,
@@ -3679,17 +3812,18 @@ export class Daemon {
       }
     }
     if (options.held) {
+      // Told afresh at each attach and session change: a held copy says less (#191).
+      this.heldNotices.drop(ear, ["wake_note"]);
       const held = renderHeld(
         owed.filter((wake) => session === null || wake.setter !== session),
         session !== null ? session : client.wakeDoubt ? "in-doubt" : "unknown",
       );
       if (held) {
-        client.connection.send({
-          type: "event",
-          batchId: null,
-          content: held.content,
-          meta: { ...held.meta, ear },
-        });
+        this.notify(
+          ear,
+          { content: held.content, meta: { ...held.meta, ear } },
+          send,
+        );
       }
     }
   }
@@ -4392,7 +4526,13 @@ export class Daemon {
           ear,
           events.map((event) => event.id),
         );
-        if (events.length === 0) {
+        // Notices the session's silence held (#191), with chat_id those about that chat: read
+        // here, and no longer held once the session holding the ear has read them.
+        const holder = this.isAttachedSession(client, ear);
+        const notices = holder
+          ? this.heldNotices.take(ear, chatId)
+          : this.heldNotices.list(ear, chatId);
+        if (events.length === 0 && notices.length === 0) {
           return this.withDeliveryWarning(
             client,
             "inbox empty: nothing unseen",
@@ -4409,9 +4549,20 @@ export class Daemon {
           ([chat, chatEvents]) =>
             `chat_id ${chat}:\n\n${chatEvents.map((event) => renderEvent(event, this.config)).join("\n\n")}`,
         );
+        if (notices.length > 0) {
+          sections.unshift(renderHeldNotices(notices, timeText));
+        }
+        const read = [
+          ...(marked > 0 ? [`${marked} marked seen`] : []),
+          ...(holder && notices.length > 0
+            ? [
+                `${notices.length} held notice${notices.length === 1 ? "" : "s"} read`,
+              ]
+            : []),
+        ];
         const note =
-          marked > 0
-            ? `(${marked} marked seen)`
+          read.length > 0
+            ? `(${read.join("; ")})`
             : "(read-only: this session is not the ear's attached session)";
         return this.withDeliveryWarning(
           client,
@@ -6194,6 +6345,11 @@ export class Daemon {
           lastEventAt: this.store.lastEventAt(name),
           nextFlushAt: this.store.nextDue(name) ?? null,
           attention: this.attentionView(name),
+          heldNotices: this.heldNotices.list(name).map((notice) => ({
+            kind: notice.kind,
+            at: timeText(notice.at),
+            ...(notice.chats.length > 0 ? { chats: notice.chats } : {}),
+          })),
           letters: this.lettersView(name),
           schedules: this.schedulesView(name),
           pressure: this.pressureView(name),
