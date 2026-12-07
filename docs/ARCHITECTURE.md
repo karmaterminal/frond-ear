@@ -261,7 +261,12 @@ classes wake (binary-canticle#176 decision 1)").
 
 ## Context pressure and quota
 
-These come from the pressure hook, not the daemon, and a seat opts in by installing it.
+These come from the pressure hook, not the daemon, and a seat opts in by installing it. A Copilot
+CLI session has no such hook: its extension reads the size from the compaction rows in
+`events.jsonl` and the in-process `session.usage_info`, and sends the same report (#177 C3;
+`contextReading`, `copilot-extension/core.mjs`; the target's `pressure` row, `src/targets.ts`).
+That is the report and `ear_status.pressure`'s bands only. No band warning reaches a Copilot
+session, because a push there starts a turn (`pressure.warnings: "none"`).
 
 - **Context pressure.** `pressure --hook` on `PostToolUse` and `UserPromptSubmit` reads the
   session's token use from its transcript. When the count crosses up into a band (150k, 200k,

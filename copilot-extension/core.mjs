@@ -17,6 +17,7 @@
 // the same release a Claude Code SessionStart hook sends; the letters then come back
 // through this extension's own push.
 
+import { createHash } from "node:crypto";
 import { open as openFile } from "node:fs/promises";
 import { connect as netConnect } from "node:net";
 import { homedir } from "node:os";
@@ -32,6 +33,10 @@ const COMPACTION_POLL_MS = 250;
 /** How long a session's events.jsonl may take to appear before the watcher gives up. */
 const EVENTS_FILE_GRACE_MS = 120_000;
 const READ_CHUNK_BYTES = 1024 * 1024;
+/** A context reading's bounds, as the daemon keeps them (PRESSURE_LIMITS, src/daemon.ts). */
+const MAX_TOKENS = 10_000_000;
+const MAX_BANDS = 32;
+const MAX_BOUNDARY_CHARS = 80;
 /** A session id names one directory under session-state: one path segment, nothing else. */
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
 
@@ -45,12 +50,17 @@ const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
  * @typedef {{ name: string; description: string; inputSchema: object }} ToolSpec
  * @typedef {{ textResultForLlm: string; resultType: "failure" | "timeout"; error: string }} ToolFailure
  * @typedef {{ ear: string; tools: ToolSpec[]; socket?: string;
- *   tcp?: { host: string; port: number }; tokenFile?: string }} ExtensionConfig
+ *   tcp?: { host: string; port: number }; tokenFile?: string; pressureBands?: unknown }} ExtensionConfig
+ * @typedef {{ reading: "unknown" | "known"; reason?: string; tokens?: number | null;
+ *   band?: number | null; boundary?: string | null; at?: number; source?: string;
+ *   live: "session.usage_info" | "not offered" | "off";
+ *   lastReport?: { ok: boolean; text: string } }} PressureStatus
  * @typedef {{ status: "off" | "waiting" | "watching" | "stopped"; reason?: string;
  *   releases: number; lastRelease?: { attemptId: string; ok: boolean | null; text: string } }} LettersStatus
  * @typedef {{ sessionId?: string;
  *   send(options: { prompt: string; source?: string; mode?: string }): Promise<unknown>;
- *   log(message: string, options?: { level?: string; ephemeral?: boolean }): Promise<unknown> }} Session
+ *   log(message: string, options?: { level?: string; ephemeral?: boolean }): Promise<unknown>;
+ *   on?: (eventType: string, handler: (event: unknown) => void) => unknown }} Session
  * @typedef {(options: { tools: object[] }) => Promise<Session>} JoinSession
  * @typedef {{ write(data: string): unknown; on(event: string, listener: (...args: any[]) => void): unknown;
  *   once(event: string, listener: (...args: any[]) => void): unknown; setEncoding(enc: string): unknown;
@@ -84,23 +94,42 @@ export function renderChannel(event) {
 }
 
 /**
- * The compaction a whole events.jsonl row proves, as its `compactionAttemptId`, or null.
- * Copilot CLI doesn't document the file, so only the exact shape seen live counts (#177
- * spike, 1.0.107; C0, 1.0.122): a `session.compaction_complete` row whose data says
- * `success: true` and `outcome: "applied"` and carries a non-empty attempt id to dedupe
- * on. Anything else, a row that doesn't parse included, is no signal, never "compacted".
- * @param {string} line
- * @returns {string | null}
+ * One whole events.jsonl row (or one in-process session event) of this session's own
+ * context, or null. A sub-agent's event (`agentId`) is another context, and a replay
+ * checkpoint's copy (`checkpoint: true`) is history: neither is this session's news.
+ * @param {unknown} row
+ * @returns {Record<string, unknown> | null}
  */
-export function compactionCompleted(line) {
-  /** @type {unknown} */
-  let row;
+function ownEvent(row) {
+  if (!isRecord(row) || row.agentId !== undefined || row.checkpoint === true) {
+    return null;
+  }
+  return typeof row.type === "string" ? row : null;
+}
+
+/**
+ * @param {string} line
+ * @returns {Record<string, unknown> | null}
+ */
+function parseRow(line) {
   try {
-    row = JSON.parse(line);
+    return ownEvent(JSON.parse(line));
   } catch {
     return null;
   }
-  if (!isRecord(row) || row.type !== "session.compaction_complete") return null;
+}
+
+/**
+ * The compaction a session event proves, as its `compactionAttemptId`, or null.
+ * Copilot CLI doesn't document the file, so only the exact shape seen live counts (#177
+ * spike, 1.0.107; C0 and C1, 1.0.122): a `session.compaction_complete` row whose data
+ * says `success: true` and `outcome: "applied"` and carries a non-empty attempt id to
+ * dedupe on. Anything else is no signal, never "compacted".
+ * @param {Record<string, unknown> | null} row
+ * @returns {string | null}
+ */
+function appliedCompaction(row) {
+  if (row === null || row.type !== "session.compaction_complete") return null;
   const data = row.data;
   if (!isRecord(data) || data.success !== true || data.outcome !== "applied") {
     return null;
@@ -109,6 +138,112 @@ export function compactionCompleted(line) {
   return typeof attempt === "string" && attempt !== "" && attempt.length <= 256
     ? attempt
     : null;
+}
+
+/**
+ * The compaction a whole events.jsonl row proves, or null (`appliedCompaction`).
+ * @param {string} line
+ * @returns {string | null}
+ */
+export function compactionCompleted(line) {
+  return appliedCompaction(parseRow(line));
+}
+
+/**
+ * @typedef {{ tokens: number | null; at: number; event: string; compaction?: string }} ContextReading
+ */
+
+/**
+ * The context size a session event says, or null (#177 C3). Copilot persists no
+ * per-turn usage to events.jsonl (the SDK marks `session.usage_info` and
+ * `assistant.usage` ephemeral), so three event types count, each by its `data` key:
+ * - `session.usage_info` `currentTokens`: in process only, the live gauge;
+ * - `session.compaction_start` `currentTokens`: the size the compaction starts from;
+ * - an applied `session.compaction_complete` (`appliedCompaction`) `postCompactionTokens`:
+ *   the size after it, and the new boundary; with no readable size it is still the
+ *   boundary, with tokens null ("compacted, no reading since").
+ * The time is the event's own `timestamp`. A field out of shape, or no readable time,
+ * is no reading: unknown stays unknown, never 0.
+ * @param {Record<string, unknown> | null} row
+ * @returns {ContextReading | null}
+ */
+export function contextReading(row) {
+  if (row === null || typeof row.timestamp !== "string") return null;
+  const at = Date.parse(row.timestamp);
+  if (!Number.isFinite(at)) return null;
+  const type = /** @type {string} */ (row.type);
+  const data = isRecord(row.data) ? row.data : undefined;
+  if (data === undefined) return null;
+  if (type === "session.usage_info" || type === "session.compaction_start") {
+    return tokenCount(data.currentTokens)
+      ? { tokens: /** @type {number} */ (data.currentTokens), at, event: type }
+      : null;
+  }
+  const attempt = appliedCompaction(row);
+  if (attempt === null) return null;
+  return {
+    tokens: tokenCount(data.postCompactionTokens)
+      ? /** @type {number} */ (data.postCompactionTokens)
+      : null,
+    at,
+    event: type,
+    compaction: attempt,
+  };
+}
+
+/**
+ * @param {unknown} value
+ * @returns {boolean}
+ */
+function tokenCount(value) {
+  return (
+    typeof value === "number" &&
+    Number.isInteger(value) &&
+    value >= 0 &&
+    value <= MAX_TOKENS
+  );
+}
+
+/**
+ * The bands config.json carries (the Claude hook's DEFAULT_BANDS, written by the
+ * installer), or null when they are missing or out of shape.
+ * @param {unknown} value
+ * @returns {number[] | null}
+ */
+function bandsFrom(value) {
+  if (!Array.isArray(value) || value.length === 0 || value.length > MAX_BANDS) {
+    return null;
+  }
+  for (let i = 0; i < value.length; i++) {
+    if (!tokenCount(value[i]) || (i > 0 && value[i] <= value[i - 1])) {
+      return null;
+    }
+  }
+  return /** @type {number[]} */ (value);
+}
+
+/**
+ * The highest band index `tokens` has reached, -1 for under the first (as
+ * `reachedBand`, src/pressure.ts).
+ * @param {number} tokens
+ * @param {readonly number[]} bands
+ */
+function reachedBand(tokens, bands) {
+  let reached = -1;
+  for (let i = 0; i < bands.length; i++) {
+    if (tokens >= /** @type {number} */ (bands[i])) reached = i;
+  }
+  return reached;
+}
+
+/**
+ * A compaction attempt id as a pressure boundary, which the daemon caps at 80 chars.
+ * @param {string} attempt
+ */
+function boundaryOf(attempt) {
+  return attempt.length <= MAX_BOUNDARY_CHARS
+    ? attempt
+    : `sha256:${createHash("sha256").update(attempt).digest("hex").slice(0, 16)}`;
 }
 
 /**
@@ -127,7 +262,10 @@ function isRecord(value) {
  * one is waited for up to `graceMs` first, since Copilot creates it at session start); a
  * file replaced or cut shorter is tailed again from its new end, so its rows are missed
  * rather than read twice.
+ * Each whole row's context reading, if any (`contextReading`), goes to `onReading`,
+ * after `onCompacted` for the same row.
  * @param {{ file: string; onCompacted: (attemptId: string) => void;
+ *   onReading?: (reading: ContextReading) => void;
  *   onStop: (reason: string) => void; onWatching: () => void;
  *   pollMs?: number; graceMs?: number }} options
  * @returns {{ stop(): void }}
@@ -165,8 +303,11 @@ export function watchCompactions(options) {
         skipping = false;
         continue;
       }
-      const attempt = compactionCompleted(line);
+      const row = parseRow(line);
+      const attempt = appliedCompaction(row);
       if (attempt !== null) options.onCompacted(attempt);
+      const reading = contextReading(row);
+      if (reading !== null && !stopped) options.onReading?.(reading);
     }
     if (buffer.length > MAX_LINE_CHARS) {
       buffer = "";
@@ -349,7 +490,11 @@ export async function start(joinSession, config, deps = {}) {
       const view = JSON.parse(text);
       if (isRecord(view)) {
         return JSON.stringify(
-          { ...view, copilotLetters: { ...letters } },
+          {
+            ...view,
+            copilotLetters: { ...letters },
+            copilotPressure: pressureStatus(),
+          },
           null,
           2,
         );
@@ -357,7 +502,7 @@ export async function start(joinSession, config, deps = {}) {
     } catch {
       // not JSON: say it on a line of its own
     }
-    return `${text}\ncopilotLetters: ${JSON.stringify(letters)}`;
+    return `${text}\ncopilotLetters: ${JSON.stringify(letters)}\ncopilotPressure: ${JSON.stringify(pressureStatus())}`;
   }
 
   /**
@@ -502,8 +647,183 @@ export async function start(joinSession, config, deps = {}) {
     );
   };
 
+  // ---- context pressure (#177 C3) ------------------------------------------------
+  // Reported through the same `pressure` report the Claude hook sends (a CLI client,
+  // src/daemon.ts pressureRequest), so ear_status.pressure reads it unchanged. Readings
+  // come from this session's events.jsonl and, when the session offers `on`, from its
+  // in-process `session.usage_info`; only while this session holds the ear.
+  const bands = bandsFrom(config.pressureBands);
+  /** @type {(ContextReading & { source: string }) | undefined} */
+  let reading;
+  /** @type {string | null} */
+  let boundary = null;
+  /** @type {number | undefined} */
+  let boundaryAt;
+  let compactedAt = -Infinity;
+  let pressureOn = false;
+  /** @type {object | undefined} */
+  let subscription;
+  /** @type {(() => void) | undefined} */
+  let unsubscribe;
+  /** @type {PressureStatus["live"]} */
+  let live = "off";
+  /** @type {{ ok: boolean; text: string } | undefined} */
+  let lastReport;
+  let pressureSending = false;
+  let pressureOwed = false;
+  /** @type {string | undefined} */
+  let reportedKey;
+
+  /** @param {number | null} tokens */
+  const bandOf = (tokens) => {
+    if (tokens === null || bands === null) return null;
+    const reached = reachedBand(tokens, bands);
+    return reached >= 0 ? reached : null;
+  };
+
+  /** @returns {PressureStatus} */
+  function pressureStatus() {
+    const base = {
+      live,
+      ...(lastReport ? { lastReport: { ...lastReport } } : {}),
+    };
+    if (bands === null) {
+      return {
+        reading: "unknown",
+        reason:
+          "config.json carries no pressureBands; re-run frond-ear copilot-extension",
+        ...base,
+      };
+    }
+    if (reading === undefined) return { reading: "unknown", ...base };
+    return {
+      reading: "known",
+      tokens: reading.tokens,
+      band: bandOf(reading.tokens),
+      boundary,
+      at: reading.at,
+      source: reading.source,
+      ...base,
+    };
+  }
+
+  /**
+   * Keep a reading if it is the newest, and report it. Readings older than the last
+   * compaction are discarded; a compaction sets the boundary and the size after it.
+   * @param {ContextReading} next
+   * @param {string} source
+   */
+  const takeReading = (next, source) => {
+    if (!pressureOn || next.at < compactedAt) return;
+    if (next.compaction !== undefined) {
+      compactedAt = next.at;
+      boundary = boundaryOf(next.compaction);
+      boundaryAt = next.at;
+      // A newer live reading already taken stays: it is after the compaction too.
+      if (reading === undefined || next.at >= reading.at) {
+        reading = { ...next, source };
+      }
+    } else if (reading !== undefined && next.at < reading.at) {
+      return;
+    } else {
+      reading = { ...next, source };
+    }
+    reportPressure();
+  };
+
+  /** One report in flight at a time; the newest reading goes next, once. */
+  const reportPressure = () => {
+    pressureOwed = true;
+    if (!pressureSending) void flushPressure();
+  };
+
+  const flushPressure = async () => {
+    pressureSending = true;
+    try {
+      while (pressureOwed) {
+        pressureOwed = false;
+        if (reading === undefined || bands === null) break;
+        if (typeof session.sessionId !== "string" || !session.sessionId) break;
+        const report = {
+          type: "pressure",
+          ear: config.ear,
+          sessionId: session.sessionId,
+          tokens: reading.tokens,
+          band: bandOf(reading.tokens),
+          boundary,
+          ...(boundaryAt !== undefined ? { boundaryAt } : {}),
+          at: reading.at,
+          event: reading.event,
+        };
+        const key = JSON.stringify(report);
+        if (key === reportedKey) continue;
+        // Only while this session holds the ear on a live connection, checked again
+        // just before the report is written.
+        const allowed = () =>
+          closed || !pressureOn || !state.attached || !connected
+            ? "this session no longer holds the ear; pressure not reported"
+            : null;
+        const refused = allowed();
+        const result =
+          refused !== null
+            ? { ok: false, text: refused }
+            : await cliRequest(report, allowed);
+        lastReport = { ok: result.ok, text: result.text };
+        if (result.ok) reportedKey = key;
+      }
+    } finally {
+      pressureSending = false;
+    }
+  };
+
+  /** Start reading pressure for a fresh attach. */
+  const watchPressure = () => {
+    if (pressureOn || closed) return;
+    pressureOn = true;
+    reportedKey = undefined;
+    // The boundary starts unknown on every fresh attach: the reader starts at the file's
+    // end, so a compaction while it was stopped is never seen, and fresh tokens must not
+    // pair with the boundary before it (🌿 on #200). The next compaction row sets it.
+    boundary = null;
+    boundaryAt = undefined;
+    live = "not offered";
+    if (typeof session.on === "function") {
+      const mine = {};
+      subscription = mine;
+      try {
+        const off = session.on("session.usage_info", (event) => {
+          if (subscription !== mine) return;
+          const next = contextReading(ownEvent(event));
+          if (next !== null) takeReading(next, "session.usage_info");
+        });
+        if (typeof off === "function") unsubscribe = () => void off();
+        live = "session.usage_info";
+      } catch {
+        subscription = undefined;
+      }
+    }
+  };
+
+  /**
+   * Stop on any loss of the holder state, and forget the size: a compaction missed
+   * meanwhile could have made it wrong. The boundary goes at the next fresh attach.
+   */
+  const unwatchPressure = () => {
+    pressureOn = false;
+    subscription = undefined;
+    try {
+      unsubscribe?.();
+    } catch {
+      // the session is gone already
+    }
+    unsubscribe = undefined;
+    live = "off";
+    reading = undefined;
+  };
+
   /** Watch this session's events.jsonl while it holds the ear (#177 C1). */
   const watchLetters = () => {
+    watchPressure();
     if (watcher || closed) return;
     const sessionId = session.sessionId;
     if (typeof sessionId !== "string" || !SESSION_ID.test(sessionId)) {
@@ -537,6 +857,10 @@ export async function start(joinSession, config, deps = {}) {
         if (watcher !== current) return;
         void releaseLetters(attemptId, current);
       },
+      onReading: (reading) => {
+        if (watcher !== current) return;
+        takeReading(reading, "events.jsonl");
+      },
       onStop: (reason) => {
         if (watcher !== current) return;
         watcher = undefined;
@@ -552,6 +876,7 @@ export async function start(joinSession, config, deps = {}) {
 
   /** @param {string} reason */
   const unwatchLetters = (reason) => {
+    unwatchPressure();
     watcher?.stop();
     watcher = undefined;
     // "off" (no usable session id) says more than any later stop could.
@@ -726,6 +1051,7 @@ export async function start(joinSession, config, deps = {}) {
       connected,
       preambleSent: welcomes > 0 && preambleFor === welcomes,
       letters: { ...letters },
+      pressure: pressureStatus(),
     }),
     stop: () => {
       closed = true;

@@ -254,6 +254,7 @@ claude --resume <session id> --dangerously-load-development-channels server:fron
 | Post from a script           | `node src/cli.ts send --chat <id> "<text>"`, below                                                                               |
 | Letters across a compaction  | `leave_letter`, then a `SessionStart` hook running `release --hook` (and a `PreCompact` hook running `precompact --hook`), below |
 | Letters on Copilot CLI       | no hook: the extension releases on the compaction's `events.jsonl` row, below                                                    |
+| Pressure on Copilot CLI      | the extension reports it from `events.jsonl` and `session.usage_info`, below                                                     |
 | Wakes that outlive a session | `schedule`, `wake_on`, `schedules`; the same `SessionStart` hook with `clear` in its matcher, below                              |
 | Choose a compaction          | `request_compaction`, a `Stop` hook running `compact-seam --hook`, and `ears.<ear>.compaction` (off by default), below           |
 
@@ -1017,6 +1018,55 @@ hook), so a turn is never held open. It keeps its own Stop band, which resets wi
 compaction, and never takes the line a prompt or tool call still owes. It still exits 0, never 2.
 
 `frond-ear pressure --transcript <path>` prints the same reading for a person.
+
+### Context pressure on Copilot CLI (#177 C3)
+
+Copilot CLI has no hook to read a transcript after each turn, and it persists no per-turn usage
+to `events.jsonl`: its SDK marks `session.usage_info` and `assistant.usage` ephemeral ("not
+persisted to the session event log on disk"). So the extension reads three event types, and only
+these, each by its `data` key:
+
+| Event                         | Where                                 | Reading                                                               |
+| ----------------------------- | ------------------------------------- | --------------------------------------------------------------------- |
+| `session.usage_info`          | in process (`session.on`), if offered | `currentTokens`: the live gauge                                       |
+| `session.compaction_start`    | `events.jsonl`                        | `currentTokens`: the size the compaction starts from                  |
+| `session.compaction_complete` | `events.jsonl`                        | `postCompactionTokens` and a new boundary (the `compactionAttemptId`) |
+
+The compaction row counts only when applied, as for letters. Each reading goes to the daemon
+through the same `pressure` report the Claude hook sends, with its band from `pressureBands` in
+the extension's `config.json`. The installer writes the hook's default bands there. So the
+report and `ear_status.pressure`'s bands are the same as for a Claude ear, and peers and
+`ear_status` can see them. There are two differences:
+
+- **No in-session band warning.** A Claude session reads its band line (`PostToolUse`,
+  `UserPromptSubmit`) and its Stop nudge because the hooks print them into its own context,
+  which starts no turn. On Copilot CLI an enqueued push starts a turn, so the extension pushes
+  no warning. The session isn't told when it crosses a band; it can call `ear_status`. The
+  target's `pressure.warnings` is `none` (`src/targets.ts`).
+- **`idleCompactDueAt` is always `null`.** That forecast is Claude Code's one-hour idle
+  compaction, and nothing says Copilot does the same.
+
+- **Unknown until read.** Before any reading, the extension reports nothing:
+  `ear_status.pressure` is `null`, and the extension's own `copilotPressure` says
+  `reading: "unknown"`, never 0. A field out of shape, or an event with no readable
+  `timestamp`, is no reading.
+- **The newest evidence wins.** A reading older than the one kept is dropped. A reading older
+  than the last compaction is discarded. After a compaction, the bands start again from the
+  size after it.
+- **This session only.** A sub-agent's event (`agentId`) and a replay checkpoint's copy
+  (`checkpoint: true`) are never read, and neither is another session's directory. The same
+  rule now applies to letters.
+- **Only while the session holds the ear.** On any loss of the holder state (as for letters),
+  the extension stops reading and forgets the size, since a compaction it missed could have
+  made it wrong. A fresh attach starts with the boundary unknown, too: the reader starts at
+  the file's end and can't see a compaction from while it was stopped. Until the next
+  compaction row, each report carries `boundary: null`, so fresh tokens are never paired with
+  an old boundary.
+- **Without `session.on`**, the gauge moves only at compactions. `copilotPressure.live` says
+  which: `session.usage_info`, `not offered`, or `off` while not attached.
+- **One known lag:** if a live reading taken after a compaction reaches the extension before the
+  compaction's row does, the new boundary reaches the daemon only with the next reading. The
+  daemon refuses a report that ties the time it keeps but says something else.
 
 ### Quota alerts to the room
 
