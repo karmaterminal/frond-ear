@@ -127,7 +127,7 @@ export class HeldNotices {
 
   /**
    * What is held for `ear`, oldest first: every notice, or with `chatId`, those about that chat.
-   * Reads only, so ear_status stays read-only.
+   * Changes nothing held, so ear_status stays read-only (a saved list it can't read is dropped).
    */
   public list(ear: string, chatId?: string): HeldNotice[] {
     return this.#read(ear).filter((item) => matches(item, chatId));
