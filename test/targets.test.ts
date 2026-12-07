@@ -8,6 +8,7 @@ import { CLAUDE_ONLY_TOOLS, TOOLS } from "../src/shim.ts";
 import {
   TARGET_CAPABILITIES,
   TOOL_CAPABILITY,
+  letterReturn,
   targetCan,
   targetCannot,
   toolsForTarget,
@@ -72,5 +73,27 @@ test("targets: a target with no row can do nothing (fails closed, never throws)"
   assert.equal(
     toolsForTarget(unknown, TOOLS).length,
     TOOLS.length - Object.keys(TOOL_CAPABILITY).length,
+  );
+});
+
+test("targets: letters come back by the SessionStart hook on claude-channel and by the events.jsonl push on copilot-extension (#177 C1)", () => {
+  assert.equal(
+    TARGET_CAPABILITIES["claude-channel"].letters.via,
+    "session-start-hook",
+  );
+  assert.match(letterReturn("claude-channel"), /SessionStart hook/u);
+  assert.equal(
+    TARGET_CAPABILITIES["copilot-extension"].letters.via,
+    "events-jsonl-push",
+  );
+  assert.match(
+    letterReturn("copilot-extension"),
+    /session\.compaction_complete row in this session's events\.jsonl/u,
+  );
+  assert.doesNotMatch(letterReturn("copilot-extension"), /SessionStart/u);
+  // No row: no way back is promised.
+  assert.match(
+    letterReturn("copilot-sdk" as EarTarget),
+    /knows no way to release it on target copilot-sdk/u,
   );
 });

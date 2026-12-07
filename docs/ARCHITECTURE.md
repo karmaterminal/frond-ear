@@ -140,7 +140,11 @@ for a record already pushed waits it out, for the hour it lives, and goes when i
 
 A session can leave text for itself before a compaction with `leave_letter`. The `SessionStart`
 hook's `release --hook` hands it back afterwards as `kind="letter"` events under one nonce, which
-`ack` settles (`releaseLetters`, `src/letters.ts:233-327`; runbook, "Letters").
+`ack` settles (`releaseLetters`, `src/letters.ts:233-327`; runbook, "Letters"). On Copilot CLI,
+which has no post-compaction hook, the extension sends the same release when its session's
+`events.jsonl` gets a `session.compaction_complete` row (`watchCompactions`,
+`copilot-extension/core.mjs`; the target's `letters` row, `src/targets.ts`; runbook, "Letters on
+Copilot CLI").
 
 - Each letter holds at most 8192 bytes, and each ear 16 unsettled letters and 24576 bytes. A
   letter lasts 48 h by default and 7 days at most (`LETTER_LIMITS`, `src/letters.ts:13-30`). Over
@@ -358,6 +362,8 @@ Not promised:
 - **Copilot CLI parity.** The extension is covered by tests against a fake session, and a live
   attach was proved once, on 2026-11-08, with every tool call approved by hand
   ([#92](https://github.com/karmaterminal/frond-ear/issues/92#issuecomment-6728770048)). Copilot CLI
-  has no post-compaction hook, and #92 tracks letters there.
+  has no post-compaction hook, so letters come back by the extension's tail of the session's
+  `events.jsonl` (#177 C1, runbook "Letters on Copilot CLI"). That file's format is undocumented:
+  a changed row shape releases nothing rather than something wrong.
 - **The connector's Discord facade.** The echo step listens on loopback only and has no Discord
   access (`src/connector/echo.ts:1-5`, `177-184`). The facade is a later PR.
