@@ -109,6 +109,34 @@ as its scratch and working directories; the dot rule is a backstop, not the boun
 
 - It can narrow one chat or everything, down to `silent`, with an optional `ttl_seconds`.
 - A silence it chooses holds against everyone, principals included. Held messages stay in `inbox`.
+- frond-ear's own notices obey it the same way (#191). A held notice isn't pushed: `inbox` shows it
+  first (with `chat_id`, those about that chat), under a header with its kind, its chats and the
+  session it was held for, and stops holding it once the session holding the ear has read it, and `ear_status` lists it under `heldNotices` (kind, when, chats). A silence for
+  one chat holds what a notice says about that chat, so a read-back over a silenced chat and a
+  heard one is told in two parts; a silence for everything also holds the notices about the whole
+  ear, such as `reload_rejected`. A chat's own choice beats one for everything, as for its
+  messages. The config's modes are the seat's routing, not the session's choice, and hold no notice.
+- Under `mentions` a notice counts as addressed to the session, so it is pushed.
+- When the silence ends (`ttl_seconds` lapses, or `mode: "configured"`), nothing it held is pushed,
+  as with held messages: `inbox` reads it. A notice told afresh replaces its held copy (`digest`
+  and `send_check` at each attach, `wake_note` at each attach or session change, `reload_rejected`
+  for a new refusal or a new session, and at each release a `letter_note` that only named held
+  letters). `catch_up`, and a `letter_note` that told a letter expired, are kept, at most 10 of a
+  kind, the oldest going first (counted in `notices_held_dropped.<ear>`).
+- A held notice goes once what it says no longer holds: a `digest` or `send_check` once nothing it
+  names is left unacted or unconfirmed, a `reload_rejected` once a reload is taken (or at a
+  restart, which takes the config whole), and a `wake_note`, or a `letter_note` that only named
+  held letters, held for one session once another takes or turns to the ear. Held notices outlast a restart and go after
+  `limits.retentionMs`, as messages do. `notices_held.<ear>` counts each time a notice is held, a
+  kind told afresh again included. A session holding another ear reads none of them through
+  `inbox` with `ear`.
+- Five kinds come through a silence, for the reasons the README gives: `attach` (the delivery
+  handshake), `detached` (the shim's, when the session stops holding the ear), and what the session
+  set up for itself, `wake`, `letter` and `elective_compaction`. Canticle's notes keep canticle's
+  own mute ([§8](#8-hear-binary-canticle-optional)): a record first heard during a silence for
+  everything is never pushed, and a note that a record already pushed was withdrawn waits through
+  it (`ear_status`: `canticleDelivery.withdrawn`, `held: "muted"`) and goes when it lifts, if
+  within the hour such a note lives; past that it lapses (`withdrawn_lapsed`).
 - It can never widen past the configured mode.
 - `mode: "configured"` clears its choice.
 - The effective mode and any active choice for each chat appear in `ear_status` and `frond-ear status`.
