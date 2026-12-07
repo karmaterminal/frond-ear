@@ -16,6 +16,7 @@ import { shownText, token } from "./canticle/hear.ts";
 import { checkStreamName } from "./canticle/ids.ts";
 import { CANTICLE_STATION } from "./config.ts";
 import { cleanName, cleanText, type Notification } from "./render.ts";
+import { letterReturn } from "./targets.ts";
 import {
   LEGACY_COPY_CHECK,
   type EventStore,
@@ -630,6 +631,7 @@ export function leaveLetter(
   now: number,
   request: LeaveRequest,
   copyUnchecked: string | null = null,
+  comesBack: string = letterReturn("claude-channel"),
 ): string {
   pruneLetters(store, ear, now);
   const pending = store
@@ -665,7 +667,7 @@ export function leaveLetter(
       ? ""
       : `, ${request.heard.length} heard reference${request.heard.length === 1 ? "" : "s"}`;
   const check = copyUnchecked === null ? "" : `; copy check: ${copyUnchecked}`;
-  return `letter ${id} left (${request.bytes} bytes${refs}; expires ${iso(expiresAt)}${check}). It comes back to this session as a kind="letter" event after its next compaction, when the seat's SessionStart hook runs frond-ear release. Ack that event's nonce to settle it; an unsettled letter comes back after the following compaction too.`;
+  return `letter ${id} left (${request.bytes} bytes${refs}; expires ${iso(expiresAt)}${check}). It comes back to this session as a kind="letter" event after its next compaction, ${comesBack}. Ack that event's nonce to settle it; an unsettled letter comes back after the following compaction too.`;
 }
 
 export interface Release {

@@ -10,13 +10,30 @@
 // resolves only `@github/copilot-sdk`, so nothing here may import frond-ear's TypeScript.
 // The tool schemas come from config.json, which `frond-ear copilot-extension` writes from
 // the shim's own TOOLS so the two targets can't drift.
+//
+// Letters (#177 C1): Copilot CLI has no post-compaction hook, so nothing hook-side can
+// run `frond-ear release` after a compaction. The extension tails its own session's
+// events.jsonl instead, and on a `session.compaction_complete` row asks the daemon for
+// the same release a Claude Code SessionStart hook sends; the letters then come back
+// through this extension's own push.
 
+import { open as openFile } from "node:fs/promises";
 import { connect as netConnect } from "node:net";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 
 export const EAR_PROTOCOL_VERSION = 1;
 export const EXTENSION_VERSION = "0.1.0";
 const MAX_LINE_CHARS = 4 * 1024 * 1024;
 const CALL_TIMEOUT_MS = 60_000;
+const RELEASE_TIMEOUT_MS = 5_000;
+const COMPACTION_POLL_MS = 250;
+/** How long a session's events.jsonl may take to appear before the watcher gives up. */
+const EVENTS_FILE_GRACE_MS = 120_000;
+const READ_CHUNK_BYTES = 1024 * 1024;
+/** A session id names one directory under session-state: one path segment, nothing else. */
+const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
 
 /**
  * @typedef {{ type: "welcome"; protocol: number; attached: boolean; ear?: string;
@@ -29,6 +46,8 @@ const CALL_TIMEOUT_MS = 60_000;
  * @typedef {{ textResultForLlm: string; resultType: "failure" | "timeout"; error: string }} ToolFailure
  * @typedef {{ ear: string; tools: ToolSpec[]; socket?: string;
  *   tcp?: { host: string; port: number }; tokenFile?: string }} ExtensionConfig
+ * @typedef {{ status: "off" | "waiting" | "watching" | "stopped"; reason?: string;
+ *   releases: number; lastRelease?: { attemptId: string; ok: boolean | null; text: string } }} LettersStatus
  * @typedef {{ sessionId?: string;
  *   send(options: { prompt: string; source?: string; mode?: string }): Promise<unknown>;
  *   log(message: string, options?: { level?: string; ephemeral?: boolean }): Promise<unknown> }} Session
@@ -65,10 +84,159 @@ export function renderChannel(event) {
 }
 
 /**
+ * The compaction a whole events.jsonl row proves, as its `compactionAttemptId`, or null.
+ * Copilot CLI doesn't document the file, so only the exact shape seen live counts (#177
+ * spike, 1.0.107; C0, 1.0.122): a `session.compaction_complete` row whose data says
+ * `success: true` and `outcome: "applied"` and carries a non-empty attempt id to dedupe
+ * on. Anything else, a row that doesn't parse included, is no signal, never "compacted".
+ * @param {string} line
+ * @returns {string | null}
+ */
+export function compactionCompleted(line) {
+  /** @type {unknown} */
+  let row;
+  try {
+    row = JSON.parse(line);
+  } catch {
+    return null;
+  }
+  if (!isRecord(row) || row.type !== "session.compaction_complete") return null;
+  const data = row.data;
+  if (!isRecord(data) || data.success !== true || data.outcome !== "applied") {
+    return null;
+  }
+  const attempt = data.compactionAttemptId;
+  return typeof attempt === "string" && attempt !== "" && attempt.length <= 256
+    ? attempt
+    : null;
+}
+
+/**
+ * @param {unknown} value
+ * @returns {value is Record<string, unknown>}
+ */
+function isRecord(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Tail one session's events.jsonl from its end, calling `onCompacted` with the attempt
+ * id of each compaction a new row proves (`compactionCompleted`). Rows already in the
+ * file at the first read are history (a resumed session's old compactions), never read.
+ * Fails closed: a file that can't be read stops the watcher with the reason (a missing
+ * one is waited for up to `graceMs` first, since Copilot creates it at session start); a
+ * file replaced or cut shorter is tailed again from its new end, so its rows are missed
+ * rather than read twice.
+ * @param {{ file: string; onCompacted: (attemptId: string) => void;
+ *   onStop: (reason: string) => void; onWatching: () => void;
+ *   pollMs?: number; graceMs?: number }} options
+ * @returns {{ stop(): void }}
+ */
+export function watchCompactions(options) {
+  const pollMs = options.pollMs ?? COMPACTION_POLL_MS;
+  const graceMs = options.graceMs ?? EVENTS_FILE_GRACE_MS;
+  const startedAt = Date.now();
+  let stopped = false;
+  /** @type {ReturnType<typeof setTimeout> | undefined} */
+  let timer;
+  let offset = -1;
+  /** @type {number | bigint | undefined} */
+  let inode;
+  let decoder = new StringDecoder("utf8");
+  let buffer = "";
+  // Inside an over-long row: drop text until its newline, then read rows again.
+  let skipping = false;
+
+  /** @param {string} reason */
+  const fail = (reason) => {
+    if (stopped) return;
+    stopped = true;
+    options.onStop(reason);
+  };
+
+  /** @param {string} text */
+  const feed = (text) => {
+    buffer += text;
+    let nl;
+    while (!stopped && (nl = buffer.indexOf("\n")) !== -1) {
+      const line = buffer.slice(0, nl);
+      buffer = buffer.slice(nl + 1);
+      if (skipping) {
+        skipping = false;
+        continue;
+      }
+      const attempt = compactionCompleted(line);
+      if (attempt !== null) options.onCompacted(attempt);
+    }
+    if (buffer.length > MAX_LINE_CHARS) {
+      buffer = "";
+      skipping = true;
+    }
+  };
+
+  const poll = async () => {
+    /** @type {import("node:fs/promises").FileHandle | undefined} */
+    let handle;
+    try {
+      handle = await openFile(options.file, "r");
+      const stat = await handle.stat();
+      if (!stat.isFile()) {
+        fail("events.jsonl is not a regular file");
+        return;
+      }
+      if (offset < 0 || stat.ino !== inode || stat.size < offset) {
+        // First sight, or the file was replaced or cut: start again from its end.
+        const first = offset < 0;
+        inode = stat.ino;
+        offset = stat.size;
+        decoder = new StringDecoder("utf8");
+        buffer = "";
+        skipping = false;
+        if (first) options.onWatching();
+        return;
+      }
+      const bytes = Buffer.alloc(READ_CHUNK_BYTES);
+      while (!stopped && offset < stat.size) {
+        const length = Math.min(READ_CHUNK_BYTES, stat.size - offset);
+        const { bytesRead } = await handle.read(bytes, 0, length, offset);
+        if (bytesRead === 0) break;
+        offset += bytesRead;
+        feed(decoder.write(bytes.subarray(0, bytesRead)));
+      }
+    } catch (error) {
+      const code = /** @type {{ code?: unknown }} */ (error).code;
+      if (code === "ENOENT" && offset < 0 && Date.now() - startedAt < graceMs) {
+        return; // not created yet: look again
+      }
+      fail(
+        `cannot read events.jsonl (${typeof code === "string" ? code : error instanceof Error ? error.message : String(error)})`,
+      );
+    } finally {
+      await handle?.close().catch(() => undefined);
+    }
+  };
+
+  const loop = async () => {
+    if (stopped) return;
+    await poll();
+    if (!stopped) timer = setTimeout(loop, pollMs);
+  };
+  void loop();
+
+  return {
+    stop: () => {
+      stopped = true;
+      if (timer) clearTimeout(timer);
+    },
+  };
+}
+
+/**
  * Join the foreground Copilot session and attach it to a frond-ear ear.
  * @param {JoinSession} joinSession
  * @param {ExtensionConfig} config
- * @param {{ connect?: () => Duplex; readToken?: (path: string) => string; reconnectMs?: number }} [deps]
+ * @param {{ connect?: () => Duplex; readToken?: (path: string) => string; reconnectMs?: number;
+ *   copilotHome?: string; compactionPollMs?: number }} [deps]
  */
 export async function start(joinSession, config, deps = {}) {
   const reconnectMs = deps.reconnectMs ?? 2_000;
@@ -100,6 +268,16 @@ export async function start(joinSession, config, deps = {}) {
   /** @type {ReturnType<typeof setTimeout> | undefined} */
   let reconnectTimer;
   const state = { attached: false, generation: 0, delivered: 0, failed: 0 };
+  /** @type {LettersStatus} */
+  let letters = { status: "off", releases: 0 };
+  /** @type {{ stop(): void } | undefined} */
+  let watcher;
+  /**
+   * Attempt ids already handled, kept for the extension's lifetime: a compaction is
+   * released at most once, whatever replays. A session makes few, so it isn't capped.
+   * @type {Set<string>}
+   */
+  const released = new Set();
 
   /** @param {object} message */
   const send = (message) => {
@@ -148,6 +326,8 @@ export async function start(joinSession, config, deps = {}) {
      */
     handler: async (args) => {
       const result = await call(spec.name, args ?? {});
+      if (result.ok && spec.name === "ear_status")
+        return withLetters(result.text);
       if (result.ok) return result.text;
       return {
         textResultForLlm: `error: ${result.text}`,
@@ -158,6 +338,227 @@ export async function start(joinSession, config, deps = {}) {
   }));
 
   const session = await joinSession({ tools });
+
+  /**
+   * ear_status's view, plus this extension's own letters watcher: only the session sees
+   * why letters would not come back after a compaction here.
+   * @param {string} text
+   */
+  function withLetters(text) {
+    try {
+      const view = JSON.parse(text);
+      if (isRecord(view)) {
+        return JSON.stringify(
+          { ...view, copilotLetters: { ...letters } },
+          null,
+          2,
+        );
+      }
+    } catch {
+      // not JSON: say it on a line of its own
+    }
+    return `${text}\ncopilotLetters: ${JSON.stringify(letters)}`;
+  }
+
+  /**
+   * One request as a CLI client on its own connection, as `frond-ear release` sends it
+   * from a Claude Code SessionStart hook: the daemon's own release path, unchanged.
+   * `allowed` is asked again just before the request is written: a holder state lost
+   * while the connection opened sends nothing.
+   * @param {Record<string, unknown>} message
+   * @param {() => string | null} allowed why not, or null to go ahead
+   * @returns {Promise<{ ok: boolean; text: string }>}
+   */
+  const cliRequest = (message, allowed) =>
+    new Promise((resolve) => {
+      /** @type {Duplex} */
+      let s;
+      try {
+        s = connectDaemon();
+      } catch (error) {
+        resolve({
+          ok: false,
+          text: error instanceof Error ? error.message : String(error),
+        });
+        return;
+      }
+      let buffer = "";
+      let done = false;
+      /** @param {{ ok: boolean; text: string }} result */
+      const finish = (result) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        s.destroy();
+        resolve(result);
+      };
+      const timer = setTimeout(
+        () => finish({ ok: false, text: "the daemon did not answer" }),
+        RELEASE_TIMEOUT_MS,
+      );
+      s.setEncoding("utf8");
+      s.once("connect", () => {
+        let token;
+        try {
+          token =
+            config.tokenFile && deps.readToken
+              ? deps.readToken(config.tokenFile)
+              : undefined;
+        } catch {
+          finish({ ok: false, text: "could not read the daemon token file" });
+          return;
+        }
+        s.write(
+          `${JSON.stringify({ type: "hello", role: "cli", protocol: EAR_PROTOCOL_VERSION, ...(token ? { token } : {}) })}\n`,
+        );
+      });
+      s.on("data", (/** @type {string} */ chunk) => {
+        buffer += chunk;
+        let nl;
+        while ((nl = buffer.indexOf("\n")) !== -1) {
+          const line = buffer.slice(0, nl);
+          buffer = buffer.slice(nl + 1);
+          if (line.trim() === "") continue;
+          /** @type {unknown} */
+          let reply;
+          try {
+            reply = JSON.parse(line);
+          } catch {
+            finish({ ok: false, text: "the daemon sent a malformed line" });
+            return;
+          }
+          if (!isRecord(reply)) continue;
+          if (reply.type === "welcome") {
+            if (typeof reply.error === "string") {
+              finish({ ok: false, text: reply.error });
+              return;
+            }
+            const refused = allowed();
+            if (refused !== null) {
+              finish({ ok: false, text: refused });
+              return;
+            }
+            s.write(`${JSON.stringify({ ...message, id: 1 })}\n`);
+          } else if (reply.type === "result") {
+            finish({ ok: reply.ok === true, text: String(reply.text ?? "") });
+            return;
+          }
+        }
+      });
+      s.on("error", (/** @type {Error} */ error) =>
+        finish({ ok: false, text: error.message }),
+      );
+      s.once("close", () =>
+        finish({ ok: false, text: "daemon closed the connection" }),
+      );
+    });
+
+  /**
+   * @param {string} attemptId
+   * @param {{ stop(): void }} from the watcher that read the row
+   */
+  const releaseLetters = async (attemptId, from) => {
+    if (released.has(attemptId)) return;
+    released.add(attemptId);
+    // Fails closed at send time too: only while this watcher still runs, which it does
+    // only while this session holds the ear on a live connection (🌊 on #199).
+    const allowed = () =>
+      closed || watcher !== from || !state.attached || !connected
+        ? "this session no longer holds the ear (not attached on a live daemon connection); nothing sent"
+        : null;
+    const refused = allowed();
+    if (refused === null) {
+      // Recorded before the request goes out: the daemon pushes the letters before it
+      // answers, so ear_status says "requested" rather than nothing in between.
+      letters = {
+        ...letters,
+        lastRelease: {
+          attemptId,
+          ok: null,
+          text: "release requested; the daemon has not answered yet",
+        },
+      };
+    }
+    const result =
+      refused !== null
+        ? { ok: false, text: refused }
+        : await cliRequest(
+            {
+              type: "release",
+              ear: config.ear,
+              source: "compact",
+              sessionId: session.sessionId,
+            },
+            allowed,
+          );
+    letters = {
+      ...letters,
+      releases: letters.releases + (result.ok ? 1 : 0),
+      lastRelease: { attemptId, ok: result.ok, text: result.text },
+    };
+    await log(
+      `${result.ok ? "" : "letters not released after compaction: "}${result.text}`,
+      result.ok ? "info" : "warning",
+    );
+  };
+
+  /** Watch this session's events.jsonl while it holds the ear (#177 C1). */
+  const watchLetters = () => {
+    if (watcher || closed) return;
+    const sessionId = session.sessionId;
+    if (typeof sessionId !== "string" || !SESSION_ID.test(sessionId)) {
+      letters = {
+        ...letters,
+        status: "off",
+        reason:
+          "Copilot gave no session id that names one session-state directory, so no compaction can be seen",
+      };
+      return;
+    }
+    // Where Copilot CLI keeps session-state: the extension runs in its environment.
+    const home =
+      deps.copilotHome ||
+      process.env.COPILOT_HOME ||
+      join(homedir(), ".copilot");
+    letters = {
+      ...letters,
+      status: "waiting",
+      reason: "waiting for this session's events.jsonl",
+    };
+    const current = watchCompactions({
+      file: join(home, "session-state", sessionId, "events.jsonl"),
+      ...(deps.compactionPollMs ? { pollMs: deps.compactionPollMs } : {}),
+      onWatching: () => {
+        if (watcher !== current) return;
+        const { reason: _reason, ...rest } = letters;
+        letters = { ...rest, status: "watching" };
+      },
+      onCompacted: (attemptId) => {
+        if (watcher !== current) return;
+        void releaseLetters(attemptId, current);
+      },
+      onStop: (reason) => {
+        if (watcher !== current) return;
+        watcher = undefined;
+        letters = { ...letters, status: "stopped", reason };
+        void log(
+          `letters will not come back after a compaction: ${reason}`,
+          "warning",
+        );
+      },
+    });
+    watcher = current;
+  };
+
+  /** @param {string} reason */
+  const unwatchLetters = (reason) => {
+    watcher?.stop();
+    watcher = undefined;
+    // "off" (no usable session id) says more than any later stop could.
+    if (letters.status !== "off") {
+      letters = { ...letters, status: "stopped", reason };
+    }
+  };
 
   /** @param {string} message @param {string} [level] */
   const log = (message, level = "info") =>
@@ -205,7 +606,11 @@ export async function start(joinSession, config, deps = {}) {
   const handle = (message) => {
     switch (message.type) {
       case "welcome":
+        // Only a fresh attached welcome for this ear watches; any other welcome, a
+        // refused one included, stops the watcher (🌊 on #199).
         if (message.error) {
+          state.attached = false;
+          unwatchLetters("the daemon refused this session's attach");
           void log(message.error, "error");
           return;
         }
@@ -213,6 +618,14 @@ export async function start(joinSession, config, deps = {}) {
         welcomes += 1;
         state.attached = message.attached;
         state.generation = message.generation ?? 0;
+        if (
+          message.attached &&
+          (message.ear === undefined || message.ear === config.ear)
+        ) {
+          watchLetters();
+        } else {
+          unwatchLetters("the daemon did not attach this session to its ear");
+        }
         return;
       case "event":
         deliver(message);
@@ -223,6 +636,10 @@ export async function start(joinSession, config, deps = {}) {
         return;
       case "detached":
         state.attached = false;
+        // Another session's ear now: a release naming this one would only cast doubt on it.
+        unwatchLetters(
+          `this session no longer holds the ear (${message.reason})`,
+        );
         deliver({
           type: "event",
           batchId: null,
@@ -287,6 +704,11 @@ export async function start(joinSession, config, deps = {}) {
       connected = false;
       socket = undefined;
       state.attached = false;
+      // Without the connection the extension can't know its session still holds the ear:
+      // stop watching until a fresh attached welcome (🌊 on #199).
+      unwatchLetters(
+        "lost the daemon connection; watching again after a fresh attach",
+      );
       for (const resolve of calls.values()) {
         resolve({ ok: false, text: "frond-ear daemon connection lost" });
       }
@@ -303,9 +725,11 @@ export async function start(joinSession, config, deps = {}) {
       ...state,
       connected,
       preambleSent: welcomes > 0 && preambleFor === welcomes,
+      letters: { ...letters },
     }),
     stop: () => {
       closed = true;
+      unwatchLetters("the extension stopped");
       if (reconnectTimer) clearTimeout(reconnectTimer);
       socket?.destroy();
     },

@@ -253,6 +253,7 @@ claude --resume <session id> --dangerously-load-development-channels server:fron
 | Logs                         | JSON lines on the daemon's stderr. Message text and tokens are redacted.                                                         |
 | Post from a script           | `node src/cli.ts send --chat <id> "<text>"`, below                                                                               |
 | Letters across a compaction  | `leave_letter`, then a `SessionStart` hook running `release --hook` (and a `PreCompact` hook running `precompact --hook`), below |
+| Letters on Copilot CLI       | no hook: the extension releases on the compaction's `events.jsonl` row, below                                                    |
 | Wakes that outlive a session | `schedule`, `wake_on`, `schedules`; the same `SessionStart` hook with `clear` in its matcher, below                              |
 | Choose a compaction          | `request_compaction`, a `Stop` hook running `compact-seam --hook`, and `ears.<ear>.compaction` (off by default), below           |
 
@@ -556,6 +557,41 @@ apart. The ceiling and the pending-bytes reading keep a hold far from the limit,
 proof. Until a seat's own trial shows what happens, treat a hold as an opt-in experiment, and keep
 it short. It costs tokens too: idle compaction exists because the one-hour cache has expired, so
 the next turn after a blocked one re-reads the whole context uncached.
+
+### Letters on Copilot CLI (#177 C1)
+
+Copilot CLI has no post-compaction hook, so a Copilot ear gets its letters back another way.
+The extension tails its own session's `$COPILOT_HOME/session-state/<sessionId>/events.jsonl`
+(`~/.copilot` when `COPILOT_HOME` is unset) while the session holds the ear. When a
+`session.compaction_complete` row lands, it sends the daemon the same `release` that `release --hook`
+sends on Claude Code, with source `compact` and this session's id. The letters come back as
+`kind="letter"` events through the extension's push, within one poll (250 ms) of the row, which
+Copilot writes about 0.1 s after the compaction ends.
+
+- **Only a whole, applied compaction counts.** The row must parse, have type
+  `session.compaction_complete`, `data.success: true`, `data.outcome: "applied"` and a non-empty
+  `data.compactionAttemptId`. Anything else is no signal. The file's format is undocumented, so a
+  changed shape fails closed (no release), never open.
+- **Once per compaction.** Each `compactionAttemptId` is released at most once, whatever replays.
+  A refused or failed release isn't retried: the letter stays waiting for the next compaction.
+- **From the end, this session only.** Rows already in the file when the watcher starts (a resumed
+  session's old compactions) are history. Only this session's own directory is read. A file that
+  is replaced or cut shorter is tailed again from its new end.
+- **No arming.** `preCompact` isn't needed: the row names its own attempt and outcome, and requiring
+  a hook would add a setup step that, when missing, silently loses letters.
+- **It runs only while this session holds the ear** on a live daemon connection. It stops on
+  any loss of that: the connection closing, `detached`, a welcome that doesn't attach this
+  session to its ear (or refuses it), and the extension stopping. It also stops when the file
+  can't be read (a missing file is waited for up to 2 minutes, since Copilot creates it at
+  session start). Only a fresh attached welcome starts it again, from the file's end, so a row
+  written while it was stopped is never released late. A release is checked again as it is
+  sent: a release whose holder state was lost meanwhile sends nothing.
+- **`ear_status`**, called from the Copilot session, shows `copilotLetters`: `status`
+  (`waiting`, `watching`, `stopped` or `off`), `reason`, the count of `releases`, and the
+  `lastRelease` (attempt id, `ok`, the daemon's answer). `ok` is `null` while a release is in
+  flight: the daemon pushes the letters before it answers the release.
+- Letters printed into the summary (`precompact --hook`) and `hold_compaction` don't work on
+  Copilot: its `preCompact` hook only notifies.
 
 ### Elective compaction: a session takes its compaction at a seam it chooses (#176)
 

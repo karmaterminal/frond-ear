@@ -182,7 +182,7 @@ import type {
   ReplyPart,
 } from "./store.ts";
 import { isDateTime, timeText, type StoreReset } from "./store-recovery.ts";
-import { targetCannot } from "./targets.ts";
+import { letterReturn, targetCannot } from "./targets.ts";
 import type {
   BatchKind,
   Clock,
@@ -4771,6 +4771,7 @@ export class Daemon {
           this.clock.now(),
           request,
           unchecked,
+          letterReturn(this.config.ears[ear]?.target ?? "claude-channel"),
         );
       }
       case "letters": {
