@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
+import type { DiscordMessage } from "../src/types.ts";
 import {
   BOT,
   CHANNEL,
@@ -713,6 +714,63 @@ for (const [label, choice] of [
         after.daemon.shutdown();
         after.store.close();
       }
+    } finally {
+      h.dispose();
+    }
+  });
+}
+
+// A read-back after an outage admits a chat's missed messages after newer ones heard live, so
+// one can be older than a given-back row: by state alone (even both `stored`) it went first.
+for (const reload of [false, true]) {
+  test(`a message read back after the give-back, older than it, outlasts it in an overflow${reload ? " after a reload" : ""} (#194)`, async () => {
+    const anchor = message({ channel_id: SILENT, author: { id: BOT } });
+    const missed = message({
+      channel_id: SILENT,
+      content: "missed in the outage",
+    });
+    const config = testConfig({ limits: { maxPendingPerEar: 3 } });
+    const silent: DiscordMessage[] = [anchor];
+    const h = harness(config, {
+      history: (channelId, limit) =>
+        [...(channelId === SILENT ? silent : [])]
+          .reverse()
+          .slice(0, limit)
+          .map(({ guild_id: _unused, ...item }) => item),
+    });
+    try {
+      assert.equal(h.daemon.ingest(anchor), "rejected", "its own: heard only");
+      const first = h.attach("scribe", { sessionId: A });
+      pushChatter(h, first); // newer than the message missed in SILENT
+      await h.call(first, "set_attention", { mode: "silent" });
+      first.close();
+      if (reload) {
+        h.daemon.reloadConfig(config); // narrows the given-back chatter to `stored`
+        assert.equal(h.store.stateCounts("scribe").stored, 2);
+      }
+      silent.push(missed); // sent while the Gateway session was gone
+      h.daemon.gatewayReady();
+      for (let index = 0; index < 10; index += 1) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      assert.equal(h.store.counters().catch_up_read, 1, "read back");
+      h.daemon.ingest(
+        message({ channel_id: ROOM, content: "never offered, live" }),
+      );
+      assert.equal(h.store.stateCounts("scribe").dropped, 1);
+      const inbox = await h.call(
+        h.attach("scribe", { sessionId: B }),
+        "inbox",
+        {},
+      );
+      assert.match(
+        inbox.text,
+        /missed in the outage/u,
+        "nobody was offered it",
+      );
+      assert.match(inbox.text, /never offered, live/u);
+      assert.match(inbox.text, /chatter two/u);
+      assert.doesNotMatch(inbox.text, /chatter one/u);
     } finally {
       h.dispose();
     }
