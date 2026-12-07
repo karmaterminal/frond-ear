@@ -128,14 +128,12 @@ test("a saved list is read back whole, the session it was held for and its refs 
     held.hold("scribe", notice("wake_note"), [], "session-a");
     held.hold("scribe", notice("send_check"), [CHANNEL], null, ["n1", "n2"]);
     assert.deepEqual(
-      held
-        .list("scribe")
-        .map(({ kind, chats, session, refs }) => ({
-          kind,
-          chats,
-          session,
-          refs,
-        })),
+      held.list("scribe").map(({ kind, chats, session, refs }) => ({
+        kind,
+        chats,
+        session,
+        refs,
+      })),
       [
         { kind: "wake_note", chats: [], session: "session-a", refs: [] },
         {
