@@ -2315,8 +2315,9 @@ export class Daemon {
     }
     this.revertUnconfirmed(ear);
     // What was given back, here or when a session let go, went back by the wake it came in
-    // with: it is narrowed to the attention now, before anything flushes, so a silence or
-    // mentions chosen after its push holds it as it holds what comes in (#193).
+    // with (a detach narrows it by a choice without a ttl, #194): it is narrowed to the
+    // attention now, before anything flushes, so a silence or mentions chosen after its push
+    // holds it as it holds what comes in (#193).
     this.narrowWaiting(ear);
     const nonce = this.config.ears[ear]?.attachCanary
       ? (this.options.nonce ?? (() => randomBytes(6).toString("hex")))()
