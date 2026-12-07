@@ -54,6 +54,13 @@ import {
   type Config,
 } from "./config.ts";
 import {
+  refusalNotice,
+  refusalView,
+  type ConfigRefusal,
+  type RefusalView,
+  type StandingRefusal,
+} from "./config-reload.ts";
+import {
   RoomEgress,
   RoomRefused,
   unplaced,
@@ -710,6 +717,10 @@ function replyFailure(
 
 export class Daemon {
   private config: Config;
+  /** When the config in force was loaded: the daemon's start, or the reload that took it. */
+  private configLoadedAt: number;
+  /** Reloads the loader refused since then (#189); undefined for none. */
+  private refusal: StandingRefusal | undefined;
   private readonly store: EventStore;
   /** Discord reads. Every write goes through `egress`, the room-output gate (#161). */
   private readonly rest: DiscordReads;
@@ -828,6 +839,7 @@ export class Daemon {
     this.logger = options.logger;
     this.clock = options.clock ?? systemClock;
     this.timers = options.timers ?? systemTimers;
+    this.configLoadedAt = this.clock.now();
     this.egress = new RoomEgress(rest, this.store, this.clock);
     this.elective = new ElectiveCompaction({
       clock: this.clock,
@@ -1079,6 +1091,9 @@ export class Daemon {
 
   public reloadConfig(config: Config): void {
     this.config = config;
+    // A refused reload stood only while the config it failed to replace was in force (#189).
+    this.configLoadedAt = this.clock.now();
+    this.refusal = undefined;
     this.botLimiter = new WakeLimiter(config.botLoop);
     this.ambientLimiter = new WakeLimiter(config.ambientWake);
     for (const [ear, client] of this.attached) {
@@ -1105,6 +1120,34 @@ export class Daemon {
     this.quotaAlert.reconfigured();
     // An ear back in the config, or a lifted pause: what it is owed goes out now.
     this.wakeTick();
+  }
+
+  /**
+   * A live reload the loader refused (#189): the config in force stays, and the refusal stands
+   * in ear_status, `status` and doctor until a reload is taken. Each attached session is told
+   * once per refusal: the same refusal again (the same bad file saved twice, a tool rewriting
+   * it) is counted, not told again. Returns how many sessions were told.
+   */
+  public reloadRejected(refusal: ConfigRefusal): number {
+    const previous = this.refusal;
+    const now = this.clock.now();
+    this.refusal = {
+      refusal,
+      at: now,
+      since: previous?.since ?? now,
+      refusals: (previous?.refusals ?? 0) + 1,
+    };
+    if (previous?.refusal.reason === refusal.reason) {
+      return 0;
+    }
+    let told = 0;
+    for (const ear of this.attached.keys()) {
+      const view = this.reloadRejectedView(ear).reloadRejected;
+      if (view && this.pushNotice(ear, refusalNotice(view))) {
+        told += 1;
+      }
+    }
+    return told;
   }
 
   /** Prunes against the *current* retention policy (it can change on reload). */
@@ -6040,6 +6083,27 @@ export class Daemon {
     };
   }
 
+  /**
+   * A refused reload standing (#189): whole, or as `ear`'s view says it, leaving out the
+   * loader's words where they could be another ear's (refusalView says which).
+   */
+  private reloadRejectedView(onlyEar?: string): {
+    reloadRejected?: RefusalView;
+  } {
+    if (this.refusal === undefined) {
+      return {};
+    }
+    return {
+      reloadRejected: refusalView(
+        this.refusal,
+        this.configLoadedAt,
+        onlyEar === undefined
+          ? undefined
+          : { ear: onlyEar, ears: Object.keys(this.config.ears) },
+      ),
+    };
+  }
+
   public status(onlyEar?: string): object {
     const ears = Object.entries(this.config.ears)
       .filter(([name]) => onlyEar === undefined || name === onlyEar)
@@ -6097,6 +6161,7 @@ export class Daemon {
       });
     return {
       ...this.storeResetView(),
+      ...this.reloadRejectedView(onlyEar),
       paused: this.config.paused,
       gateway: this.options.gatewayStatus?.() ?? { state: "disabled" },
       canticle: this.options.canticleStatus?.() ?? { state: "disabled" },
@@ -6155,6 +6220,7 @@ export class Daemon {
     }
     const view = this.status(name) as {
       storeReset?: object;
+      reloadRejected?: RefusalView;
       paused: boolean;
       gateway: object;
       canticle: object;
@@ -6169,6 +6235,7 @@ export class Daemon {
     return {
       ear: name,
       ...(view.storeReset ? { storeReset: view.storeReset } : {}),
+      ...(view.reloadRejected ? { reloadRejected: view.reloadRejected } : {}),
       paused: view.paused,
       gateway: view.gateway,
       canticle: canticleStatusFor(view.canticle, name),

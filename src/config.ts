@@ -1451,8 +1451,13 @@ function canticleField(canticle: CanticleConfig | undefined): {
   return canticle ? { canticle } : {};
 }
 
+/** A config file read and parsed as JSON, not yet checked: what `parseConfig` is given. */
+export function readConfigDocument(path: string): unknown {
+  return JSON.parse(readFileSync(path, "utf8")) as unknown;
+}
+
 export function loadConfigFile(path: string): Config {
-  return parseConfig(JSON.parse(readFileSync(path, "utf8")) as unknown);
+  return parseConfig(readConfigDocument(path));
 }
 
 export interface RuntimeOptions {

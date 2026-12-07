@@ -25,7 +25,7 @@ const GOOD = {
   ears: {
     scribe: {
       target: "claude-channel",
-      attachCanary: false,
+      attachCanary: true,
       channels: { [CHANNEL]: "mentions" },
     },
   },
@@ -223,6 +223,12 @@ test("a live reload refused for an unknown key keeps the previous config and say
   };
   const rejectedNotices = () =>
     notifications.filter((item) => item.meta.kind === "reload_rejected");
+  // The shim holds events until the client listens; past the attach event they flow in order,
+  // so a tool's answer arrives after any event the daemon pushed before it.
+  await waitFor(
+    () => notifications.find((item) => item.meta.kind === "attach"),
+    "attach event",
+  );
   assert.equal((await earStatus()).ear, "scribe");
 
   // A valid reload is taken, as before: the watcher is live and the pause is in force.
