@@ -195,10 +195,10 @@ test("each attached session is told once per refusal: the same bad file again is
     s.reload({ ...ONE, limitz: {} });
     assert.equal(notices(session).length, 2);
 
-    // A reload taken tells nothing, and the same bad file after it is a new refusal.
+    // A reload taken tells nothing, and the bad file last told is a new refusal after it.
     s.reload(ONE);
     assert.equal(notices(session).length, 2);
-    s.reload(bad);
+    s.reload({ ...ONE, limitz: {} });
     assert.equal(notices(session).length, 3);
 
     // ear_status says the same as the record.
@@ -354,6 +354,19 @@ test("a JSON syntax error: status keeps V8's words, escaped; an ear's view says 
   }
 });
 
+test("a JSON syntax error with one ear: its view still never repeats V8's quote of the file, which can name an ear being added", () => {
+  const s = setup(ONE);
+  try {
+    s.reload('{"ears":{"charlie":x}}');
+    assert.match(whole(s.h)!.reason ?? "", /charlie/u, "V8 quotes the new ear");
+    const view = earView(s.h, "scribe")!;
+    assert.equal(view.reason, "the file is not valid JSON");
+    assert.ok(!JSON.stringify(view).includes("charlie"));
+  } finally {
+    s.h.dispose();
+  }
+});
+
 test("a config file gone: status names the path and the error; an ear's view, only the error's code", () => {
   const s = setup(TWO);
   try {
@@ -408,6 +421,192 @@ test("a config that loads but throws while being applied is taken, not reported 
       events.map((entry) => [entry.event, entry.taken]),
       [["config.reload_failed", true]],
     );
+  } finally {
+    h.dispose();
+  }
+});
+
+// 🍃-style review of b845c41 (#189): an unknown key the loader names can itself be another ear's
+// channel id or station, with no ear named anywhere in the words.
+test("an unknown key that is another ear's channel id or station is withheld from every other ear's view and notice", () => {
+  const cases: Array<[string, object]> = [
+    [
+      "bravo's channel moved to alpha with a misspelt channel setting",
+      {
+        ...TWO,
+        ears: {
+          alpha: {
+            ...TWO.ears.alpha,
+            channels: { [CHANNEL]: "mentions", [ROOM]: { mdoe: "room" } },
+          },
+          bravo: { attachCanary: false, channels: {} },
+        },
+      },
+    ],
+    [
+      "bravo's channel entry put on alpha's ear block, one level too shallow",
+      {
+        ...TWO,
+        ears: {
+          alpha: { ...TWO.ears.alpha, [ROOM]: "mentions" },
+          bravo: { attachCanary: false, channels: {} },
+        },
+      },
+    ],
+    ["a stray top-level channel entry", { ...TWO, [ROOM]: "mentions" }],
+    [
+      "a bravo-only auto-tune rule with its station written as a key",
+      {
+        ...TWO,
+        canticle: {
+          source: "host-daemon",
+          hostSocket: "/nonexistent/canticle.sock",
+          autoTune: [
+            { "zulu:zulu.watch": "digest", ears: ["bravo"], mode: "digest" },
+          ],
+        },
+      },
+    ],
+  ];
+  for (const [what, refused] of cases) {
+    const s = setup(TWO);
+    try {
+      const alpha = s.h.attach("alpha");
+      s.reload(refused);
+      assert.equal(whole(s.h)!.kind, "unknown_key", what);
+      const view = JSON.stringify(earView(s.h, "alpha"));
+      assert.ok(
+        !view.includes(ROOM) && !view.includes("zulu"),
+        `${what}: ${view}`,
+      );
+      assert.match(view, /names another ear/u, what);
+      for (const notice of notices(alpha)) {
+        assert.ok(
+          !notice.content.includes(ROOM) && !notice.content.includes("zulu"),
+          `${what}: ${notice.content}`,
+        );
+      }
+    } finally {
+      s.h.dispose();
+    }
+  }
+});
+
+test("while another ear exists, an ear's view keeps an unknown key only when it is a misspelt setting among that ear's own channels", () => {
+  const s = setup(TWO);
+  try {
+    // alpha's own channel, a misspelt setting: alpha's to see, with the fix.
+    s.reload({
+      ...TWO,
+      ears: {
+        ...TWO.ears,
+        alpha: { ...TWO.ears.alpha, channels: { [CHANNEL]: { mdoe: "room" } } },
+      },
+    });
+    const own = earView(s.h, "alpha")!;
+    assert.equal(own.path, `ears.alpha.channels.${CHANNEL}.mdoe`);
+    assert.match(
+      own.hint ?? "",
+      /use ears\.alpha\.channels\.\d+\.mode instead/u,
+    );
+    assert.equal(earView(s.h, "bravo")!.path, undefined);
+    // A key near no setting could be anything (an id, a station): withheld, even at the top.
+    s.reload({ ...TWO, comment: "see the runbook" });
+    assert.equal(whole(s.h)!.path, "comment");
+    assert.equal(earView(s.h, "alpha")!.path, undefined);
+  } finally {
+    s.h.dispose();
+  }
+});
+
+test("a session is told once per refusal as its own view says it: refusals it can't tell apart wake it once", () => {
+  const s = setup(TWO);
+  try {
+    const alpha = s.h.attach("alpha");
+    const bravo = s.h.attach("bravo");
+    for (const key of ["chanels", "dmz", "targett"]) {
+      s.reload({ ...TWO, ears: { ...TWO.ears, bravo: { [key]: {} } } });
+    }
+    assert.equal(notices(bravo).length, 3, "bravo sees three refusals");
+    assert.equal(notices(alpha).length, 1, "alpha's view of them is one");
+    // A withheld view has no hint: the notice says where the fix is.
+    assert.doesNotMatch(
+      notices(alpha)[0]!.content,
+      /ear_status \(reloadRejected\) gives the fix/u,
+    );
+    assert.match(
+      notices(alpha)[0]!.content,
+      /frond-ear status on the daemon's host, or frond-ear doctor, gives the reason and the fix/u,
+    );
+  } finally {
+    s.h.dispose();
+  }
+});
+
+test("a session that attaches while a refusal stands is told then; once a reload is taken, nothing", () => {
+  const s = setup(ONE);
+  try {
+    s.reload({ ...ONE, pasued: true });
+    const late = s.h.attach("scribe");
+    assert.equal(notices(late).length, 1);
+    assert.match(notices(late)[0]!.content, /pasued: unknown key/u);
+    // The same bad file again: that session was told these words.
+    s.reload({ ...ONE, pasued: true });
+    assert.equal(notices(late).length, 1);
+    s.reload(ONE);
+    const after = s.h.attach("scribe");
+    assert.equal(notices(after).length, 0);
+  } finally {
+    s.h.dispose();
+  }
+});
+
+test("the ear's taps see the refusal notice the session is sent", () => {
+  const s = setup(ONE);
+  try {
+    s.h.attach("scribe");
+    const tap = s.h.attach("scribe", { role: "tap" });
+    s.reload({ ...ONE, pasued: true });
+    assert.equal(notices(tap).length, 1);
+  } finally {
+    s.h.dispose();
+  }
+});
+
+test("a refusal whose record or notice throws still reaches the journal, and nothing escapes the reload timer", () => {
+  const h = harness(parseConfig(ONE));
+  try {
+    const path = join(h.directory, "frond-ear.json");
+    writeFileSync(path, JSON.stringify({ ...ONE, pasued: true }));
+    const lines: string[] = [];
+    const daemon: Reloadable = {
+      reloadConfig() {
+        throw new Error("not reached");
+      },
+      reloadRejected() {
+        throw new Error("a notice that could not be sent");
+      },
+    };
+    assert.doesNotThrow(() =>
+      reloadConfigFile(
+        daemon,
+        path,
+        new StructuredLogger((line) => lines.push(line)),
+      ),
+    );
+    const events = lines.map(
+      (line) =>
+        JSON.parse(line) as {
+          event: string;
+          reason?: string;
+          toldFailed?: boolean;
+        },
+    );
+    assert.deepEqual(
+      events.map((entry) => [entry.event, entry.toldFailed]),
+      [["config.reload_rejected", true]],
+    );
+    assert.match(events[0]!.reason ?? "", /^pasued: unknown key/u);
   } finally {
     h.dispose();
   }

@@ -1034,7 +1034,7 @@ function reloadCheck(refused: NonNullable<Status["reloadRejected"]>): Check {
     ok: false,
     required: true,
     detail: `the daemon ${when}: ${refused.reason ?? "no reason given"}. It is still running on the config it loaded at ${refused.runningConfigLoadedAt}, but its next restart (a deploy, a reboot, a crash) would exit 1 on the file it reads`,
-    hint: `${refused.hint ?? "fix the file the daemon reads"}. The daemon reloads the file when it changes; this check passes once a reload is taken`,
+    hint: `${refused.hint ?? "fix the file the daemon reads"}. The daemon reloads the file when it changes; this check goes once a reload is taken`,
   };
 }
 

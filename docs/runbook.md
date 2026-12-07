@@ -37,8 +37,10 @@ node src/cli.ts doctor
 filename is git-ignored) and fill in the fields below. A key the config doesn't take is refused, at start and on a live reload,
 naming its path and the setting it was likely meant to be (#154): a misspelt or misplaced setting never silently does nothing. A
 refused live reload keeps the running config, and its next restart would exit 1 on that file, so until a reload is taken the
-refusal stands in `ear_status` and `status` (`reloadRejected`) and fails a required `doctor` check, and each attached session is
-told once, with a `kind="reload_rejected"` event (#189; the journal has `config.reload_rejected`).
+refusal stands in `ear_status` and `status` (`reloadRejected`) and fails a required `doctor` check (#189; the journal has
+`config.reload_rejected`). The session holding each ear gets one `kind="reload_rejected"` event, when the refusal comes or when it
+attaches while one stands, and another only for a refusal its ear's view says differently; the same bad file saved again tells
+no one. Like a read-back report, it is about the ear itself, so it goes out even while `paused`.
 
 **Identity and trust**
 
@@ -222,9 +224,10 @@ about that ear needs, for a watcher that reads one ear: `ear` (the scope), that 
 `ears` (the same row `status` shows), and the daemon-wide fields that are not about another ear.
 `paused`, `gateway` and `catchUp.running` are kept whole. `reloadRejected` (#189) is every ear's too, as one config file
 serves them all: its times, count and `said` line are kept, and the loader's own words (`path`, `reason`, `hint`) only where they
-cannot be another ear's. An unknown key's path that names no other ear (of the running config or the refused file) is kept; a
-value the loader quotes is kept only when the daemon has no other ear; a JSON syntax error says only where the file breaks, and
-an unreadable file only its error code. Otherwise `withheld` says that they are left out. In `canticle`, the source's own state
+cannot be another ear's. A JSON syntax error says only where the file breaks, and an unreadable file only its error code. With no
+other ear, in the running config or the refused file, the rest is kept whole. Otherwise an unknown key is kept only when it is a
+misspelt or misplaced setting (the loader names the real one), names no other ear, and any id in it is one of this ear's own
+channels, and a value the loader quotes is never kept. Where they are left out, `withheld` says so. In `canticle`, the source's own state
 and receive health (`state`, `receiveHealth`, `reasons`, `lastFailure`, `joinSnapshot`, `mute`,
 `breaker` and the like) are kept whole. Of `counts`, only the source's own link, protocol and
 durability health is kept (`saveFailures`, `malformed_record`, `records_lost`, the bootstrap and

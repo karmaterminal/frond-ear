@@ -29,6 +29,8 @@ export interface ConfigRefusal {
   reason: string;
   /** For `unknown_key`: its path, the first such key the loader met (the file may hold more). */
   path?: string;
+  /** For `unknown_key`: the real setting it was likely meant to be, if one is near. */
+  suggestion?: string;
   /** What to do about it. */
   hint: string;
   /** For `syntax`: where the JSON breaks, when V8 says ("line 3 column 9"). */
@@ -67,6 +69,8 @@ export interface RefusalView {
 
 const REASON_MAX = 600;
 const CODE = /^E[A-Z]{2,15}$/u;
+/** A run of digits as long as a Discord id: a channel's, a user's, any snowflake. */
+const SNOWFLAKES = /\d{15,}/gu;
 const POSITION = /\bat position (\d+)(?: \(line (\d+) column (\d+)\))?/u;
 
 const INVALID_HINT =
@@ -80,6 +84,9 @@ const WITHHELD =
 /** The reason, in a sentence, when one ear's view leaves it out. */
 const LEFT_OUT =
   "its reason names another ear or may quote another ear's value, so this ear's view leaves it out";
+/** Where the fix is, when one ear's view leaves out the hint. */
+const FIX_ELSEWHERE =
+  "frond-ear status on the daemon's host, or frond-ear doctor, gives the reason and the fix";
 
 /**
  * The refusal `error` makes, thrown while reading or checking a config file. `document` is
@@ -101,6 +108,9 @@ export function configRefusal(
       kind: "unknown_key",
       reason,
       path: error.path,
+      ...(error.suggestion === undefined
+        ? {}
+        : { suggestion: error.suggestion }),
       hint: unknownKeyHint(error),
       ears,
     };
@@ -142,20 +152,35 @@ function declaredEars(document: unknown): string[] {
     : [];
 }
 
+/** The ear a view is for, and what of the running config it may name (#155). */
+export interface ViewScope {
+  ear: string;
+  /** The running config's ears. */
+  ears: readonly string[];
+  /** This ear's channels in the running config. */
+  channels: readonly string[];
+}
+
 /**
  * What `status` says of a standing refusal (`scope` undefined), or what one ear's view says
- * (#155): `scope.ears` are the running config's ears. An ear's view always says when, how
- * often, since when, what config is in force and what a restart would do. It repeats the
- * loader's own words only where they can't be another ear's: a key path that names no other
- * ear (of the running config or the refused file); a value the loader quotes only when no
- * other ear exists. A syntax error says only where the JSON breaks (V8 quotes the file around
- * it), and an unreadable file only its error code. Fails closed: a name found anywhere in the
- * words withholds them, even where it is only part of another word.
+ * (#155). An ear's view always says when, how often, since when, what config is in force and
+ * what a restart would do. It says a syntax error only where the JSON breaks (V8 quotes the
+ * file around it, and a file that isn't JSON names no ears to check that against), and an
+ * unreadable file only its error code. While no other ear exists (in the running config or the
+ * refused file), it repeats the rest of the loader's words whole; otherwise only where they
+ * can't be another ear's:
+ * - an unknown key only when it is a setting misspelt or misplaced (the loader names the real
+ *   one: a key near no setting could be an id or a station), its words name no other ear, and
+ *   every id in them is one of this ear's own channels;
+ * - a value the loader quotes never (it can be any ear's).
+ * Fails closed: a name found anywhere in the words withholds them, even inside another word.
+ * What stays open: another ear's own word (a station's name, say) that is itself one edit or
+ * so from a real setting, written where that setting goes.
  */
 export function refusalView(
   standing: StandingRefusal,
   loadedAt: number,
-  scope?: { ear: string; ears: readonly string[] },
+  scope?: ViewScope,
 ): RefusalView {
   const { refusal } = standing;
   const words =
@@ -167,10 +192,7 @@ export function refusalView(
     standing.refusals > 1
       ? `, and has refused ${standing.refusals} reloads since ${since}`
       : "";
-  const fix =
-    words.hint === undefined
-      ? "frond-ear status on the daemon's host, or frond-ear doctor, says how"
-      : words.hint;
+  const fix = words.hint ?? FIX_ELSEWHERE;
   return {
     said: `frond-ear refused a change to its config file at ${at}${count}: ${words.reason ?? LEFT_OUT}. It is still running on the config it loaded at ${loaded}, but its next restart (a deploy, a reboot, a crash) would exit 1 on this file and the ear would go silent. Fix the file before then: ${fix}. The daemon reloads the file when it changes, and this record goes once a reload is taken.`,
     kind: refusal.kind,
@@ -192,10 +214,7 @@ function wholeWords(refusal: ConfigRefusal): Words {
   };
 }
 
-function earWords(
-  refusal: ConfigRefusal,
-  scope: { ear: string; ears: readonly string[] },
-): Words {
+function earWords(refusal: ConfigRefusal, scope: ViewScope): Words {
   const others = new Set([...scope.ears, ...refusal.ears]);
   others.delete(scope.ear);
   switch (refusal.kind) {
@@ -211,20 +230,42 @@ function earWords(
       };
     case "unknown_key": {
       const whole = wholeWords(refusal);
+      if (others.size === 0) {
+        return whole;
+      }
       const text = [whole.path, whole.reason, whole.hint].join("\n");
-      return [...others].some((name) => text.includes(name))
-        ? { withheld: WITHHELD }
-        : whole;
+      const own =
+        refusal.suggestion !== undefined &&
+        ![...others].some((name) => text.includes(name)) &&
+        (text.match(SNOWFLAKES) ?? []).every((id) =>
+          scope.channels.includes(id),
+        );
+      return own ? whole : { withheld: WITHHELD };
     }
     case "invalid":
       return others.size === 0 ? wholeWords(refusal) : { withheld: WITHHELD };
   }
 }
 
-/** What an attached session is told when a reload is refused: once per refusal. */
+/** A view's words without its times: what a session told of a refusal was told. */
+export function refusalWords(view: RefusalView): string {
+  return JSON.stringify([
+    view.kind,
+    view.path,
+    view.reason,
+    view.hint,
+    view.withheld,
+  ]);
+}
+
+/** What a session is told of a standing refusal, as its ear's view says it. */
 export function refusalNotice(view: RefusalView): Notification {
+  const fix =
+    view.hint === undefined
+      ? `${FIX_ELSEWHERE}, and ear_status (reloadRejected) says whether it still stands`
+      : "ear_status (reloadRejected) gives the fix and says whether it still stands";
   return {
-    content: `frond-ear refused a change to its config file at ${view.at}: ${view.reason ?? LEFT_OUT}. It is still running on the config it loaded at ${view.runningConfigLoadedAt}, but its next restart would exit 1 on this file and the ear would go silent. Tell whoever keeps this seat's config; ear_status (reloadRejected) gives the fix and says whether it still stands.`,
+    content: `frond-ear refused a change to its config file at ${view.at}: ${view.reason ?? LEFT_OUT}. It is still running on the config it loaded at ${view.runningConfigLoadedAt}, but its next restart would exit 1 on this file and the ear would go silent. Tell whoever keeps this seat's config; ${fix}.`,
     meta: { kind: "reload_rejected" },
   };
 }
@@ -253,11 +294,19 @@ export function reloadConfigFile(
     document = readConfigDocument(path);
     config = parseConfig(document);
   } catch (error) {
-    const told = daemon.reloadRejected(configRefusal(error, document));
-    logger.log("error", "config.reload_rejected", {
-      reason: error instanceof Error ? error.message : "unknown",
-      told,
-    });
+    const reason = error instanceof Error ? error.message : "unknown";
+    let told: number | undefined;
+    try {
+      told = daemon.reloadRejected(configRefusal(error, document));
+    } catch {
+      // Inside a timer, a throw would stop the daemon, and its restart would exit 1 on this
+      // file: the very silence #189 is for. The journal line below still says the refusal.
+    }
+    logger.log(
+      "error",
+      "config.reload_rejected",
+      told === undefined ? { reason, toldFailed: true } : { reason, told },
+    );
     return;
   }
   try {
