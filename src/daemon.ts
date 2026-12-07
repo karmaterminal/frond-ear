@@ -969,6 +969,13 @@ export class Daemon {
     if (repaired > 0) {
       this.logger.log("warn", "ear.repaired_unscheduled", { repaired });
     }
+    // Rows an inbox read or an overflow settled while their batch was unconfirmed leave it now,
+    // as its give-back would leave them (#196): a crash before the give-back leaves such rows,
+    // and a build before #196 failed every give-back, and so every attach, on them.
+    const settled = this.store.repairUnconfirmedSettled();
+    if (settled.rows > 0) {
+      this.logger.log("warn", "ear.repaired_unconfirmed_batches", settled);
+    }
     // No publish of this process owns a row yet: one left issuing never reached the station.
     const released = this.store.releaseIssuingDerived(this.clock.now());
     if (released > 0) {
