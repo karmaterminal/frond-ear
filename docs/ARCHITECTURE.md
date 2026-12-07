@@ -101,7 +101,7 @@ about that chat; only one for everything holds a notice about the whole ear. `at
 `letter` and `elective_compaction` come through (`PIERCES_SILENCE`, `src/held-notices.ts:25-30`),
 and `detached` is the shim's own. A held notice goes once what it says no longer holds
 (`heldStillTrue`, `dropOtherSessionNotes`). Canticle's notes keep canticle's mute: a withdrawal note
-for a record already pushed waits it out and goes when it lifts.
+for a record already pushed waits it out, for the hour it lives, and goes when it lifts.
 
 ## A message out
 

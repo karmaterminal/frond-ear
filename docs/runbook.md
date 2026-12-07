@@ -125,8 +125,8 @@ as its scratch and working directories; the dot rule is a backstop, not the boun
   kind, the oldest going first (counted in `notices_held_dropped.<ear>`).
 - A held notice goes once what it says no longer holds: a `digest` or `send_check` once nothing it
   names is left unacted or unconfirmed, a `reload_rejected` once a reload is taken (or at a
-  restart, which takes the config whole), and a `letter_note` or `wake_note` held for one session
-  once another takes or turns to the ear. Held notices outlast a restart and go after
+  restart, which takes the config whole), and a `wake_note`, or a `letter_note` that only named
+  held letters, held for one session once another takes or turns to the ear. Held notices outlast a restart and go after
   `limits.retentionMs`, as messages do. `notices_held.<ear>` counts each time a notice is held, a
   kind told afresh again included. A session holding another ear reads none of them through
   `inbox` with `ear`.
@@ -135,7 +135,8 @@ as its scratch and working directories; the dot rule is a backstop, not the boun
   set up for itself, `wake`, `letter` and `elective_compaction`. Canticle's notes keep canticle's
   own mute ([§8](#8-hear-binary-canticle-optional)): a record first heard during a silence for
   everything is never pushed, and a note that a record already pushed was withdrawn waits through
-  it (`ear_status`: `canticleDelivery.withdrawn`, `held: "muted"`) and goes when it lifts.
+  it (`ear_status`: `canticleDelivery.withdrawn`, `held: "muted"`) and goes when it lifts, if
+  within the hour such a note lives; past that it lapses (`withdrawn_lapsed`).
 - It can never widen past the configured mode.
 - `mode: "configured"` clears its choice.
 - The effective mode and any active choice for each chat appear in `ear_status` and `frond-ear status`.

@@ -2464,7 +2464,9 @@ export class Daemon {
   /**
    * A note held for another session than `sessionId` (SESSION_NOTES) speaks of "this session"
    * as that one: it goes once `sessionId` holds the ear, whose own notes are told it (#191). A
-   * note held for, or arriving at, a session whose id frond-ear doesn't know goes too.
+   * note held for, or arriving at, a session whose id frond-ear doesn't know goes too. A letter
+   * note that told a letter expired stays: that letter is gone, so nothing would tell it again,
+   * and an expiry is no one session's news.
    */
   private dropOtherSessionNotes(
     ear: string,
@@ -2473,7 +2475,9 @@ export class Daemon {
     this.heldNotices.drop(
       ear,
       SESSION_NOTES,
-      (item) => item.session === null || item.session !== sessionId,
+      (item) =>
+        (item.session === null || item.session !== sessionId) &&
+        !(item.kind === "letter_note" && item.meta.expired !== "0"),
     );
   }
 
@@ -5981,7 +5985,8 @@ export class Daemon {
    * Whether a held notice still says something true (#191). A digest names messages an earlier
    * attach was offered and nobody acted on, and an unconfirmed-sends check names sends not yet
    * confirmed: once none of its chats has any left (an ack, a reply, a resent reply settled
-   * them), it says nothing that holds, and it goes as a held message settled would.
+   * them), it says nothing that holds, and it goes as a held message settled would. A send being
+   * resent is still unconfirmed until that resend is.
    */
   private heldStillTrue(ear: string): (notice: HeldNotice) => boolean {
     let unacted: Set<string> | undefined;
@@ -6003,7 +6008,7 @@ export class Daemon {
       if (notice.kind === "send_check") {
         unconfirmed ??= new Set(
           this.store
-            .ambiguousSends(this.sendsInFlight)
+            .ambiguousSends(new Set())
             .filter((sent) => sent.sessionEar === ear)
             .map((sent) => sent.chatId),
         );

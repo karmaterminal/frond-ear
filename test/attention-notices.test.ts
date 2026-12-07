@@ -540,13 +540,13 @@ test("the kinds that come through a silence are exactly the named ones, and the 
   // Canticle's notes keep canticle's own mute, and the docs say what that does (review of c65c347, F1).
   assert.match(
     entry,
-    /`kind="canticle"` notes keep canticle's own mute[^\n]*withdrawn[^\n]*goes when it lifts/u,
+    /`kind="canticle"` notes keep canticle's own mute[^\n]*withdrawn[^\n]*goes when it lifts, if that is within the hour/u,
   );
   const tool = TOOLS.find((item) => item.name === "set_attention")!;
   assert.match(tool.description, /frond-ear's own notices/u);
   assert.match(
     tool.description,
-    /record already pushed to you was withdrawn waits and goes when it lifts/u,
+    /record already pushed to you was withdrawn waits and goes when it lifts, if within the hour it lives/u,
   );
 });
 
@@ -900,6 +900,96 @@ test("a session holding another ear reads none of this ear's held notices throug
     const cli = s.h.attach(undefined, { role: "cli" });
     const host = await s.h.call(cli, "inbox", { ear: "bravo" });
     assert.match(host.text, /kind="reload_rejected"/u);
+  } finally {
+    s.h.dispose();
+  }
+});
+
+// ---- the confirm pass on 1832079 -------------------------------------------------------------
+
+test("a held letter note that told a letter expired outlasts a session change: nothing would tell it again", async () => {
+  const B2 = "bbbbbbbb-2222-2222-3333-444444444444";
+  const s = setup();
+  try {
+    const b = s.h.attach("scribe", { sessionId: B });
+    await s.h.call(b, "leave_letter", {
+      reason: "seam",
+      body: "B's thoughts",
+      expires_in_seconds: 60,
+    });
+    await s.h.call(b, "set_attention", { mode: "silent" });
+    s.h.clock.advance(120_000);
+    const cli = s.h.attach(undefined, { role: "cli" });
+    await cli.send({
+      type: "release",
+      id: 1,
+      ear: "scribe",
+      sessionId: B,
+      source: "compact",
+    });
+    assert.deepEqual(
+      (await held(s.h, b)).map((notice) => notice.kind),
+      ["letter_note"],
+    );
+    // B's /clear: the ear turns to B2, and B2's SessionStart releases.
+    await b.send({ type: "session", sessionId: B2 });
+    await cli.send({
+      type: "release",
+      id: 2,
+      ear: "scribe",
+      sessionId: B2,
+      source: "clear",
+    });
+    assert.deepEqual(
+      (await held(s.h, b)).map((notice) => notice.kind),
+      ["letter_note"],
+    );
+    const inbox = await s.h.call(b, "inbox", {});
+    assert.match(inbox.text, /letter 1 expired unsettled/u);
+  } finally {
+    s.h.dispose();
+  }
+});
+
+test("a held check of unconfirmed sends stays while their resend is in flight", async () => {
+  const s = setup();
+  try {
+    const a = s.h.attach("scribe", { sessionId: A });
+    await s.h.call(a, "set_attention", { mode: "silent" });
+    const discordSend = s.h.rest.sendMessage.bind(s.h.rest);
+    s.h.rest.sendMessage = async (...args) => {
+      await discordSend(...args);
+      throw new TypeError("fetch failed");
+    };
+    await s.h.call(a, "reply", { chat_id: CHANNEL, text: "on my way" });
+    const again = s.h.attach("scribe", { sessionId: A });
+    // The resend hangs, then fails without a definite answer: still unconfirmed.
+    let fail = () => {};
+    s.h.rest.sendMessage = () =>
+      new Promise((_, reject) => {
+        fail = () => reject(new TypeError("fetch failed"));
+      });
+    await again.send({
+      type: "call",
+      id: 9_001,
+      tool: "reply",
+      args: { chat_id: CHANNEL, text: "on my way" },
+    });
+    assert.deepEqual(
+      (await held(s.h, again)).map((notice) => notice.kind),
+      ["send_check"],
+      "listed while the resend is in flight",
+    );
+    fail();
+    await settled();
+    const resent = again.connection.results().find((item) => item.id === 9_001);
+    assert.equal(resent?.ok, false);
+    assert.deepEqual(
+      (await held(s.h, again)).map((notice) => notice.kind),
+      ["send_check"],
+    );
+    const inbox = await s.h.call(again, "inbox", {});
+    assert.match(inbox.text, /kind="send_check"/u);
   } finally {
     s.h.dispose();
   }
