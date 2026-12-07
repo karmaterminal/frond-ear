@@ -20,6 +20,13 @@ import {
   runtimeOptions,
 } from "./config.ts";
 import { reloadConfigFile } from "./config-reload.ts";
+import {
+  allowExtensionIn,
+  copilotHome,
+  EXTENSION_NAME,
+  resolveLaneDir,
+  type AllowResult,
+} from "./copilot-permissions.ts";
 import { watchConfigFile } from "./config-watch.ts";
 import {
   canticleViews,
@@ -87,9 +94,13 @@ usage:
                                       can reach the daemon socket can ask for any ear's view
   frond-ear send --chat <id> <text…>  post text as the daemon's bot, from a script (e.g. an alert); only to
                                       chats an ear serves; marks nothing seen; exit 0 once Discord confirmed it
-  frond-ear copilot-extension --ear <name> [--dir <path>]
+  frond-ear copilot-extension --ear <name> [--dir <path>] [--allow-in <dir>]…
                                       install the Copilot CLI extension for an ear
-                                      (default dir $COPILOT_HOME/extensions/frond-ear; run copilot --experimental)
+                                      (default dir $COPILOT_HOME/extensions/frond-ear; run copilot --experimental).
+                                      --allow-in pre-allows its launch in a lane dir, so an unattended
+                                      Copilot session doesn't stop at the consent dialog (#198): merged
+                                      into $COPILOT_HOME/permissions-config.json, refused while Copilot
+                                      holds its lock. Tool calls still ask (README)
   frond-ear quota [--json]            this Claude seat's subscription quota (CLAUDE_CONFIG_DIR): weekly and
                                       5-hour use, reset, level ok|burn|near|exhausted|unknown; read-only, the
                                       token goes only to api.anthropic.com. The pressure hook says the level
@@ -1080,7 +1091,11 @@ function runTap(argv: string[]): void {
 function runCopilotExtension(argv: string[]): void {
   const { values } = parseArgs({
     args: argv,
-    options: { ear: { type: "string" }, dir: { type: "string" } },
+    options: {
+      ear: { type: "string" },
+      dir: { type: "string" },
+      "allow-in": { type: "string", multiple: true },
+    },
   });
   const env = process.env;
   const ear = values.ear ?? env.FROND_EAR_EAR;
@@ -1098,15 +1113,42 @@ function runCopilotExtension(argv: string[]): void {
       "extensions",
       "frond-ear",
     );
+  // --allow-in (#198): pre-allow the extension's launch in each lane dir, before anything
+  // is installed, so a refusal (a non-directory, Copilot's lock, a file it can't merge
+  // into) leaves everything as it was.
+  let allowed: AllowResult | undefined;
+  try {
+    const lanes = (values["allow-in"] ?? []).map((lane) =>
+      resolveLaneDir(lane),
+    );
+    if (lanes.length > 0) {
+      allowed = allowExtensionIn(copilotHome(env), lanes);
+    }
+  } catch (error) {
+    process.stderr.write(
+      `frond-ear copilot-extension: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+    process.exitCode = 1;
+    return;
+  }
   const source = join(import.meta.dirname, "..", "copilot-extension");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   for (const file of ["core.mjs", "extension.mjs"]) {
     copyFileSync(join(source, file), join(dir, file));
   }
   const tcp = tcpTarget(env);
+  const configFile = join(dir, "config.json");
+  // Lane dirs recorded by earlier installs stay recorded: doctor checks each (#198).
+  const allowIn = [
+    ...new Set([
+      ...recordedAllowIn(configFile),
+      ...(allowed ? [...allowed.added, ...allowed.already] : []),
+    ]),
+  ];
   const config = {
     ear,
     tools: toolsForTarget("copilot-extension", TOOLS),
+    ...(allowIn.length > 0 ? { allowIn } : {}),
     ...(tcp
       ? {
           tcp,
@@ -1116,7 +1158,6 @@ function runCopilotExtension(argv: string[]): void {
         }
       : { socket: defaultSocketPath(env) }),
   };
-  const configFile = join(dir, "config.json");
   writeFileSync(configFile, `${JSON.stringify(config, null, 2)}\n`, {
     mode: 0o600,
   });
@@ -1127,6 +1168,34 @@ function runCopilotExtension(argv: string[]): void {
     `installed frond-ear Copilot extension for ear "${ear}" in ${dir}\n` +
       `set ears.${ear}.target to "copilot-extension" in the daemon config, then start: copilot --experimental\n`,
   );
+  if (allowed) {
+    for (const lane of allowed.added) {
+      process.stdout.write(`allowed ${EXTENSION_NAME} to launch in ${lane}\n`);
+    }
+    for (const lane of allowed.already) {
+      process.stdout.write(
+        `already allowed ${EXTENSION_NAME} to launch in ${lane}\n`,
+      );
+    }
+    process.stdout.write(
+      `read back from ${allowed.file}:\n${JSON.stringify(allowed.readBack, null, 2)}\n` +
+        "tool calls still ask for approval: see the README's Copilot section for unattended lanes\n",
+    );
+  }
+}
+
+/** The lane dirs an earlier install recorded in this config.json, if it reads. */
+function recordedAllowIn(configFile: string): string[] {
+  try {
+    const recorded = (
+      JSON.parse(readFileSync(configFile, "utf8")) as { allowIn?: unknown }
+    ).allowIn;
+    return Array.isArray(recorded)
+      ? recorded.filter((item): item is string => typeof item === "string")
+      : [];
+  } catch {
+    return [];
+  }
 }
 
 /** What a coverage open failure may say: SQLite's fixed word, or the error's kind. Never its text. */

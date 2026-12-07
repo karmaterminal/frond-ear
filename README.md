@@ -168,6 +168,17 @@ An ear can feed a Copilot CLI session instead (`target: "copilot-extension"`). A
 
 **Letters on Copilot CLI (#177 C1).** Copilot CLI has no post-compaction hook: its `sessionStart` doesn't fire after `/compact`, and `preCompact` only notifies. So no hook brings letters back. Instead, the extension tails its own session's `$COPILOT_HOME/session-state/<sessionId>/events.jsonl` from its end while that session holds the ear. On a `session.compaction_complete` row with `success: true`, `outcome: "applied"` and a `compactionAttemptId`, it sends the daemon the same `release` (source `compact`, this session's id) that a Claude Code `SessionStart` hook sends. The letters then arrive as `kind="letter"` events through the extension's own push. Each attempt id is released at most once. Rows already in the file when the watcher starts, rows it can't parse, and other sessions' directories are never read as a compaction. The watcher runs only while this session holds the ear on a live daemon connection, and starts again only on a fresh attach. If the file can't be read, the watcher stops, and `ear_status` says why under `copilotLetters`. No hook setup is needed for this. The Claude Code hooks above are not used on Copilot. The [runbook](docs/runbook.md#letters-on-copilot-cli-177-c1) has the rest.
 
+**Unattended Copilot lanes (#198).** Since 1.0.122, Copilot asks before it launches the extension ("Launch extension `user:frond-ear`?"). A lane nobody watches stops at that dialog and never attaches. `copilot-extension --ear <name> --allow-in <dir>` (repeatable) pre-allows the launch in each lane's work dir. It merges the same entry that Copilot's own "always allow in this repo" writes (`extension-permission-access` for `user:frond-ear`) into `$COPILOT_HOME/permissions-config.json`, and only for that directory, never "any folder":
+
+- The dir is resolved to its absolute real path, and a non-directory is refused.
+- Other locations and entries are kept, and an entry already there isn't added twice.
+- The file is written atomically at 0600 and read back.
+- While `permissions-config.json.transaction.lock` exists, the command refuses and installs nothing, because a Copilot session may be writing.
+
+The dirs are recorded in the extension's `config.json`, and `doctor` reports any recorded dir that has lost its entry (advisory).
+
+**Tool calls still ask, and frond-ear doesn't pre-approve them.** Copilot has no narrow approval for an extension's tools. Each tool's first call (`ack`, `ear_status`, `reply`, `leave_letter`, …) asks, and its "approve for the rest of the session" isn't saved. `--allow-tool` patterns don't match extension tools (#198's readback). The only switch that skips those prompts is `--allow-all-tools` (or `--allow-all`), which approves _every_ tool, shell and file writes included. So an unattended lane's owner must choose explicitly. Either run the lane attended for its tool approvals, or start it with `--allow-all-tools` **plus** `--deny-tool` rules for what it must never do. Deny wins over every allow. frond-ear never sets `--allow-all-tools`, and no install or default turns it on.
+
 ## Docs
 
 - [`docs/onboarding.md`](docs/onboarding.md): every config field, what `init` writes and what stays manual, what `doctor` checks, and onboarding by an agent.

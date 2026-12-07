@@ -475,6 +475,7 @@ async function withDaemon(
   ) => Promise<void>,
   mutate: (parsed: ReturnType<typeof parseConfig>) => void = () => {},
   transport: "unix" | "tcp" = "unix",
+  extraEnv: NodeJS.ProcessEnv = {},
 ): Promise<void> {
   const directory = temp();
   const configPath = join(directory, "frond-ear.json");
@@ -488,8 +489,10 @@ async function withDaemon(
   // mode the address is known only once listening, so the env is filled in after.
   const tcpTokenPath = join(directory, "tcp-token");
   writeFileSync(tcpTokenPath, `${TCP_TOKEN}\n`, { mode: 0o600 });
-  const env: NodeJS.ProcessEnv =
-    transport === "unix" ? { FROND_EAR_SOCKET: socketPath } : {};
+  const env: NodeJS.ProcessEnv = {
+    ...(transport === "unix" ? { FROND_EAR_SOCKET: socketPath } : {}),
+    ...extraEnv,
+  };
   const h = harness(parsed, {
     gatewayStatus: () => ({ state: "connected" }),
     env,
@@ -632,6 +635,134 @@ test("doctor: a copilot-extension ear gets Copilot advice, never Claude setup", 
     assert.doesNotMatch(warning, CLAUDE_ADVICE);
     assert.doesNotMatch(warning, /Claude Code/u);
   });
+});
+
+/** A Copilot home whose frond-ear extension recorded `allowIn`, and the permissions Copilot keeps. */
+function copilotLaneHome(
+  ear: string,
+  allowIn: string[] | undefined,
+  allowed: string[],
+): { home: string; dispose(): void } {
+  const home = temp();
+  mkdirSync(join(home, "extensions", "frond-ear"), { recursive: true });
+  writeFileSync(
+    join(home, "extensions", "frond-ear", "config.json"),
+    JSON.stringify({ ear, tools: [], ...(allowIn ? { allowIn } : {}) }),
+  );
+  writeFileSync(
+    join(home, "permissions-config.json"),
+    JSON.stringify({
+      locations: Object.fromEntries(
+        allowed.map((dir) => [
+          dir,
+          {
+            tool_approvals: [
+              { kind: "shell", command: "ls" },
+              {
+                kind: "extension-permission-access",
+                extensionName: "user:frond-ear",
+              },
+            ],
+          },
+        ]),
+      ),
+    }),
+  );
+  return {
+    home,
+    dispose: () => rmSync(home, { recursive: true, force: true }),
+  };
+}
+
+test("doctor: a copilot ear's recorded lane dir without the launch allow is an advisory (#198)", async () => {
+  const config = {
+    ...CONFIG_JSON,
+    ears: {
+      scribe: { ...CONFIG_JSON.ears.scribe, target: "copilot-extension" },
+    },
+  };
+  const lanes = copilotLaneHome(
+    "scribe",
+    ["/lanes/beacon", "/lanes/esper"],
+    ["/lanes/beacon", "/elsewhere"],
+  );
+  try {
+    await withDaemon(
+      config,
+      async (_h, run) => {
+        const report = await run();
+        assert.equal(report.code, 0, "advisory only");
+        const check = report.byName("ear scribe: extension launch pre-allowed");
+        assert.equal(check.ok, false);
+        assert.equal(check.required, false);
+        assert.match(check.detail, /\/lanes\/esper/u);
+        assert.doesNotMatch(check.detail, /\/lanes\/beacon/u);
+        assert.match(
+          check.hint ?? "",
+          /copilot-extension --ear scribe --allow-in \/lanes\/esper/u,
+        );
+      },
+      () => {},
+      "unix",
+      { COPILOT_HOME: lanes.home },
+    );
+  } finally {
+    lanes.dispose();
+  }
+});
+
+test("doctor: a copilot ear whose recorded lane dirs are all allowed passes; none recorded, no check (#198)", async () => {
+  const config = {
+    ...CONFIG_JSON,
+    ears: {
+      scribe: { ...CONFIG_JSON.ears.scribe, target: "copilot-extension" },
+    },
+  };
+  const allowed = copilotLaneHome(
+    "scribe",
+    ["/lanes/beacon"],
+    ["/lanes/beacon"],
+  );
+  const unrecorded = copilotLaneHome("scribe", undefined, []);
+  const otherEar = copilotLaneHome("someone", ["/lanes/x"], []);
+  try {
+    for (const [lanes, expect] of [
+      [allowed, true],
+      [unrecorded, undefined],
+      [otherEar, undefined],
+    ] as const) {
+      await withDaemon(
+        config,
+        async (_h, run) => {
+          const report = await run();
+          const check = report.checks.find(
+            (item) => item.name === "ear scribe: extension launch pre-allowed",
+          );
+          assert.equal(check?.ok, expect, JSON.stringify(report.checks));
+        },
+        () => {},
+        "unix",
+        { COPILOT_HOME: lanes.home },
+      );
+    }
+    // A claude-channel ear never gets it.
+    await withDaemon(
+      CONFIG_JSON,
+      async (_h, run) => {
+        const report = await run();
+        assert.ok(
+          !report.checks.some((item) =>
+            item.name.endsWith("extension launch pre-allowed"),
+          ),
+        );
+      },
+      () => {},
+      "unix",
+      { COPILOT_HOME: allowed.home },
+    );
+  } finally {
+    for (const lanes of [allowed, unrecorded, otherEar]) lanes.dispose();
+  }
 });
 
 test("doctor: a copilot-extension ear on a TCP daemon is told a TCP reinstall, never a socket one (#40 review)", async () => {

@@ -593,6 +593,70 @@ Copilot writes about 0.1 s after the compaction ends.
 - Letters printed into the summary (`precompact --hook`) and `hold_compaction` don't work on
   Copilot: its `preCompact` hook only notifies.
 
+### Unattended Copilot lanes: launch consent and tool approvals (#198)
+
+Since Copilot CLI 1.0.122, starting Copilot with the extension installed asks first: "Launch
+extension `user:frond-ear`? This extension will run arbitrary code on your machine." A lane that
+nobody watches (a beacon or esper started by Temporal, say) stops there and never attaches.
+
+**Launch: pre-allow it per lane dir.**
+
+```
+node src/cli.ts copilot-extension --ear <name> --allow-in /path/to/lane [--allow-in /path/to/other-lane]
+```
+
+This merges the entry that Copilot's own "always allow in this repo" option writes into
+`$COPILOT_HOME/permissions-config.json`. It was read off a live 1.0.122 on #198, and with it the
+extension launched with no prompt in that directory:
+
+```json
+{
+  "locations": {
+    "/path/to/lane": {
+      "tool_approvals": [
+        {
+          "kind": "extension-permission-access",
+          "extensionName": "user:frond-ear"
+        }
+      ]
+    }
+  }
+}
+```
+
+- **Only the dirs named.** Never "any folder". Each `<dir>` is resolved to its absolute real
+  path (symlinks followed), and anything that isn't a directory is refused. Pass the directory the
+  lane starts Copilot in. If that is inside a git repository, Copilot may look the allow up by the
+  repository's root, as the dialog's "this repo" suggests; check it live, and pass the root if so.
+- **A merge, never an overwrite.** Other locations, other approval kinds and other keys are
+  kept. An entry already there isn't added again. A file this command can't read whole (not
+  JSON, or not the shape above) is refused rather than rewritten.
+- **Atomic, 0600, read back.** It writes a temp file and renames it over, then reads the file back
+  and prints each lane's location. A dir missing from the readback is an error.
+- **Not while Copilot writes.** While `permissions-config.json.transaction.lock` exists, it refuses
+  with "a Copilot session may be writing; stop it first", before installing anything. It checks
+  again just before the rename.
+- **Recorded for doctor.** The resolved dirs go into the extension's `config.json` (`allowIn`), and
+  a later reinstall keeps them. For a `copilot-extension` ear, `doctor` reads that list and
+  `permissions-config.json` from the same `$COPILOT_HOME`. It reports, as advisory, each recorded
+  dir with no launch entry, with the command that restores it. No dirs recorded, no check.
+
+**Tool approvals: no narrow pre-approval exists.** Each extension tool's first call in a
+session asks ("Run extension tool `ack`"). It offers only _Yes_ or _Yes, and approve for the rest
+of the session_, and neither is saved. `copilot help permissions` documents only `shell(…)`,
+`write(…)`, `read(…)` and `url(…)` patterns, and none of `--allow-tool ack`,
+`--allow-tool 'frond-ear(ack)'` or `--allow-tool 'extension(user:frond-ear)'` stopped the prompt
+(#198). The only switch that does is `--allow-all-tools` (or `--allow-all`), which approves every
+tool, including shell commands and file writes. So each unattended lane's owner chooses, explicitly:
+
+1. run the lane attended until its tools are approved for the session; or
+2. start it with `--allow-all-tools` **and** `--deny-tool` rules for everything the lane must never
+   do. Deny rules win over every allow, per `copilot help permissions`.
+
+frond-ear builds no flag for this, sets no default, and never adds `--allow-all-tools` itself. An
+upstream extension-tool approval kind would make a narrow pre-approval possible; until then,
+choice 2 is a decision about the lane's whole tool surface, not about frond-ear.
+
 ### Elective compaction: a session takes its compaction at a seam it chooses (#176)
 
 Letters carry threads across a compaction, and a hold puts one off. Neither lets a session
@@ -2492,6 +2556,7 @@ Start with `node src/cli.ts doctor`, with `FROND_EAR_CONFIG` and `DISCORD_BOT_TO
 | `attached: false` while the session runs      | `FROND_EAR_EAR` names an ear the config does not have; the shim logs `unknown ear` to Claude Code's MCP log. Register it with the ear's name from the config (§2).                                                                                              |
 | `registered: false` on a Copilot ear          | The extension is not installed for that ear, or Copilot was started without `--experimental`. If the ear is attached, look in the Copilot session for `frond-ear: could not deliver batch` (a refused push).                                                    |
 | Copilot tools are stale after an upgrade      | The install copies the tool schemas: an old one lacks newer tools, or (before #30) takes a numeric `batch_id`. Re-run `node src/cli.ts copilot-extension --ear <name>` with the daemon's socket or TCP env (§1).                                                |
+| Copilot lane stuck at "Launch extension"      | Copilot 1.0.122+ asks before it launches the extension. Pre-allow the lane dir: `copilot-extension --ear <name> --allow-in <dir>` (§ Unattended Copilot lanes); `doctor` names a recorded dir that lost it.                                                     |
 | Shim reports "daemon is not reachable"        | The daemon isn't running, or the shim's `FROND_EAR_SOCKET` doesn't match the daemon's.                                                                                                                                                                          |
 | Daemon exits with close code 4014             | Message Content Intent is not enabled for the bot.                                                                                                                                                                                                              |
 | Daemon exits with close code 4004             | The bot token is wrong.                                                                                                                                                                                                                                         |

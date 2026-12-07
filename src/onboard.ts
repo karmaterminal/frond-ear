@@ -19,6 +19,7 @@ import { parseArgs } from "node:util";
 import {
   CLI,
   DELIVERY_PROOF,
+  installerEnv,
   LAUNCH_FLAG,
   shellWord,
   targetAdvice,
@@ -34,6 +35,12 @@ import {
   type Config,
 } from "./config.ts";
 import { UnknownConfigKeyError, unknownKeyHint } from "./config-keys.ts";
+import {
+  copilotHome,
+  laneDirsWithoutLaunch,
+  permissionsFile,
+  recordedLaneDirs,
+} from "./copilot-permissions.ts";
 import { instructionsLayout, MCP_INSTRUCTIONS_CAP } from "./render.ts";
 import type { Mode } from "./types.ts";
 
@@ -986,6 +993,11 @@ function earChecks(ear: StatusEar, env: NodeJS.ProcessEnv): Check[] {
       detail: `target ${String(ear.target)} is not supported by this doctor (claude-channel and copilot-extension are; copilot-sdk and claude-monitor are reserved, not built): no attach or delivery advice`,
     });
   }
+  // Before the attach gate: a lane stuck at Copilot's launch dialog never attaches.
+  const lanes = laneLaunchCheck(ear, env);
+  if (lanes) {
+    checks.push(lanes);
+  }
   if (!ear.attached) {
     return checks;
   }
@@ -1017,6 +1029,45 @@ function earChecks(ear: StatusEar, env: NodeJS.ProcessEnv): Check[] {
     });
   }
   return checks;
+}
+
+/**
+ * A copilot-extension ear's lane dirs (#198): the ones `copilot-extension --allow-in`
+ * recorded in this host's extension config.json, each of which needs the launch entry in
+ * Copilot's permissions-config.json, or an unattended session there stops at the consent
+ * dialog. Advisory, and only for dirs an install recorded: none recorded, no check.
+ */
+function laneLaunchCheck(
+  ear: StatusEar,
+  env: NodeJS.ProcessEnv,
+): Check | undefined {
+  if (ear.target !== "copilot-extension") {
+    return undefined;
+  }
+  const home = copilotHome(env);
+  const lanes = recordedLaneDirs(home, ear.name);
+  if (!lanes) {
+    return undefined;
+  }
+  const { missing, unreadable } = laneDirsWithoutLaunch(home, lanes);
+  const name = `ear ${ear.name}: extension launch pre-allowed`;
+  if (missing.length === 0) {
+    return {
+      name,
+      ok: true,
+      required: false,
+      detail: `Copilot launches the extension with no prompt in ${lanes.length} recorded lane dir${lanes.length === 1 ? "" : "s"}`,
+    };
+  }
+  return {
+    name,
+    ok: false,
+    required: false,
+    detail: `no launch allow in ${permissionsFile(home)} for ${missing.join(", ")}${unreadable ? ` (${unreadable})` : ""}: an unattended Copilot session there stops at the "Launch extension" dialog and never attaches`,
+    // The installer's own transport env (a reinstall without it could disconnect a TCP ear,
+    // #40), and this home, so the allow lands where doctor read.
+    hint: `stop any Copilot session using ${home}, then: ${env.COPILOT_HOME ? `COPILOT_HOME=${shellWord(env.COPILOT_HOME)} ` : ""}${installerEnv(env)}${shellWord(process.execPath)} ${shellWord(CLI)} copilot-extension --ear ${ear.name}${missing.map((dir) => ` --allow-in ${shellWord(dir)}`).join("")}`,
+  };
 }
 
 /**
