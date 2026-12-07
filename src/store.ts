@@ -4038,7 +4038,10 @@ export class EventStore {
 
   /**
    * Gives back every batch of the ear the host never confirmed, in one transaction. A
-   * Discord batch's events are queued again. A canticle push's claim goes whole, as a
+   * Discord batch's events are queued again by their wake, then narrowed to their chat's
+   * mode now (`modeOf`, #193) as `narrowPending` narrows rows already waiting: a silence
+   * chosen since the push holds them inbox-only, mentions keeps the unaddressed as
+   * context, and nothing is promoted. A canticle push's claim goes whole, as a
    * push no connection took gives it back (#161): its custody rows and tombstones go, the
    * tombstones of refreshes that collapsed into it too, so its records can be pushed
    * again while they are on air; the delivery cursor goes back to before the first such
@@ -4046,16 +4049,19 @@ export class EventStore {
    * push's, which names no chat. Returns how many batches it gave back and, for each
    * canticle push, its record identities and those of the refreshes collapsed into it.
    */
-  public revertUnconfirmed(ear: string): {
+  public revertUnconfirmed(
+    ear: string,
+    modeOf?: (chatId: string) => Mode | undefined,
+  ): {
     batches: number;
     canticle: CanticleReverted[];
   } {
     return this.transaction(() => {
       const batches = this.database
         .prepare(
-          "SELECT id, kind FROM batches WHERE ear = ? AND offered_at IS NULL ORDER BY id",
+          "SELECT id, kind, chat_id AS chatId FROM batches WHERE ear = ? AND offered_at IS NULL ORDER BY id",
         )
-        .all(ear) as Array<{ id: number; kind: string }>;
+        .all(ear) as Array<{ id: number; kind: string; chatId: string }>;
       const now = this.clock.now();
       const canticle: CanticleReverted[] = [];
       const pushes = batches.filter((batch) => batch.kind === "canticle");
@@ -4114,6 +4120,17 @@ export class EventStore {
           )
           .run(now, now, batch.id);
         this.database.prepare("DELETE FROM batches WHERE id = ?").run(batch.id);
+      }
+      const chats = new Set(
+        batches
+          .filter((batch) => batch.kind !== "canticle")
+          .map((batch) => batch.chatId),
+      );
+      for (const chatId of chats) {
+        const mode = modeOf?.(chatId);
+        if (mode) {
+          this.narrowPending(ear, chatId, mode);
+        }
       }
       return { batches: batches.length, canticle };
     });

@@ -1964,12 +1964,15 @@ export class Daemon {
   }
 
   /**
-   * Gives back every batch the host never confirmed to this ear: Discord events queue
-   * again, and a canticle push's claim goes back so its records wait again while they
-   * are on air (#161). Returns how many batches.
+   * Gives back every batch the host never confirmed to this ear: Discord events wait
+   * again as the chat's effective mode says now, so a silence or mentions chosen since the
+   * push holds them as it holds what comes in (#193), and a canticle push's claim goes
+   * back so its records wait again while they are on air (#161). Returns how many batches.
    */
   private revertUnconfirmed(ear: string): number {
-    const { batches, canticle } = this.store.revertUnconfirmed(ear);
+    const { batches, canticle } = this.store.revertUnconfirmed(ear, (chatId) =>
+      this.effectiveMode(ear, chatId),
+    );
     try {
       this.canticle?.reverted(ear, canticle);
     } catch (error) {
