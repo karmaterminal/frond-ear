@@ -38,6 +38,14 @@ export interface PressureSource {
    */
   readonly from: "transcript-hook" | "events-jsonl";
   /**
+   * Whether the session itself is warned at a band. Claude Code's hooks print the band
+   * line (PostToolUse, UserPromptSubmit) and the Stop nudge into the session's own
+   * context, which starts no turn. On Copilot CLI an enqueued push starts a turn, so the
+   * extension pushes no warning: the report and ear_status.pressure's bands are visible to
+   * peers and to ear_status, and the session is never told (🌿 on #200).
+   */
+  readonly warnings: "hook-output" | "none";
+  /**
    * Whether `idleCompactDueAt` means anything: Claude Code compacts an idle session on
    * its one-hour prompt cache (IDLE_COMPACT, src/daemon.ts). Nothing says Copilot CLI
    * does, so its ears show none rather than Claude's forecast.
@@ -67,7 +75,11 @@ export const TARGET_CAPABILITIES: Readonly<
       via: "session-start-hook",
       when: "when the seat's SessionStart hook runs frond-ear release",
     },
-    pressure: { from: "transcript-hook", idleCompactForecast: true },
+    pressure: {
+      from: "transcript-hook",
+      warnings: "hook-output",
+      idleCompactForecast: true,
+    },
     holdCompaction: true,
     requestCompaction: true,
   },
@@ -77,7 +89,11 @@ export const TARGET_CAPABILITIES: Readonly<
       via: "events-jsonl-push",
       when: "when the frond-ear Copilot extension reads the compaction's session.compaction_complete row in this session's events.jsonl and asks for the release (Copilot CLI has no post-compaction hook)",
     },
-    pressure: { from: "events-jsonl", idleCompactForecast: false },
+    pressure: {
+      from: "events-jsonl",
+      warnings: "none",
+      idleCompactForecast: false,
+    },
     holdCompaction: {
       no: "Copilot CLI's preCompact hook only notifies and can't block a compaction, so nothing could enforce a hold (#177)",
     },

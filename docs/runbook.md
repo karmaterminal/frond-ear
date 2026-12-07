@@ -1034,10 +1034,17 @@ these, each by its `data` key:
 
 The compaction row counts only when applied, as for letters. Each reading goes to the daemon
 through the same `pressure` report the Claude hook sends, with its band from `pressureBands` in
-the extension's `config.json`. The installer writes the hook's default bands there. So
-`ear_status.pressure` shows a Copilot ear as it shows a Claude one, except that
-`idleCompactDueAt` is always `null`: that forecast is Claude Code's one-hour idle compaction, and
-nothing says Copilot does the same.
+the extension's `config.json`. The installer writes the hook's default bands there. So the
+report and `ear_status.pressure`'s bands are the same as for a Claude ear, and peers and
+`ear_status` can see them. There are two differences:
+
+- **No in-session band warning.** A Claude session reads its band line (`PostToolUse`,
+  `UserPromptSubmit`) and its Stop nudge because the hooks print them into its own context,
+  which starts no turn. On Copilot CLI an enqueued push starts a turn, so the extension pushes
+  no warning. The session isn't told when it crosses a band; it can call `ear_status`. The
+  target's `pressure.warnings` is `none` (`src/targets.ts`).
+- **`idleCompactDueAt` is always `null`.** That forecast is Claude Code's one-hour idle
+  compaction, and nothing says Copilot does the same.
 
 - **Unknown until read.** Before any reading, the extension reports nothing:
   `ear_status.pressure` is `null`, and the extension's own `copilotPressure` says
@@ -1051,11 +1058,12 @@ nothing says Copilot does the same.
   rule now applies to letters.
 - **Only while the session holds the ear.** On any loss of the holder state (as for letters),
   the extension stops reading and forgets the size, since a compaction it missed could have
-  made it wrong. It keeps the last boundary. A fresh attach reports anew.
+  made it wrong. A fresh attach starts with the boundary unknown, too: the reader starts at
+  the file's end and can't see a compaction from while it was stopped. Until the next
+  compaction row, each report carries `boundary: null`, so fresh tokens are never paired with
+  an old boundary.
 - **Without `session.on`**, the gauge moves only at compactions. `copilotPressure.live` says
   which: `session.usage_info`, `not offered`, or `off` while not attached.
-- **No in-session line.** Unlike the Claude hook, the extension doesn't push a band line or a
-  Stop nudge into the session. Doing so would start a turn, so it's left for a later step.
 - **One known lag:** if a live reading taken after a compaction reaches the extension before the
   compaction's row does, the new boundary reaches the daemon only with the next reading. The
   daemon refuses a report that ties the time it keeps but says something else.

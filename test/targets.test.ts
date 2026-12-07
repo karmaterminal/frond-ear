@@ -102,10 +102,14 @@ test("targets: letters come back by the SessionStart hook on claude-channel and 
 test("targets: pressure comes from the transcript hook on claude-channel and from events.jsonl on copilot-extension, with Claude's idle forecast only for Claude (#177 C3)", () => {
   assert.deepEqual(TARGET_CAPABILITIES["claude-channel"].pressure, {
     from: "transcript-hook",
+    warnings: "hook-output",
     idleCompactForecast: true,
   });
+  // Copilot gets the same report and ear_status bands, but no warning in the session:
+  // an enqueued push would start a turn (🌿 on #200).
   assert.deepEqual(TARGET_CAPABILITIES["copilot-extension"].pressure, {
     from: "events-jsonl",
+    warnings: "none",
     idleCompactForecast: false,
   });
   assert.equal(idleCompactForecast("claude-channel"), true);

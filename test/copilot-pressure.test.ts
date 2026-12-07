@@ -305,6 +305,88 @@ test("copilot pressure: losing the holder state stops the readings and forgets t
   );
 });
 
+test("copilot pressure: a reattach resets the boundary to unknown: a compaction missed while disconnected never pairs fresh tokens with the old boundary (🌿 on #200)", async (t) => {
+  const { home, events } = copilotHome(t);
+  const file = events("sess-a");
+  const { ext, daemon, fake, own } = await attached(t, {
+    home,
+    reconnectMs: 5,
+  });
+  await watching(ext);
+  const t0 = Date.now() - 20_000;
+  appendFileSync(
+    file,
+    compactionComplete(
+      "attempt-x",
+      { postCompactionTokens: 30_000 },
+      { at: t0 },
+    ),
+  );
+  await waitFor(
+    () =>
+      latest(daemon.pressures())?.boundary === "attempt-x" ? true : undefined,
+    "boundary X reported",
+  );
+
+  // Disconnected: a compaction lands that this extension never reads.
+  own.emit("close");
+  await waitFor(
+    () => (ext.status().letters.status === "stopped" ? true : undefined),
+    "stopped on connection loss",
+  );
+  appendFileSync(
+    file,
+    compactionComplete(
+      "attempt-y",
+      { postCompactionTokens: 20_000 },
+      { at: t0 + 5_000 },
+    ),
+  );
+  await quiet();
+
+  // Reattached: the watcher starts from the file's end, so Y is never seen.
+  const again = await waitFor(
+    () =>
+      daemon.sockets.find(
+        (socket, index) =>
+          index > 0 &&
+          socket.written.some((m) => m.type === "hello" && m.role === "shim"),
+      ),
+    "reconnect hello",
+  );
+  again.line({
+    type: "welcome",
+    protocol: 1,
+    attached: true,
+    instructions: "",
+  });
+  await watching(ext);
+  assert.equal(ext.status().pressure.boundary, undefined);
+  fake.emit(usageInfo(60_000, { at: t0 + 10_000 }));
+  await waitFor(
+    () => (latest(daemon.pressures())?.tokens === 60_000 ? true : undefined),
+    "report after reattach",
+  );
+  const report = latest(daemon.pressures())!;
+  assert.equal(report.boundary, null, "unknown, never the stale attempt-x");
+  assert.equal("boundaryAt" in report, false);
+
+  // The next compaction row read gives a boundary again.
+  appendFileSync(
+    file,
+    compactionComplete(
+      "attempt-z",
+      { postCompactionTokens: 25_000 },
+      { at: t0 + 15_000 },
+    ),
+  );
+  await waitFor(
+    () =>
+      latest(daemon.pressures())?.boundary === "attempt-z" ? true : undefined,
+    "boundary Z reported",
+  );
+});
+
 test("copilot pressure: without bands in config.json nothing is reported, and the status says why", async (t) => {
   const { home, events } = copilotHome(t);
   events("sess-a");

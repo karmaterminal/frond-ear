@@ -781,6 +781,11 @@ export async function start(joinSession, config, deps = {}) {
     if (pressureOn || closed) return;
     pressureOn = true;
     reportedKey = undefined;
+    // The boundary starts unknown on every fresh attach: the reader starts at the file's
+    // end, so a compaction while it was stopped is never seen, and fresh tokens must not
+    // pair with the boundary before it (🌿 on #200). The next compaction row sets it.
+    boundary = null;
+    boundaryAt = undefined;
     live = "not offered";
     if (typeof session.on === "function") {
       const mine = {};
@@ -801,7 +806,7 @@ export async function start(joinSession, config, deps = {}) {
 
   /**
    * Stop on any loss of the holder state, and forget the size: a compaction missed
-   * meanwhile could have made it wrong. The boundary is kept: it was the latest seen.
+   * meanwhile could have made it wrong. The boundary goes at the next fresh attach.
    */
   const unwatchPressure = () => {
     pressureOn = false;
