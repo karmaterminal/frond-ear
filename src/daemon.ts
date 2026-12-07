@@ -1318,8 +1318,8 @@ export class Daemon {
   /**
    * Re-validates undelivered events against the current routing. A chat that
    * is no longer bound to the ear holding its events is revoked (dropped, never
-   * delivered to the old ear); a chat that became silent keeps its events as
-   * inbox-only. Other mode changes do not reclassify rows already admitted.
+   * delivered to the old ear); the rest are narrowed to the chat's mode, so one
+   * that became silent keeps its events as inbox-only. Nothing is promoted.
    */
   private reconcileRouting(): void {
     for (const { ear, chatId } of this.store.pendingChats()) {
@@ -1332,13 +1332,24 @@ export class Daemon {
           revoked,
         });
       } else {
-        // Narrow waiting rows to the configured mode, and for an ear a session
-        // holds to its attention too; never promote. An ear nobody holds pushes
-        // nothing, and its next attach narrows what waits by the attention then,
-        // so a silence that lapses first holds nothing given back (#193).
-        const effective = this.attached.has(ear)
-          ? this.effectiveMode(ear, chatId)
-          : this.chatMode(chatId);
+        // The configured mode, further narrowed by the session's own attention.
+        // For an ear nobody holds, a choice with a ttl may lapse before the next
+        // attach, which narrows by the attention then (#193): until then only the
+        // config narrows the chat, so a silence that lapses first holds nothing
+        // given back. A choice without one stands until a session holds the ear.
+        const now = this.clock.now();
+        const lapses =
+          !this.attached.has(ear) &&
+          this.store
+            .attentionOverrides(ear, now)
+            .some(
+              (item) =>
+                item.expiresAt !== null &&
+                (item.scope === chatId || item.scope === "*"),
+            );
+        const effective = lapses
+          ? this.chatMode(chatId)
+          : this.effectiveMode(ear, chatId);
         if (effective && effective !== "room") {
           this.store.narrowPending(ear, chatId, effective);
         }

@@ -300,6 +300,67 @@ test("a reload while nobody holds the ear, with the silence still in force at th
   }
 });
 
+test("a choice without a ttl still narrows at a reload while nobody holds the ear: an overflow drops what was had first (#193)", async () => {
+  const config = (roomMode: string) =>
+    testConfig({
+      limits: { maxPendingPerEar: 4 },
+      ears: {
+        scribe: {
+          attachCanary: false,
+          channels: { [CHANNEL]: "mentions", [ROOM]: roomMode },
+        },
+      },
+    });
+  const h = harness(config("room"));
+  try {
+    const first = h.attach("scribe", { sessionId: A });
+    // A message the session was handed and confirmed, not yet acted on.
+    h.daemon.ingest(
+      message({
+        author: { id: PRINCIPAL },
+        mentions: [{ id: BOT }],
+        content: "had already",
+      }),
+    );
+    h.timers.advance(1_000);
+    await first.send({
+      type: "offered",
+      batchId: batches(first)[0]?.batchId as number,
+    });
+    pushChatter(h, first);
+    await h.call(first, "set_attention", { mode: "silent" });
+    first.close();
+    h.daemon.reloadConfig(config("mentions")); // ROOM's ceiling narrows while nobody holds the ear
+    assert.equal(
+      h.store.stateCounts("scribe").stored,
+      2,
+      "the session's silence, which cannot lapse, still narrows the given-back chatter",
+    );
+    for (const index of [1, 2]) {
+      h.daemon.ingest(
+        message({
+          author: { id: PRINCIPAL },
+          content: `heard in the silence ${index}`,
+        }),
+      );
+    }
+    const counts = h.store.stateCounts("scribe");
+    assert.deepEqual(
+      { offered: counts.offered, dropped: counts.dropped },
+      { offered: 0, dropped: 1 },
+      "the overflow drops the message the session had, before any it never received",
+    );
+    const inbox = await h.call(
+      h.attach("scribe", { sessionId: A }),
+      "inbox",
+      {},
+    );
+    assert.match(inbox.text, /chatter one[\s\S]*chatter two/u);
+  } finally {
+    h.dispose();
+  }
+});
+
 test("a restart while the silence holds leaves it to the first attach: lapsed by then, it holds nothing (#193)", async () => {
   const h = harness();
   const path = join(h.directory, "restart-lapsing.db");
