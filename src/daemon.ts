@@ -1090,6 +1090,7 @@ export class Daemon {
     notification: Notification,
     send: (notification: Notification) => boolean,
     chats: readonly string[] = [],
+    refs: readonly string[] = [],
   ): boolean {
     const kind = notification.meta.kind ?? "";
     if (PIERCES_SILENCE.has(kind) || !this.silenced(ear, chats)) {
@@ -1100,6 +1101,7 @@ export class Daemon {
       notification,
       chats,
       this.attached.get(ear)?.sessionId ?? null,
+      refs,
     );
     this.store.increment(`notices_held.${ear}`);
     this.logger.log("info", "ear.notice_held", {
@@ -2368,9 +2370,13 @@ export class Daemon {
     );
     for (const part of [ambiguous.heard, ambiguous.held]) {
       if (part.length > 0) {
-        this.notify(ear, renderAmbiguousSends(part), send, [
-          ...new Set(part.map((sent) => sent.chatId)),
-        ]);
+        this.notify(
+          ear,
+          renderAmbiguousSends(part),
+          send,
+          [...new Set(part.map((sent) => sent.chatId))],
+          part.map((sent) => sent.nonce),
+        );
       }
     }
     const caughtUp = this.pendingCatchUp(ear);
@@ -5985,8 +5991,9 @@ export class Daemon {
    * Whether a held notice still says something true (#191). A digest names messages an earlier
    * attach was offered and nobody acted on, and an unconfirmed-sends check names sends not yet
    * confirmed: once none of its chats has any left (an ack, a reply, a resent reply settled
-   * them), it says nothing that holds, and it goes as a held message settled would. A send being
-   * resent is still unconfirmed until that resend is.
+   * them), it says nothing that holds, and it goes as a held message settled would. A check is
+   * true of the very sends it names (its refs), not of their chats; one being resent is still
+   * unconfirmed until that resend is.
    */
   private heldStillTrue(ear: string): (notice: HeldNotice) => boolean {
     let unacted: Set<string> | undefined;
@@ -6010,9 +6017,9 @@ export class Daemon {
           this.store
             .ambiguousSends(new Set())
             .filter((sent) => sent.sessionEar === ear)
-            .map((sent) => sent.chatId),
+            .map((sent) => sent.nonce),
         );
-        return notice.chats.some((chatId) => unconfirmed!.has(chatId));
+        return notice.refs.some((nonce) => unconfirmed!.has(nonce));
       }
       return true;
     };

@@ -49,6 +49,8 @@ export interface HeldNotice {
   chats: string[];
   /** The session holding the ear when it was held, if frond-ear knew its id. */
   session: string | null;
+  /** What it names, one by one, where that can be checked: a send check's send nonces. */
+  refs: string[];
 }
 
 interface NoticeStore {
@@ -78,7 +80,8 @@ function isHeldNotice(value: unknown): value is HeldNotice {
     !Array.isArray(item.meta) &&
     Object.values(item.meta).every((field) => typeof field === "string") &&
     isStrings(item.chats) &&
-    (item.session === null || typeof item.session === "string")
+    (item.session === null || typeof item.session === "string") &&
+    isStrings(item.refs)
   );
 }
 
@@ -103,13 +106,14 @@ export class HeldNotices {
 
   /**
    * Holds `notification` for `ear`'s session (`session`, when its id is known), about `chats`
-   * (none: the whole ear).
+   * (none: the whole ear), naming `refs`.
    */
   public hold(
     ear: string,
     notification: Notification,
     chats: readonly string[],
     session: string | null,
+    refs: readonly string[] = [],
   ): void {
     const kind = notification.meta.kind ?? "";
     const kept = [
@@ -121,6 +125,7 @@ export class HeldNotices {
         meta: { ...notification.meta },
         chats: [...chats],
         session,
+        refs: [...refs],
       },
     ];
     const ofKind = kept.filter((item) => item.kind === kind);
@@ -212,7 +217,8 @@ function matches(item: HeldNotice, chatId: string | undefined): boolean {
 
 /**
  * Held notices as inbox shows them, oldest first: frond-ear's own words, each under a header
- * frond-ear writes (when it was held, its kind, and the chats it is about).
+ * frond-ear writes (when it was held, its kind, the chats it is about, and the session it was
+ * held for, whom a note's "this session" means).
  */
 export function renderHeldNotices(
   notices: readonly HeldNotice[],
@@ -224,7 +230,11 @@ export function renderHeldNotices(
     ...notices.map((item) => {
       const about =
         item.chats.length > 0 ? ` · about chat ${item.chats.join(", ")}` : "";
-      return `[${time(item.at)}] kind="${item.kind}"${about}\n${item.content}`;
+      const whom =
+        item.session === null
+          ? ""
+          : ` · held for session ${item.session.slice(0, 8)}`;
+      return `[${time(item.at)}] kind="${item.kind}"${about}${whom}\n${item.content}`;
     }),
   ].join("\n\n");
 }

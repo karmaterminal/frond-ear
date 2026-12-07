@@ -110,8 +110,8 @@ as its scratch and working directories; the dot rule is a backstop, not the boun
 - It can narrow one chat or everything, down to `silent`, with an optional `ttl_seconds`.
 - A silence it chooses holds against everyone, principals included. Held messages stay in `inbox`.
 - frond-ear's own notices obey it the same way (#191). A held notice isn't pushed: `inbox` shows it
-  first (with `chat_id`, those about that chat) and stops holding it once the session holding the
-  ear has read it, and `ear_status` lists it under `heldNotices` (kind, when, chats). A silence for
+  first (with `chat_id`, those about that chat), under a header with its kind, its chats and the
+  session it was held for, and stops holding it once the session holding the ear has read it, and `ear_status` lists it under `heldNotices` (kind, when, chats). A silence for
   one chat holds what a notice says about that chat, so a read-back over a silenced chat and a
   heard one is told in two parts; a silence for everything also holds the notices about the whole
   ear, such as `reload_rejected`. A chat's own choice beats one for everything, as for its

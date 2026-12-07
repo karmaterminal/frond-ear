@@ -122,18 +122,28 @@ test("take with a chat takes only what is about that chat; drop takes kinds; eac
   }
 });
 
-test("a saved list is read back whole, the session it was held for included", () => {
+test("a saved list is read back whole, the session it was held for and its refs included", () => {
   const { h, held } = setup();
   try {
     held.hold("scribe", notice("wake_note"), [], "session-a");
-    held.hold("scribe", notice("catch_up"), [CHANNEL], null);
+    held.hold("scribe", notice("send_check"), [CHANNEL], null, ["n1", "n2"]);
     assert.deepEqual(
       held
         .list("scribe")
-        .map(({ kind, chats, session }) => ({ kind, chats, session })),
+        .map(({ kind, chats, session, refs }) => ({
+          kind,
+          chats,
+          session,
+          refs,
+        })),
       [
-        { kind: "wake_note", chats: [], session: "session-a" },
-        { kind: "catch_up", chats: [CHANNEL], session: null },
+        { kind: "wake_note", chats: [], session: "session-a", refs: [] },
+        {
+          kind: "send_check",
+          chats: [CHANNEL],
+          session: null,
+          refs: ["n1", "n2"],
+        },
       ],
     );
     assert.equal(
@@ -155,6 +165,8 @@ test("a saved list that can't be read is dropped and counted, never thrown on; t
       { chats: [7] },
       { session: 7 },
       { session: undefined },
+      { refs: [7] },
+      { refs: undefined },
     ].map((bad) =>
       JSON.stringify([
         {
@@ -164,6 +176,7 @@ test("a saved list that can't be read is dropped and counted, never thrown on; t
           meta: {},
           chats: [],
           session: null,
+          refs: [],
           ...bad,
         },
       ]),

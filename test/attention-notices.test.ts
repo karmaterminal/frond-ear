@@ -994,3 +994,87 @@ test("a held check of unconfirmed sends stays while their resend is in flight", 
     s.h.dispose();
   }
 });
+
+// ---- the confirm pass on 00b2711 -------------------------------------------------------------
+
+test('inbox names the session a held notice was held for, whom its "this session" means', async () => {
+  const s = setup();
+  try {
+    const a = s.h.attach("scribe", { sessionId: A });
+    await s.h.call(a, "leave_letter", {
+      reason: "short",
+      body: "short-lived",
+      expires_in_seconds: 60,
+    });
+    await s.h.call(a, "leave_letter", { reason: "long", body: "long-lived" });
+    const b = s.h.attach("scribe", { sessionId: B });
+    await s.h.call(b, "set_attention", { mode: "silent" });
+    s.h.clock.advance(120_000);
+    const cli = s.h.attach(undefined, { role: "cli" });
+    await cli.send({
+      type: "release",
+      id: 1,
+      ear: "scribe",
+      sessionId: B,
+      source: "compact",
+    });
+    // A takes the ear back: the note told B of A's held letter and of A's expired one; it
+    // stays for the expiry, and its header says it was B's.
+    const back = s.h.attach("scribe", { sessionId: A });
+    const inbox = await s.h.call(back, "inbox", {});
+    assert.match(
+      inbox.text,
+      /kind="letter_note" · held for session bbbbbbbb\n[^\n]*left by another session than this one \(letter 2 from session aaaaaaaa/u,
+    );
+    assert.match(inbox.text, /letter 1 expired unsettled/u);
+  } finally {
+    s.h.dispose();
+  }
+});
+
+test("a held send check is true of the sends it names: another send in the chat, in flight or unconfirmed, doesn't keep it", async () => {
+  const s = setup();
+  try {
+    const a = s.h.attach("scribe", { sessionId: A });
+    await s.h.call(a, "set_attention", { mode: "silent" });
+    const discordSend = s.h.rest.sendMessage.bind(s.h.rest);
+    const lose: typeof discordSend = async (...args) => {
+      await discordSend(...args);
+      throw new TypeError("fetch failed");
+    };
+    s.h.rest.sendMessage = lose;
+    await s.h.call(a, "reply", { chat_id: CHANNEL, text: "on my way" });
+    s.h.rest.sendMessage = discordSend;
+    const again = s.h.attach("scribe", { sessionId: A });
+    const resent = await s.h.call(again, "reply", {
+      chat_id: CHANNEL,
+      text: "on my way",
+    });
+    assert.equal(resent.ok, true, resent.text);
+    assert.deepEqual(await held(s.h, again), []);
+    // Another reply to the same chat, held in flight, then lost: it is unconfirmed, but the
+    // held check named the first one, which was confirmed.
+    let finish = () => {};
+    s.h.rest.sendMessage = (...args) =>
+      new Promise((resolve, reject) => {
+        finish = () => void lose(...args).then(resolve, reject);
+      });
+    await again.send({
+      type: "call",
+      id: 9_002,
+      tool: "reply",
+      args: { chat_id: CHANNEL, text: "something else" },
+    });
+    assert.deepEqual(await held(s.h, again), [], "while it is in flight");
+    finish();
+    await settled();
+    assert.equal(
+      (s.h.daemon.status("scribe") as { ambiguousSends: unknown[] })
+        .ambiguousSends.length,
+      1,
+    );
+    assert.deepEqual(await held(s.h, again), [], "once it is unconfirmed");
+  } finally {
+    s.h.dispose();
+  }
+});
