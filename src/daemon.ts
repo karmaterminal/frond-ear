@@ -1964,15 +1964,12 @@ export class Daemon {
   }
 
   /**
-   * Gives back every batch the host never confirmed to this ear: Discord events wait
-   * again as the chat's effective mode says now, so a silence or mentions chosen since the
-   * push holds them as it holds what comes in (#193), and a canticle push's claim goes
-   * back so its records wait again while they are on air (#161). Returns how many batches.
+   * Gives back every batch the host never confirmed to this ear: Discord events queue
+   * again, and a canticle push's claim goes back so its records wait again while they
+   * are on air (#161). Returns how many batches.
    */
   private revertUnconfirmed(ear: string): number {
-    const { batches, canticle } = this.store.revertUnconfirmed(ear, (chatId) =>
-      this.effectiveMode(ear, chatId),
-    );
+    const { batches, canticle } = this.store.revertUnconfirmed(ear);
     try {
       this.canticle?.reverted(ear, canticle);
     } catch (error) {
@@ -2304,6 +2301,10 @@ export class Daemon {
       this.detach(previous);
     }
     this.revertUnconfirmed(ear);
+    // What was given back, here or when a session let go, went back by the wake it came in
+    // with: it is narrowed to the attention now, before anything flushes, so a silence or
+    // mentions chosen after its push holds it as it holds what comes in (#193).
+    this.narrowWaiting(ear);
     const nonce = this.config.ears[ear]?.attachCanary
       ? (this.options.nonce ?? (() => randomBytes(6).toString("hex")))()
       : null;
@@ -4958,16 +4959,7 @@ export class Daemon {
       this.store.setAttention(ear, scope, requested as Mode, expiresAt);
     }
     // Rows already waiting are narrowed too, so the choice takes effect now.
-    let narrowed = 0;
-    for (const pending of this.store.pendingChats()) {
-      if (pending.ear !== ear) {
-        continue;
-      }
-      const effective = this.effectiveMode(ear, pending.chatId);
-      if (effective) {
-        narrowed += this.store.narrowPending(ear, pending.chatId, effective);
-      }
-    }
+    const narrowed = this.narrowWaiting(ear);
     this.store.increment("attention_changes");
     this.logger.log("info", "ear.attention", { ear, scope, mode: requested });
     this.tick();
@@ -5955,6 +5947,24 @@ export class Daemon {
           ceiling,
           this.store.attentionFor(ear, chatId, this.clock.now()),
         );
+  }
+
+  /**
+   * Narrows every row waiting for `ear` to its chat's effective mode now (silent: inbox only;
+   * mentions: the unaddressed as context), never promoting one. Returns how many rows.
+   */
+  private narrowWaiting(ear: string): number {
+    let narrowed = 0;
+    for (const pending of this.store.pendingChats()) {
+      if (pending.ear !== ear) {
+        continue;
+      }
+      const effective = this.effectiveMode(ear, pending.chatId);
+      if (effective) {
+        narrowed += this.store.narrowPending(ear, pending.chatId, effective);
+      }
+    }
+    return narrowed;
   }
 
   private attentionView(ear: string): {

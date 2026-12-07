@@ -68,10 +68,11 @@ events nobody acted on are deleted `limits.retentionMs` (14 days) after they wer
 `src/store.ts:3427-3437`). When a session attaches (`hello`, `src/daemon.ts:1707-1870`):
 
 - every batch the host never confirmed goes back to waiting: wake-worthy events as `queued`,
-  context as `context` (`revertUnconfirmed`, `src/store.ts:3267-3274`), then narrowed to the
-  chat's mode now as `set_attention` narrows what waits, so a silence chosen since the push holds
-  them `stored` and mentions keeps the unaddressed as `context` (#193). What is queued goes out
-  again;
+  context as `context` (`revertUnconfirmed`, `src/store.ts:3267-3274`). A detach or a shutdown
+  may have given it back already;
+- what waits is narrowed to each chat's mode now, as `set_attention` narrows it, before anything
+  flushes (`narrowWaiting`): a silence chosen since the push holds a given-back batch `stored`,
+  and mentions keeps its unaddressed messages as `context` (#193);
 - what an earlier attach was offered but never acted on isn't pushed again. One `digest` event
   counts it per chat (`src/daemon.ts:1828-1832`; `renderDigest`, `src/render.ts:169-180`), and
   `inbox` reads it until the session's next tool call in that chat settles it with the rest;

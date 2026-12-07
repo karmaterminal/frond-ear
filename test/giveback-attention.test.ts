@@ -1,10 +1,10 @@
 // Given-back batches obey the attention the session holds now (#193). A batch pushed but never
 // confirmed is given back when its session lets go of the ear, and the next attach is offered it
 // again. 🍃's review of #192 found it offered through a set_attention silence chosen after the
-// push: a given-back row went back to `queued` by the wake it was admitted with. Now it waits as
-// the session's attention says, as if it had just come in: under a silence it is held (in
-// inbox, never pushed), under mentions only what is addressed wakes and the rest is context,
-// and with no narrowing it goes again as before.
+// push: a given-back row went back to `queued` by the wake it was admitted with. Now the attach
+// narrows it to the attention in force then, before anything flushes: under a silence it is held
+// (in inbox, never pushed), under mentions only what is addressed wakes and the rest is context,
+// and with no narrowing, a lapsed silence included, it goes again as before.
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import test from "node:test";
@@ -160,7 +160,7 @@ test("after a crash, the first attach gives back under the stored silence (#193)
   }
 });
 
-test("a shutdown gives back under the silence, and the restart keeps it held (#193)", async () => {
+test("what a shutdown gave back stays held across the restart while the silence holds (#193)", async () => {
   const h = harness();
   const path = join(h.directory, "restart.db");
   try {
@@ -169,15 +169,39 @@ test("a shutdown gives back under the silence, and the restart keeps it held (#1
     pushUnconfirmed(before, first);
     await before.call(first, "set_attention", { mode: "silent" });
     before.daemon.shutdown();
-    assert.equal(
-      before.store.stateCounts("scribe").stored,
-      2,
-      "the shutdown's give-back is held at once, not only by the next start",
-    );
     before.store.close();
     const after = harness(testConfig(), { path });
     try {
       await assertHeld(after, after.attach("scribe", { sessionId: A }));
+    } finally {
+      after.daemon.shutdown();
+      after.store.close();
+    }
+  } finally {
+    h.dispose();
+  }
+});
+
+test("a silence that lapsed while the daemon was down holds nothing its shutdown gave back (#193)", async () => {
+  const h = harness();
+  const path = join(h.directory, "restart-lapsed.db");
+  try {
+    const before = harness(testConfig(), { path });
+    const first = before.attach("scribe", { sessionId: A });
+    pushUnconfirmed(before, first);
+    await before.call(first, "set_attention", {
+      mode: "silent",
+      ttl_seconds: 60,
+    });
+    before.daemon.shutdown();
+    before.store.close();
+    const after = harness(testConfig(), {
+      path,
+      now: before.clock.now() + 61_000,
+    });
+    try {
+      const again = after.attach("scribe", { sessionId: A });
+      assert.equal(batches(again).length, 2, "both go again at the attach");
     } finally {
       after.daemon.shutdown();
       after.store.close();
@@ -213,6 +237,82 @@ test("a silence for one chat holds only that chat's given-back batch; the other 
     assert.equal(h.store.stateCounts("scribe").stored, 1);
     const inbox = await h.call(again, "inbox", { chat_id: CHANNEL });
     assert.match(inbox.text, /in the silenced chat/u);
+  } finally {
+    h.dispose();
+  }
+});
+
+// ---- the attention at the attach, not at the give-back -------------------------------------
+
+test("a silence that lapsed between the give-back and the next attach holds nothing (#193)", async () => {
+  const h = harness();
+  try {
+    const first = h.attach("scribe", { sessionId: A });
+    pushUnconfirmed(h, first);
+    await h.call(first, "set_attention", { mode: "silent", ttl_seconds: 60 });
+    first.close(); // given back while the silence holds
+    h.clock.advance(61_000); // and it lapses before anyone attaches
+    const again = h.attach("scribe", { sessionId: B });
+    const contents = batches(again)
+      .map((event) => event.content)
+      .join("\n");
+    assert.equal(
+      batches(again).length,
+      2,
+      "the attach hears with no narrowing",
+    );
+    assert.match(contents, /a mention never confirmed/u);
+    assert.match(contents, /a dm never confirmed/u);
+    assert.equal(h.store.stateCounts("scribe").stored, 0);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("a silence in force at the attach holds a batch given back before it governed the chat (#193)", async () => {
+  const h = harness();
+  try {
+    const first = h.attach("scribe", { sessionId: A });
+    await h.call(first, "set_attention", { mode: "silent" });
+    await h.call(first, "set_attention", {
+      chat_id: ROOM,
+      mode: "room",
+      ttl_seconds: 10,
+    });
+    pushChatter(h, first); // ROOM is heard, by its own choice
+    first.close(); // given back while ROOM is still heard
+    h.clock.advance(7_000); // ROOM's choice lapses: the silence for every chat governs it now
+    const again = h.attach("scribe", { sessionId: A });
+    h.timers.advance(60_000);
+    assert.deepEqual(again.connection.events(), []);
+    assert.equal(h.store.stateCounts("scribe").stored, 2);
+    const inbox = await h.call(again, "inbox", { chat_id: ROOM });
+    assert.match(inbox.text, /chatter one[\s\S]*chatter two/u);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("an attach narrows all that waits to the attention then, not only what was given back (#193)", async () => {
+  const h = harness();
+  try {
+    const first = h.attach("scribe", { sessionId: A });
+    await h.call(first, "set_attention", { mode: "silent" });
+    await h.call(first, "set_attention", {
+      chat_id: ROOM,
+      mode: "room",
+      ttl_seconds: 10,
+    });
+    pushChatter(h, first);
+    // Heard while ROOM was heard, and still in its quiet window when the session leaves.
+    h.daemon.ingest(message({ channel_id: ROOM, content: "not yet flushed" }));
+    first.close();
+    assert.equal(h.store.stateCounts("scribe").queued, 3);
+    h.clock.advance(7_000);
+    const again = h.attach("scribe", { sessionId: A });
+    h.timers.advance(60_000);
+    assert.deepEqual(again.connection.events(), []);
+    assert.equal(h.store.stateCounts("scribe").stored, 3);
   } finally {
     h.dispose();
   }
