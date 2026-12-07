@@ -31,6 +31,16 @@ const MAX_SHOWN = 64;
 /** What JSON.stringify leaves raw that a terminal or log may act on: C0/C1, DEL, format, U+2028/9. */
 const UNSAFE = /[\p{Cc}\p{Cf}\u2028\u2029]/gu;
 
+/** `text` with its control and format characters (bidi overrides among them) written as escapes. */
+export function escapeUnsafe(text: string): string {
+  return text.replace(UNSAFE, (c) => {
+    const code = c.codePointAt(0)!;
+    return code > 0xffff
+      ? `\\u{${code.toString(16)}}`
+      : `\\u${code.toString(16).padStart(4, "0")}`;
+  });
+}
+
 /**
  * `section`'s `key` as a path. A key that isn't a plain name is quoted, its control and format
  * characters (bidi overrides among them) escaped, so none is ever written raw into a log; one
@@ -39,15 +49,21 @@ const UNSAFE = /[\p{Cc}\p{Cf}\u2028\u2029]/gu;
 export function keyPath(section: string, key: string): string {
   const shown = key.length > MAX_SHOWN ? `${key.slice(0, MAX_SHOWN)}…` : key;
   if (!NAME.test(shown)) {
-    const quoted = JSON.stringify(shown).replace(UNSAFE, (c) => {
-      const code = c.codePointAt(0)!;
-      return code > 0xffff
-        ? `\\u{${code.toString(16)}}`
-        : `\\u${code.toString(16).padStart(4, "0")}`;
-    });
-    return `${section}[${quoted}]`;
+    return `${section}[${escapeUnsafe(JSON.stringify(shown))}]`;
   }
   return section === "" ? shown : `${section}.${shown}`;
+}
+
+/**
+ * What to do about a key the config doesn't take, in words: what to write instead, or to delete
+ * it. `doctor` says it, and so does a refused live reload (#189).
+ */
+export function unknownKeyHint(error: UnknownConfigKeyError): string {
+  const fix =
+    error.suggestion === undefined
+      ? `delete ${error.path}, or fix its spelling or its place`
+      : `use ${error.suggestion} instead of ${error.path}, or delete it`;
+  return `frond-ear refuses keys it does not read rather than ignore them: ${fix}. docs/onboarding.md lists every field`;
 }
 
 /** Optimal string alignment distance, ignoring case: a transposed pair counts as one edit. */

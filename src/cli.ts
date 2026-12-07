@@ -19,6 +19,7 @@ import {
   readGithubToken,
   runtimeOptions,
 } from "./config.ts";
+import { reloadConfigFile } from "./config-reload.ts";
 import { watchConfigFile } from "./config-watch.ts";
 import {
   canticleViews,
@@ -436,16 +437,12 @@ async function runDaemon(argv: string[]): Promise<void> {
   let reloadTimer: NodeJS.Timeout | undefined;
   const watcher = watchConfigFile(runtime.configPath, () => {
     clearTimeout(reloadTimer);
-    reloadTimer = setTimeout(() => {
-      try {
-        daemon.reloadConfig(loadConfigFile(runtime.configPath));
-        logger.log("info", "config.reloaded");
-      } catch (error) {
-        logger.log("error", "config.reload_rejected", {
-          reason: error instanceof Error ? error.message : "unknown",
-        });
-      }
-    }, 250);
+    // A refused file leaves the running config in force, and says so where the session and
+    // doctor look until a reload is taken (#189).
+    reloadTimer = setTimeout(
+      () => reloadConfigFile(daemon, runtime.configPath, logger),
+      250,
+    );
   });
   const pruneTimer = setInterval(() => daemon.prune(), 60 * 60 * 1_000);
   pruneTimer.unref();

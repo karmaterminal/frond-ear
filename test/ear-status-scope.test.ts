@@ -3,12 +3,16 @@
 // isn't about another ear. The fixture is two ears on a real canticle source (a RecordClient
 // fed as its socket would be), and bravo has something of its own in every field: a tune and
 // a station only it follows, live records and live-set omissions on that stream, an
-// unconfirmed send with a marked preview, a cooling chat, an owed read-back and a counter.
+// unconfirmed send with a marked preview, a cooling chat, an owed read-back, a counter, and a
+// config reload refused for a key in bravo's entry (#189).
 import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import test from "node:test";
 
 import { RecordClient } from "../src/canticle/record-client.ts";
 import { MAX_LIVE, RECORD_V } from "../src/canticle/records.ts";
+import { reloadConfigFile } from "../src/config-reload.ts";
 import { StructuredLogger } from "../src/logger.ts";
 import { advisory, Host, OPS } from "./canticle-host.ts";
 import {
@@ -18,6 +22,7 @@ import {
   harness,
   message,
   PEER_BOT,
+  PRINCIPAL,
   ROOM,
   testConfig,
   type Harness,
@@ -149,6 +154,20 @@ async function twoEars(): Promise<Fixture> {
   h.store.increment("wakes_dropped_unacked.alpha", 2);
   h.store.increment("wakes_dropped_unacked.bravo", 3);
   h.store.increment("canticle_exposure_evicted.bravo", 1);
+  // An edit that puts bravo's tune on its ear entry: the live reload refuses it, naming bravo.
+  const configPath = join(h.directory, "frond-ear.json");
+  writeFileSync(
+    configPath,
+    JSON.stringify({
+      botUserId: BOT,
+      principals: [PRINCIPAL],
+      ears: {
+        alpha: { channels: { [CHANNEL]: "mentions" } },
+        bravo: { channels: { [ROOM]: "mentions" }, tune: BRAVO_TUNE },
+      },
+    }),
+  );
+  reloadConfigFile(h.daemon, configPath, new StructuredLogger(() => {}));
   return { h, alpha, dispose: () => h.dispose() };
 }
 
@@ -185,6 +204,9 @@ test("ear_status fixture: bravo's tune, station, stream, live set and send previ
     assert.ok(
       full.ambiguousSends.some((send) => send.preview === BRAVO_PREVIEW),
     );
+    const refused = full.reloadRejected as { path: string; hint: string };
+    assert.equal(refused.path, "ears.bravo.tune");
+    assert.match(refused.hint, /canticle\.tune\.bravo/u);
   } finally {
     f.dispose();
   }
@@ -204,6 +226,10 @@ test("ear_status: alpha's session sees none of bravo's tune, station, streams, s
       [["alpha's unconfirmed reply", "alpha"]],
     );
     assert.deepEqual(doc.counters, { "wakes_dropped_unacked.alpha": 2 });
+    // The refused reload stands for alpha too (one config file for every ear), without its words.
+    const refused = doc.reloadRejected as { withheld?: string; path?: string };
+    assert.match(refused.withheld ?? "", /names another ear/u);
+    assert.equal(refused.path, undefined);
     // ear_status and `frond-ear status --ear alpha` are the one view.
     assert.equal(
       result.text,

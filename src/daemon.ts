@@ -54,6 +54,14 @@ import {
   type Config,
 } from "./config.ts";
 import {
+  refusalNotice,
+  refusalView,
+  refusalWords,
+  type ConfigRefusal,
+  type RefusalView,
+  type StandingRefusal,
+} from "./config-reload.ts";
+import {
   RoomEgress,
   RoomRefused,
   unplaced,
@@ -710,6 +718,15 @@ function replyFailure(
 
 export class Daemon {
   private config: Config;
+  /** When the config in force was loaded: the daemon's start, or the reload that took it. */
+  private configLoadedAt: number;
+  /** Reloads the loader refused since then (#189); undefined for none. */
+  private refusal: StandingRefusal | undefined;
+  /** What each ear's holder was told of that refusal (refusalWords), and which session it was. */
+  private readonly refusalTold = new Map<
+    string,
+    { session: string | null; words: string }
+  >();
   private readonly store: EventStore;
   /** Discord reads. Every write goes through `egress`, the room-output gate (#161). */
   private readonly rest: DiscordReads;
@@ -828,6 +845,7 @@ export class Daemon {
     this.logger = options.logger;
     this.clock = options.clock ?? systemClock;
     this.timers = options.timers ?? systemTimers;
+    this.configLoadedAt = this.clock.now();
     this.egress = new RoomEgress(rest, this.store, this.clock);
     this.elective = new ElectiveCompaction({
       clock: this.clock,
@@ -1079,6 +1097,10 @@ export class Daemon {
 
   public reloadConfig(config: Config): void {
     this.config = config;
+    // A refused reload stood only while the config it failed to replace was in force (#189).
+    this.configLoadedAt = this.clock.now();
+    this.refusal = undefined;
+    this.refusalTold.clear();
     this.botLimiter = new WakeLimiter(config.botLoop);
     this.ambientLimiter = new WakeLimiter(config.ambientWake);
     for (const [ear, client] of this.attached) {
@@ -1105,6 +1127,57 @@ export class Daemon {
     this.quotaAlert.reconfigured();
     // An ear back in the config, or a lifted pause: what it is owed goes out now.
     this.wakeTick();
+  }
+
+  /**
+   * A live reload the loader refused (#189): the config in force stays, and the refusal stands
+   * in ear_status, `status` and doctor until a reload is taken. Each attached session is told,
+   * as its ear's view says it, unless it was told those very words: the same bad file saved
+   * twice, or refusals its view can't tell apart, are counted, not told again. Returns how many
+   * sessions were told.
+   */
+  public reloadRejected(refusal: ConfigRefusal): number {
+    const previous = this.refusal;
+    const now = this.clock.now();
+    this.refusal = {
+      refusal,
+      at: now,
+      since: previous?.since ?? now,
+      refusals: (previous?.refusals ?? 0) + 1,
+    };
+    let told = 0;
+    for (const ear of this.attached.keys()) {
+      if (this.tellRefusal(ear, (notice) => this.pushNotice(ear, notice))) {
+        told += 1;
+      }
+    }
+    return told;
+  }
+
+  /**
+   * Tells `ear`'s holder of the standing refusal through `send`, unless it was told these words
+   * already. A send that didn't go out is not counted as told.
+   */
+  private tellRefusal(
+    ear: string,
+    send: (notice: Notification) => boolean,
+  ): boolean {
+    const view = this.reloadRejectedView(ear).reloadRejected;
+    if (view === undefined) {
+      return false;
+    }
+    const words = refusalWords(view);
+    if (
+      this.refusalTold.get(ear)?.words === words ||
+      !send(refusalNotice(view))
+    ) {
+      return false;
+    }
+    this.refusalTold.set(ear, {
+      session: this.attached.get(ear)?.sessionId ?? null,
+      words,
+    });
+    return true;
   }
 
   /** Prunes against the *current* retention policy (it can change on reload). */
@@ -2168,6 +2241,7 @@ export class Daemon {
         skipped: caughtUp.skipped.length,
       });
     }
+    this.tellArrivingRefusal(ear, client);
     if (nonce) {
       const canary = renderCanary(ear, record.generation, nonce);
       client.connection.send({ type: "event", batchId: null, ...canary });
@@ -2222,7 +2296,27 @@ export class Daemon {
       });
       this.deliverWakes(ear, { all: true, held: true });
       this.armWakes();
+      this.tellArrivingRefusal(ear, client);
     }
+  }
+
+  /**
+   * A refused reload standing (#189), told to a session arriving at the ear (an attach, or a
+   * turn such as a /clear's SessionStart hook) unless that very session was told. A holder
+   * with no session id can't be known again, so it is told each time it arrives.
+   */
+  private tellArrivingRefusal(ear: string, client: Client): void {
+    const told = this.refusalTold.get(ear);
+    if (
+      told === undefined ||
+      told.session === null ||
+      told.session !== client.sessionId
+    ) {
+      this.refusalTold.delete(ear);
+    }
+    this.tellRefusal(ear, (notice) =>
+      client.connection.send({ type: "event", batchId: null, ...notice }),
+    );
   }
 
   // ---- letters (#88) -----------------------------------------------------------------
@@ -6040,6 +6134,31 @@ export class Daemon {
     };
   }
 
+  /**
+   * A refused reload standing (#189): whole, or as `ear`'s view says it, leaving out the
+   * loader's words where they could be another ear's (refusalView says which).
+   */
+  private reloadRejectedView(onlyEar?: string): {
+    reloadRejected?: RefusalView;
+  } {
+    if (this.refusal === undefined) {
+      return {};
+    }
+    return {
+      reloadRejected: refusalView(
+        this.refusal,
+        this.configLoadedAt,
+        onlyEar === undefined
+          ? undefined
+          : {
+              ear: onlyEar,
+              ears: Object.keys(this.config.ears),
+              channels: Object.keys(this.config.ears[onlyEar]?.channels ?? {}),
+            },
+      ),
+    };
+  }
+
   public status(onlyEar?: string): object {
     const ears = Object.entries(this.config.ears)
       .filter(([name]) => onlyEar === undefined || name === onlyEar)
@@ -6097,6 +6216,7 @@ export class Daemon {
       });
     return {
       ...this.storeResetView(),
+      ...this.reloadRejectedView(onlyEar),
       paused: this.config.paused,
       gateway: this.options.gatewayStatus?.() ?? { state: "disabled" },
       canticle: this.options.canticleStatus?.() ?? { state: "disabled" },
@@ -6134,6 +6254,9 @@ export class Daemon {
    *   link), `catchUp.running` (one read-back for every chat) and `storeReset` when the
    *   store was set aside (#115: one ledger for every ear, so each ear's owed letters and
    *   wakes from before it are gone alike; paths and SQLite's words, no ear's content);
+   * - `reloadRejected` (#189): one config file for every ear, so a refused reload and what a
+   *   restart would do are every ear's; the loader's own words only where they can't be
+   *   another ear's (refusalView says which);
    * - `canticle`: the one source's own state and health whole; what it keeps by station
    *   or `station:stream` for every ear together (`appliedTune`, `stations`, `liveSet`)
    *   cut to this ear's tune; every tally of every station's records left out
@@ -6155,6 +6278,7 @@ export class Daemon {
     }
     const view = this.status(name) as {
       storeReset?: object;
+      reloadRejected?: RefusalView;
       paused: boolean;
       gateway: object;
       canticle: object;
@@ -6169,6 +6293,7 @@ export class Daemon {
     return {
       ear: name,
       ...(view.storeReset ? { storeReset: view.storeReset } : {}),
+      ...(view.reloadRejected ? { reloadRejected: view.reloadRejected } : {}),
       paused: view.paused,
       gateway: view.gateway,
       canticle: canticleStatusFor(view.canticle, name),
