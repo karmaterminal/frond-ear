@@ -42,16 +42,21 @@ function withCanticle(): Json {
   return config;
 }
 
-function refuses(config: Json, pattern: RegExp): void {
+/** `load` throws, and the error's message (not its `Name: message` string) matches. */
+function throwsMessage(load: () => unknown, pattern: RegExp, what: string) {
   assert.throws(
-    () => parseConfig(config),
+    load,
     (error: unknown) => {
-      assert.ok(error instanceof Error);
-      assert.match(error.message, pattern);
+      assert.ok(error instanceof Error, what);
+      assert.match(error.message, pattern, what);
       return true;
     },
-    JSON.stringify(config),
+    what,
   );
+}
+
+function refuses(config: Json, pattern: RegExp): void {
+  throwsMessage(() => parseConfig(config), pattern, JSON.stringify(config));
 }
 
 test("config: canticle.wakeClasses is refused, naming its path and where wake classes are set (#154, 🍃's repro on #137)", () => {
@@ -232,7 +237,7 @@ test("config: an unknown key is refused at every depth, with its path and the ne
   for (const [where, mutate, pattern] of cases) {
     const config = withCanticle();
     mutate(config);
-    assert.throws(() => parseConfig(config), pattern, where);
+    throwsMessage(() => parseConfig(config), pattern, where);
   }
 });
 
@@ -293,9 +298,10 @@ test("config: loading a file refuses an unknown key, as the daemon's start and l
   const config = withCanticle();
   config.canticle.wakeClasses = { [KEY]: ["advisory", "alarm"] };
   writeFileSync(path, JSON.stringify(config));
-  assert.throws(
+  throwsMessage(
     () => loadConfigFile(path),
     /^canticle\.wakeClasses: unknown key/u,
+    path,
   );
 });
 

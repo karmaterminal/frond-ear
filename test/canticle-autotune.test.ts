@@ -198,7 +198,7 @@ test("autoTune config: unknown ears, bad modes, extra fields and the embedded so
   );
   assert.throws(
     () => withRules([{ ...EMERGENCY, signers: ["x"] }]),
-    /canticle\.autoTune\[0\]: unknown key signers/u,
+    /canticle\.autoTune\[0\]\.signers: unknown key/u,
   );
   assert.throws(() => withRules(EMERGENCY), /canticle\.autoTune must be/u);
   assert.throws(

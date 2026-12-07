@@ -28,6 +28,7 @@
 import { execFile } from "node:child_process";
 
 import type { EarTarget } from "./config.ts";
+import { refuseUnknownKeys } from "./config-keys.ts";
 import { targetCan, targetCannot } from "./targets.ts";
 import type { Clock, Timers } from "./types.ts";
 
@@ -78,6 +79,11 @@ export function parseCompaction(
     throw new Error(`ears.${name}.compaction must be an object`);
   }
   const fields = value as Record<string, unknown>;
+  refuseUnknownKeys(fields, `ears.${name}.compaction`, [
+    "enabled",
+    "tmuxTarget",
+    "tmuxSocket",
+  ]);
   const enabled = fields.enabled ?? false;
   if (typeof enabled !== "boolean") {
     throw new Error(`ears.${name}.compaction.enabled must be true or false`);
