@@ -670,3 +670,24 @@ test("refusals an ear's view says alike are told once, whatever their kind; a fi
     t.h.dispose();
   }
 });
+
+test("a session the ear turns to (a /clear's SessionStart hook) is told, once", async () => {
+  const s = setup(ONE);
+  try {
+    const shim = s.h.attach("scribe", { sessionId: "session-a" });
+    s.reload({ ...ONE, pasued: true });
+    assert.equal(notices(shim).length, 1);
+    await shim.send({ type: "session", sessionId: "session-b" });
+    assert.equal(
+      (s.h.daemon.earStatus("scribe") as { ears: Array<{ sessionId: string }> })
+        .ears[0]!.sessionId,
+      "session-b",
+    );
+    assert.equal(notices(shim).length, 2, "the new session is told");
+    s.reload({ ...ONE, pasued: true });
+    await shim.send({ type: "session", sessionId: "session-b" });
+    assert.equal(notices(shim).length, 2, "and not again");
+  } finally {
+    s.h.dispose();
+  }
+});

@@ -2241,19 +2241,7 @@ export class Daemon {
         skipped: caughtUp.skipped.length,
       });
     }
-    // A refused reload standing (#189): a session new to the ear has not been told. A holder
-    // with no session id can't be known again, so it is told at each attach.
-    const told = this.refusalTold.get(ear);
-    if (
-      told === undefined ||
-      told.session === null ||
-      told.session !== client.sessionId
-    ) {
-      this.refusalTold.delete(ear);
-    }
-    this.tellRefusal(ear, (notice) =>
-      client.connection.send({ type: "event", batchId: null, ...notice }),
-    );
+    this.tellArrivingRefusal(ear, client);
     if (nonce) {
       const canary = renderCanary(ear, record.generation, nonce);
       client.connection.send({ type: "event", batchId: null, ...canary });
@@ -2308,7 +2296,27 @@ export class Daemon {
       });
       this.deliverWakes(ear, { all: true, held: true });
       this.armWakes();
+      this.tellArrivingRefusal(ear, client);
     }
+  }
+
+  /**
+   * A refused reload standing (#189), told to a session arriving at the ear (an attach, or a
+   * turn such as a /clear's SessionStart hook) unless that very session was told. A holder
+   * with no session id can't be known again, so it is told each time it arrives.
+   */
+  private tellArrivingRefusal(ear: string, client: Client): void {
+    const told = this.refusalTold.get(ear);
+    if (
+      told === undefined ||
+      told.session === null ||
+      told.session !== client.sessionId
+    ) {
+      this.refusalTold.delete(ear);
+    }
+    this.tellRefusal(ear, (notice) =>
+      client.connection.send({ type: "event", batchId: null, ...notice }),
+    );
   }
 
   // ---- letters (#88) -----------------------------------------------------------------
