@@ -579,12 +579,17 @@ Copilot writes about 0.1 s after the compaction ends.
   is replaced or cut shorter is tailed again from its new end.
 - **No arming.** `preCompact` isn't needed: the row names its own attempt and outcome, and requiring
   a hook would add a setup step that, when missing, silently loses letters.
-- **It stops** when another session takes the ear (`detached`), when the extension stops, or when
-  the file can't be read (a missing file is waited for up to 2 minutes, since Copilot creates it
-  at session start). It never releases on a row it read after it stopped. `ear_status`, called
-  from the Copilot session, shows `copilotLetters`: `status` (`waiting`, `watching`, `stopped` or
-  `off`), `reason`, the count of `releases`, and the `lastRelease` (attempt id, ok, the daemon's
-  answer). A later attach of the same session starts it again.
+- **It runs only while this session holds the ear** on a live daemon connection. It stops on
+  any loss of that: the connection closing, `detached`, a welcome that doesn't attach this
+  session to its ear (or refuses it), and the extension stopping. It also stops when the file
+  can't be read (a missing file is waited for up to 2 minutes, since Copilot creates it at
+  session start). Only a fresh attached welcome starts it again, from the file's end, so a row
+  written while it was stopped is never released late. A release is checked again as it is
+  sent: a release whose holder state was lost meanwhile sends nothing.
+- **`ear_status`**, called from the Copilot session, shows `copilotLetters`: `status`
+  (`waiting`, `watching`, `stopped` or `off`), `reason`, the count of `releases`, and the
+  `lastRelease` (attempt id, `ok`, the daemon's answer). `ok` is `null` while a release is in
+  flight: the daemon pushes the letters before it answers the release.
 - Letters printed into the summary (`precompact --hook`) and `hold_compaction` don't work on
   Copilot: its `preCompact` hook only notifies.
 
