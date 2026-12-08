@@ -624,14 +624,17 @@ live 1.0.122 on #198 and #202, and with it the extension launched with no prompt
 }
 ```
 
-- **The key Copilot reads, not the dir given (#202).** Live on 1.0.122, Copilot keys a session
-  started inside a git repository by the repository's main root, real path: from a subdir, from a
-  linked worktree (the main checkout's root, not the worktree's), and through a symlink alike. An
-  entry under the subdir itself is never read, and the launch still prompts. Outside any repository
-  the key is the dir itself. So `<dir>` is resolved to its real path and then to that key, and the
-  command prints the mapping when they differ. A repository whose git dir isn't a `.git` in its
-  checkout (a submodule, `--separate-git-dir`) is refused: its key wasn't observed. One consequence:
-  every lane inside one repository shares one key, so the allow covers the whole repository.
+- **The key Copilot reads, not the dir given (#202).** Live on 1.0.122, a session started in a
+  git repository's main checkout is keyed by that checkout's root (`git rev-parse
+--show-toplevel`), real path, from any subdir and through a symlink, wherever its git dir lives
+  (a `--separate-git-dir` checkout is keyed by the checkout, even when its git dir is named
+  `meta/.git`). A session in a linked worktree is keyed by the parent of the repository's common
+  `.git` dir, the checkout `git worktree list` names as main. An entry under the subdir itself is
+  never read, and the launch still prompts. Outside any repository the key is the dir itself. So
+  `<dir>` is resolved to its real path and then to that key, and the command prints the mapping
+  when they differ. Layouts whose key wasn't observed are refused: a submodule, and a linked
+  worktree whose common git dir isn't named `.git`. One consequence: every lane inside one
+  checkout shares one key, so the allow covers the whole checkout.
 - **Never `/` or `$HOME`.** A key of `/` or `$HOME` is refused, including a lane whose repository
   root is `$HOME` (a dotfiles repository), because every session that maps there would launch the
   extension unasked.
@@ -651,7 +654,10 @@ live 1.0.122 on #198 and #202, and with it the extension launched with no prompt
 - **One frond-ear writer at a time.** Two `--allow-in` runs at once would otherwise merge from
   the same bytes and one grant would vanish while both exit 0 (🕯's repro on #202). Each run holds
   `permissions-config.json.frond-ear.lock` (created exclusively, holding its pid) from the read to
-  the rename; another run waits up to 15 s, then refuses. A lock whose pid is gone is taken over.
+  the rename; another run waits up to 15 s, then refuses. A lock whose pid is gone (or an empty one
+  older than 10 s) refuses, naming the pid, and is never taken over: two runs reclaiming one stale
+  lock could each remove the other's fresh one (🕯 on #202). Only its owner ever removes a lock,
+  so two holders can't exist. If no `--allow-in` is running, remove the file by hand.
 - **The grant is written last.** The lane keys, the legacy files and the permissions file's shape
   are checked first, then the extension and its `config.json` are installed, and only then is the
   grant written and recorded. A failed install leaves no grant behind (🕯 on #202). A grant that

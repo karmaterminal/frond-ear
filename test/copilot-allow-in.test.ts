@@ -295,13 +295,75 @@ test("allow-in: a linked worktree is allowed under its main checkout's root, as 
   });
 });
 
-test("allow-in: a repo whose git dir isn't its checkout's .git is refused: its key is unknown (#202)", async (t) => {
+test("allow-in: a --separate-git-dir checkout is keyed by the checkout, even with its git dir named .git (🕯 on #202)", async (t) => {
+  // Live on 1.0.122 (#202): started in a --separate-git-dir checkout whose git dir is
+  // meta/.git, Copilot wrote the checkout (lane), not meta. ddc0ac1d wrote meta (🕯's repro).
+  const { root, read, install } = setup(t);
+  const lane = join(root, "sep-lane");
+  mkdirSync(join(root, "meta"));
+  git("init", "-q", "--separate-git-dir", join(root, "meta", ".git"), lane);
+  mkdirSync(join(lane, "deep"));
+  const result = await install(join(lane, "deep"));
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(read(), {
+    locations: { [lane]: { tool_approvals: [ENTRY] } },
+  });
+  // A git dir named anything else: the same, keyed by the checkout.
+  const other = join(root, "sep-other");
+  git("init", "-q", "--separate-git-dir", join(root, "sep-git"), other);
+  assert.equal((await install(other)).code, 0);
+  assert.ok(
+    other in (read() as { locations: Record<string, unknown> }).locations,
+  );
+});
+
+test("allow-in: a linked worktree of a separate-git-dir repo is keyed as Copilot reads it, or refused (#202)", async (t) => {
+  // Live on 1.0.122 (#202): a linked worktree of the meta/.git repo above was keyed meta,
+  // the checkout git's own worktree list names as main.
+  const { root, permissions, read, install } = setup(t);
+  const lane = join(root, "sep-lane");
+  mkdirSync(join(root, "meta"));
+  git("init", "-q", "--separate-git-dir", join(root, "meta", ".git"), lane);
+  git("-C", lane, "commit", "-q", "--allow-empty", "-m", "init");
+  git("-C", lane, "worktree", "add", "-q", join(root, "lwt"));
+  const linked = await install(join(root, "lwt"));
+  assert.equal(linked.code, 0, linked.stderr);
+  assert.deepEqual(Object.keys((read() as { locations: object }).locations), [
+    join(root, "meta"),
+  ]);
+  // Its git dir not named .git: never observed, refused.
+  const before = readFileSync(permissions, "utf8");
+  const other = join(root, "sep-other");
+  git("init", "-q", "--separate-git-dir", join(root, "sep-git"), other);
+  git("-C", other, "commit", "-q", "--allow-empty", "-m", "init");
+  git("-C", other, "worktree", "add", "-q", join(root, "lwt2"));
+  const refused = await install(join(root, "lwt2"));
+  assert.equal(refused.code, 1);
+  assert.match(refused.stderr, /not a \.git dir/u);
+  assert.equal(readFileSync(permissions, "utf8"), before);
+});
+
+test("allow-in: a dir inside a submodule is refused: its key was never observed (#202)", async (t) => {
   const { root, permissions, install } = setup(t);
-  const repo = join(root, "sep");
-  git("init", "-q", "--separate-git-dir", join(root, "sep-git"), repo);
-  const result = await install(repo);
+  const upstream = join(root, "upstream");
+  const top = join(root, "super");
+  git("init", "-q", upstream);
+  git("-C", upstream, "commit", "-q", "--allow-empty", "-m", "init");
+  git("init", "-q", top);
+  git(
+    "-C",
+    top,
+    "-c",
+    "protocol.file.allow=always",
+    "submodule",
+    "add",
+    "-q",
+    upstream,
+    "mod",
+  );
+  const result = await install(join(top, "mod"));
   assert.equal(result.code, 1);
-  assert.match(result.stderr, /not a \.git dir in its checkout/u);
+  assert.match(result.stderr, /inside a submodule/u);
   assert.ok(!existsSync(permissions));
 });
 
@@ -469,11 +531,42 @@ test("allow-in: another frond-ear's live writer lock is waited for, then refused
     /held by another frond-ear/u,
   );
   assert.ok(!existsSync(permissions));
-  // A pid that no longer exists: stale, taken over, and released after.
+  // A pid that no longer exists: refused, never taken over, and left in place (🕯 on #202).
   writeFileSync(lock, "2147483646\n");
+  assert.throws(
+    () => copilot.allowExtensionIn(home, [lane]),
+    /left by a frond-ear run that is gone \(pid 2147483646\)/u,
+  );
+  assert.equal(readFileSync(lock, "utf8"), "2147483646\n");
+  assert.ok(!existsSync(permissions));
+  // Its own lock is released after a write.
+  rmSync(lock);
   copilot.allowExtensionIn(home, [lane]);
   assert.deepEqual(read(), {
     locations: { [lane]: { tool_approvals: [ENTRY] } },
   });
   assert.ok(!existsSync(lock), "released");
+});
+
+test("allow-in: two runs meeting one stale writer lock both refuse and leave it; neither takes it over (🕯 on #202)", async (t) => {
+  // 🕯 at ddc0ac1d: two reclaimers of one stale lock could each unlink the other's fresh
+  // lock and merge at once. Now no run removes a lock but its own: both refuse.
+  const { home, lane, other, permissions, env } = setup(t);
+  mkdirSync(home, { recursive: true });
+  writeFileSync(permissions, JSON.stringify({ locations: {} }));
+  const lock = `${permissions}.frond-ear.lock`;
+  writeFileSync(lock, "2147483646\n");
+  const [first, second] = await Promise.all([
+    run(["copilot-extension", "--ear", "lane", "--allow-in", lane], env),
+    run(["copilot-extension", "--ear", "lane", "--allow-in", other], env),
+  ]);
+  for (const result of [first, second]) {
+    assert.equal(result.code, 1, result.stdout);
+    assert.match(result.stderr, /pid 2147483646/u);
+  }
+  assert.equal(readFileSync(lock, "utf8"), "2147483646\n");
+  assert.equal(
+    readFileSync(permissions, "utf8"),
+    JSON.stringify({ locations: {} }),
+  );
 });

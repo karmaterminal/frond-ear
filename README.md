@@ -170,8 +170,8 @@ An ear can feed a Copilot CLI session instead (`target: "copilot-extension"`). A
 
 **Unattended Copilot lanes (#198).** Since 1.0.122, Copilot asks before it launches the extension ("Launch extension `user:frond-ear`?"). A lane nobody watches stops at that dialog and never attaches. `copilot-extension --ear <name> --allow-in <dir>` (repeatable) pre-allows the launch for each lane's work dir. It merges the same entry that Copilot's own "always allow in this repo" writes (`extension-permission-access` for `user:frond-ear`) into `$COPILOT_HOME/permissions-config.json`, never "any folder", under the key Copilot reads for that dir (#202, live on 1.0.122):
 
-- Inside a git repository that key is the repository's main root (from a subdir or a linked worktree alike), so the allow covers that whole repository. Outside one, it's the dir itself. The command prints the mapping when it differs.
-- `/` and `$HOME` are refused as keys, and so is a non-directory or a repository whose key is unknown (a submodule, a separate git dir).
+- In a repository's main checkout that key is the checkout's root (from any subdir, wherever its git dir lives); in a linked worktree it's the main checkout's root. So the allow covers that whole checkout. Outside a repository, it's the dir itself. The command prints the mapping when it differs.
+- `/` and `$HOME` are refused as keys, and so is a non-directory or a layout whose key wasn't observed (a submodule; a linked worktree whose common git dir isn't `.git`).
 - Other locations and entries are kept, and an entry already there isn't added twice. Writes are serialized: one frond-ear writer at a time (its own lock file), and a write Copilot makes meanwhile is kept (it waits while Copilot holds its lock and renames only over the bytes it merged into). The grant is written last, after the extension is installed, so a failed install leaves none.
 - A legacy permissions file that a new `permissions-config.json` would orphan is refused.
 

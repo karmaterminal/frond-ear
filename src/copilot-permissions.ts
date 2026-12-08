@@ -123,7 +123,15 @@ export function laneKey(
   }
   const git = spawnSync(
     "git",
-    ["rev-parse", "--is-inside-work-tree", "--git-common-dir"],
+    [
+      "rev-parse",
+      "--is-inside-work-tree",
+      "--show-toplevel",
+      "--absolute-git-dir",
+      "--git-common-dir",
+      // last: prints a line only inside a submodule
+      "--show-superproject-working-tree",
+    ],
     // git is looked up on this process's PATH: doctor's env is the daemon's, not a shell's.
     { cwd: real, env: gitEnv(process.env), encoding: "utf8" },
   );
@@ -136,19 +144,34 @@ export function laneKey(
       );
     }
   } else if (git.status === 0) {
-    const [inside, common] = git.stdout.trim().split("\n");
-    if (inside !== "true" || !common) {
+    const [inside, toplevel, gitDir, common, superproject] = git.stdout
+      .trim()
+      .split("\n");
+    if (inside !== "true" || !toplevel || !gitDir || !common) {
       throw new Error(
         `--allow-in ${dir}: not in a git work tree's checkout (inside a .git dir or a bare repository); nothing written`,
       );
     }
-    const commonDir = realpathSync(resolve(real, common));
-    if (basename(commonDir) !== ".git") {
+    if (superproject) {
       throw new Error(
-        `--allow-in ${dir}: this repository's git dir is ${commonDir}, not a .git dir in its checkout (a submodule or a separate git dir), so the key Copilot uses for it is unknown; start Copilot there once and choose "always allow in this repo"; nothing written`,
+        `--allow-in ${dir}: inside a submodule, whose key Copilot was never seen to use; start Copilot there once and choose "always allow in this repo"; nothing written`,
       );
     }
-    key = dirname(commonDir);
+    const commonDir = realpathSync(resolve(real, common));
+    if (realpathSync(gitDir) === commonDir) {
+      // The main worktree: Copilot keys it by its own checkout's root, wherever its git dir
+      // lives (live on 1.0.122, #202: a --separate-git-dir checkout keyed by the checkout,
+      // never the git dir's parent).
+      key = realpathSync(toplevel);
+    } else if (basename(commonDir) === ".git") {
+      // A linked worktree: Copilot keys it by the parent of the common .git dir, the
+      // checkout git itself lists as main (live on 1.0.122, #202).
+      key = dirname(commonDir);
+    } else {
+      throw new Error(
+        `--allow-in ${dir}: a linked worktree whose repository's git dir is ${commonDir}, not a .git dir, so the key Copilot uses for it is unknown; start Copilot there once and choose "always allow in this repo"; nothing written`,
+      );
+    }
     if (key !== real) {
       why =
         "Copilot keys a dir inside a git repository by the repository's root";
@@ -393,8 +416,9 @@ function alive(pid: number): boolean {
 /**
  * Take frond-ear's writer lock (an O_EXCL file holding this pid), held from the read to the
  * rename, so two frond-ear writers never merge from the same bytes (🕯's repro on #202: two
- * concurrent installs both exited 0 and one grant was gone). A lock whose pid is gone, or an
- * empty one older than 10 s, is stale and taken over. Returns the release.
+ * concurrent installs both exited 0 and one grant was gone). A live holder is waited for. A
+ * lock whose pid is gone, or an empty one older than 10 s, refuses: it is never taken over,
+ * so no run ever removes a lock but its own. Returns the release.
  */
 function acquireWriterLock(home: string, waitMs: number): () => void {
   const lock = writerLockFile(home);
@@ -420,21 +444,21 @@ function acquireWriterLock(home: string, waitMs: number): () => void {
       if ((error as { code?: unknown }).code !== "EEXIST") throw error;
     }
     const holder = lockPid(lock);
+    // A lock whose pid is gone (or an empty one older than 10 s) is never taken over: two
+    // runs reclaiming one stale lock could each remove the other's fresh one (🕯 on #202).
+    // Only its owner ever removes a lock, so two holders can't exist; recovery is by hand.
     let stale = holder !== undefined && !alive(holder);
     if (holder === undefined) {
       try {
         stale = Date.now() - statSync(lock).mtimeMs > 10_000;
       } catch {
-        continue; // gone meanwhile: try again
+        continue; // released meanwhile: try again
       }
     }
-    if (stale && lockPid(lock) === holder) {
-      try {
-        unlinkSync(lock);
-      } catch {
-        // someone else took it over first
-      }
-      continue;
+    if (stale) {
+      throw new Error(
+        `${lock} was left by a frond-ear run that is gone (${holder === undefined ? "no pid in it" : `pid ${holder}`}): if no copilot-extension --allow-in is running, remove that file and run this again; nothing written`,
+      );
     }
     if (waited >= waitMs) {
       throw new Error(
