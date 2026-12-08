@@ -1119,8 +1119,17 @@ function runCopilotExtension(argv: string[]): void {
   const dir = values.dir ?? join(home, "extensions", "frond-ear");
   // --retire-legacy (🕯 on #202 at bff1cfd): drop named legacy key markers from this ear's
   // ledger, exactly as recorded, granting nothing and touching no other entry. Alone, it is
-  // the whole command: nothing is installed. With --allow-in, it runs first.
+  // the whole command: nothing is installed, and it is refused alongside --allow-in.
   const retire = values["retire-legacy"] ?? [];
+  if (retire.length > 0 && (values["allow-in"] ?? []).length > 0) {
+    // Refused together (🕯 on #202 at 9c8d38de): retiring first would drop a fail-closed
+    // marker even when the --allow-in after it refuses or fails. Re-register, then retire.
+    process.stderr.write(
+      "frond-ear copilot-extension: --retire-legacy runs alone: re-register with --allow-in first, then retire the marker in a separate run; nothing written\n",
+    );
+    process.exitCode = 2;
+    return;
+  }
   if (retire.length > 0) {
     try {
       for (const key of retireLegacyMarkers(home, ear, retire)) {
@@ -1135,7 +1144,7 @@ function runCopilotExtension(argv: string[]): void {
       process.exitCode = 1;
       return;
     }
-    if ((values["allow-in"] ?? []).length === 0) return;
+    return;
   }
   // --allow-in (#198, #202): pre-allow the extension's launch for each lane dir under the key
   // Copilot reads for it. Everything that can refuse it (a non-directory, / or $HOME, a

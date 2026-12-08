@@ -689,7 +689,8 @@ live 1.0.122 on #198 and #202, and with it the extension launched with no prompt
   plain entry of that ear stays and keeps failing closed (🕯 on #202). A marker whose lane now
   maps to a different key (a `repo/sub` that got its own `git init`) is retired explicitly with
   `--retire-legacy <key>`: it drops exactly that marker, writes and removes no grant, leaves every
-  other entry as it was, and refuses a key that isn't one of the ear's markers. Ear names, `toString` or `__proto__` included, are only ever the ledger's own keys.
+  other entry as it was, and refuses a key that isn't one of the ear's markers. It runs alone:
+  given with `--allow-in` it is refused, writing nothing, so a failed install can't cost a marker. Ear names, `toString` or `__proto__` included, are only ever the ledger's own keys.
   No lanes recorded, no check.
 - **A malformed ledger is never read as empty.** If `allow-in.json` isn't JSON or isn't that
   shape, `--allow-in` refuses before writing anything and leaves the file as it is, naming it;

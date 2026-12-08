@@ -989,6 +989,41 @@ test("doctor: a lane an older frond-ear recorded as its key is not in place, and
     });
     assert.equal(readFileSync(permissions, "utf8"), grantsBefore);
     assert.equal((await laneCheck(home, "scribe"))?.ok, true);
+    // 🕯 at 9c8d38de: with --allow-in it is refused outright, so neither a preflight refusal
+    // (a missing dir) nor a later install failure can cost a marker.
+    writeFileSync(ledger, JSON.stringify({ ears: { scribe: [repo] } }));
+    const kept = readFileSync(ledger, "utf8");
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      HOME: root,
+      COPILOT_HOME: home,
+      FROND_EAR_SOCKET: join(root, "daemon.sock"),
+    };
+    delete env.FROND_EAR_TCP;
+    for (const extra of [
+      ["--allow-in", join(root, "missing")],
+      ["--allow-in", sub, "--dir", join(root, "a-file")],
+    ]) {
+      writeFileSync(join(root, "a-file"), "");
+      const both = spawnSync(
+        process.execPath,
+        [
+          resolve(import.meta.dirname, "..", "src", "cli.ts"),
+          "copilot-extension",
+          "--ear",
+          "scribe",
+          "--retire-legacy",
+          repo,
+          ...extra,
+        ],
+        { env, encoding: "utf8" },
+      );
+      assert.equal(both.status, 2, String(both.stderr));
+      assert.match(String(both.stderr), /--retire-legacy runs alone/u);
+      assert.equal(readFileSync(ledger, "utf8"), kept);
+    }
+    const retiredAgain = retireLegacy(root, home, "scribe", repo);
+    assert.equal(retiredAgain.status, 0, String(retiredAgain.stderr));
     // A key that isn't one of the ear's markers is refused, writing nothing.
     const ledgerBefore = readFileSync(ledger, "utf8");
     const wrong = retireLegacy(root, home, "scribe", join(root, "elsewhere"));
