@@ -258,6 +258,24 @@ test("config validation rejects ambiguous routing and reserved targets", () => {
     });
     assert.deepEqual(Object.keys(parsed.ears), [name]);
   }
+  // 🌿 on #204: an ear name that isn't configured is unknown, whatever Object.prototype has.
+  const plain = parseConfig({
+    ...base,
+    ears: { scribe: { channels: { [CHANNEL]: "room" } } },
+  });
+  for (const name of ["constructor", "toString", "hasOwnProperty", "valueOf"]) {
+    assert.equal(plain.ears[name], undefined, name);
+    assert.equal(name in plain.ears, false, name);
+  }
+  assert.throws(
+    () =>
+      parseConfig({
+        ...base,
+        ears: { scribe: { channels: { [CHANNEL]: "room" } } },
+        github: { repos: { constructor: ["karmaterminal/frond-ear"] } },
+      }),
+    /github\.repos\.constructor: no such ear/u,
+  );
   assert.throws(
     () => parseConfig({ ...base, principals: ["figs"] }),
     /snowflake/u,

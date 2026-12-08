@@ -1136,7 +1136,9 @@ export function parseConfig(candidate: unknown): Config {
   if (!isObject(candidate.ears) || Object.keys(candidate.ears).length === 0) {
     throw new Error("ears must define at least one ear");
   }
-  const ears: Record<string, EarConfig> = {};
+  // Null prototype (🌿 on #204): every reader indexes `config.ears[ear]`, so on a plain {} an
+  // unconfigured `constructor`, `toString` or `hasOwnProperty` was truthy there and read as an ear.
+  const ears = Object.create(null) as Record<string, EarConfig>;
   const channelOwner = new Map<string, string>();
   let dmOwner: string | undefined;
   for (const [name, value] of Object.entries(candidate.ears)) {
