@@ -684,8 +684,9 @@ live 1.0.122 on #198 and #202, and with it the extension launched with no prompt
   `git init` is reported, since Copilot now keys it by `repo/sub` (🕯 on #202). An entry written
   as a plain path by an earlier #202 head holds the key, not the lane, so it is never reported in
   place: doctor names it as "recorded by an older frond-ear as a key, not a lane: re-run
-  --allow-in <lane> to re-register", and a fresh `--allow-in` for that ear replaces its plain
-  entries. Ear names, `toString` or `__proto__` included, are only ever the ledger's own keys.
+  --allow-in <lane> to re-register". The markers migrate one at a time: a fresh `--allow-in`
+  drops only a plain entry whose key one of the lanes it is given maps to now, and every other
+  plain entry of that ear stays and keeps failing closed (🕯 on #202). Ear names, `toString` or `__proto__` included, are only ever the ledger's own keys.
   No lanes recorded, no check.
 - **A malformed ledger is never read as empty.** If `allow-in.json` isn't JSON or isn't that
   shape, `--allow-in` refuses before writing anything and leaves the file as it is, naming it;

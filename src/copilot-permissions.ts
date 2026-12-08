@@ -700,7 +700,8 @@ export interface LaneEntry {
   key?: string;
   /**
    * A plain string written by a head before 2341730: the derived key, not the lane asked
-   * for. Never reported in place; a fresh --allow-in for the ear replaces these.
+   * for. Never reported in place; dropped only when a lane given later maps to this same key,
+   * one marker at a time.
    */
   legacy?: true;
 }
@@ -785,15 +786,20 @@ export function recordLanes(
   const release = acquireWriterLock(home, 15000);
   try {
     const ears = readLaneRecord(home);
-    // This ear's legacy (key-only) entries are replaced by what it is given now; every
-    // other ear's entries, legacy ones included, are written back as they were read.
+    // A legacy (key-only) entry of this ear is migrated one at a time: only when a lane given
+    // now maps to that same key is the marker dropped. Every other legacy marker stays and
+    // keeps failing closed in doctor until its own lane is re-registered (🕯 on #202 at
+    // e603c6f). Other ears' entries, legacy ones included, are written back as they were read.
+    const migrated = new Set(
+      lanes.map((entry) => entry.key).filter((key) => key !== undefined),
+    );
     const byLane = new Map<string, LaneEntry>();
     const earlier = Object.hasOwn(ears, ear) ? ears[ear]! : [];
     for (const entry of [
-      ...earlier.filter((entry) => !entry.legacy),
+      ...earlier.filter((entry) => !entry.legacy || !migrated.has(entry.lane)),
       ...lanes,
     ]) {
-      byLane.set(entry.lane, entry);
+      byLane.set(`${entry.legacy ? "legacy:" : "lane:"}${entry.lane}`, entry);
     }
     const out = Object.create(null) as Record<string, unknown[]>;
     for (const [name, entries] of Object.entries(ears)) {

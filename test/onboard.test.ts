@@ -943,13 +943,58 @@ test("doctor: a lane an older frond-ear recorded as its key is not in place, and
       stale?.detail ?? "",
       /recorded by an older frond-ear as a key, not a lane: re-run --allow-in <lane> to re-register/u,
     );
-    // Re-registering the lane replaces this ear's legacy entries; another ear's stay as they were.
+    // Re-registering sub (now its own repo, key sub) migrates nothing: the legacy marker for
+    // repo stays and doctor still fails closed on it (🕯 at e603c6f). Another ear's stay too.
     const again = installLanes(root, home, "scribe", sub);
     assert.equal(again.status, 0, String(again.stderr));
     assert.deepEqual(JSON.parse(readFileSync(ledger, "utf8")), {
-      ears: { scribe: [{ lane: sub, key: sub }], other: [repo] },
+      ears: { scribe: [repo, { lane: sub, key: sub }], other: [repo] },
     });
-    assert.equal((await laneCheck(home))?.ok, true);
+    assert.equal((await laneCheck(home, "scribe"))?.ok, false);
+    // A lane that maps to repo's own key migrates that one marker.
+    const root2 = installLanes(root, home, "scribe", repo);
+    assert.equal(root2.status, 0, String(root2.stderr));
+    assert.deepEqual(JSON.parse(readFileSync(ledger, "utf8")), {
+      ears: {
+        scribe: [
+          { lane: sub, key: sub },
+          { lane: repo, key: repo },
+        ],
+        other: [repo],
+      },
+    });
+    assert.equal((await laneCheck(home, "scribe"))?.ok, true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("doctor: re-registering one lane keeps the ear's other legacy markers failing closed (🕯 on #202 at e603c6f)", async () => {
+  // 🕯's repro: two legacy key strings for one ear; a fresh --allow-in for lane A alone
+  // rewrote the ledger to A, so B's marker vanished and doctor could no longer fail closed.
+  const root = realpathSync(temp());
+  try {
+    const home = join(root, "copilot-home");
+    const a = join(root, "repo-a");
+    const b = join(root, "repo-b");
+    mkdirSync(a);
+    mkdirSync(b);
+    spawnSync("git", ["init", "-q", a]);
+    spawnSync("git", ["init", "-q", b]);
+    mkdirSync(join(home, "frond-ear"), { recursive: true });
+    const ledger = join(home, "frond-ear", "allow-in.json");
+    writeFileSync(ledger, JSON.stringify({ ears: { scribe: [a, b] } }));
+    const once = installLanes(root, home, "scribe", a);
+    assert.equal(once.status, 0, String(once.stderr));
+    assert.deepEqual(JSON.parse(readFileSync(ledger, "utf8")), {
+      ears: { scribe: [b, { lane: a, key: a }] },
+    });
+    const check = await laneCheck(home, "scribe");
+    assert.equal(check?.ok, false, JSON.stringify(check));
+    assert.ok(check?.detail.includes(b), check?.detail);
+    // Its own re-registration migrates b too.
+    assert.equal(installLanes(root, home, "scribe", b).status, 0);
+    assert.equal((await laneCheck(home, "scribe"))?.ok, true);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
