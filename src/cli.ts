@@ -60,6 +60,7 @@ import { watchdogOutcome } from "./watchdog.ts";
 import { StructuredLogger } from "./logger.ts";
 import { runDoctor, runInit } from "./onboard.ts";
 import {
+  DEFAULT_BANDS,
   holdReading,
   pendingTokens,
   pressureHookRequested,
@@ -1152,6 +1153,8 @@ function runCopilotExtension(argv: string[]): void {
     const config = {
       ear,
       tools: toolsForTarget("copilot-extension", TOOLS),
+      // The Claude hook's own default bands, so both targets band a reading alike (#177 C3).
+      pressureBands: DEFAULT_BANDS,
       ...(tcp
         ? {
             tcp,

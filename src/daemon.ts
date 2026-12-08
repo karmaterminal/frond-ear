@@ -182,7 +182,7 @@ import type {
   ReplyPart,
 } from "./store.ts";
 import { isDateTime, timeText, type StoreReset } from "./store-recovery.ts";
-import { letterReturn, targetCannot } from "./targets.ts";
+import { idleCompactForecast, letterReturn, targetCannot } from "./targets.ts";
 import type {
   BatchKind,
   Clock,
@@ -2896,8 +2896,16 @@ export class Daemon {
       at: report.at,
       ageMs: Math.max(0, this.clock.now() - report.at),
       receivedAt: report.receivedAt,
-      idleCompactDueAt: idleCompactDue(report),
+      idleCompactDueAt: this.idleCompactDueAt(ear, report),
     };
+  }
+
+  /** Claude Code's idle-compaction forecast, only for a target it means anything on. */
+  private idleCompactDueAt(ear: string, report: PressureReport): number | null {
+    const target = this.config.ears[ear]?.target;
+    return target !== undefined && idleCompactForecast(target)
+      ? idleCompactDue(report)
+      : null;
   }
 
   /**
@@ -2922,7 +2930,9 @@ export class Daemon {
       session: client ? { id: client.sessionId ?? null } : undefined,
       boundary,
       idleCompactDueAt:
-        boundary !== undefined && report ? idleCompactDue(report) : null,
+        boundary !== undefined && report
+          ? this.idleCompactDueAt(ear, report)
+          : null,
       now: this.clock.now(),
     };
   }
