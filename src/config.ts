@@ -1140,6 +1140,13 @@ export function parseConfig(candidate: unknown): Config {
   const channelOwner = new Map<string, string>();
   let dmOwner: string | undefined;
   for (const [name, value] of Object.entries(candidate.ears)) {
+    if (name === "__proto__") {
+      // JSON.parse makes "__proto__" an own key, but `ears[name] = …` on a plain object sets the
+      // prototype instead: the ear vanished with no error (#203). Refused by name instead.
+      throw new Error(
+        `ear name "__proto__" is reserved (a plain-object key that can't hold an ear); rename it`,
+      );
+    }
     if (!EAR_NAME.test(name)) {
       throw new Error(
         `ear name ${JSON.stringify(name)} must match ${EAR_NAME}`,

@@ -240,6 +240,24 @@ test("config validation rejects ambiguous routing and reserved targets", () => {
     () => parseConfig({ ...base, ears: { "bad name": {} } }),
     /must match/u,
   );
+  // #203: an ear named __proto__ (an own key once JSON.parse has read it) used to vanish with
+  // no error, since `ears[name] = …` set the prototype. Refused by name now; constructor and
+  // toString stay ordinary ears.
+  assert.throws(
+    () =>
+      parseConfig({
+        ...base,
+        ears: JSON.parse('{"__proto__": {"channels": {}}}') as object,
+      }),
+    /ear name "__proto__" is reserved/u,
+  );
+  for (const name of ["constructor", "toString"]) {
+    const parsed = parseConfig({
+      ...base,
+      ears: { [name]: { channels: { [CHANNEL]: "room" } } },
+    });
+    assert.deepEqual(Object.keys(parsed.ears), [name]);
+  }
   assert.throws(
     () => parseConfig({ ...base, principals: ["figs"] }),
     /snowflake/u,
