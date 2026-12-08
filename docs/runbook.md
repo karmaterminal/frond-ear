@@ -628,12 +628,15 @@ live 1.0.122 on #198 and #202, and with it the extension launched with no prompt
   git repository's main checkout is keyed by that checkout's root (`git rev-parse
 --show-toplevel`), real path, from any subdir and through a symlink, wherever its git dir lives
   (a `--separate-git-dir` checkout is keyed by the checkout, even when its git dir is named
-  `meta/.git`). A session in a linked worktree is keyed by the parent of the repository's common
-  `.git` dir, the checkout `git worktree list` names as main. An entry under the subdir itself is
+  `meta/.git`). A session in a linked worktree is keyed by the main worktree that git itself
+  names: the first entry of `git worktree list --porcelain`. That entry must not be `bare`, the
+  repository's `core.bare` must not be true, and it must be the parent of a common dir named
+  `.git`, the only shape seen live. An entry under the subdir itself is
   never read, and the launch still prompts. Outside any repository the key is the dir itself. So
   `<dir>` is resolved to its real path and then to that key, and the command prints the mapping
-  when they differ. Layouts whose key wasn't observed are refused: a submodule, and a linked
-  worktree whose common git dir isn't named `.git`. One consequence: every lane inside one
+  when they differ. Layouts whose key wasn't observed are refused: a submodule, a linked
+  worktree of a bare repository (even one whose dir is named `.git`, 🕯 on #202), and a linked
+  worktree whose main worktree isn't its common `.git` dir's parent. One consequence: every lane inside one
   checkout shares one key, so the allow covers the whole checkout.
 - **Never `/` or `$HOME`.** A key of `/` or `$HOME` is refused, including a lane whose repository
   root is `$HOME` (a dotfiles repository), because every session that maps there would launch the

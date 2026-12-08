@@ -104,6 +104,29 @@ function underGitEntry(dir: string): boolean {
  * to it, far past one lane. Refuses a layout whose key it can't tell (a submodule, a separate
  * git dir, a dir inside `.git`, git refusing the repository).
  */
+/** The first entry of `git worktree list --porcelain` run in `cwd`: git's own main worktree,
+ * and whether git marks it `bare`. Refuses when git can't answer. */
+function mainWorktree(cwd: string): {
+  path: string | undefined;
+  bare: boolean;
+} {
+  const list = spawnSync("git", ["worktree", "list", "--porcelain"], {
+    cwd,
+    env: gitEnv(process.env),
+    encoding: "utf8",
+  });
+  if (list.error || list.status !== 0) {
+    throw new Error(
+      `git worktree list failed in ${cwd} (${list.error ? ((list.error as { code?: string }).code ?? list.error.name) : `exit ${list.status}`}); nothing written`,
+    );
+  }
+  const first = list.stdout.split("\n\n")[0]?.split("\n") ?? [];
+  const path = first
+    .find((line) => line.startsWith("worktree "))
+    ?.slice("worktree ".length);
+  return { path, bare: first.includes("bare") };
+}
+
 /** True when `commonDir`'s own config says `core.bare`; unreadable or unset counts as not bare
  * only when git answers cleanly, otherwise the caller's refusal paths apply. */
 function isBareRepository(commonDir: string): boolean {
@@ -186,20 +209,27 @@ export function laneKey(
       // lives (live on 1.0.122, #202: a --separate-git-dir checkout keyed by the checkout,
       // never the git dir's parent).
       key = realpathSync(toplevel);
-    } else if (basename(commonDir) === ".git" && isBareRepository(commonDir)) {
-      // A linked worktree of a bare repository whose dir happens to be named .git: there is no
-      // main checkout, and Copilot's key for it was never observed (🕯 on #202 at ea93dfa1).
-      throw new Error(
-        `--allow-in ${dir}: a linked worktree of a bare repository (${commonDir}), whose key Copilot was never seen to use; start Copilot there once and choose "always allow in this repo"; nothing written`,
-      );
-    } else if (basename(commonDir) === ".git") {
-      // A linked worktree: Copilot keys it by the parent of the common .git dir, the
-      // checkout git itself lists as main (live on 1.0.122, #202).
-      key = dirname(commonDir);
     } else {
-      throw new Error(
-        `--allow-in ${dir}: a linked worktree whose repository's git dir is ${commonDir}, not a .git dir, so the key Copilot uses for it is unknown; start Copilot there once and choose "always allow in this repo"; nothing written`,
-      );
+      // A linked worktree. Copilot keyed it by the checkout git itself lists as the main
+      // worktree (live on 1.0.122, #202: a plain repo's checkout, and a --separate-git-dir
+      // repo whose git dir is meta/.git keyed by meta). So the key comes from git's facts, not
+      // the path's shape: the first entry of `git worktree list --porcelain`, which must not be
+      // bare, in a repository whose core.bare is not true, and only in the one shape seen live:
+      // that entry is the parent of a common dir named .git. Anything else is refused.
+      const main = mainWorktree(real);
+      const bare = main.bare || isBareRepository(commonDir);
+      if (bare || !main.path) {
+        throw new Error(
+          `--allow-in ${dir}: a linked worktree of a bare repository (${commonDir}), with no main checkout, whose key Copilot was never seen to use; start Copilot there once and choose "always allow in this repo"; nothing written`,
+        );
+      }
+      const mainPath = realpathSync(main.path);
+      if (basename(commonDir) !== ".git" || dirname(commonDir) !== mainPath) {
+        throw new Error(
+          `--allow-in ${dir}: a linked worktree whose main worktree (${mainPath}) isn't the parent of its git dir (${commonDir}), a layout Copilot was never seen to key; start Copilot there once and choose "always allow in this repo"; nothing written`,
+        );
+      }
+      key = mainPath;
     }
     if (key !== real) {
       why =

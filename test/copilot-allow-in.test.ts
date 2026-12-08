@@ -366,7 +366,7 @@ test("allow-in: a linked worktree of a separate-git-dir repo is keyed as Copilot
   git("-C", other, "worktree", "add", "-q", join(root, "lwt2"));
   const refused = await install(join(root, "lwt2"));
   assert.equal(refused.code, 1);
-  assert.match(refused.stderr, /not a \.git dir/u);
+  assert.match(refused.stderr, /never seen to key/u);
   assert.equal(readFileSync(permissions, "utf8"), before);
 });
 
