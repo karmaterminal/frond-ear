@@ -643,8 +643,11 @@ live 1.0.122 on #198 and #202, and with it the extension launched with no prompt
   over (strace on 1.0.122, #202). The lock file stays after every run, so it alone means nothing.
   Node can't take a flock, so this command waits (up to 3 s, then refuses) while Linux's
   `/proc/locks` shows the lock held, and renames its temp file over only if the file still has the
-  bytes it merged into; otherwise it merges again from what is there now (5 tries). What's left is
-  the moment between that last compare and the rename; elsewhere than Linux, the compare alone.
+  bytes it merged into; otherwise it merges again from what is there now (5 tries). **This wait is
+  Linux-only and best-effort.** It reads `/proc/locks`; it doesn't hold Copilot's lock. What's
+  left is the moment between that last compare and the rename. On other systems there is no wait
+  at all, only the compare. So run `--allow-in` while no Copilot session is writing approvals in
+  that home (for example, before you start the lane), and read back the printed keys.
 - **One frond-ear writer at a time.** Two `--allow-in` runs at once would otherwise merge from
   the same bytes and one grant would vanish while both exit 0 (🕯's repro on #202). Each run holds
   `permissions-config.json.frond-ear.lock` (created exclusively, holding its pid) from the read to
