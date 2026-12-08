@@ -276,6 +276,22 @@ test("config validation rejects ambiguous routing and reserved targets", () => {
       }),
     /github\.repos\.constructor: no such ear/u,
   );
+  // 🕯 on #204 at 6ebfadd5: the per-ear sibling maps too. A configured `constructor` ear with no
+  // entry of its own reads undefined in canticle.tune, canticle.delivery and github.repos,
+  // never Object.prototype.constructor (which skipped the auto-tune default, made
+  // canticleDelivers false and threw on github's `.some`).
+  const siblings = parseConfig({
+    ...base,
+    ears: {
+      constructor: { channels: { [CHANNEL]: "room" } },
+      scribe: { channels: { "100000000000000004": "room" } },
+    },
+    canticle: { enabled: true, manifestPath: "/tmp/manifest.json" },
+    github: { repos: { scribe: ["karmaterminal/frond-ear"] } },
+  });
+  assert.equal(siblings.canticle?.tune["constructor"], undefined);
+  assert.equal(siblings.canticle?.delivery["constructor"], undefined);
+  assert.equal(siblings.github?.repos["constructor"], undefined);
   assert.throws(
     () => parseConfig({ ...base, principals: ["figs"] }),
     /snowflake/u,
