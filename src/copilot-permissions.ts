@@ -707,7 +707,7 @@ export interface LaneEntry {
 }
 
 export const LEGACY_REASON =
-  "recorded by an older frond-ear as a key, not a lane: re-run --allow-in <lane> to re-register";
+  "recorded by an older frond-ear as a key, not a lane: re-run --allow-in <lane> to re-register, then --retire-legacy <this key> to drop the marker";
 
 /** The ledger exists but isn't one this code wrote: never read as empty, never overwritten. */
 export class LaneRecordError extends Error {}
@@ -814,6 +814,54 @@ export function recordLanes(
     });
     chmodSync(temp, 0o600);
     renameSync(temp, file);
+  } finally {
+    release();
+  }
+}
+
+/**
+ * Drop `keys` from `ear`'s legacy (key-string) markers, exactly as recorded, and nothing else:
+ * no grant is written or removed, and every other entry (this ear's lanes and other legacy
+ * markers, other ears' entries) is written back as read. The way to retire a marker whose
+ * lane now maps to a different key, without granting the old key (🕯 on #202 at bff1cfd).
+ * Refuses (throws, writing nothing) a key that isn't one of this ear's legacy markers, and a
+ * malformed ledger. Atomic, 0600, under the writer lock.
+ */
+export function retireLegacyMarkers(
+  home: string,
+  ear: string,
+  keys: string[],
+): string[] {
+  const release = acquireWriterLock(home, 15000);
+  try {
+    const ears = readLaneRecord(home);
+    const entries = Object.hasOwn(ears, ear) ? ears[ear]! : [];
+    const markers = new Set(
+      entries.filter((entry) => entry.legacy).map((entry) => entry.lane),
+    );
+    const unknown = keys.filter((key) => !markers.has(key));
+    if (unknown.length > 0) {
+      throw new Error(
+        `--retire-legacy: ${unknown.join(", ")} ${unknown.length === 1 ? "is" : "are"} not a legacy marker of ear "${ear}" in ${laneRecordFile(home)} (markers: ${[...markers].join(", ") || "none"}); nothing written`,
+      );
+    }
+    const drop = new Set(keys);
+    const out = Object.create(null) as Record<string, unknown[]>;
+    for (const [name, list] of Object.entries(ears)) {
+      out[name] = list
+        .filter(
+          (entry) => !(name === ear && entry.legacy && drop.has(entry.lane)),
+        )
+        .map(serializeLane);
+    }
+    const file = laneRecordFile(home);
+    const temp = `${file}.${process.pid}.tmp`;
+    writeFileSync(temp, `${JSON.stringify({ ears: out }, null, 2)}\n`, {
+      mode: 0o600,
+    });
+    chmodSync(temp, 0o600);
+    renameSync(temp, file);
+    return [...drop];
   } finally {
     release();
   }

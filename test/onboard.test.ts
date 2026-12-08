@@ -878,6 +878,32 @@ test("doctor: a malformed lane ledger is reported for a copilot ear, never read 
   }
 });
 
+function retireLegacy(
+  root: string,
+  home: string,
+  ear: string,
+  ...keys: string[]
+): ReturnType<typeof spawnSync> {
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    HOME: root,
+    COPILOT_HOME: home,
+    FROND_EAR_SOCKET: join(root, "daemon.sock"),
+  };
+  delete env.FROND_EAR_TCP;
+  return spawnSync(
+    process.execPath,
+    [
+      resolve(import.meta.dirname, "..", "src", "cli.ts"),
+      "copilot-extension",
+      "--ear",
+      ear,
+      ...keys.flatMap((key) => ["--retire-legacy", key]),
+    ],
+    { env, encoding: "utf8" },
+  );
+}
+
 function installLanes(
   root: string,
   home: string,
@@ -951,19 +977,24 @@ test("doctor: a lane an older frond-ear recorded as its key is not in place, and
       ears: { scribe: [repo, { lane: sub, key: sub }], other: [repo] },
     });
     assert.equal((await laneCheck(home, "scribe"))?.ok, false);
-    // A lane that maps to repo's own key migrates that one marker.
-    const root2 = installLanes(root, home, "scribe", repo);
-    assert.equal(root2.status, 0, String(root2.stderr));
+    // 🕯 at bff1cfd: retiring it must not need a grant on repo the operator never asked for.
+    // --retire-legacy drops exactly that marker, grants nothing, and leaves `other`'s alone.
+    const permissions = join(home, "permissions-config.json");
+    const grantsBefore = readFileSync(permissions, "utf8");
+    const retired = retireLegacy(root, home, "scribe", repo);
+    assert.equal(retired.status, 0, String(retired.stderr));
+    assert.match(String(retired.stdout), /no grant written or removed/u);
     assert.deepEqual(JSON.parse(readFileSync(ledger, "utf8")), {
-      ears: {
-        scribe: [
-          { lane: sub, key: sub },
-          { lane: repo, key: repo },
-        ],
-        other: [repo],
-      },
+      ears: { scribe: [{ lane: sub, key: sub }], other: [repo] },
     });
+    assert.equal(readFileSync(permissions, "utf8"), grantsBefore);
     assert.equal((await laneCheck(home, "scribe"))?.ok, true);
+    // A key that isn't one of the ear's markers is refused, writing nothing.
+    const ledgerBefore = readFileSync(ledger, "utf8");
+    const wrong = retireLegacy(root, home, "scribe", join(root, "elsewhere"));
+    assert.equal(wrong.status, 1);
+    assert.match(String(wrong.stderr), /not a legacy marker/u);
+    assert.equal(readFileSync(ledger, "utf8"), ledgerBefore);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

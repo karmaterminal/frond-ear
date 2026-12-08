@@ -28,6 +28,7 @@ import {
   laneRecordFile,
   legacyPermissionFiles,
   recordLanes,
+  retireLegacyMarkers,
   type AllowResult,
   type LaneKey,
 } from "./copilot-permissions.ts";
@@ -99,14 +100,15 @@ usage:
                                       can reach the daemon socket can ask for any ear's view
   frond-ear send --chat <id> <text…>  post text as the daemon's bot, from a script (e.g. an alert); only to
                                       chats an ear serves; marks nothing seen; exit 0 once Discord confirmed it
-  frond-ear copilot-extension --ear <name> [--dir <path>] [--allow-in <dir>]…
+  frond-ear copilot-extension --ear <name> [--dir <path>] [--allow-in <dir>]… [--retire-legacy <key>]…
                                       install the Copilot CLI extension for an ear
                                       (default dir $COPILOT_HOME/extensions/frond-ear; run copilot --experimental).
                                       --allow-in pre-allows its launch in a lane dir, so an unattended
                                       Copilot session doesn't stop at the consent dialog (#198): merged
                                       into $COPILOT_HOME/permissions-config.json under the key Copilot
                                       reads (a repository's root for a dir inside one); / and $HOME
-                                      refused. Tool calls still ask (README)
+                                      refused. Tool calls still ask (README). --retire-legacy <key> drops an
+                                      older frond-ear's key-only ledger marker, granting nothing
   frond-ear quota [--json]            this Claude seat's subscription quota (CLAUDE_CONFIG_DIR): weekly and
                                       5-hour use, reset, level ok|burn|near|exhausted|unknown; read-only, the
                                       token goes only to api.anthropic.com. The pressure hook says the level
@@ -1101,6 +1103,7 @@ function runCopilotExtension(argv: string[]): void {
       ear: { type: "string" },
       dir: { type: "string" },
       "allow-in": { type: "string", multiple: true },
+      "retire-legacy": { type: "string", multiple: true },
     },
   });
   const env = process.env;
@@ -1114,6 +1117,26 @@ function runCopilotExtension(argv: string[]): void {
   }
   const home = copilotHome(env);
   const dir = values.dir ?? join(home, "extensions", "frond-ear");
+  // --retire-legacy (🕯 on #202 at bff1cfd): drop named legacy key markers from this ear's
+  // ledger, exactly as recorded, granting nothing and touching no other entry. Alone, it is
+  // the whole command: nothing is installed. With --allow-in, it runs first.
+  const retire = values["retire-legacy"] ?? [];
+  if (retire.length > 0) {
+    try {
+      for (const key of retireLegacyMarkers(home, ear, retire)) {
+        process.stdout.write(
+          `retired legacy marker ${key} for ear "${ear}" (no grant written or removed)\n`,
+        );
+      }
+    } catch (error) {
+      process.stderr.write(
+        `frond-ear copilot-extension: ${error instanceof Error ? error.message : String(error)}\n`,
+      );
+      process.exitCode = 1;
+      return;
+    }
+    if ((values["allow-in"] ?? []).length === 0) return;
+  }
   // --allow-in (#198, #202): pre-allow the extension's launch for each lane dir under the key
   // Copilot reads for it. Everything that can refuse it (a non-directory, / or $HOME, a
   // legacy file a write would orphan, Copilot holding its lock, a file it can't merge into)

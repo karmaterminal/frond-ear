@@ -1096,7 +1096,7 @@ function laneLaunchCheck(
       : []),
     ...(legacy
       ? [
-          `for entries an older frond-ear recorded as keys: ${command} --allow-in <lane dir> for each dir this ear's lanes start Copilot in; that replaces them`,
+          `for entries an older frond-ear recorded as keys: ${command} --allow-in <lane dir> for each dir this ear's lanes start Copilot in, then ${command} --retire-legacy <key> for each marker that re-registering didn't retire (it grants nothing)`,
         ]
       : []),
   ];
