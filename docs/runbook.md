@@ -594,6 +594,126 @@ Copilot writes about 0.1 s after the compaction ends.
 - Letters printed into the summary (`precompact --hook`) and `hold_compaction` don't work on
   Copilot: its `preCompact` hook only notifies.
 
+### Unattended Copilot lanes: launch consent and tool approvals (#198)
+
+Since Copilot CLI 1.0.122, starting Copilot with the extension installed asks first: "Launch
+extension `user:frond-ear`? This extension will run arbitrary code on your machine." A lane that
+nobody watches (a beacon or esper started by Temporal, say) stops there and never attaches.
+
+**Launch: pre-allow it per lane dir.**
+
+```
+node src/cli.ts copilot-extension --ear <name> --allow-in /path/to/lane [--allow-in /path/to/other-lane]
+```
+
+This merges the entry that Copilot's own "always allow in this repo" option writes into
+`$COPILOT_HOME/permissions-config.json`, under the key Copilot reads for that dir. It was read off a
+live 1.0.122 on #198 and #202, and with it the extension launched with no prompt:
+
+```json
+{
+  "locations": {
+    "/path/to/repo-root": {
+      "tool_approvals": [
+        {
+          "kind": "extension-permission-access",
+          "extensionName": "user:frond-ear"
+        }
+      ]
+    }
+  }
+}
+```
+
+- **The key Copilot reads, not the dir given (#202).** Live on 1.0.122, a session started in a
+  git repository's main checkout is keyed by that checkout's root (`git rev-parse
+--show-toplevel`), real path, from any subdir and through a symlink, wherever its git dir lives
+  (a `--separate-git-dir` checkout is keyed by the checkout, even when its git dir is named
+  `meta/.git`). A session in a linked worktree is keyed by the main worktree that git itself
+  names: the first entry of `git worktree list --porcelain`. That entry must not be `bare`, the
+  repository's `core.bare` must not be true, and it must be the parent of a common dir named
+  `.git`, the only shape seen live. An entry under the subdir itself is
+  never read, and the launch still prompts. Outside any repository the key is the dir itself. So
+  `<dir>` is resolved to its real path and then to that key, and the command prints the mapping
+  when they differ. Layouts whose key wasn't observed are refused: a submodule, a linked
+  worktree of a bare repository (even one whose dir is named `.git`, 🕯 on #202), and a linked
+  worktree whose main worktree isn't its common `.git` dir's parent. One consequence: every lane inside one
+  checkout shares one key, so the allow covers the whole checkout.
+- **Never `/` or `$HOME`.** A key of `/` or `$HOME` is refused, including a lane whose repository
+  root is `$HOME` (a dotfiles repository), because every session that maps there would launch the
+  extension unasked.
+- **A merge, never an overwrite.** Other locations, other approval kinds and other keys are
+  kept. An entry already there isn't added again. A file this command can't read whole (not
+  JSON, or not the shape above) is refused rather than rewritten.
+- **Copilot's own writes are kept.** Copilot's writer takes `flock(LOCK_EX)` on
+  `permissions-config.json.transaction.lock`, re-reads the file, writes a temp file and renames it
+  over (strace on 1.0.122, #202). The lock file stays after every run, so it alone means nothing.
+  Node can't take a flock, so this command waits (up to 3 s, then refuses) while Linux's
+  `/proc/locks` shows the lock held, and renames its temp file over only if the file still has the
+  bytes it merged into; otherwise it merges again from what is there now (5 tries). **This wait is
+  Linux-only and best-effort.** It reads `/proc/locks`; it doesn't hold Copilot's lock. What's
+  left is the moment between that last compare and the rename. On other systems there is no wait
+  at all, only the compare. So run `--allow-in` while no Copilot session is writing approvals in
+  that home (for example, before you start the lane), and read back the printed keys.
+- **One frond-ear writer at a time.** Two `--allow-in` runs at once would otherwise merge from
+  the same bytes and one grant would vanish while both exit 0 (🕯's repro on #202). Each run holds
+  `permissions-config.json.frond-ear.lock` (created exclusively, holding its pid) from the read to
+  the rename; another run waits up to 15 s, then refuses. A lock whose pid is gone (or an empty one
+  older than 10 s) refuses, naming the pid, and is never taken over: two runs reclaiming one stale
+  lock could each remove the other's fresh one (🕯 on #202). Only its owner ever removes a lock,
+  so two holders can't exist. If no `--allow-in` is running, remove the file by hand.
+- **The grant is written last.** The lane keys, the legacy files, the ledger and the permissions
+  file's shape are checked first, then the extension and its `config.json` are installed, then
+  the lanes are recorded, and only then is the grant written. A failed install leaves no grant
+  behind (🕯 on #202). Recording before granting fails closed: a grant that then fails leaves
+  recorded lanes doctor reports as not in place, never a grant no record knows of.
+- **Legacy files.** At start, Copilot moves `$XDG_CONFIG_HOME/.copilot/permissions-config[.json]`
+  into `~/.copilot`, but skips it if `~/.copilot` already has either name. So for the default home,
+  an unmigrated legacy file there is refused (a new `permissions-config.json` would orphan its
+  approvals), as is an extensionless `permissions-config` in the home itself. Start Copilot once so
+  it migrates, or move the approvals over yourself.
+- **Atomic, 0600, read back.** It prints each key's location as read back from the file. A key
+  missing from the readback is an error.
+- **Recorded for doctor.** Each lane goes into `$COPILOT_HOME/frond-ear/allow-in.json`, per ear,
+  in the same home as the permissions it needs, whatever `--dir` the extension went to, as
+  `{"lane": <the dir given, real path>, "key": <the key it mapped to then>}`. The key is there for
+  display only. A later install keeps earlier lanes. For a `copilot-extension` ear, `doctor` reads
+  that file and `permissions-config.json` from the same `$COPILOT_HOME`, keys each recorded lane
+  again the way Copilot would now, and reports, as advisory, each one with no launch entry under
+  that key, with the command that restores it. So a granted `repo/sub` that later gets its own
+  `git init` is reported, since Copilot now keys it by `repo/sub` (🕯 on #202). An entry written
+  as a plain path by an earlier #202 head holds the key, not the lane, so it is never reported in
+  place: doctor names it as "recorded by an older frond-ear as a key, not a lane: re-run
+  --allow-in <lane> to re-register". The markers migrate one at a time: a fresh `--allow-in`
+  drops only a plain entry whose key one of the lanes it is given maps to now, and every other
+  plain entry of that ear stays and keeps failing closed (🕯 on #202). A marker whose lane now
+  maps to a different key (a `repo/sub` that got its own `git init`) is retired explicitly with
+  `--retire-legacy <key>`: it drops exactly that marker, writes and removes no grant, leaves every
+  other entry as it was, and refuses a key that isn't one of the ear's markers. It runs alone:
+  given with `--allow-in` it is refused, writing nothing, so a failed install can't cost a marker. Ear names, `toString` or `__proto__` included, are only ever the ledger's own keys.
+  No lanes recorded, no check.
+- **A malformed ledger is never read as empty.** If `allow-in.json` isn't JSON or isn't that
+  shape, `--allow-in` refuses before writing anything and leaves the file as it is, naming it;
+  `doctor` reports it on each `copilot-extension` ear's line instead of skipping the check.
+
+**Tool approvals: no narrow pre-approval exists.** Each extension tool's first call in a
+session asks ("Run extension tool `ack`"), the launch allow above notwithstanding: live on
+1.0.122 (#202), a launch it let through with no prompt still asked at the first `ack`, and again
+at the first `ear_status`. It offers only _Yes_ or _Yes, and approve for the rest
+of the session_, and neither is saved. `copilot help permissions` documents only `shell(…)`,
+`write(…)`, `read(…)` and `url(…)` patterns, and none of `--allow-tool ack`,
+`--allow-tool 'frond-ear(ack)'` or `--allow-tool 'extension(user:frond-ear)'` stopped the prompt
+(#198). The only switch that does is `--allow-all-tools` (or `--allow-all`), which approves every
+tool, including shell commands and file writes. So each unattended lane's owner chooses, explicitly:
+
+1. run the lane attended until its tools are approved for the session; or
+2. start it with `--allow-all-tools` **and** `--deny-tool` rules for everything the lane must never
+   do. Deny rules win over every allow, per `copilot help permissions`.
+
+frond-ear builds no flag for this, sets no default, and never adds `--allow-all-tools` itself. An
+upstream extension-tool approval kind would make a narrow pre-approval possible; until then,
+choice 2 is a decision about the lane's whole tool surface, not about frond-ear.
+
 ### Elective compaction: a session takes its compaction at a seam it chooses (#176)
 
 Letters carry threads across a compaction, and a hold puts one off. Neither lets a session
@@ -2542,6 +2662,7 @@ Start with `node src/cli.ts doctor`, with `FROND_EAR_CONFIG` and `DISCORD_BOT_TO
 | `attached: false` while the session runs      | `FROND_EAR_EAR` names an ear the config does not have; the shim logs `unknown ear` to Claude Code's MCP log. Register it with the ear's name from the config (§2).                                                                                              |
 | `registered: false` on a Copilot ear          | The extension is not installed for that ear, or Copilot was started without `--experimental`. If the ear is attached, look in the Copilot session for `frond-ear: could not deliver batch` (a refused push).                                                    |
 | Copilot tools are stale after an upgrade      | The install copies the tool schemas: an old one lacks newer tools, or (before #30) takes a numeric `batch_id`. Re-run `node src/cli.ts copilot-extension --ear <name>` with the daemon's socket or TCP env (§1).                                                |
+| Copilot lane stuck at "Launch extension"      | Copilot 1.0.122+ asks before it launches the extension. Pre-allow the lane dir: `copilot-extension --ear <name> --allow-in <dir>` (§ Unattended Copilot lanes); `doctor` names a recorded dir that lost it.                                                     |
 | Shim reports "daemon is not reachable"        | The daemon isn't running, or the shim's `FROND_EAR_SOCKET` doesn't match the daemon's.                                                                                                                                                                          |
 | Daemon exits with close code 4014             | Message Content Intent is not enabled for the bot.                                                                                                                                                                                                              |
 | Daemon exits with close code 4004             | The bot token is wrong.                                                                                                                                                                                                                                         |

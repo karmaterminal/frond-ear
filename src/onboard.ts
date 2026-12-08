@@ -19,6 +19,7 @@ import { parseArgs } from "node:util";
 import {
   CLI,
   DELIVERY_PROOF,
+  installerEnv,
   LAUNCH_FLAG,
   shellWord,
   targetAdvice,
@@ -34,6 +35,15 @@ import {
   type Config,
 } from "./config.ts";
 import { UnknownConfigKeyError, unknownKeyHint } from "./config-keys.ts";
+import {
+  copilotHome,
+  laneDirsWithoutLaunch,
+  laneRecordFile,
+  LEGACY_REASON,
+  type LaneEntry,
+  permissionsFile,
+  recordedLanes,
+} from "./copilot-permissions.ts";
 import { instructionsLayout, MCP_INSTRUCTIONS_CAP } from "./render.ts";
 import type { Mode } from "./types.ts";
 
@@ -986,6 +996,11 @@ function earChecks(ear: StatusEar, env: NodeJS.ProcessEnv): Check[] {
       detail: `target ${String(ear.target)} is not supported by this doctor (claude-channel and copilot-extension are; copilot-sdk and claude-monitor are reserved, not built): no attach or delivery advice`,
     });
   }
+  // Before the attach gate: a lane stuck at Copilot's launch dialog never attaches.
+  const lanes = laneLaunchCheck(ear, env);
+  if (lanes) {
+    checks.push(lanes);
+  }
   if (!ear.attached) {
     return checks;
   }
@@ -1017,6 +1032,81 @@ function earChecks(ear: StatusEar, env: NodeJS.ProcessEnv): Check[] {
     });
   }
   return checks;
+}
+
+/**
+ * A copilot-extension ear's lane dirs (#198, #202): the ones `copilot-extension --allow-in`
+ * recorded in this Copilot home (whatever `--dir` the extension went to), each of which needs
+ * the launch entry, under the key Copilot reads for it now, in Copilot's
+ * permissions-config.json, or an unattended session there stops at the consent dialog.
+ * Advisory, and only for dirs an install recorded: none recorded, no check.
+ */
+function laneLaunchCheck(
+  ear: StatusEar,
+  env: NodeJS.ProcessEnv,
+): Check | undefined {
+  if (ear.target !== "copilot-extension") {
+    return undefined;
+  }
+  const home = copilotHome(env);
+  const name = `ear ${ear.name}: extension launch pre-allowed`;
+  let lanes: LaneEntry[] | undefined;
+  try {
+    lanes = recordedLanes(home, ear.name);
+  } catch (error) {
+    // A malformed ledger is never read as "none recorded" (🕯 on #202): say so for each
+    // copilot ear, since it can't tell which ears it held.
+    return {
+      name,
+      ok: false,
+      required: false,
+      detail: `${error instanceof Error ? error.message : String(error)}: can't tell which lane dirs this ear was allowed in, so can't check them; an unattended Copilot session in one may stop at the "Launch extension" dialog`,
+      hint: `move ${laneRecordFile(home)} aside, then run copilot-extension --ear ${ear.name} --allow-in <dir> again for each lane dir`,
+    };
+  }
+  if (!lanes) {
+    return undefined;
+  }
+  const { missing, unreadable } = laneDirsWithoutLaunch(home, lanes, env);
+  if (missing.length === 0) {
+    return {
+      name,
+      ok: true,
+      required: false,
+      detail: `Copilot launches the extension with no prompt in ${lanes.length} lane dir${lanes.length === 1 ? "" : "s"} recorded in ${laneRecordFile(home)}`,
+    };
+  }
+  const said = missing.map((lane) =>
+    lane.reason
+      ? `${lane.dir} (${lane.reason})`
+      : lane.key && lane.key !== lane.dir
+        ? `${lane.dir} (no launch allow under ${lane.key}, the key Copilot reads it by)`
+        : `${lane.dir} (no launch allow)`,
+  );
+  const fixable = missing.filter((lane) => !lane.reason);
+  const legacy = missing.some((lane) => lane.reason === LEGACY_REASON);
+  const command = `${env.COPILOT_HOME ? `COPILOT_HOME=${shellWord(env.COPILOT_HOME)} ` : ""}${installerEnv(env)}${shellWord(process.execPath)} ${shellWord(CLI)} copilot-extension --ear ${ear.name}`;
+  const hints = [
+    // The installer's own transport env (a reinstall without it could disconnect a TCP ear,
+    // #40), and this home, so the allow lands where doctor read.
+    ...(fixable.length > 0
+      ? [
+          `stop any Copilot session using ${home}, then: ${command}${fixable.map((lane) => ` --allow-in ${shellWord(lane.dir)}`).join("")}`,
+        ]
+      : []),
+    ...(legacy
+      ? [
+          `for entries an older frond-ear recorded as keys: ${command} --allow-in <lane dir> for each dir this ear's lanes start Copilot in, then ${command} --retire-legacy <key> for each marker that re-registering didn't retire (it grants nothing)`,
+        ]
+      : []),
+  ];
+  return {
+    name,
+    ok: false,
+    required: false,
+    detail: `not in place in ${permissionsFile(home)} for ${said.join(", ")}${unreadable ? ` (${unreadable})` : ""}: an unattended Copilot session there may stop at the "Launch extension" dialog and never attach`,
+    ...(hints.length > 0 ? { hint: hints.join("; ") } : {}),
+  };
 }
 
 /**

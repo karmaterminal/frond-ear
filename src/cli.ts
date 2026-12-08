@@ -7,7 +7,6 @@ import {
   writeFileSync,
 } from "node:fs";
 import { spawn } from "node:child_process";
-import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 
@@ -20,6 +19,19 @@ import {
   runtimeOptions,
 } from "./config.ts";
 import { reloadConfigFile } from "./config-reload.ts";
+import {
+  allowExtensionIn,
+  copilotHome,
+  EXTENSION_NAME,
+  laneKey,
+  checkLaneRecord,
+  laneRecordFile,
+  legacyPermissionFiles,
+  recordLanes,
+  retireLegacyMarkers,
+  type AllowResult,
+  type LaneKey,
+} from "./copilot-permissions.ts";
 import { watchConfigFile } from "./config-watch.ts";
 import {
   canticleViews,
@@ -88,9 +100,15 @@ usage:
                                       can reach the daemon socket can ask for any ear's view
   frond-ear send --chat <id> <text…>  post text as the daemon's bot, from a script (e.g. an alert); only to
                                       chats an ear serves; marks nothing seen; exit 0 once Discord confirmed it
-  frond-ear copilot-extension --ear <name> [--dir <path>]
+  frond-ear copilot-extension --ear <name> [--dir <path>] [--allow-in <dir>]… [--retire-legacy <key>]…
                                       install the Copilot CLI extension for an ear
-                                      (default dir $COPILOT_HOME/extensions/frond-ear; run copilot --experimental)
+                                      (default dir $COPILOT_HOME/extensions/frond-ear; run copilot --experimental).
+                                      --allow-in pre-allows its launch in a lane dir, so an unattended
+                                      Copilot session doesn't stop at the consent dialog (#198): merged
+                                      into $COPILOT_HOME/permissions-config.json under the key Copilot
+                                      reads (a repository's root for a dir inside one); / and $HOME
+                                      refused. Tool calls still ask (README). --retire-legacy <key> drops an
+                                      older frond-ear's key-only ledger marker, granting nothing
   frond-ear quota [--json]            this Claude seat's subscription quota (CLAUDE_CONFIG_DIR): weekly and
                                       5-hour use, reset, level ok|burn|near|exhausted|unknown; read-only, the
                                       token goes only to api.anthropic.com. The pressure hook says the level
@@ -1081,7 +1099,12 @@ function runTap(argv: string[]): void {
 function runCopilotExtension(argv: string[]): void {
   const { values } = parseArgs({
     args: argv,
-    options: { ear: { type: "string" }, dir: { type: "string" } },
+    options: {
+      ear: { type: "string" },
+      dir: { type: "string" },
+      "allow-in": { type: "string", multiple: true },
+      "retire-legacy": { type: "string", multiple: true },
+    },
   });
   const env = process.env;
   const ear = values.ear ?? env.FROND_EAR_EAR;
@@ -1092,44 +1115,151 @@ function runCopilotExtension(argv: string[]): void {
     process.exitCode = 2;
     return;
   }
-  const dir =
-    values.dir ??
-    join(
-      env.COPILOT_HOME ?? join(homedir(), ".copilot"),
-      "extensions",
-      "frond-ear",
+  const home = copilotHome(env);
+  const dir = values.dir ?? join(home, "extensions", "frond-ear");
+  // --retire-legacy (🕯 on #202 at bff1cfd): drop named legacy key markers from this ear's
+  // ledger, exactly as recorded, granting nothing and touching no other entry. Alone, it is
+  // the whole command: nothing is installed, and it is refused alongside --allow-in.
+  const retire = values["retire-legacy"] ?? [];
+  if (retire.length > 0 && (values["allow-in"] ?? []).length > 0) {
+    // Refused together (🕯 on #202 at 9c8d38de): retiring first would drop a fail-closed
+    // marker even when the --allow-in after it refuses or fails. Re-register, then retire.
+    process.stderr.write(
+      "frond-ear copilot-extension: --retire-legacy runs alone: re-register with --allow-in first, then retire the marker in a separate run; nothing written\n",
     );
-  const source = join(import.meta.dirname, "..", "copilot-extension");
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  for (const file of ["core.mjs", "extension.mjs"]) {
-    copyFileSync(join(source, file), join(dir, file));
+    process.exitCode = 2;
+    return;
   }
-  const tcp = tcpTarget(env);
-  const config = {
-    ear,
-    tools: toolsForTarget("copilot-extension", TOOLS),
-    // The Claude hook's own default bands, so both targets band a reading alike (#177 C3).
-    pressureBands: DEFAULT_BANDS,
-    ...(tcp
-      ? {
-          tcp,
-          ...(env.FROND_EAR_TOKEN_FILE
-            ? { tokenFile: env.FROND_EAR_TOKEN_FILE }
-            : {}),
-        }
-      : { socket: defaultSocketPath(env) }),
-  };
+  if (retire.length > 0) {
+    try {
+      for (const key of retireLegacyMarkers(home, ear, retire)) {
+        process.stdout.write(
+          `retired legacy marker ${key} for ear "${ear}" (no grant written or removed)\n`,
+        );
+      }
+    } catch (error) {
+      process.stderr.write(
+        `frond-ear copilot-extension: ${error instanceof Error ? error.message : String(error)}\n`,
+      );
+      process.exitCode = 1;
+      return;
+    }
+    return;
+  }
+  // --allow-in (#198, #202): pre-allow the extension's launch for each lane dir under the key
+  // Copilot reads for it. Everything that can refuse it (a non-directory, / or $HOME, a
+  // legacy file a write would orphan, Copilot holding its lock, a file it can't merge into)
+  // is checked before anything is installed; the grant itself is written last, only once the
+  // extension and its config are in place, so a failed install leaves no grant (🕯 on #202).
+  let allowed: AllowResult | undefined;
+  let lanes: LaneKey[] = [];
+  try {
+    lanes = (values["allow-in"] ?? []).map((lane) => laneKey(lane));
+    if (lanes.length > 0) {
+      const legacy = legacyPermissionFiles(home, env);
+      if (legacy.length > 0) {
+        throw new Error(
+          `${legacy.join(", ")}: a legacy Copilot permissions file a new ${join(home, "permissions-config.json")} would orphan (Copilot skips migrating it once that exists); start Copilot once so it migrates it, or move its approvals into permissions-config.json yourself, then run this again; nothing written`,
+        );
+      }
+      allowExtensionIn(
+        home,
+        lanes.map((lane) => lane.key),
+        { dryRun: true },
+      );
+      // A ledger this can't read whole is refused here, before anything is written: read
+      // as empty, it would be overwritten with this ear alone (🕯 on #202).
+      checkLaneRecord(home);
+    }
+  } catch (error) {
+    process.stderr.write(
+      `frond-ear copilot-extension: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+    process.exitCode = 1;
+    return;
+  }
   const configFile = join(dir, "config.json");
-  writeFileSync(configFile, `${JSON.stringify(config, null, 2)}\n`, {
-    mode: 0o600,
-  });
-  // `mode` applies only when the file is created; a reinstall over an older, looser
-  // config.json would keep its mode, so tighten it explicitly.
-  chmodSync(configFile, 0o600);
+  try {
+    const source = join(import.meta.dirname, "..", "copilot-extension");
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    for (const file of ["core.mjs", "extension.mjs"]) {
+      copyFileSync(join(source, file), join(dir, file));
+    }
+    const tcp = tcpTarget(env);
+    const config = {
+      ear,
+      tools: toolsForTarget("copilot-extension", TOOLS),
+      // The Claude hook's own default bands, so both targets band a reading alike (#177 C3).
+      pressureBands: DEFAULT_BANDS,
+      ...(tcp
+        ? {
+            tcp,
+            ...(env.FROND_EAR_TOKEN_FILE
+              ? { tokenFile: env.FROND_EAR_TOKEN_FILE }
+              : {}),
+          }
+        : { socket: defaultSocketPath(env) }),
+    };
+    writeFileSync(configFile, `${JSON.stringify(config, null, 2)}\n`, {
+      mode: 0o600,
+    });
+    // `mode` applies only when the file is created; a reinstall over an older, looser
+    // config.json would keep its mode, so tighten it explicitly.
+    chmodSync(configFile, 0o600);
+  } catch (error) {
+    process.stderr.write(
+      `frond-ear copilot-extension: install in ${dir} failed (${error instanceof Error ? error.message : String(error)})${lanes.length > 0 ? "; no launch allow written" : ""}\n`,
+    );
+    process.exitCode = 1;
+    return;
+  }
+  if (lanes.length > 0) {
+    // Recorded before the grant, so a grant is never on disk without a record (🕯 on #202):
+    // a grant that then fails leaves a recorded lane doctor reports as not in place, which
+    // fails closed. Recorded in the Copilot home, whatever --dir the extension went to.
+    let recorded = false;
+    try {
+      recordLanes(
+        home,
+        ear,
+        lanes.map((lane) => ({ lane: lane.real, key: lane.key })),
+      );
+      recorded = true;
+      allowed = allowExtensionIn(
+        home,
+        lanes.map((lane) => lane.key),
+      );
+    } catch (error) {
+      process.stderr.write(
+        `frond-ear copilot-extension: the extension is installed in ${dir}, but the launch allow was not written${recorded ? ` (its lanes are recorded in ${laneRecordFile(home)}, so doctor reports them as not in place)` : ""}: ${error instanceof Error ? error.message : String(error)}\n`,
+      );
+      process.exitCode = 1;
+      return;
+    }
+  }
   process.stdout.write(
     `installed frond-ear Copilot extension for ear "${ear}" in ${dir}\n` +
       `set ears.${ear}.target to "copilot-extension" in the daemon config, then start: copilot --experimental\n`,
   );
+  if (allowed) {
+    for (const lane of lanes) {
+      if (lane.why) {
+        process.stdout.write(`${lane.dir}: ${lane.why}, ${lane.key}\n`);
+      }
+    }
+    for (const key of allowed.added) {
+      process.stdout.write(`allowed ${EXTENSION_NAME} to launch in ${key}\n`);
+    }
+    for (const key of allowed.already) {
+      process.stdout.write(
+        `already allowed ${EXTENSION_NAME} to launch in ${key}\n`,
+      );
+    }
+    process.stdout.write(
+      `read back from ${allowed.file}:\n${JSON.stringify(allowed.readBack, null, 2)}\n` +
+        "tool calls still ask for approval: see the README's Copilot section for unattended lanes\n",
+    );
+  }
 }
 
 /** What a coverage open failure may say: SQLite's fixed word, or the error's kind. Never its text. */

@@ -44,7 +44,7 @@ export interface TargetAdvice {
  * daemon by. A TCP env without a token file gets a `<token-file>` placeholder to fill in:
  * frond-ear does not guess the daemon's token file.
  */
-function installerEnv(env: NodeJS.ProcessEnv): string {
+export function installerEnv(env: NodeJS.ProcessEnv): string {
   if (env.FROND_EAR_TCP) {
     const tokenFile = env.FROND_EAR_TOKEN_FILE
       ? shellWord(env.FROND_EAR_TOKEN_FILE)

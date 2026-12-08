@@ -8,6 +8,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -28,6 +29,7 @@ import {
   type Check,
   type Io,
 } from "../src/onboard.ts";
+import * as copilotPermissions from "../src/copilot-permissions.ts";
 import { listenTcp, listenUnix } from "../src/server.ts";
 import { BOT, CHANNEL, PRINCIPAL, ROOM, harness, message } from "./helpers.ts";
 
@@ -475,6 +477,7 @@ async function withDaemon(
   ) => Promise<void>,
   mutate: (parsed: ReturnType<typeof parseConfig>) => void = () => {},
   transport: "unix" | "tcp" = "unix",
+  extraEnv: NodeJS.ProcessEnv = {},
 ): Promise<void> {
   const directory = temp();
   const configPath = join(directory, "frond-ear.json");
@@ -488,8 +491,10 @@ async function withDaemon(
   // mode the address is known only once listening, so the env is filled in after.
   const tcpTokenPath = join(directory, "tcp-token");
   writeFileSync(tcpTokenPath, `${TCP_TOKEN}\n`, { mode: 0o600 });
-  const env: NodeJS.ProcessEnv =
-    transport === "unix" ? { FROND_EAR_SOCKET: socketPath } : {};
+  const env: NodeJS.ProcessEnv = {
+    ...(transport === "unix" ? { FROND_EAR_SOCKET: socketPath } : {}),
+    ...extraEnv,
+  };
   const h = harness(parsed, {
     gatewayStatus: () => ({ state: "connected" }),
     env,
@@ -632,6 +637,511 @@ test("doctor: a copilot-extension ear gets Copilot advice, never Claude setup", 
     assert.doesNotMatch(warning, CLAUDE_ADVICE);
     assert.doesNotMatch(warning, /Claude Code/u);
   });
+});
+
+/**
+ * A Copilot home whose lane dirs `--allow-in` recorded for `ear` (in the home's
+ * frond-ear/allow-in.json, and, as 7fc8d904 did, in the extension's config.json), and the
+ * permissions Copilot keeps. Lane names are made real dirs under the home's temp root.
+ */
+function copilotLaneHome(
+  ear: string,
+  recorded: string[] | undefined,
+  allowed: string[],
+  make: (root: string) => void = (root) => {
+    for (const name of [...(recorded ?? []), ...allowed]) {
+      mkdirSync(join(root, name), { recursive: true });
+    }
+  },
+): { home: string; at(name: string): string; dispose(): void } {
+  const root = realpathSync(temp());
+  const home = join(root, "copilot-home");
+  const at = (name: string) => join(root, name);
+  make(root);
+  mkdirSync(join(home, "extensions", "frond-ear"), { recursive: true });
+  writeFileSync(
+    join(home, "extensions", "frond-ear", "config.json"),
+    JSON.stringify({
+      ear,
+      tools: [],
+      ...(recorded ? { allowIn: recorded.map(at) } : {}),
+    }),
+  );
+  if (recorded) {
+    mkdirSync(join(home, "frond-ear"), { recursive: true });
+    writeFileSync(
+      join(home, "frond-ear", "allow-in.json"),
+      JSON.stringify({
+        ears: { [ear]: recorded.map((name) => ({ lane: at(name) })) },
+      }),
+    );
+  }
+  writeFileSync(
+    join(home, "permissions-config.json"),
+    JSON.stringify({
+      locations: Object.fromEntries(
+        allowed.map((name) => [
+          at(name),
+          {
+            tool_approvals: [
+              { kind: "shell", command: "ls" },
+              {
+                kind: "extension-permission-access",
+                extensionName: "user:frond-ear",
+              },
+            ],
+          },
+        ]),
+      ),
+    }),
+  );
+  return {
+    home,
+    at,
+    dispose: () => rmSync(root, { recursive: true, force: true }),
+  };
+}
+
+const COPILOT_CONFIG = {
+  ...CONFIG_JSON,
+  ears: {
+    scribe: { ...CONFIG_JSON.ears.scribe, target: "copilot-extension" },
+  },
+};
+
+async function laneCheck(
+  home: string,
+  ear = "scribe",
+): Promise<Check | undefined> {
+  let found: Check | undefined;
+  await withDaemon(
+    {
+      ...CONFIG_JSON,
+      ears: {
+        [ear]: { ...CONFIG_JSON.ears.scribe, target: "copilot-extension" },
+      },
+    },
+    async (_h, run) => {
+      const report = await run();
+      found = report.checks.find(
+        (item) => item.name === `ear ${ear}: extension launch pre-allowed`,
+      );
+    },
+    () => {},
+    "unix",
+    { COPILOT_HOME: home },
+  );
+  return found;
+}
+
+test("doctor: a copilot ear's recorded lane dir without the launch allow is an advisory (#198)", async () => {
+  const lanes = copilotLaneHome(
+    "scribe",
+    ["beacon", "esper"],
+    ["beacon", "elsewhere"],
+  );
+  try {
+    await withDaemon(
+      COPILOT_CONFIG,
+      async (_h, run) => {
+        const report = await run();
+        assert.equal(report.code, 0, "advisory only");
+        const check = report.byName("ear scribe: extension launch pre-allowed");
+        assert.equal(check.ok, false);
+        assert.equal(check.required, false);
+        assert.ok(check.detail.includes(lanes.at("esper")), check.detail);
+        assert.ok(!check.detail.includes(lanes.at("beacon")), check.detail);
+        assert.ok(
+          (check.hint ?? "").includes(
+            `copilot-extension --ear scribe --allow-in ${lanes.at("esper")}`,
+          ),
+          check.hint,
+        );
+      },
+      () => {},
+      "unix",
+      { COPILOT_HOME: lanes.home },
+    );
+  } finally {
+    lanes.dispose();
+  }
+});
+
+test("doctor: a copilot ear whose recorded lane dirs are all allowed passes; none recorded, no check (#198)", async () => {
+  const allowed = copilotLaneHome("scribe", ["beacon"], ["beacon"]);
+  const unrecorded = copilotLaneHome("scribe", undefined, []);
+  const otherEar = copilotLaneHome("someone", ["x"], []);
+  try {
+    assert.equal((await laneCheck(allowed.home))?.ok, true);
+    assert.equal(await laneCheck(unrecorded.home), undefined);
+    assert.equal(await laneCheck(otherEar.home), undefined);
+    // A claude-channel ear never gets it.
+    await withDaemon(
+      CONFIG_JSON,
+      async (_h, run) => {
+        const report = await run();
+        assert.ok(
+          !report.checks.some((item) =>
+            item.name.endsWith("extension launch pre-allowed"),
+          ),
+        );
+      },
+      () => {},
+      "unix",
+      { COPILOT_HOME: allowed.home },
+    );
+  } finally {
+    for (const lanes of [allowed, unrecorded, otherEar]) lanes.dispose();
+  }
+});
+
+test("doctor: a recorded subdir of a git repo is checked under the repo root's key, never its own (#202)", async () => {
+  // Live on Copilot 1.0.122 (#202): a session started in repo/sub reads the key repo, so an
+  // entry under repo/sub (what 7fc8d904 wrote) still prompts. Doctor must not call it in place.
+  const lanes = copilotLaneHome(
+    "scribe",
+    ["repo/sub"],
+    ["repo/sub"],
+    (root) => {
+      mkdirSync(join(root, "repo", "sub"), { recursive: true });
+      spawnSync("git", ["init", "-q", join(root, "repo")]);
+    },
+  );
+  try {
+    const check = await laneCheck(lanes.home);
+    assert.equal(check?.ok, false, JSON.stringify(check) ?? "no check at all");
+    assert.ok(
+      check?.detail.includes(`no launch allow under ${lanes.at("repo")}`),
+      check?.detail,
+    );
+  } finally {
+    lanes.dispose();
+  }
+});
+
+test("doctor: a granted subdir that later becomes its own repository is not in place (🕯 on #202)", async () => {
+  // 🕯 at 3f166aa: --allow-in repo/sub recorded repo; after git init in sub, Copilot keys
+  // repo/sub (no grant there) while doctor checked repo and passed.
+  const root = realpathSync(temp());
+  try {
+    const home = join(root, "copilot-home");
+    const repo = join(root, "repo");
+    const sub = join(repo, "sub");
+    mkdirSync(sub, { recursive: true });
+    spawnSync("git", ["init", "-q", repo]);
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      HOME: root,
+      COPILOT_HOME: home,
+      FROND_EAR_SOCKET: join(root, "daemon.sock"),
+    };
+    delete env.FROND_EAR_TCP;
+    const install = spawnSync(
+      process.execPath,
+      [
+        resolve(import.meta.dirname, "..", "src", "cli.ts"),
+        "copilot-extension",
+        "--ear",
+        "scribe",
+        "--allow-in",
+        sub,
+      ],
+      { env, encoding: "utf8" },
+    );
+    assert.equal(install.status, 0, install.stderr);
+    assert.equal((await laneCheck(home))?.ok, true, "in place at install");
+    spawnSync("git", ["init", "-q", sub]);
+    const after = await laneCheck(home);
+    assert.equal(after?.ok, false, JSON.stringify(after) ?? "no check at all");
+    assert.ok(after?.detail.includes(sub), after?.detail);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("doctor: a malformed lane ledger is reported for a copilot ear, never read as none recorded (🕯 on #202)", async () => {
+  const lanes = copilotLaneHome("scribe", ["beacon"], ["beacon"]);
+  try {
+    const ledger = join(lanes.home, "frond-ear", "allow-in.json");
+    writeFileSync(ledger, "{not-json");
+    const check = await laneCheck(lanes.home);
+    assert.equal(check?.ok, false, JSON.stringify(check) ?? "no check at all");
+    assert.equal(check?.required, false);
+    assert.ok(check?.detail.includes(ledger), check?.detail);
+    assert.equal(
+      readFileSync(ledger, "utf8"),
+      "{not-json",
+      "doctor writes nothing",
+    );
+  } finally {
+    lanes.dispose();
+  }
+});
+
+function retireLegacy(
+  root: string,
+  home: string,
+  ear: string,
+  ...keys: string[]
+): ReturnType<typeof spawnSync> {
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    HOME: root,
+    COPILOT_HOME: home,
+    FROND_EAR_SOCKET: join(root, "daemon.sock"),
+  };
+  delete env.FROND_EAR_TCP;
+  return spawnSync(
+    process.execPath,
+    [
+      resolve(import.meta.dirname, "..", "src", "cli.ts"),
+      "copilot-extension",
+      "--ear",
+      ear,
+      ...keys.flatMap((key) => ["--retire-legacy", key]),
+    ],
+    { env, encoding: "utf8" },
+  );
+}
+
+function installLanes(
+  root: string,
+  home: string,
+  ear: string,
+  ...lanes: string[]
+): ReturnType<typeof spawnSync> {
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    HOME: root,
+    COPILOT_HOME: home,
+    FROND_EAR_SOCKET: join(root, "daemon.sock"),
+  };
+  delete env.FROND_EAR_TCP;
+  return spawnSync(
+    process.execPath,
+    [
+      resolve(import.meta.dirname, "..", "src", "cli.ts"),
+      "copilot-extension",
+      "--ear",
+      ear,
+      ...lanes.flatMap((lane) => ["--allow-in", lane]),
+    ],
+    { env, encoding: "utf8" },
+  );
+}
+
+test("doctor: a lane an older frond-ear recorded as its key is not in place, and --allow-in re-registers it (🕯 on #202)", async () => {
+  // 🕯 at 2341730: heads before it recorded repo for --allow-in repo/sub. Read as a lane, that
+  // string can't see sub become its own repository: doctor still passed.
+  const root = realpathSync(temp());
+  try {
+    const home = join(root, "copilot-home");
+    const repo = join(root, "repo");
+    const sub = join(repo, "sub");
+    mkdirSync(sub, { recursive: true });
+    spawnSync("git", ["init", "-q", repo]);
+    mkdirSync(join(home, "frond-ear"), { recursive: true });
+    const ledger = join(home, "frond-ear", "allow-in.json");
+    writeFileSync(
+      ledger,
+      JSON.stringify({ ears: { scribe: [repo], other: [repo] } }),
+    );
+    writeFileSync(
+      join(home, "permissions-config.json"),
+      JSON.stringify({
+        locations: {
+          [repo]: {
+            tool_approvals: [
+              {
+                kind: "extension-permission-access",
+                extensionName: "user:frond-ear",
+              },
+            ],
+          },
+        },
+      }),
+    );
+    spawnSync("git", ["init", "-q", sub]);
+    const stale = await laneCheck(home);
+    assert.equal(stale?.ok, false, JSON.stringify(stale) ?? "no check at all");
+    assert.ok(stale?.detail.includes(repo), stale?.detail);
+    assert.match(
+      stale?.detail ?? "",
+      /recorded by an older frond-ear as a key, not a lane: re-run --allow-in <lane> to re-register/u,
+    );
+    // Re-registering sub (now its own repo, key sub) migrates nothing: the legacy marker for
+    // repo stays and doctor still fails closed on it (🕯 at e603c6f). Another ear's stay too.
+    const again = installLanes(root, home, "scribe", sub);
+    assert.equal(again.status, 0, String(again.stderr));
+    assert.deepEqual(JSON.parse(readFileSync(ledger, "utf8")), {
+      ears: { scribe: [repo, { lane: sub, key: sub }], other: [repo] },
+    });
+    assert.equal((await laneCheck(home, "scribe"))?.ok, false);
+    // 🕯 at bff1cfd: retiring it must not need a grant on repo the operator never asked for.
+    // --retire-legacy drops exactly that marker, grants nothing, and leaves `other`'s alone.
+    const permissions = join(home, "permissions-config.json");
+    const grantsBefore = readFileSync(permissions, "utf8");
+    const retired = retireLegacy(root, home, "scribe", repo);
+    assert.equal(retired.status, 0, String(retired.stderr));
+    assert.match(String(retired.stdout), /no grant written or removed/u);
+    assert.deepEqual(JSON.parse(readFileSync(ledger, "utf8")), {
+      ears: { scribe: [{ lane: sub, key: sub }], other: [repo] },
+    });
+    assert.equal(readFileSync(permissions, "utf8"), grantsBefore);
+    assert.equal((await laneCheck(home, "scribe"))?.ok, true);
+    // 🕯 at 9c8d38de: with --allow-in it is refused outright, so neither a preflight refusal
+    // (a missing dir) nor a later install failure can cost a marker.
+    writeFileSync(ledger, JSON.stringify({ ears: { scribe: [repo] } }));
+    const kept = readFileSync(ledger, "utf8");
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      HOME: root,
+      COPILOT_HOME: home,
+      FROND_EAR_SOCKET: join(root, "daemon.sock"),
+    };
+    delete env.FROND_EAR_TCP;
+    for (const extra of [
+      ["--allow-in", join(root, "missing")],
+      ["--allow-in", sub, "--dir", join(root, "a-file")],
+    ]) {
+      writeFileSync(join(root, "a-file"), "");
+      const both = spawnSync(
+        process.execPath,
+        [
+          resolve(import.meta.dirname, "..", "src", "cli.ts"),
+          "copilot-extension",
+          "--ear",
+          "scribe",
+          "--retire-legacy",
+          repo,
+          ...extra,
+        ],
+        { env, encoding: "utf8" },
+      );
+      assert.equal(both.status, 2, String(both.stderr));
+      assert.match(String(both.stderr), /--retire-legacy runs alone/u);
+      assert.equal(readFileSync(ledger, "utf8"), kept);
+    }
+    const retiredAgain = retireLegacy(root, home, "scribe", repo);
+    assert.equal(retiredAgain.status, 0, String(retiredAgain.stderr));
+    // A key that isn't one of the ear's markers is refused, writing nothing.
+    const ledgerBefore = readFileSync(ledger, "utf8");
+    const wrong = retireLegacy(root, home, "scribe", join(root, "elsewhere"));
+    assert.equal(wrong.status, 1);
+    assert.match(String(wrong.stderr), /not a legacy marker/u);
+    assert.equal(readFileSync(ledger, "utf8"), ledgerBefore);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("doctor: re-registering one lane keeps the ear's other legacy markers failing closed (🕯 on #202 at e603c6f)", async () => {
+  // 🕯's repro: two legacy key strings for one ear; a fresh --allow-in for lane A alone
+  // rewrote the ledger to A, so B's marker vanished and doctor could no longer fail closed.
+  const root = realpathSync(temp());
+  try {
+    const home = join(root, "copilot-home");
+    const a = join(root, "repo-a");
+    const b = join(root, "repo-b");
+    mkdirSync(a);
+    mkdirSync(b);
+    spawnSync("git", ["init", "-q", a]);
+    spawnSync("git", ["init", "-q", b]);
+    mkdirSync(join(home, "frond-ear"), { recursive: true });
+    const ledger = join(home, "frond-ear", "allow-in.json");
+    writeFileSync(ledger, JSON.stringify({ ears: { scribe: [a, b] } }));
+    const once = installLanes(root, home, "scribe", a);
+    assert.equal(once.status, 0, String(once.stderr));
+    assert.deepEqual(JSON.parse(readFileSync(ledger, "utf8")), {
+      ears: { scribe: [b, { lane: a, key: a }] },
+    });
+    const check = await laneCheck(home, "scribe");
+    assert.equal(check?.ok, false, JSON.stringify(check));
+    assert.ok(check?.detail.includes(b), check?.detail);
+    // Its own re-registration migrates b too.
+    assert.equal(installLanes(root, home, "scribe", b).status, 0);
+    assert.equal((await laneCheck(home, "scribe"))?.ok, true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("doctor: ears named toString, __proto__ and constructor are installed, recorded and checked (🕯 on #202)", async () => {
+  // 🕯 at 2341730: ears[ear] on a plain object read Object.prototype's members, so the grant
+  // was written and recording it threw; doctor then omitted the ear.
+  for (const ear of ["toString", "__proto__", "constructor"]) {
+    const root = realpathSync(temp());
+    try {
+      const home = join(root, "copilot-home");
+      const lane = join(root, "lane");
+      mkdirSync(lane);
+      const result = installLanes(root, home, ear, lane);
+      assert.equal(result.status, 0, `${ear}: ${String(result.stderr)}`);
+      const ledger = JSON.parse(
+        readFileSync(join(home, "frond-ear", "allow-in.json"), "utf8"),
+      ) as { ears: Record<string, unknown> };
+      assert.ok(Object.hasOwn(ledger.ears, ear), ear);
+      assert.deepEqual(ledger.ears[ear], [{ lane, key: lane }]);
+      // Doctor's lane check, as it reads it: the ledger's own entry for the ear, keyed again.
+      const recorded = copilotPermissions.recordedLanes?.(home, ear);
+      assert.deepEqual(recorded, [{ lane, key: lane }], ear);
+      assert.deepEqual(
+        copilotPermissions.laneDirsWithoutLaunch(home, recorded ?? []).missing,
+        [],
+      );
+      // And the whole doctor, for the names the daemon's config can hold: its parser drops an
+      // ear named __proto__ before doctor ever sees it (config.ts, outside #202).
+      if (ear !== "__proto__") {
+        const check = await laneCheck(home, ear);
+        assert.equal(
+          check?.ok,
+          true,
+          `${ear}: ${JSON.stringify(check) ?? "no check at all"}`,
+        );
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test("doctor: lanes allowed by an install with --dir are checked (#202)", async () => {
+  const root = realpathSync(temp());
+  try {
+    const home = join(root, "copilot-home");
+    const lane = join(root, "lane");
+    mkdirSync(lane);
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      HOME: root,
+      COPILOT_HOME: home,
+      FROND_EAR_SOCKET: join(root, "daemon.sock"),
+    };
+    delete env.FROND_EAR_TCP;
+    const install = spawnSync(
+      process.execPath,
+      [
+        resolve(import.meta.dirname, "..", "src", "cli.ts"),
+        "copilot-extension",
+        "--ear",
+        "scribe",
+        "--dir",
+        join(root, "elsewhere", "frond-ear"),
+        "--allow-in",
+        lane,
+      ],
+      { env, encoding: "utf8" },
+    );
+    assert.equal(install.status, 0, install.stderr);
+    assert.equal((await laneCheck(home))?.ok, true);
+    // And it notices when Copilot's file loses the entry.
+    writeFileSync(join(home, "permissions-config.json"), "{}");
+    const lost = await laneCheck(home);
+    assert.equal(lost?.ok, false);
+    assert.ok(lost?.detail.includes(lane), lost?.detail);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("doctor: a copilot-extension ear on a TCP daemon is told a TCP reinstall, never a socket one (#40 review)", async () => {
