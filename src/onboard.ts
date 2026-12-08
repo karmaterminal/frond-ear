@@ -39,8 +39,10 @@ import {
   copilotHome,
   laneDirsWithoutLaunch,
   laneRecordFile,
+  LEGACY_REASON,
+  type LaneEntry,
   permissionsFile,
-  recordedLaneDirs,
+  recordedLanes,
 } from "./copilot-permissions.ts";
 import { instructionsLayout, MCP_INSTRUCTIONS_CAP } from "./render.ts";
 import type { Mode } from "./types.ts";
@@ -1048,9 +1050,9 @@ function laneLaunchCheck(
   }
   const home = copilotHome(env);
   const name = `ear ${ear.name}: extension launch pre-allowed`;
-  let lanes: string[] | undefined;
+  let lanes: LaneEntry[] | undefined;
   try {
-    lanes = recordedLaneDirs(home, ear.name);
+    lanes = recordedLanes(home, ear.name);
   } catch (error) {
     // A malformed ledger is never read as "none recorded" (🕯 on #202): say so for each
     // copilot ear, since it can't tell which ears it held.
@@ -1078,22 +1080,32 @@ function laneLaunchCheck(
     lane.reason
       ? `${lane.dir} (${lane.reason})`
       : lane.key && lane.key !== lane.dir
-        ? `${lane.dir} (Copilot reads it as ${lane.key})`
-        : lane.dir,
+        ? `${lane.dir} (no launch allow under ${lane.key}, the key Copilot reads it by)`
+        : `${lane.dir} (no launch allow)`,
   );
   const fixable = missing.filter((lane) => !lane.reason);
+  const legacy = missing.some((lane) => lane.reason === LEGACY_REASON);
+  const command = `${env.COPILOT_HOME ? `COPILOT_HOME=${shellWord(env.COPILOT_HOME)} ` : ""}${installerEnv(env)}${shellWord(process.execPath)} ${shellWord(CLI)} copilot-extension --ear ${ear.name}`;
+  const hints = [
+    // The installer's own transport env (a reinstall without it could disconnect a TCP ear,
+    // #40), and this home, so the allow lands where doctor read.
+    ...(fixable.length > 0
+      ? [
+          `stop any Copilot session using ${home}, then: ${command}${fixable.map((lane) => ` --allow-in ${shellWord(lane.dir)}`).join("")}`,
+        ]
+      : []),
+    ...(legacy
+      ? [
+          `for entries an older frond-ear recorded as keys: ${command} --allow-in <lane dir> for each dir this ear's lanes start Copilot in; that replaces them`,
+        ]
+      : []),
+  ];
   return {
     name,
     ok: false,
     required: false,
-    detail: `no launch allow in ${permissionsFile(home)} for ${said.join(", ")}${unreadable ? ` (${unreadable})` : ""}: an unattended Copilot session there stops at the "Launch extension" dialog and never attaches`,
-    // The installer's own transport env (a reinstall without it could disconnect a TCP ear,
-    // #40), and this home, so the allow lands where doctor read.
-    ...(fixable.length > 0
-      ? {
-          hint: `stop any Copilot session using ${home}, then: ${env.COPILOT_HOME ? `COPILOT_HOME=${shellWord(env.COPILOT_HOME)} ` : ""}${installerEnv(env)}${shellWord(process.execPath)} ${shellWord(CLI)} copilot-extension --ear ${ear.name}${fixable.map((lane) => ` --allow-in ${shellWord(lane.dir)}`).join("")}`,
-        }
-      : {}),
+    detail: `not in place in ${permissionsFile(home)} for ${said.join(", ")}${unreadable ? ` (${unreadable})` : ""}: an unattended Copilot session there may stop at the "Launch extension" dialog and never attach`,
+    ...(hints.length > 0 ? { hint: hints.join("; ") } : {}),
   };
 }
 

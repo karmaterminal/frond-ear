@@ -1182,21 +1182,24 @@ function runCopilotExtension(argv: string[]): void {
     return;
   }
   if (lanes.length > 0) {
+    // Recorded before the grant, so a grant is never on disk without a record (🕯 on #202):
+    // a grant that then fails leaves a recorded lane doctor reports as not in place, which
+    // fails closed. Recorded in the Copilot home, whatever --dir the extension went to.
+    let recorded = false;
     try {
-      allowed = allowExtensionIn(
-        home,
-        lanes.map((lane) => lane.key),
-      );
-      // Recorded in the Copilot home, whatever --dir the extension went to: doctor reads it
-      // from there, next to the permissions it checks (#202).
       recordLanes(
         home,
         ear,
         lanes.map((lane) => ({ lane: lane.real, key: lane.key })),
       );
+      recorded = true;
+      allowed = allowExtensionIn(
+        home,
+        lanes.map((lane) => lane.key),
+      );
     } catch (error) {
       process.stderr.write(
-        `frond-ear copilot-extension: the extension is installed in ${dir}, but ${allowed ? `the launch allow, written, was not recorded for doctor in ${laneRecordFile(home)}` : "the launch allow was not written"}: ${error instanceof Error ? error.message : String(error)}\n`,
+        `frond-ear copilot-extension: the extension is installed in ${dir}, but the launch allow was not written${recorded ? ` (its lanes are recorded in ${laneRecordFile(home)}, so doctor reports them as not in place)` : ""}: ${error instanceof Error ? error.message : String(error)}\n`,
       );
       process.exitCode = 1;
       return;

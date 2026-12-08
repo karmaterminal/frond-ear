@@ -361,7 +361,7 @@ function readPermissions(file: string): Record<string, unknown> {
 
 function allowedIn(content: Record<string, unknown>, key: string): boolean {
   const locations = isRecord(content.locations) ? content.locations : {};
-  const location = locations[key];
+  const location = Object.hasOwn(locations, key) ? locations[key] : undefined;
   return (
     isRecord(location) &&
     Array.isArray(location.tool_approvals) &&
@@ -651,12 +651,16 @@ function mergeLaunchEntries(
  */
 export function laneDirsWithoutLaunch(
   home: string,
-  dirs: readonly string[],
+  lanes: readonly (string | LaneEntry)[],
   env: NodeJS.ProcessEnv = process.env,
 ): {
   missing: { dir: string; key?: string; reason?: string }[];
   unreadable?: string;
 } {
+  const entries = lanes.map((lane) =>
+    typeof lane === "string" ? { lane } : lane,
+  );
+  const dirs = entries.map((entry) => entry.lane);
   let content: Record<string, unknown>;
   try {
     content = readPermissions(permissionsFile(home));
@@ -667,7 +671,13 @@ export function laneDirsWithoutLaunch(
     };
   }
   const missing: { dir: string; key?: string; reason?: string }[] = [];
-  for (const dir of dirs) {
+  for (const { lane: dir, legacy } of entries) {
+    if (legacy) {
+      // Heads before 2341730 recorded the derived key, not the lane asked for: keying it
+      // again can't see the lane's layout change, so it is never called in place (🕯 on #202).
+      missing.push({ dir, reason: LEGACY_REASON });
+      continue;
+    }
     let key: string;
     try {
       key = laneKey(dir, "/", env).key;
@@ -688,7 +698,15 @@ export interface LaneEntry {
   lane: string;
   /** The key at install time, for display only: doctor keys `lane` again. */
   key?: string;
+  /**
+   * A plain string written by a head before 2341730: the derived key, not the lane asked
+   * for. Never reported in place; a fresh --allow-in for the ear replaces these.
+   */
+  legacy?: true;
 }
+
+export const LEGACY_REASON =
+  "recorded by an older frond-ear as a key, not a lane: re-run --allow-in <lane> to re-register";
 
 /** The ledger exists but isn't one this code wrote: never read as empty, never overwritten. */
 export class LaneRecordError extends Error {}
@@ -701,6 +719,8 @@ export class LaneRecordError extends Error {}
  * itself, which is the conservative reading.
  */
 function readLaneRecord(home: string): Record<string, LaneEntry[]> {
+  // Ear names key these maps: a null prototype, so an ear named toString, constructor or
+  // __proto__ is only ever its own entry (🕯 on #202).
   const file = laneRecordFile(home);
   let bytes: string;
   try {
@@ -720,13 +740,13 @@ function readLaneRecord(home: string): Record<string, LaneEntry[]> {
   if (!isRecord(parsed) || !isRecord(parsed.ears)) {
     throw new LaneRecordError(`${file} has no "ears" object`);
   }
-  const ears: Record<string, LaneEntry[]> = {};
+  const ears = Object.create(null) as Record<string, LaneEntry[]>;
   for (const [ear, entries] of Object.entries(parsed.ears)) {
     if (!Array.isArray(entries)) {
       throw new LaneRecordError(`${file}: ears.${ear} is not a list`);
     }
     ears[ear] = entries.map((entry) => {
-      if (typeof entry === "string") return { lane: entry };
+      if (typeof entry === "string") return { lane: entry, legacy: true };
       if (
         isRecord(entry) &&
         typeof entry.lane === "string" &&
@@ -765,23 +785,51 @@ export function recordLanes(
   const release = acquireWriterLock(home, 15000);
   try {
     const ears = readLaneRecord(home);
+    // This ear's legacy (key-only) entries are replaced by what it is given now; every
+    // other ear's entries, legacy ones included, are written back as they were read.
     const byLane = new Map<string, LaneEntry>();
-    for (const entry of [...(ears[ear] ?? []), ...lanes]) {
+    const earlier = Object.hasOwn(ears, ear) ? ears[ear]! : [];
+    for (const entry of [
+      ...earlier.filter((entry) => !entry.legacy),
+      ...lanes,
+    ]) {
       byLane.set(entry.lane, entry);
     }
+    const out = Object.create(null) as Record<string, unknown[]>;
+    for (const [name, entries] of Object.entries(ears)) {
+      out[name] = entries.map(serializeLane);
+    }
+    out[ear] = [...byLane.values()].map(serializeLane);
     const file = laneRecordFile(home);
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     const temp = `${file}.${process.pid}.tmp`;
-    writeFileSync(
-      temp,
-      `${JSON.stringify({ ears: { ...ears, [ear]: [...byLane.values()] } }, null, 2)}\n`,
-      { mode: 0o600 },
-    );
+    writeFileSync(temp, `${JSON.stringify({ ears: out }, null, 2)}\n`, {
+      mode: 0o600,
+    });
     chmodSync(temp, 0o600);
     renameSync(temp, file);
   } finally {
     release();
   }
+}
+
+function serializeLane(entry: LaneEntry): unknown {
+  return entry.legacy
+    ? entry.lane
+    : { lane: entry.lane, ...(entry.key ? { key: entry.key } : {}) };
+}
+
+/**
+ * The lanes recorded for `ear` in this Copilot home, legacy entries marked, or undefined when
+ * none. Throws a LaneRecordError when the ledger is malformed.
+ */
+export function recordedLanes(
+  home: string,
+  ear: string,
+): LaneEntry[] | undefined {
+  const ears = readLaneRecord(home);
+  const entries = Object.hasOwn(ears, ear) ? ears[ear] : undefined;
+  return entries && entries.length > 0 ? entries : undefined;
 }
 
 /**
@@ -792,8 +840,5 @@ export function recordedLaneDirs(
   home: string,
   ear: string,
 ): string[] | undefined {
-  const entries = readLaneRecord(home)[ear];
-  return entries && entries.length > 0
-    ? entries.map((entry) => entry.lane)
-    : undefined;
+  return recordedLanes(home, ear)?.map((entry) => entry.lane);
 }

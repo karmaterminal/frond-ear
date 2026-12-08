@@ -662,10 +662,11 @@ live 1.0.122 on #198 and #202, and with it the extension launched with no prompt
   older than 10 s) refuses, naming the pid, and is never taken over: two runs reclaiming one stale
   lock could each remove the other's fresh one (🕯 on #202). Only its owner ever removes a lock,
   so two holders can't exist. If no `--allow-in` is running, remove the file by hand.
-- **The grant is written last.** The lane keys, the legacy files and the permissions file's shape
-  are checked first, then the extension and its `config.json` are installed, and only then is the
-  grant written and recorded. A failed install leaves no grant behind (🕯 on #202). A grant that
-  fails after the install leaves a plain install, and says so.
+- **The grant is written last.** The lane keys, the legacy files, the ledger and the permissions
+  file's shape are checked first, then the extension and its `config.json` are installed, then
+  the lanes are recorded, and only then is the grant written. A failed install leaves no grant
+  behind (🕯 on #202). Recording before granting fails closed: a grant that then fails leaves
+  recorded lanes doctor reports as not in place, never a grant no record knows of.
 - **Legacy files.** At start, Copilot moves `$XDG_CONFIG_HOME/.copilot/permissions-config[.json]`
   into `~/.copilot`, but skips it if `~/.copilot` already has either name. So for the default home,
   an unmigrated legacy file there is refused (a new `permissions-config.json` would orphan its
@@ -680,8 +681,12 @@ live 1.0.122 on #198 and #202, and with it the extension launched with no prompt
   that file and `permissions-config.json` from the same `$COPILOT_HOME`, keys each recorded lane
   again the way Copilot would now, and reports, as advisory, each one with no launch entry under
   that key, with the command that restores it. So a granted `repo/sub` that later gets its own
-  `git init` is reported, since Copilot now keys it by `repo/sub` (🕯 on #202). Entries written
-  as plain paths by earlier heads are read as lanes. No lanes recorded, no check.
+  `git init` is reported, since Copilot now keys it by `repo/sub` (🕯 on #202). An entry written
+  as a plain path by an earlier #202 head holds the key, not the lane, so it is never reported in
+  place: doctor names it as "recorded by an older frond-ear as a key, not a lane: re-run
+  --allow-in <lane> to re-register", and a fresh `--allow-in` for that ear replaces its plain
+  entries. Ear names, `toString` or `__proto__` included, are only ever the ledger's own keys.
+  No lanes recorded, no check.
 - **A malformed ledger is never read as empty.** If `allow-in.json` isn't JSON or isn't that
   shape, `--allow-in` refuses before writing anything and leaves the file as it is, naming it;
   `doctor` reports it on each `copilot-extension` ear's line instead of skipping the check.

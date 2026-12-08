@@ -29,6 +29,7 @@ import {
   type Check,
   type Io,
 } from "../src/onboard.ts";
+import * as copilotPermissions from "../src/copilot-permissions.ts";
 import { listenTcp, listenUnix } from "../src/server.ts";
 import { BOT, CHANNEL, PRINCIPAL, ROOM, harness, message } from "./helpers.ts";
 
@@ -670,7 +671,9 @@ function copilotLaneHome(
     mkdirSync(join(home, "frond-ear"), { recursive: true });
     writeFileSync(
       join(home, "frond-ear", "allow-in.json"),
-      JSON.stringify({ ears: { [ear]: recorded.map(at) } }),
+      JSON.stringify({
+        ears: { [ear]: recorded.map((name) => ({ lane: at(name) })) },
+      }),
     );
   }
   writeFileSync(
@@ -706,14 +709,22 @@ const COPILOT_CONFIG = {
   },
 };
 
-async function laneCheck(home: string): Promise<Check | undefined> {
+async function laneCheck(
+  home: string,
+  ear = "scribe",
+): Promise<Check | undefined> {
   let found: Check | undefined;
   await withDaemon(
-    COPILOT_CONFIG,
+    {
+      ...CONFIG_JSON,
+      ears: {
+        [ear]: { ...CONFIG_JSON.ears.scribe, target: "copilot-extension" },
+      },
+    },
     async (_h, run) => {
       const report = await run();
       found = report.checks.find(
-        (item) => item.name === "ear scribe: extension launch pre-allowed",
+        (item) => item.name === `ear ${ear}: extension launch pre-allowed`,
       );
     },
     () => {},
@@ -800,7 +811,7 @@ test("doctor: a recorded subdir of a git repo is checked under the repo root's k
     const check = await laneCheck(lanes.home);
     assert.equal(check?.ok, false, JSON.stringify(check) ?? "no check at all");
     assert.ok(
-      check?.detail.includes(`Copilot reads it as ${lanes.at("repo")}`),
+      check?.detail.includes(`no launch allow under ${lanes.at("repo")}`),
       check?.detail,
     );
   } finally {
@@ -864,6 +875,122 @@ test("doctor: a malformed lane ledger is reported for a copilot ear, never read 
     );
   } finally {
     lanes.dispose();
+  }
+});
+
+function installLanes(
+  root: string,
+  home: string,
+  ear: string,
+  ...lanes: string[]
+): ReturnType<typeof spawnSync> {
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    HOME: root,
+    COPILOT_HOME: home,
+    FROND_EAR_SOCKET: join(root, "daemon.sock"),
+  };
+  delete env.FROND_EAR_TCP;
+  return spawnSync(
+    process.execPath,
+    [
+      resolve(import.meta.dirname, "..", "src", "cli.ts"),
+      "copilot-extension",
+      "--ear",
+      ear,
+      ...lanes.flatMap((lane) => ["--allow-in", lane]),
+    ],
+    { env, encoding: "utf8" },
+  );
+}
+
+test("doctor: a lane an older frond-ear recorded as its key is not in place, and --allow-in re-registers it (🕯 on #202)", async () => {
+  // 🕯 at 2341730: heads before it recorded repo for --allow-in repo/sub. Read as a lane, that
+  // string can't see sub become its own repository: doctor still passed.
+  const root = realpathSync(temp());
+  try {
+    const home = join(root, "copilot-home");
+    const repo = join(root, "repo");
+    const sub = join(repo, "sub");
+    mkdirSync(sub, { recursive: true });
+    spawnSync("git", ["init", "-q", repo]);
+    mkdirSync(join(home, "frond-ear"), { recursive: true });
+    const ledger = join(home, "frond-ear", "allow-in.json");
+    writeFileSync(
+      ledger,
+      JSON.stringify({ ears: { scribe: [repo], other: [repo] } }),
+    );
+    writeFileSync(
+      join(home, "permissions-config.json"),
+      JSON.stringify({
+        locations: {
+          [repo]: {
+            tool_approvals: [
+              {
+                kind: "extension-permission-access",
+                extensionName: "user:frond-ear",
+              },
+            ],
+          },
+        },
+      }),
+    );
+    spawnSync("git", ["init", "-q", sub]);
+    const stale = await laneCheck(home);
+    assert.equal(stale?.ok, false, JSON.stringify(stale) ?? "no check at all");
+    assert.ok(stale?.detail.includes(repo), stale?.detail);
+    assert.match(
+      stale?.detail ?? "",
+      /recorded by an older frond-ear as a key, not a lane: re-run --allow-in <lane> to re-register/u,
+    );
+    // Re-registering the lane replaces this ear's legacy entries; another ear's stay as they were.
+    const again = installLanes(root, home, "scribe", sub);
+    assert.equal(again.status, 0, String(again.stderr));
+    assert.deepEqual(JSON.parse(readFileSync(ledger, "utf8")), {
+      ears: { scribe: [{ lane: sub, key: sub }], other: [repo] },
+    });
+    assert.equal((await laneCheck(home))?.ok, true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("doctor: ears named toString, __proto__ and constructor are installed, recorded and checked (🕯 on #202)", async () => {
+  // 🕯 at 2341730: ears[ear] on a plain object read Object.prototype's members, so the grant
+  // was written and recording it threw; doctor then omitted the ear.
+  for (const ear of ["toString", "__proto__", "constructor"]) {
+    const root = realpathSync(temp());
+    try {
+      const home = join(root, "copilot-home");
+      const lane = join(root, "lane");
+      mkdirSync(lane);
+      const result = installLanes(root, home, ear, lane);
+      assert.equal(result.status, 0, `${ear}: ${String(result.stderr)}`);
+      const ledger = JSON.parse(
+        readFileSync(join(home, "frond-ear", "allow-in.json"), "utf8"),
+      ) as { ears: Record<string, unknown> };
+      assert.ok(Object.hasOwn(ledger.ears, ear), ear);
+      assert.deepEqual(ledger.ears[ear], [{ lane, key: lane }]);
+      // Doctor's lane check, as it reads it: the ledger's own entry for the ear, keyed again.
+      const recorded = copilotPermissions.recordedLanes?.(home, ear);
+      assert.deepEqual(recorded, [{ lane, key: lane }], ear);
+      assert.deepEqual(
+        copilotPermissions.laneDirsWithoutLaunch(home, recorded ?? []).missing,
+        [],
+      );
+      // And the whole doctor, for the names the daemon's config can hold: its parser drops an
+      // ear named __proto__ before doctor ever sees it (config.ts, outside #202).
+      if (ear !== "__proto__") {
+        const check = await laneCheck(home, ear);
+        assert.equal(
+          check?.ok,
+          true,
+          `${ear}: ${JSON.stringify(check) ?? "no check at all"}`,
+        );
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   }
 });
 
