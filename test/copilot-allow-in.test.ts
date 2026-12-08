@@ -254,7 +254,9 @@ function git(...args: string[]): void {
   const result = spawnSync(
     "git",
     ["-c", "user.name=t", "-c", "user.email=test", ...args],
-    { encoding: "utf8" },
+    {
+      encoding: "utf8",
+    },
   );
   assert.equal(result.status, 0, result.stderr);
 }
@@ -315,6 +317,31 @@ test("allow-in: a --separate-git-dir checkout is keyed by the checkout, even wit
   assert.ok(
     other in (read() as { locations: Record<string, unknown> }).locations,
   );
+});
+
+test("allow-in: a linked worktree of a bare repository named .git is refused (🕯 on #202 at ea93dfa1)", async (t) => {
+  // 🕯's repro: `git init --bare <parent>/.git` plus `worktree add`. ea93dfa1 keyed it by the
+  // bare repo's parent, a key never observed live; there is no main checkout to key by.
+  const { root, lane, permissions, install } = setup(t);
+  assert.equal((await install(lane)).code, 0); // a grant on file, which the refusal must keep
+  const seed = join(root, "seed");
+  git("init", "-q", seed);
+  git("-C", seed, "commit", "-q", "--allow-empty", "-m", "init");
+  mkdirSync(join(root, "bareparent"));
+  git("clone", "-q", "--bare", seed, join(root, "bareparent", ".git"));
+  git(
+    "-C",
+    join(root, "bareparent", ".git"),
+    "worktree",
+    "add",
+    "-q",
+    join(root, "bwt"),
+  );
+  const before = readFileSync(permissions, "utf8");
+  const refused = await install(join(root, "bwt"));
+  assert.equal(refused.code, 1, refused.stdout);
+  assert.match(refused.stderr, /bare repository/u);
+  assert.equal(readFileSync(permissions, "utf8"), before);
 });
 
 test("allow-in: a linked worktree of a separate-git-dir repo is keyed as Copilot reads it, or refused (#202)", async (t) => {

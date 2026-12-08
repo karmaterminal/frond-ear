@@ -104,6 +104,29 @@ function underGitEntry(dir: string): boolean {
  * to it, far past one lane. Refuses a layout whose key it can't tell (a submodule, a separate
  * git dir, a dir inside `.git`, git refusing the repository).
  */
+/** True when `commonDir`'s own config says `core.bare`; unreadable or unset counts as not bare
+ * only when git answers cleanly, otherwise the caller's refusal paths apply. */
+function isBareRepository(commonDir: string): boolean {
+  const bare = spawnSync(
+    "git",
+    ["config", "--file", join(commonDir, "config"), "--bool", "core.bare"],
+    { env: gitEnv(process.env), encoding: "utf8" },
+  );
+  if (bare.error) {
+    throw new Error(
+      `git can't run to read ${commonDir}'s core.bare (${(bare.error as { code?: string }).code ?? bare.error.name}); nothing written`,
+    );
+  }
+  // exit 1 = key unset (git's default for a non-bare repo created by init); other non-zero = unreadable
+  if (bare.status === 1 && bare.stdout.trim() === "") return false;
+  if (bare.status !== 0) {
+    throw new Error(
+      `can't read core.bare from ${join(commonDir, "config")} (exit ${bare.status}); nothing written`,
+    );
+  }
+  return bare.stdout.trim() === "true";
+}
+
 export function laneKey(
   dir: string,
   cwd = process.cwd(),
@@ -163,6 +186,12 @@ export function laneKey(
       // lives (live on 1.0.122, #202: a --separate-git-dir checkout keyed by the checkout,
       // never the git dir's parent).
       key = realpathSync(toplevel);
+    } else if (basename(commonDir) === ".git" && isBareRepository(commonDir)) {
+      // A linked worktree of a bare repository whose dir happens to be named .git: there is no
+      // main checkout, and Copilot's key for it was never observed (🕯 on #202 at ea93dfa1).
+      throw new Error(
+        `--allow-in ${dir}: a linked worktree of a bare repository (${commonDir}), whose key Copilot was never seen to use; start Copilot there once and choose "always allow in this repo"; nothing written`,
+      );
     } else if (basename(commonDir) === ".git") {
       // A linked worktree: Copilot keys it by the parent of the common .git dir, the
       // checkout git itself lists as main (live on 1.0.122, #202).
