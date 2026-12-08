@@ -277,7 +277,14 @@ test("allow-in: a dir inside a git repo is allowed under the repo's root, as Cop
     result.stdout,
     /keys a dir inside a git repository by the repository's root/u,
   );
-  assert.deepEqual(copilot.recordedLaneDirs(home, "lane"), [repo]);
+  // The ledger keeps the lane asked for, and the key it mapped to then (🕯 on #202).
+  assert.deepEqual(copilot.recordedLaneDirs(home, "lane"), [
+    join(repo, "sub", "deep"),
+  ]);
+  assert.deepEqual(
+    JSON.parse(readFileSync(join(home, "frond-ear", "allow-in.json"), "utf8")),
+    { ears: { lane: [{ lane: join(repo, "sub", "deep"), key: repo }] } },
+  );
 });
 
 test("allow-in: a linked worktree is allowed under its main checkout's root, as Copilot reads it (#202)", async (t) => {
@@ -596,4 +603,23 @@ test("allow-in: two runs meeting one stale writer lock both refuse and leave it;
     readFileSync(permissions, "utf8"),
     JSON.stringify({ locations: {} }),
   );
+});
+
+test("allow-in: a malformed lane ledger refuses the install and is left as it is (🕯 on #202)", async (t) => {
+  // 🕯 at 3f166aa: a corrupt allow-in.json read as empty, and the next install rewrote it
+  // with only the new ear, dropping every other ear's record.
+  const { home, lane, permissions, install } = setup(t);
+  const ledger = join(home, "frond-ear", "allow-in.json");
+  mkdirSync(join(home, "frond-ear"), { recursive: true });
+  for (const bytes of ["{not-json", JSON.stringify({ ears: { other: 5 } })]) {
+    writeFileSync(ledger, bytes);
+    const result = await install(lane);
+    assert.equal(readFileSync(ledger, "utf8"), bytes, "left as it is");
+    assert.equal(result.code, 1);
+    assert.ok(result.stderr.includes(ledger), result.stderr);
+    assert.ok(!existsSync(permissions), "no grant");
+    assert.ok(
+      !existsSync(join(home, "extensions", "frond-ear", "config.json")),
+    );
+  }
 });

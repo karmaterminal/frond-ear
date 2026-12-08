@@ -798,10 +798,69 @@ test("doctor: a recorded subdir of a git repo is checked under the repo root's k
   );
   try {
     const check = await laneCheck(lanes.home);
-    assert.equal(check?.ok, false, JSON.stringify(check));
+    assert.equal(check?.ok, false, JSON.stringify(check) ?? "no check at all");
     assert.ok(
       check?.detail.includes(`Copilot reads it as ${lanes.at("repo")}`),
       check?.detail,
+    );
+  } finally {
+    lanes.dispose();
+  }
+});
+
+test("doctor: a granted subdir that later becomes its own repository is not in place (🕯 on #202)", async () => {
+  // 🕯 at 3f166aa: --allow-in repo/sub recorded repo; after git init in sub, Copilot keys
+  // repo/sub (no grant there) while doctor checked repo and passed.
+  const root = realpathSync(temp());
+  try {
+    const home = join(root, "copilot-home");
+    const repo = join(root, "repo");
+    const sub = join(repo, "sub");
+    mkdirSync(sub, { recursive: true });
+    spawnSync("git", ["init", "-q", repo]);
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      HOME: root,
+      COPILOT_HOME: home,
+      FROND_EAR_SOCKET: join(root, "daemon.sock"),
+    };
+    delete env.FROND_EAR_TCP;
+    const install = spawnSync(
+      process.execPath,
+      [
+        resolve(import.meta.dirname, "..", "src", "cli.ts"),
+        "copilot-extension",
+        "--ear",
+        "scribe",
+        "--allow-in",
+        sub,
+      ],
+      { env, encoding: "utf8" },
+    );
+    assert.equal(install.status, 0, install.stderr);
+    assert.equal((await laneCheck(home))?.ok, true, "in place at install");
+    spawnSync("git", ["init", "-q", sub]);
+    const after = await laneCheck(home);
+    assert.equal(after?.ok, false, JSON.stringify(after) ?? "no check at all");
+    assert.ok(after?.detail.includes(sub), after?.detail);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("doctor: a malformed lane ledger is reported for a copilot ear, never read as none recorded (🕯 on #202)", async () => {
+  const lanes = copilotLaneHome("scribe", ["beacon"], ["beacon"]);
+  try {
+    const ledger = join(lanes.home, "frond-ear", "allow-in.json");
+    writeFileSync(ledger, "{not-json");
+    const check = await laneCheck(lanes.home);
+    assert.equal(check?.ok, false, JSON.stringify(check) ?? "no check at all");
+    assert.equal(check?.required, false);
+    assert.ok(check?.detail.includes(ledger), check?.detail);
+    assert.equal(
+      readFileSync(ledger, "utf8"),
+      "{not-json",
+      "doctor writes nothing",
     );
   } finally {
     lanes.dispose();

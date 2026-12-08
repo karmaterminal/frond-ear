@@ -24,6 +24,7 @@ import {
   copilotHome,
   EXTENSION_NAME,
   laneKey,
+  checkLaneRecord,
   laneRecordFile,
   legacyPermissionFiles,
   recordLanes,
@@ -1134,6 +1135,9 @@ function runCopilotExtension(argv: string[]): void {
         lanes.map((lane) => lane.key),
         { dryRun: true },
       );
+      // A ledger this can't read whole is refused here, before anything is written: read
+      // as empty, it would be overwritten with this ear alone (🕯 on #202).
+      checkLaneRecord(home);
     }
   } catch (error) {
     process.stderr.write(
@@ -1188,7 +1192,7 @@ function runCopilotExtension(argv: string[]): void {
       recordLanes(
         home,
         ear,
-        lanes.map((lane) => lane.key),
+        lanes.map((lane) => ({ lane: lane.real, key: lane.key })),
       );
     } catch (error) {
       process.stderr.write(

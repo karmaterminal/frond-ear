@@ -673,12 +673,18 @@ live 1.0.122 on #198 and #202, and with it the extension launched with no prompt
   it migrates, or move the approvals over yourself.
 - **Atomic, 0600, read back.** It prints each key's location as read back from the file. A key
   missing from the readback is an error.
-- **Recorded for doctor.** The keys go into `$COPILOT_HOME/frond-ear/allow-in.json`, per ear, in
-  the same home as the permissions they need, whatever `--dir` the extension went to. A later
-  install keeps them. For a `copilot-extension` ear, `doctor` reads that file and
-  `permissions-config.json` from the same `$COPILOT_HOME`, keys each recorded dir again the way
-  Copilot would now, and reports, as advisory, each one with no launch entry, with the command that
-  restores it. No dirs recorded, no check.
+- **Recorded for doctor.** Each lane goes into `$COPILOT_HOME/frond-ear/allow-in.json`, per ear,
+  in the same home as the permissions it needs, whatever `--dir` the extension went to, as
+  `{"lane": <the dir given, real path>, "key": <the key it mapped to then>}`. The key is there for
+  display only. A later install keeps earlier lanes. For a `copilot-extension` ear, `doctor` reads
+  that file and `permissions-config.json` from the same `$COPILOT_HOME`, keys each recorded lane
+  again the way Copilot would now, and reports, as advisory, each one with no launch entry under
+  that key, with the command that restores it. So a granted `repo/sub` that later gets its own
+  `git init` is reported, since Copilot now keys it by `repo/sub` (🕯 on #202). Entries written
+  as plain paths by earlier heads are read as lanes. No lanes recorded, no check.
+- **A malformed ledger is never read as empty.** If `allow-in.json` isn't JSON or isn't that
+  shape, `--allow-in` refuses before writing anything and leaves the file as it is, naming it;
+  `doctor` reports it on each `copilot-extension` ear's line instead of skipping the check.
 
 **Tool approvals: no narrow pre-approval exists.** Each extension tool's first call in a
 session asks ("Run extension tool `ack`"), the launch allow above notwithstanding: live on

@@ -1047,12 +1047,25 @@ function laneLaunchCheck(
     return undefined;
   }
   const home = copilotHome(env);
-  const lanes = recordedLaneDirs(home, ear.name);
+  const name = `ear ${ear.name}: extension launch pre-allowed`;
+  let lanes: string[] | undefined;
+  try {
+    lanes = recordedLaneDirs(home, ear.name);
+  } catch (error) {
+    // A malformed ledger is never read as "none recorded" (🕯 on #202): say so for each
+    // copilot ear, since it can't tell which ears it held.
+    return {
+      name,
+      ok: false,
+      required: false,
+      detail: `${error instanceof Error ? error.message : String(error)}: can't tell which lane dirs this ear was allowed in, so can't check them; an unattended Copilot session in one may stop at the "Launch extension" dialog`,
+      hint: `move ${laneRecordFile(home)} aside, then run copilot-extension --ear ${ear.name} --allow-in <dir> again for each lane dir`,
+    };
+  }
   if (!lanes) {
     return undefined;
   }
   const { missing, unreadable } = laneDirsWithoutLaunch(home, lanes, env);
-  const name = `ear ${ear.name}: extension launch pre-allowed`;
   if (missing.length === 0) {
     return {
       name,

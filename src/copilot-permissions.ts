@@ -68,6 +68,8 @@ export function laneRecordFile(home: string): string {
 export interface LaneKey {
   /** The dir as given. */
   dir: string;
+  /** Its real path: what the ledger records, so doctor keys it again as Copilot would. */
+  real: string;
   /** The location key Copilot reads for a session started in `dir`. */
   key: string;
   /** Set when `key` isn't `dir`'s own real path: why. */
@@ -246,7 +248,7 @@ export function laneKey(
       `--allow-in ${dir}: Copilot would key it by ${key}${key === "/" ? "" : " ($HOME)"}${why ? ` (${why})` : ""}, which would allow the launch far past one lane; refused`,
     );
   }
-  return { dir, key, ...(why ? { why } : {}) };
+  return { dir, real, key, ...(why ? { why } : {}) };
 }
 
 function realHome(env: NodeJS.ProcessEnv): string | undefined {
@@ -641,9 +643,11 @@ function mergeLaunchEntries(
 }
 
 /**
- * Which recorded lane dirs Copilot would still ask in, and why (#198, #202). Each dir is
- * keyed again as Copilot keys it now (a dir that became part of a repository maps to its
- * root), so this never reports a dir allowed when Copilot would prompt there. Read-only.
+ * Which recorded lane dirs Copilot would still ask in, and why (#198, #202). Each recorded
+ * lane (the dir `--allow-in` was given, never the key it mapped to then) is keyed again as
+ * Copilot keys it now: a subdir that became its own repository maps to itself, not the old
+ * root (🕯 on #202). So this never reports a dir allowed when Copilot would prompt there.
+ * Read-only.
  */
 export function laneDirsWithoutLaunch(
   home: string,
@@ -679,59 +683,117 @@ export function laneDirsWithoutLaunch(
   return { missing };
 }
 
-function readLaneRecord(home: string): Record<string, unknown> {
+/** One lane in the ledger: the dir `--allow-in` was given (real path), and the key it mapped to then. */
+export interface LaneEntry {
+  lane: string;
+  /** The key at install time, for display only: doctor keys `lane` again. */
+  key?: string;
+}
+
+/** The ledger exists but isn't one this code wrote: never read as empty, never overwritten. */
+export class LaneRecordError extends Error {}
+
+/**
+ * The lane ledger's ears, {} when the file doesn't exist. Anything else that isn't the shape
+ * written here throws a LaneRecordError (🕯 on #202): read as empty, doctor would drop every
+ * ear's check and the next install would overwrite the record. An entry that is a plain
+ * string (heads up to 3f166aa recorded the derived key) is read as a lane: keyed again from
+ * itself, which is the conservative reading.
+ */
+function readLaneRecord(home: string): Record<string, LaneEntry[]> {
+  const file = laneRecordFile(home);
+  let bytes: string;
   try {
-    const parsed = JSON.parse(
-      readFileSync(laneRecordFile(home), "utf8"),
-    ) as unknown;
-    return isRecord(parsed) && isRecord(parsed.ears) ? parsed.ears : {};
-  } catch {
-    return {};
+    bytes = readFileSync(file, "utf8");
+  } catch (error) {
+    if ((error as { code?: unknown }).code === "ENOENT") return {};
+    throw new LaneRecordError(
+      `${file} can't be read (${(error as { code?: string }).code ?? "unreadable"})`,
+    );
   }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(bytes);
+  } catch {
+    throw new LaneRecordError(`${file} is not JSON`);
+  }
+  if (!isRecord(parsed) || !isRecord(parsed.ears)) {
+    throw new LaneRecordError(`${file} has no "ears" object`);
+  }
+  const ears: Record<string, LaneEntry[]> = {};
+  for (const [ear, entries] of Object.entries(parsed.ears)) {
+    if (!Array.isArray(entries)) {
+      throw new LaneRecordError(`${file}: ears.${ear} is not a list`);
+    }
+    ears[ear] = entries.map((entry) => {
+      if (typeof entry === "string") return { lane: entry };
+      if (
+        isRecord(entry) &&
+        typeof entry.lane === "string" &&
+        (entry.key === undefined || typeof entry.key === "string")
+      ) {
+        return {
+          lane: entry.lane,
+          ...(typeof entry.key === "string" ? { key: entry.key } : {}),
+        };
+      }
+      throw new LaneRecordError(
+        `${file}: ears.${ear} has an entry that is neither a path nor {lane, key}`,
+      );
+    });
+  }
+  return ears;
+}
+
+/** Throws a LaneRecordError when the ledger is malformed; for install to refuse before writing. */
+export function checkLaneRecord(home: string): void {
+  readLaneRecord(home);
 }
 
 /**
- * Record `keys` as `ear`'s lane dirs in this Copilot home, next to the permissions they
- * need, whatever `--dir` the extension went to: doctor reads them from the same home. Keeps
- * earlier keys; atomic, 0600.
+ * Record `lanes` (each the requested dir's real path and the key it maps to now) for `ear` in
+ * this Copilot home, next to the permissions they need, whatever `--dir` the extension went
+ * to: doctor reads them from the same home. Keeps earlier lanes (a lane given again keeps
+ * one entry, with its newest key); refuses a malformed ledger, leaving it as it is; atomic,
+ * 0600, under the writer lock.
  */
-export function recordLanes(home: string, ear: string, keys: string[]): void {
+export function recordLanes(
+  home: string,
+  ear: string,
+  lanes: LaneEntry[],
+): void {
   const release = acquireWriterLock(home, 15000);
   try {
-    writeLaneRecord(home, ear, keys);
+    const ears = readLaneRecord(home);
+    const byLane = new Map<string, LaneEntry>();
+    for (const entry of [...(ears[ear] ?? []), ...lanes]) {
+      byLane.set(entry.lane, entry);
+    }
+    const file = laneRecordFile(home);
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    const temp = `${file}.${process.pid}.tmp`;
+    writeFileSync(
+      temp,
+      `${JSON.stringify({ ears: { ...ears, [ear]: [...byLane.values()] } }, null, 2)}\n`,
+      { mode: 0o600 },
+    );
+    chmodSync(temp, 0o600);
+    renameSync(temp, file);
   } finally {
     release();
   }
 }
 
-function writeLaneRecord(home: string, ear: string, keys: string[]): void {
-  const ears = readLaneRecord(home);
-  const before = Array.isArray(ears[ear])
-    ? (ears[ear] as unknown[]).filter(
-        (item): item is string => typeof item === "string",
-      )
-    : [];
-  const file = laneRecordFile(home);
-  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-  const temp = `${file}.${process.pid}.tmp`;
-  writeFileSync(
-    temp,
-    `${JSON.stringify({ ears: { ...ears, [ear]: [...new Set([...before, ...keys])] } }, null, 2)}\n`,
-    { mode: 0o600 },
-  );
-  chmodSync(temp, 0o600);
-  renameSync(temp, file);
-}
-
-/** The lane dirs recorded for `ear` in this Copilot home, or undefined when none. */
+/**
+ * The lane dirs recorded for `ear` in this Copilot home, or undefined when none. Throws a
+ * LaneRecordError when the ledger is malformed.
+ */
 export function recordedLaneDirs(
   home: string,
   ear: string,
 ): string[] | undefined {
-  const dirs = readLaneRecord(home)[ear];
-  return Array.isArray(dirs) &&
-    dirs.length > 0 &&
-    dirs.every((dir) => typeof dir === "string")
-    ? (dirs as string[])
+  const entries = readLaneRecord(home)[ear];
+  return entries && entries.length > 0
+    ? entries.map((entry) => entry.lane)
     : undefined;
 }
