@@ -240,6 +240,58 @@ test("config validation rejects ambiguous routing and reserved targets", () => {
     () => parseConfig({ ...base, ears: { "bad name": {} } }),
     /must match/u,
   );
+  // #203: an ear named __proto__ (an own key once JSON.parse has read it) used to vanish with
+  // no error, since `ears[name] = …` set the prototype. Refused by name now; constructor and
+  // toString stay ordinary ears.
+  assert.throws(
+    () =>
+      parseConfig({
+        ...base,
+        ears: JSON.parse('{"__proto__": {"channels": {}}}') as object,
+      }),
+    /ear name "__proto__" is reserved/u,
+  );
+  for (const name of ["constructor", "toString"]) {
+    const parsed = parseConfig({
+      ...base,
+      ears: { [name]: { channels: { [CHANNEL]: "room" } } },
+    });
+    assert.deepEqual(Object.keys(parsed.ears), [name]);
+  }
+  // 🌿 on #204: an ear name that isn't configured is unknown, whatever Object.prototype has.
+  const plain = parseConfig({
+    ...base,
+    ears: { scribe: { channels: { [CHANNEL]: "room" } } },
+  });
+  for (const name of ["constructor", "toString", "hasOwnProperty", "valueOf"]) {
+    assert.equal(plain.ears[name], undefined, name);
+    assert.equal(name in plain.ears, false, name);
+  }
+  assert.throws(
+    () =>
+      parseConfig({
+        ...base,
+        ears: { scribe: { channels: { [CHANNEL]: "room" } } },
+        github: { repos: { constructor: ["karmaterminal/frond-ear"] } },
+      }),
+    /github\.repos\.constructor: no such ear/u,
+  );
+  // 🕯 on #204 at 6ebfadd5: the per-ear sibling maps too. A configured `constructor` ear with no
+  // entry of its own reads undefined in canticle.tune, canticle.delivery and github.repos,
+  // never Object.prototype.constructor (which skipped the auto-tune default, made
+  // canticleDelivers false and threw on github's `.some`).
+  const siblings = parseConfig({
+    ...base,
+    ears: {
+      constructor: { channels: { [CHANNEL]: "room" } },
+      scribe: { channels: { "100000000000000004": "room" } },
+    },
+    canticle: { enabled: true, manifestPath: "/tmp/manifest.json" },
+    github: { repos: { scribe: ["karmaterminal/frond-ear"] } },
+  });
+  assert.equal(siblings.canticle?.tune["constructor"], undefined);
+  assert.equal(siblings.canticle?.delivery["constructor"], undefined);
+  assert.equal(siblings.github?.repos["constructor"], undefined);
   assert.throws(
     () => parseConfig({ ...base, principals: ["figs"] }),
     /snowflake/u,

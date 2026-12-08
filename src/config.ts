@@ -514,7 +514,7 @@ function parseCanticle(
   ) {
     throw new Error("canticle.binding must be host, lan, fleet or public");
   }
-  const tune: Record<string, string[]> = {};
+  const tune = nameKeyed<string[]>();
   const tuneInput = value.tune ?? {};
   if (!isObject(tuneInput)) {
     throw new Error(
@@ -571,7 +571,7 @@ function parseCanticle(
   if (!isObject(deliveryInput)) {
     throw new Error("canticle.delivery must be an object of ear -> delivery");
   }
-  const delivery: Record<string, CanticleEarDelivery> = {};
+  const delivery = nameKeyed<CanticleEarDelivery>();
   for (const [ear, input] of Object.entries(deliveryInput)) {
     if (!Object.hasOwn(ears, ear)) {
       throw new Error(`canticle.delivery.${ear}: no such ear`);
@@ -838,7 +838,7 @@ function parseDelivery(value: unknown, name: string): CanticleEarDelivery {
   if (!isObject(stationsInput)) {
     throw new Error(`${name}.stations must be an object of station -> mode`);
   }
-  const stations: Record<string, CanticleMode> = {};
+  const stations = nameKeyed<CanticleMode>();
   for (const [station, mode] of Object.entries(stationsInput)) {
     if (!CANTICLE_STATION.test(station) && !KEY_ID.test(station)) {
       throw new Error(
@@ -1067,6 +1067,15 @@ function keyedSection(
   return value;
 }
 
+/**
+ * A map keyed by user-chosen names (ears, stations). Null-prototype, so a name that isn't a
+ * key reads undefined, whatever Object.prototype has (`constructor`, `toString`; #203, #204):
+ * every such map in a parsed config is built here, so a new one can't miss it.
+ */
+function nameKeyed<T>(): Record<string, T> {
+  return Object.create(null) as Record<string, T>;
+}
+
 export function parseConfig(candidate: unknown): Config {
   if (!isObject(candidate)) {
     throw new Error("config must be a JSON object");
@@ -1136,10 +1145,19 @@ export function parseConfig(candidate: unknown): Config {
   if (!isObject(candidate.ears) || Object.keys(candidate.ears).length === 0) {
     throw new Error("ears must define at least one ear");
   }
-  const ears: Record<string, EarConfig> = {};
+  // Null prototype (🌿 on #204): every reader indexes `config.ears[ear]`, so on a plain {} an
+  // unconfigured `constructor`, `toString` or `hasOwnProperty` was truthy there and read as an ear.
+  const ears = nameKeyed<EarConfig>();
   const channelOwner = new Map<string, string>();
   let dmOwner: string | undefined;
   for (const [name, value] of Object.entries(candidate.ears)) {
+    if (name === "__proto__") {
+      // JSON.parse makes "__proto__" an own key, but `ears[name] = …` on a plain object sets the
+      // prototype instead: the ear vanished with no error (#203). Refused by name instead.
+      throw new Error(
+        `ear name "__proto__" is reserved (a plain-object key that can't hold an ear); rename it`,
+      );
+    }
     if (!EAR_NAME.test(name)) {
       throw new Error(
         `ear name ${JSON.stringify(name)} must match ${EAR_NAME}`,
@@ -1410,7 +1428,7 @@ function parseGithub(
     "github.maxRequestsPerHour",
     1,
   );
-  const repos: Record<string, string[]> = {};
+  const repos = nameKeyed<string[]>();
   if (value.repos !== undefined) {
     if (!isObject(value.repos)) {
       throw new Error("github.repos must be an object of ear -> [owner/name]");

@@ -1309,21 +1309,29 @@ test("holds: the hourly push budget holds records until the hour has room, throu
   }
 });
 
+function plainCopy<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
 test("config: delivery entries, wakeKeys and muted parse with their defaults and bounds", () => {
-  assert.deepEqual(canticleConfig({ mode: "digest" }).canticle!.delivery, {
-    scribe: {
-      mode: "digest",
-      stations: {},
-      windowMs: 60_000,
-      debounceMs: 5_000,
-      maxAgeMs: 30_000,
-      style: "records",
-      maxItems: 5,
-      bufferPerStream: 32,
-      maxPushesPerHour: 60,
-      maxWithdrawnPerHour: 30,
+  // Plain copy: the parsed maps are null-prototype (#204), the literal below is not.
+  assert.deepEqual(
+    plainCopy(canticleConfig({ mode: "digest" }).canticle!.delivery),
+    {
+      scribe: {
+        mode: "digest",
+        stations: {},
+        windowMs: 60_000,
+        debounceMs: 5_000,
+        maxAgeMs: 30_000,
+        style: "records",
+        maxItems: 5,
+        bufferPerStream: 32,
+        maxPushesPerHour: 60,
+        maxWithdrawnPerHour: 30,
+      },
     },
-  });
+  );
   // The push budget follows a window shorter than a minute, as far as its cap allows, so
   // a busy band's reports fit the hour; one set outright stays as set.
   const budget = (delivery: R) =>
@@ -1337,10 +1345,12 @@ test("config: delivery entries, wakeKeys and muted parse with their defaults and
     60,
   );
   assert.deepEqual(
-    canticleConfig({
-      mode: "digest",
-      stations: { [OPS.toUpperCase()]: "immediate", alpha: "off" },
-    }).canticle!.delivery.scribe!.stations,
+    plainCopy(
+      canticleConfig({
+        mode: "digest",
+        stations: { [OPS.toUpperCase()]: "immediate", alpha: "off" },
+      }).canticle!.delivery.scribe!.stations,
+    ),
     { [OPS]: "immediate", alpha: "off" },
     "a key id is kept in lowercase",
   );

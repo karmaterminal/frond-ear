@@ -279,7 +279,8 @@ test("config: canticle defaults and validation", () => {
       tune: { gloss: ["*:ops.fleet"] },
     },
   });
-  assert.deepEqual(c.canticle, {
+  // Plain copy: the parsed maps are null-prototype (#204), the literal below is not.
+  assert.deepEqual(JSON.parse(JSON.stringify(c.canticle)) as unknown, {
     enabled: true,
     manifestPath: "/m.json",
     bindHost: "0.0.0.0",
