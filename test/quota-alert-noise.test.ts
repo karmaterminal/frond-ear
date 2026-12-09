@@ -73,8 +73,12 @@ function webhookFile(url = WEBHOOK, mode = 0o600): string {
   return file;
 }
 
-function config(quotaAlert: Record<string, unknown>) {
+function config(
+  quotaAlert: Record<string, unknown>,
+  top: Record<string, unknown> = {},
+) {
   return testConfig({
+    ...top,
     ears: {
       scribe: {
         target: "claude-channel",
@@ -127,6 +131,8 @@ class FakeWebhook {
   public readonly order: string[] = [];
   public status = 200;
   public hang = false;
+  /** The POST's fetch rejects at once, as a refused connection does. */
+  public refuse = false;
   /** The channel the webhook posts in, as its GET says. */
   public channel: string = CHANNEL;
   public getStatus = 200;
@@ -165,6 +171,9 @@ class FakeWebhook {
       body: JSON.parse(String(init.body)) as Record<string, unknown>,
     });
     if (this.hang) return await hang();
+    if (this.refuse) {
+      throw new TypeError(`fetch failed: connect ECONNREFUSED ${url}`);
+    }
     return new Response(
       JSON.stringify(
         this.status < 300
@@ -659,11 +668,13 @@ function hooked(
   extra: Record<string, unknown> = {},
   file = webhookFile(),
   hook = new FakeWebhook(),
+  top: Record<string, unknown> = {},
 ) {
   const api = new FakeUsage();
   const h = harness(
     config(
       on(seatDir(), { mentions: MENTIONS, webhookUrlFile: file, ...extra }),
+      top,
     ),
     { now: NOW, quotaFetch: api.impl, quotaWebhookFetch: hook.impl },
   );
@@ -1052,6 +1063,27 @@ test("URL file: a symlinked parent that leads into a checkout or a linked worktr
   }
 });
 
+test("URL file: 🌫's control, a 0600 file in repo/sub reached through outside/alias, is refused", () => {
+  const base = mkdtempSync(join(tmpdir(), "quota-noise-alias-"));
+  const repo = join(base, "repo");
+  mkdirSync(join(repo, ".git"), { recursive: true });
+  mkdirSync(join(repo, "sub"));
+  writeFileSync(join(repo, "sub", "url"), `${WEBHOOK}\n`, { mode: 0o600 });
+  chmodSync(join(repo, "sub", "url"), 0o600);
+  mkdirSync(join(base, "outside"));
+  symlinkSync(join(repo, "sub"), join(base, "outside", "alias"));
+  for (const file of [
+    join(repo, "sub", "url"),
+    join(base, "outside", "alias", "url"),
+  ]) {
+    assert.throws(
+      () => readWebhookUrl(file),
+      /webhook URL file is inside a git checkout/u,
+      file,
+    );
+  }
+});
+
 test("URL file: a symlinked parent that leads outside any checkout is allowed (the resolved place is judged)", async () => {
   const { base, plain } = places();
   symlinkSync(plain, join(base, "plain-alias"));
@@ -1102,4 +1134,134 @@ test("URL file: a directory above it writable by group or others, and not sticky
   assert.equal(readWebhookUrl(join(shared, "hook")).label, "webhook:1");
   chmodSync(shared, 0o700);
   assert.equal(readWebhookUrl(join(shared, "hook")).label, "webhook:1");
+});
+
+// ---- 🌫 on #207: truthful egress receipts for the webhook --------------------------------
+
+const egress = (h: Harness) =>
+  h.store.roomEgress("scribe", 0).map((row) => ({
+    outcome: row.outcome,
+    messageIds: row.messageIds,
+    nonce: row.nonce,
+  }));
+
+test("receipts: a webhook POST that posted is a sent row with Discord's message id, and the bot says nothing", async () => {
+  const { api, h, hook } = hooked();
+  try {
+    await oneAlert(h, api);
+    assert.equal(hook.requests.length, 1);
+    assert.deepEqual(egress(h), [
+      { outcome: "sent", messageIds: ["900000000000000001"], nonce: null },
+    ]);
+    assert.deepEqual(posts(h), []);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("receipts: a webhook POST that timed out is unconfirmed (it may have posted), then the bot's row is sent", async () => {
+  const hook = new FakeWebhook();
+  hook.hang = true;
+  const { api, h } = hooked({}, webhookFile(), hook);
+  try {
+    await poll(h, 0);
+    api.next = usage(100, 100);
+    h.timers.advance(POLL);
+    for (let n = 0; n < 5; n += 1) await flush();
+    h.timers.advance(QUOTA_WEBHOOK_TIMEOUT_MS);
+    await alert(h).settled();
+    await flush();
+    assert.equal(hook.requests.length, 1);
+    const rows = egress(h);
+    assert.equal(rows.length, 2);
+    assert.deepEqual(rows[0], {
+      outcome: "unconfirmed",
+      messageIds: [],
+      nonce: null,
+    });
+    assert.equal(rows[1]!.outcome, "sent", "the bot's fallback");
+    assert.equal(rows[1]!.messageIds.length, 1);
+    assert.deepEqual(failedReason(h), ["timed out"]);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("receipts: a webhook POST whose connection was refused, once handed to fetch, is unconfirmed too, then the bot's row is sent", async () => {
+  const hook = new FakeWebhook();
+  hook.refuse = true;
+  const { api, h } = hooked({}, webhookFile(), hook);
+  try {
+    await oneAlert(h, api);
+    assert.equal(hook.requests.length, 1, "fetch was called");
+    assert.deepEqual(
+      egress(h).map((row) => row.outcome),
+      ["unconfirmed", "sent"],
+    );
+    assert.deepEqual(failedReason(h), ["request failed"]);
+    assert.equal(posts(h).length, 1);
+  } finally {
+    h.dispose();
+  }
+});
+
+for (const status of [404, 500]) {
+  test(`receipts: a webhook POST answered HTTP ${status} is an error (nothing posted), then the bot's row is sent`, async () => {
+    const hook = new FakeWebhook();
+    hook.status = status;
+    const { api, h } = hooked({}, webhookFile(), hook);
+    try {
+      await oneAlert(h, api);
+      assert.deepEqual(egress(h), [
+        { outcome: "error", messageIds: [], nonce: null },
+        egress(h)[1]!,
+      ]);
+      assert.equal(egress(h)[1]!.outcome, "sent");
+    } finally {
+      h.dispose();
+    }
+  });
+}
+
+test("receipts: a check that stopped the POST (wrong channel, failed GET, refused file) is an error, then the bot's row is sent", async () => {
+  const wrong = new FakeWebhook();
+  wrong.channel = ROOM;
+  const failing = new FakeWebhook();
+  failing.getStatus = 404;
+  for (const [hook, file] of [
+    [wrong, webhookFile()],
+    [failing, webhookFile()],
+    [new FakeWebhook(), webhookFile(WEBHOOK, 0o644)],
+  ] as const) {
+    const { api, h } = hooked({}, file, hook);
+    try {
+      await oneAlert(h, api);
+      assert.equal(hook.requests.length, 0, "no POST");
+      assert.deepEqual(
+        egress(h).map((row) => row.outcome),
+        ["error", "sent"],
+      );
+    } finally {
+      h.dispose();
+    }
+  }
+});
+
+test("receipts: a strict-fresh refusal is a refused row; the webhook gets no request and the bot no fallback", async () => {
+  const hook = new FakeWebhook();
+  const { api, h } = hooked({}, webhookFile(), hook, {
+    canticle: { enabled: false, roomPolicy: "strict-fresh" },
+  });
+  try {
+    await oneAlert(h, api);
+    assert.deepEqual(hook.order, [], "neither GET nor POST");
+    assert.deepEqual(posts(h), [], "no bot fallback");
+    assert.deepEqual(
+      egress(h).map((row) => row.outcome),
+      ["refused"],
+    );
+    assert.equal(quotaView(h).lastPostedLevel, null, "not marked posted");
+  } finally {
+    h.dispose();
+  }
 });

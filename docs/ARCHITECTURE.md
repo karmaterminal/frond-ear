@@ -303,6 +303,9 @@ session, because a push there starts a turn (`pressure.warnings: "none"`).
   by a Discord webhook (`src/quota-webhook.ts`, through the same egress gate) with the bot's send
   as the fallback. Before each webhook POST the daemon reads the webhook's own `channel_id` (a GET
   of it) and posts only when it is the alert's chat; the URL file is judged at its resolved path.
+  The webhook's write goes through `RoomPermit.deliver`, so its egress row is `sent` (with the
+  message id), `error` (stopped by a check, or a 4xx/5xx), or `unconfirmed` (handed to fetch,
+  no answer), like the bot's own unanswered writes.
 
 - **Account flip, dry run** (off by default, `ears.<ear>.accounts` + `accountFlip`, #181).
   `AccountFlip` (`src/account-flip.ts`) runs inside each quota alert read (`afterRead`). When the

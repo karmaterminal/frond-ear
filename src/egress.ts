@@ -206,6 +206,18 @@ export interface RoomPermit {
     files: readonly OutboundFile[],
     owner: number | null,
   ): Promise<{ id: string }>;
+  /**
+   * A reply's one message, delivered by a writer other than the bot (a quota alert's webhook):
+   * `call` makes the write and resolves with the message id Discord gave, if it gave one. A
+   * throw `definite` says wrote nothing (a check that stopped it, a definitive HTTP answer) is
+   * `error`; any other throw (a timeout, an abort, a connection lost or refused, any network
+   * rejection once the request was handed over) may have posted, so the row is `unconfirmed`,
+   * with no nonce: such a writer has none.
+   */
+  deliver(
+    call: () => Promise<{ id: string | undefined }>,
+    definite: (error: unknown) => boolean,
+  ): Promise<void>;
   /** The reaction or the edit this permit was opened for. */
   apply(): Promise<void>;
   /**
@@ -273,12 +285,16 @@ export class RoomEgress {
       }
     };
     /** Makes one Discord write, keeping whether it went unanswered. */
-    const write = async <T>(nonce: string | null, call: () => Promise<T>) => {
+    const write = async <T>(
+      nonce: string | null,
+      call: () => Promise<T>,
+      definite: (error: unknown) => boolean = definitive,
+    ) => {
       unanswered = undefined;
       try {
         return await call();
       } catch (error) {
-        if (!definitive(error)) unanswered = { nonce };
+        if (!definite(error)) unanswered = { nonce };
         throw error;
       }
     };
@@ -302,6 +318,14 @@ export class RoomEgress {
         if (owner === egressId) written.push(sent.id);
         else resent.push({ egressId: owner, messageId: sent.id });
         return sent;
+      },
+      deliver: async (call, definite) => {
+        live();
+        if (output.tool !== "reply") {
+          throw new Error(`a ${output.tool} permit sends no message`);
+        }
+        const sent = await write(null, call, definite);
+        if (sent.id !== undefined) written.push(sent.id);
       },
       apply: async () => {
         live();

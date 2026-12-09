@@ -56,11 +56,18 @@ const WEBHOOK_URL =
 /** A webhook that could not be used. Its message is a fixed reason: never the URL. */
 export class WebhookError extends Error {
   public readonly reason: string;
+  /**
+   * True when nothing can have been posted: a check that stopped the POST, or a definitive
+   * HTTP answer to it. False once the POST was handed to fetch and no answer came (a timeout,
+   * an abort, any network rejection): it may have posted (🌫 on #207).
+   */
+  public readonly definite: boolean;
 
-  public constructor(reason: string) {
+  public constructor(reason: string, definite = true) {
     super(`quota webhook: ${reason}`);
     this.name = "WebhookError";
     this.reason = reason;
+    this.definite = definite;
   }
 }
 
@@ -262,8 +269,10 @@ export function webhookUsername(ear: string): string | undefined {
 
 /**
  * One POST of one line to the webhook, waited for (`?wait=true`), so a 2xx means Discord made
- * the message. Throws WebhookError: `HTTP <status>`, `timed out` or `request failed`.
- * Returns the channel Discord says it posted in, when it says.
+ * the message. Throws WebhookError: `HTTP <status>` (definite: Discord answered, nothing was
+ * posted), or `timed out` / `request failed` (not definite: the POST was handed to fetch and
+ * may have posted). A 2xx whose reply can't then be read is taken as posted, with no message id.
+ * Returns the message id and the channel Discord says it posted in, when it says.
  */
 export async function postWebhook(options: {
   webhook: QuotaWebhook;
@@ -273,7 +282,7 @@ export async function postWebhook(options: {
   fetch: QuotaFetch;
   timers: Timers;
   timeoutMs?: number;
-}): Promise<{ channelId: string | undefined }> {
+}): Promise<{ channelId: string | undefined; messageId: string | undefined }> {
   const controller = new AbortController();
   const timer = options.timers.setTimeout(
     () => controller.abort(),
@@ -299,8 +308,10 @@ export async function postWebhook(options: {
         signal: controller.signal,
       });
     } catch {
+      // Handed to fetch, and no answer: it may have posted, whatever the rejection says.
       throw new WebhookError(
         controller.signal.aborted ? "timed out" : "request failed",
+        false,
       );
     }
     if (!response.ok) {
@@ -308,16 +319,18 @@ export async function postWebhook(options: {
       await response.body?.cancel().catch(() => {});
       throw new WebhookError(`HTTP ${response.status}`);
     }
-    let channelId: string | undefined;
+    const id = (v: unknown) =>
+      typeof v === "string" && CHANNEL_ID.test(v) ? v : undefined;
     try {
-      const body = (await response.json()) as { channel_id?: unknown };
-      channelId =
-        typeof body?.channel_id === "string" ? body.channel_id : undefined;
+      const body = (await response.json()) as {
+        id?: unknown;
+        channel_id?: unknown;
+      };
+      return { channelId: id(body?.channel_id), messageId: id(body?.id) };
     } catch {
       // Posted (2xx), but the answer can't be read; nothing to check it against.
-      channelId = undefined;
+      return { channelId: undefined, messageId: undefined };
     }
-    return { channelId };
   } finally {
     options.timers.clearTimeout(timer);
   }

@@ -1287,18 +1287,27 @@ as above:
     reply with no readable channel gets no POST at all.
   - **The post.** One POST per line (`?wait=true`, 5 s timeout, one in flight per ear) with the
     same text, `allowed_mentions` naming exactly the configured users, and the name
-    `frond-ear quota · <ear>`. It goes through the same room-output gate as the bot's send (a
-    refusal there is final).
-  - **The fallback.** Whenever the file is refused, the check fails, or the POST answers non-2xx
-    or times out, the bot posts the same line in `chatId` instead. The log says
+    `frond-ear quota · <ear>`. It goes through the same room-output gate as the bot's send. The
+    gate comes first: a refusal there is final, and then no file is read, no request made and
+    the bot posts nothing.
+  - **The fallback.** Whenever the file is refused, the check fails, or the POST gets a non-2xx
+    answer or no answer in time, the bot posts the same line in `chatId` instead. The log says
     `quota_alert.webhook_failed` with a fixed reason and at most the label
     `webhook:<first digits of its id>`, never the URL (nor the token Discord's GET reply
     carries); `quota_alert_webhook_failed.<ear>` counts those, and `quota_alerts_webhook.<ear>`
     the posts it made. `ear_status` shows `delivery: "webhook"` while it is set.
+  - **Receipts.** The webhook's attempt has its own egress row, before the bot's. It is `sent`,
+    with Discord's message id, when the webhook posted. It is `error` when nothing can have
+    posted: the file was refused, the channel check failed or found another channel, or Discord
+    answered the POST with a 4xx or 5xx. It is `unconfirmed` (with no nonce, since a webhook has
+    none) once the POST was handed to fetch and no answer came: a timeout, an abort, a lost or
+    refused connection, any network rejection. That POST may have landed, so the bot's line
+    that follows can be a duplicate. A 2xx whose reply body then can't be read is taken as
+    posted (`sent`, with no message id), and the bot does not post.
   - **What is left.** A webhook moved to another channel in the moment between its check and its
     POST (about one round trip) still gets that one POST. Discord's reply names the channel, so
     it is logged as `quota_alert.webhook_other_channel`, and the next line's check refuses the
-    webhook. A POST that timed out may still have posted, so that one line can then appear twice.
+    webhook. An `unconfirmed` POST may have posted, so that one line can then appear twice.
 
 ### Account flip, dry run
 

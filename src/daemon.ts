@@ -7011,28 +7011,12 @@ export class Daemon {
     if (this.quotaWebhooksInFlight.has(ear)) {
       return { reason: "a webhook post is already in flight" };
     }
-    let webhook;
-    try {
-      webhook = readWebhookUrl(file);
-    } catch (error) {
-      return {
-        reason:
-          error instanceof WebhookError
-            ? error.reason
-            : "no readable webhook URL file",
-      };
-    }
+    let label: string | undefined;
     this.quotaWebhooksInFlight.add(ear);
     try {
-      // Where the webhook posts, checked before anything is posted to it: a webhook bound to
-      // another channel, or one whose channel can't be read, gets no POST at all.
-      const unbound = await this.quotaWebhookUnbound(chatId, webhook);
-      if (unbound !== undefined) {
-        return { reason: unbound, webhook: webhook.label };
-      }
-      if (this.closing || this.stopped) {
-        throw new Error("the daemon is shutting down");
-      }
+      // The gate first, so a refusal reads no file and makes no request; then every check that
+      // can stop the POST, inside the permit, so a stopped one is recorded as `error` (🌫 on
+      // #207); then the POST, whose unanswered end is `unconfirmed` (permit.deliver).
       await this.roomOutput(
         undefined,
         ear,
@@ -7043,31 +7027,53 @@ export class Daemon {
           identity: replyKey(chatId, undefined, text, []),
           allowedUsers: mentions,
         },
-        async () => {
-          const sent = await postWebhook({
-            webhook,
-            content: text,
-            users: mentions,
-            username: webhookUsername(ear),
-            fetch: this.quotaWebhookFetch,
-            timers: this.timers,
-          });
-          if (sent.channelId !== undefined && sent.channelId !== chatId) {
-            // Checked just before the POST, so only a webhook moved in between (the GET-to-POST
-            // race): posted where it points now. The next line's check finds it and uses the bot.
-            this.logger.log("warn", "quota_alert.webhook_other_channel", {
-              ear,
-              chatId,
-              webhook: webhook.label,
-            });
+        async (permit) => {
+          const webhook = readWebhookUrl(file);
+          label = webhook.label;
+          // Where the webhook posts, read just before this POST (🩸 on #207): a webhook in
+          // another channel, or one whose channel can't be read, gets no POST at all.
+          const unbound = await this.quotaWebhookUnbound(chatId, webhook);
+          if (unbound !== undefined) throw new WebhookError(unbound);
+          if (this.closing || this.stopped) {
+            throw new WebhookError("the daemon is shutting down");
           }
+          await permit.deliver(
+            async () => {
+              const sent = await postWebhook({
+                webhook,
+                content: text,
+                users: mentions,
+                username: webhookUsername(ear),
+                fetch: this.quotaWebhookFetch,
+                timers: this.timers,
+              });
+              if (sent.channelId !== undefined && sent.channelId !== chatId) {
+                // Checked just before the POST, so only a webhook moved in between (the
+                // GET-to-POST race): posted where it points now. The next line's check
+                // finds it and the bot posts.
+                this.logger.log("warn", "quota_alert.webhook_other_channel", {
+                  ear,
+                  chatId,
+                  webhook: webhook.label,
+                });
+              }
+              return { id: sent.messageId };
+            },
+            // Only a WebhookError that says so wrote nothing; anything else may have.
+            (error) => error instanceof WebhookError && error.definite,
+          );
         },
       );
     } catch (error) {
       if (error instanceof RoomRefused) throw error;
       return {
-        reason: error instanceof WebhookError ? error.reason : "request failed",
-        webhook: webhook.label,
+        reason:
+          error instanceof WebhookError
+            ? error.reason
+            : label === undefined
+              ? "no readable webhook URL file"
+              : "request failed",
+        ...(label !== undefined ? { webhook: label } : {}),
       };
     } finally {
       this.quotaWebhooksInFlight.delete(ear);
