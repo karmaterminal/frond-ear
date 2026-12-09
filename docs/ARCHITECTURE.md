@@ -313,15 +313,20 @@ session, because a push there starts a turn (`pressure.warnings: "none"`).
   is said) reads at the trigger level, it reads the other stored accounts in order after it with
   `readAccountQuota` (their own 0600 file, opened without following symlinks and refused if it is
   the live file by device and inode, never refreshed) and posts once through the same path
-  which account it would move to, or that every account is exhausted. It swaps nothing yet; only
-  labels leave the config (runbook, "Account flip, dry run").
-- **Account flip, the swap** (built, refused by config until wired, #181). `AccountSwap`
+  which account it would move to, or that every account is exhausted. With the swap on, it hands
+  the flip decision to the daemon, which arms the swap; only labels leave the config (runbook,
+  "Account flip, dry run").
+- **Account flip, the swap** (off by default, `accountFlip.swap`, #181). `AccountSwap`
   (`src/account-swap.ts`) is the per-ear phase machine (armed, stopping, stopped, writing,
   written; or abandoned, rolled back, halted), written ahead to `runtime_state` and settled by
   `recover` after a restart. It stops the seat with `SIGTERM` at a seam under the seat's rez
   hold, replaces the live `.credentials.json` by temp + fsync + rename + dir fsync under a
-  kernel-released lock, and rolls back from its backup once. The daemon does not call it yet
-  (runbook, "Account flip, the swap").
+  kernel-released lock, and rolls back from its backup once. The daemon drives it: `arm` on the
+  dry run's flip decision, `seam` from the holder's Stop hook (`compact_seam`, with the hook's
+  `CLAUDE_PID`), `sessionStart` from the SessionStart release, `expire`, `resume` and `rollback`
+  from one poll timer per ear, `recover` at start, and `liveTrusted` gating the dry run's
+  in-use account. Its steps for one ear run one at a time, and never beside an elective
+  compaction. `ear_status` shows it as `swap` (runbook, "Account flip, the swap").
 
 ## What is promised, and what isn't
 

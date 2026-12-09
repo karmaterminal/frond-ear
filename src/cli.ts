@@ -128,7 +128,8 @@ usage:
   frond-ear compact-seam --ear <name> --hook
                                       for a Stop hook (#176): tells the daemon this session's turn ended, the
                                       seam an armed request_compaction waits for (it then reads the ear's own
-                                      configured tmux pane and types /compact only when it reads idle). Reads
+                                      configured tmux pane and types /compact only when it reads idle), and
+                                      the seam an armed account swap (#181) stops CLAUDE_PID at. Reads
                                       session_id and hook_event_name on stdin; prints nothing on stdout;
                                       always exits 0. Without --hook: --session <id> names the session
   frond-ear pressure --hook [--ear <name>] [--bands 150k,200k,300k,450k,650k]
@@ -749,6 +750,11 @@ async function runCompactSeam(argv: string[]): Promise<void> {
     }
   }
   const ear = values.ear ?? process.env.FROND_EAR_EAR;
+  // Claude Code gives its hooks CLAUDE_PID: an account swap (#181) stops that process at this
+  // seam, and only if the daemon finds it among the holder shim's host pids.
+  const hostPid = hook
+    ? Number(process.env.CLAUDE_PID) || undefined
+    : undefined;
   try {
     if (!ear) {
       throw new Error("compact-seam needs --ear <name> (or FROND_EAR_EAR)");
@@ -759,6 +765,7 @@ async function runCompactSeam(argv: string[]): Promise<void> {
         ear,
         ...(sessionId ? { sessionId } : {}),
         ...(event ? { event } : {}),
+        ...(hostPid ? { hostPid } : {}),
       },
       process.env,
       SEAM_DAEMON_MS,

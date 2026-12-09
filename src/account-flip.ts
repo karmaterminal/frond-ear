@@ -1,7 +1,7 @@
 /**
  * Account flip, dry run (#181, first slice): a Claude Code seat that exhausts its subscription is
- * moved to another account by hand today. The flip itself (a letter, a seam, a stop, the swap,
- * the resume) is the next step. This one only says what it would do: when the quota alert reads
+ * moved to another account by hand, or by the swap (`src/account-swap.ts`, second slice) where
+ * an ear turns it on. This part only decides and says what it would do: when the quota alert reads
  * the account the seat is on at the configured level, and the next stored account in order reads
  * not exhausted, the room hears one line, "would flip <ear> to account <label>; <label> resets
  * <time>". When every account reads exhausted, it hears that, once, and nothing else.
@@ -22,7 +22,8 @@
  * - Only labels are ever said, logged, stored or shown. A credentials file's path appears in
  *   nothing but the config; its token appears in nothing but the request.
  *
- * Nothing here stops a process, writes a credentials file or resumes a session.
+ * Nothing here stops a process, writes a credentials file or resumes a session: with the swap on,
+ * a flip decision is only handed to the daemon (`flip`), which arms the swap with it.
  */
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
@@ -52,7 +53,7 @@ export type AccountFlipOn = "exhausted" | "near";
 
 /**
  * `accountFlip.swap` (#181, second slice): moving the seat's live login to the target at a
- * seam (`src/account-swap.ts`). Off by default, and refused when on while SWAP_WIRED is false.
+ * seam (`src/account-swap.ts`), driven by the daemon. Off by default, per ear.
  */
 export interface SwapConfig {
   enabled: boolean;
@@ -111,12 +112,12 @@ export const SWAP_OFF: SwapConfig = {
 };
 
 /**
- * Whether this build lets a config turn the swap on. The swap stops a seat and replaces its
- * login; its resume and verify step (#181 §4) is built on fakes, but the daemon's wiring is
- * not, so a seat must not be able to turn it on: `swap.enabled: true` is refused after every
- * other check.
+ * Whether this build lets a config turn the swap on. The daemon drives `AccountSwap` (#181):
+ * armed on the dry run's flip decision, its seam the holder's Stop hook, its resume the
+ * SessionStart hook and a poll, `recover` at start. Every other check above still refuses a
+ * swap config that lacks a piece; off by default per ear.
  */
-export const SWAP_WIRED = false;
+export const SWAP_WIRED = true;
 
 /** An ear's `accountFlip` config. Without `swap`, only ever a dry run. */
 export interface AccountFlipConfig {
@@ -870,6 +871,16 @@ export interface AccountFlipDeps {
    * not trusted to say which account is in use (`AccountSwap.liveTrusted`). Absent: trusted.
    */
   liveTrusted?: (ear: string) => boolean;
+  /**
+   * A flip decision, for an ear whose swap is on (`accountFlip.swap.enabled`, #181): the
+   * daemon arms its `AccountSwap` with it (`origin`: the epoch the reading was taken under;
+   * `resetsAt`: when the account in use's limiting window resets). Never called for a dry run.
+   * Its failure is logged and changes nothing here.
+   */
+  flip?: (
+    ear: string,
+    decision: { target: string; origin: string; resetsAt?: number },
+  ) => Promise<void>;
   /** Posts one line through the daemon's own outbound path. Throws when nothing was posted. */
   post: (ear: string, chatId: string, text: string) => Promise<void>;
   load: (ear: string) => string | undefined;
@@ -940,7 +951,8 @@ export class AccountFlip {
     return (
       config !== undefined &&
       config.accountFlip.enabled &&
-      config.accountFlip.dryRun &&
+      // A dry run, or the swap (#181): its config refuses dryRun false without it.
+      (config.accountFlip.dryRun || config.accountFlip.swap.enabled) &&
       // Copilot and other seats are not Claude logins: never flipped (config refuses it too).
       config.target === "claude-channel" &&
       config.accounts.length >= 2 &&
@@ -1259,6 +1271,29 @@ export class AccountFlip {
 
     const target = decision.kind === "flip" ? decision.target : null;
     const from = current.label;
+    if (
+      decision.kind === "flip" &&
+      config.accountFlip.swap.enabled &&
+      !config.accountFlip.dryRun &&
+      this.deps.flip !== undefined
+    ) {
+      // The swap arms on every flip decision (it refuses one already under way itself), before
+      // the line is said or found said already: an abandoned swap is armed again next reading.
+      const resetsAt = resetOf(reading);
+      try {
+        await this.deps.flip(ear, {
+          target: decision.target,
+          origin,
+          ...(resetsAt !== undefined ? { resetsAt } : {}),
+        });
+      } catch (error) {
+        this.deps.log("warn", "account_flip.arm_failed", {
+          ear,
+          failure: error instanceof Error ? error.name : "unknown",
+        });
+      }
+      if (this.stopping) return;
+    }
     if (
       state.lastPosted?.kind === decision.kind &&
       state.lastPosted.from === from &&

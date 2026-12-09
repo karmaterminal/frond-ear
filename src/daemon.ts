@@ -84,6 +84,18 @@ import {
   readLiveAccount,
   readLiveGeneration,
 } from "./account-flip.ts";
+import {
+  AccountSwap,
+  claudeVersionOf,
+  lockSeatSwap,
+  rezIsHeld,
+  SWAP_LIMITS,
+  systemSwapFs,
+  systemSwapProcs,
+  type AccountSwapDeps,
+  type AccountSwapDriver,
+  type SwapEar,
+} from "./account-swap.ts";
 import { QuotaAlert } from "./quota-alert.ts";
 import {
   postWebhook,
@@ -309,6 +321,12 @@ export interface DaemonOptions {
    * default; tests pass a fake. Only ever called by `postWebhook`, with the URL from that file.
    */
   quotaWebhookFetch?: QuotaFetch;
+  /**
+   * The account swap (#181), for tests only: cli.ts never passes it. Given the deps the daemon
+   * built (real files, processes, tmux, rez reader), it returns what the daemon drives; by
+   * default `new AccountSwap(deps)`.
+   */
+  accountSwap?: (deps: AccountSwapDeps) => AccountSwapDriver;
   /**
    * Extra promise settle checks (#205), for tests only: cli.ts never passes it. They join
    * the built-ins and can't replace one. A promise names a check; it never carries code.
@@ -819,6 +837,23 @@ export class Daemon {
   /** Ears whose pane the daemon is typing into: their Discord batches wait (#176). */
   private readonly typing = new Set<string>();
   /**
+   * Account swap (#181): off unless an ear's `accountFlip.swap` is on. Never alongside an
+   * elective compaction for one ear: each refuses to arm while the other is under way.
+   */
+  private readonly accountSwap: AccountSwapDriver;
+  /** Ears whose Discord batches a swap holds, from its first pane read until it lets go. */
+  private readonly swapTyping = new Set<string>();
+  /** Per ear, the swap step running now and those queued after it: never two at once. */
+  private readonly swapRuns = new Map<string, Promise<void>>();
+  /** Per ear, the one timer for a swap's next poll (arm expiry, resume, verify, rollback). */
+  private readonly swapTimers = new Map<string, unknown>();
+  /** The swap's own waits (settle, stop, resume and verify polls); cleared at shutdown. */
+  private readonly swapSleeps = new Set<unknown>();
+  /** What the last arm said, per ear: logged when it changes, not on every reading. */
+  private readonly swapArmSaid = new Map<string, string>();
+  /** Set at shutdown: no swap step starts, no wait ends, no state is saved. */
+  private swapStopping = false;
+  /**
    * Elective outcomes owed to sessions that weren't attached to hear them, per ear and
    * per session (🌫 on #178: one slot per ear let one session's outcome overwrite
    * another's), at most ELECTIVE_OWED_PER_EAR sessions each, the oldest dropped first.
@@ -946,6 +981,7 @@ export class Daemon {
         }
       },
     });
+    this.accountSwap = this.makeAccountSwap(options);
     this.accountFlip = new AccountFlip({
       clock: this.clock,
       config: (ear) => {
@@ -979,6 +1015,10 @@ export class Daemon {
       liveGeneration: (claudeConfigDir) => readLiveGeneration(claudeConfigDir),
       // A reading dropped because its source changed: the quota alert reads again at once.
       reread: (ear) => this.quotaAlert.rereadSoon(ear),
+      // A swap left .claude.json naming an account it may not be on (#181 §8 q3): untrusted.
+      liveTrusted: (ear) => this.accountSwap.liveTrusted(ear),
+      // With the swap on, a flip decision arms it (#181 §2).
+      flip: (ear, decision) => this.armSwap(ear, decision),
       // The quota alert's own path: the same gate, ledger and route check.
       post: (ear, chatId, text) =>
         this.postQuotaAlert(ear, chatId, text, "account_flip_posted"),
@@ -1083,6 +1123,13 @@ export class Daemon {
     this.rerouteHearing(this.clock.now());
     // Schedules that came due while the daemon was down are owed now, coalesced.
     this.wakeTick();
+    // A swap a restart cut short is settled, never forgotten (#181): before any reading can arm
+    // another.
+    for (const ear of Object.keys(this.config.ears)) {
+      this.runSwap(ear, async () => {
+        this.afterSwapStep(ear, await this.accountSwap.recover(ear));
+      });
+    }
     this.quotaAlert.start();
   }
 
@@ -2101,7 +2148,7 @@ export class Daemon {
     if (!this.config.paused) {
       const now = this.clock.now();
       for (const [ear, client] of this.attached) {
-        if (this.typing.has(ear)) {
+        if (this.deliveryHeld(ear)) {
           // The daemon is typing /compact into this ear's pane (#176): a push now could
           // start a turn under the keys. Its end ticks again.
           continue;
@@ -2128,7 +2175,7 @@ export class Daemon {
     }
     let next: number | undefined;
     for (const ear of this.attached.keys()) {
-      if (this.typing.has(ear)) {
+      if (this.deliveryHeld(ear)) {
         continue;
       }
       const due = this.store.nextDue(ear);
@@ -2847,6 +2894,13 @@ export class Daemon {
       sessionId,
       typeof message.source === "string" ? message.source : undefined,
     );
+    // An account swap's resume wait (#181 §4): the pinned session's start, with its Claude
+    // Code's pid, or another session's, which abandons it. Ignored with no swap resuming.
+    this.accountSwap.sessionStart(
+      ear,
+      sessionId,
+      typeof message.hostPid === "number" ? message.hostPid : 0,
+    );
     const client = this.attached.get(ear);
     if (!client) {
       this.store.setRuntimeState(
@@ -3473,6 +3527,11 @@ export class Daemon {
       );
     }
     const sessionId = this.requireWakeSession(client, "arm a compaction");
+    if (args.cancel !== true && this.accountSwap.active(ear)) {
+      throw new Error(
+        `an account swap is under way for ear ${ear} (ear_status shows it under swap): it stops and resumes the seat at its own seam, so no elective compaction is armed beside it; nothing was armed`,
+      );
+    }
     return this.elective.request({
       ear,
       sessionId,
@@ -3489,6 +3548,7 @@ export class Daemon {
     ear: unknown;
     sessionId?: unknown;
     event?: unknown;
+    hostPid?: unknown;
   }): { ok: boolean; text: string } {
     const ear = typeof message.ear === "string" ? message.ear : "";
     if (!this.config.ears[ear]) {
@@ -3517,7 +3577,12 @@ export class Daemon {
         text: `ear ${ear} is not held by session ${sessionId.slice(0, 8)}; no seam`,
       };
     }
-    return { ok: true, text: this.elective.stop(ear, sessionId) };
+    const text = this.elective.stop(ear, sessionId);
+    // An armed account swap's seam (#181 §2): the swap checks the pid is among the holder
+    // shim's host pids itself. No pid (an older hook): a pid it can never accept, so the Stop
+    // is recorded as skipped, nothing stopped.
+    const swap = this.swapStop(ear, sessionId, message.hostPid);
+    return { ok: true, text: swap === undefined ? text : `${text}; ${swap}` };
   }
 
   /** An elective outcome to its session: now if it holds the ear, else at its next attach. */
@@ -3566,6 +3631,319 @@ export class Daemon {
       (notice) =>
         client.connection.send({ type: "event", batchId: null, ...notice }),
     );
+  }
+
+  // ---- account swap (#181) -----------------------------------------------------------------
+
+  /** The swap, with the daemon's real deps (a test's factory gets the same deps). */
+  private makeAccountSwap(options: DaemonOptions): AccountSwapDriver {
+    const deps: AccountSwapDeps = {
+      clock: this.clock,
+      sleep: (ms) => this.swapSleep(ms),
+      config: (ear): SwapEar | undefined => {
+        const config = this.config.ears[ear];
+        return config === undefined
+          ? undefined
+          : {
+              target: config.target,
+              accounts: config.accounts,
+              accountFlip: config.accountFlip,
+              claudeConfigDir: config.quotaAlert.enabled
+                ? config.quotaAlert.claudeConfigDir
+                : null,
+              tmuxTarget: config.compaction.tmuxTarget,
+              tmuxSocket: config.compaction.tmuxSocket,
+            };
+      },
+      fs: systemSwapFs,
+      procs: systemSwapProcs,
+      lock: (seatDir) => lockSeatSwap(seatDir),
+      tmux: options.tmux ?? systemTmux,
+      origin: (ear) => this.accountFlip.origin(ear),
+      // Only oauthAccount.accountUuid is taken from the seat's .claude.json.
+      liveAccount: (claudeConfigDir) => readLiveAccount(claudeConfigDir),
+      // A stored account's own file, never the seat's live one under another name.
+      readTarget: (credentialsFile, claudeConfigDir, now) =>
+        readAccountQuota(
+          credentialsFile,
+          join(claudeConfigDir, ".credentials.json"),
+          now,
+          options.quotaFetch,
+        ),
+      hostPids: (ear, sessionId) => {
+        const client = this.attached.get(ear);
+        return client && client.sessionId === sessionId && !client.wakeDoubt
+          ? (client.hostPids ?? [])
+          : undefined;
+      },
+      attached: (ear) => this.attached.has(ear),
+      electiveBusy: (ear) => this.elective.busy(ear),
+      // Any session's hold, while it stands: the swap never runs beside one (§6).
+      holdActive: (ear) => {
+        const hold = this.holds.get(ear);
+        return hold !== undefined && this.clock.now() < hold.expiresAt;
+      },
+      typing: (ear, on) => {
+        if (on) {
+          this.swapTyping.add(ear);
+          return;
+        }
+        if (this.swapTyping.delete(ear) && !this.stopped) {
+          this.tick();
+        }
+      },
+      say: (ear, text) => this.saySwap(ear, text),
+      load: (ear) => this.store.runtimeState(`account_swap.${ear}`),
+      save: (ear, value) => {
+        // A stopping daemon writes nothing ahead, so a step still running takes no further
+        // action (its write-ahead fails closed); recover settles it at the next start.
+        if (this.swapStopping || this.stopped) {
+          throw new Error("the daemon is shutting down");
+        }
+        this.store.setRuntimeState(`account_swap.${ear}`, value);
+      },
+      log: (level, event, fields) =>
+        this.logger.log(level, event, fields as Record<string, unknown>),
+      isHeld: (rezScript, plainHold) => rezIsHeld(rezScript, plainHold),
+      fetch: options.quotaFetch ?? ((url, init) => fetch(url, init)),
+      // The attached shim's nearest ancestor that is a native Claude Code: the seat's own.
+      seatVersion: (ear) => {
+        const client = this.attached.get(ear);
+        if (!client || client.wakeDoubt) return undefined;
+        for (const pid of client.hostPids ?? []) {
+          const version = claudeVersionOf(pid);
+          if (version !== undefined) return version;
+        }
+        return undefined;
+      },
+      versionOf: (pid) => claudeVersionOf(pid),
+    };
+    return options.accountSwap?.(deps) ?? new AccountSwap(deps);
+  }
+
+  /** Whether the ear's Discord batches wait: an elective's keys or a swap's stop (#176, #181). */
+  private deliveryHeld(ear: string): boolean {
+    return this.typing.has(ear) || this.swapTyping.has(ear);
+  }
+
+  /** One of the swap's waits, on the daemon's timers. A stopping daemon's never ends. */
+  private swapSleep(ms: number): Promise<void> {
+    return new Promise<void>((resolve) => {
+      if (this.swapStopping) return;
+      const handle = this.timers.setTimeout(() => {
+        this.swapSleeps.delete(handle);
+        resolve();
+      }, ms);
+      this.swapSleeps.add(handle);
+    });
+  }
+
+  /**
+   * One room line from the swap: to the quota alert's chat, through the quota alert's own post
+   * path (the same gate, ledger and route check). Not awaited by the swap; its failure is
+   * logged. Throws when the ear has no quota alert chat (the swap logs that, never fatal).
+   */
+  private saySwap(ear: string, text: string): void {
+    const alert = this.config.ears[ear]?.quotaAlert;
+    const chatId = alert?.enabled ? alert.chatId : null;
+    if (chatId === null) {
+      throw new Error("the ear has no quota alert chat");
+    }
+    const posted: Promise<void> = this.postQuotaAlert(
+      ear,
+      chatId,
+      text,
+      "account_swap_posted",
+    ).catch((error: unknown) => {
+      this.logger.log("warn", "account_swap.post_failed", {
+        ear,
+        failure: error instanceof Error ? error.name : "unknown",
+      });
+    });
+    this.inFlight.add(posted);
+    void posted.finally(() => this.inFlight.delete(posted));
+  }
+
+  /**
+   * A flip decision with the swap on (#181 §2): arms it. Awaited inside the quota alert's read,
+   * so never two at once for one ear; the swap refuses one already under way itself.
+   */
+  private async armSwap(
+    ear: string,
+    decision: { target: string; origin: string; resetsAt?: number },
+  ): Promise<void> {
+    if (this.swapStopping) return;
+    const said = await this.accountSwap.arm(ear, decision);
+    if (this.swapArmSaid.get(ear) !== said) {
+      this.swapArmSaid.set(ear, said);
+      this.logger.log("info", "account_swap.arm", { ear, said });
+    }
+    if (said.startsWith("armed:")) {
+      // The arm window's end: abandoned then if no seam came (`expire`).
+      this.scheduleSwap(ear, SWAP_LIMITS.armMs + 1_000);
+    }
+  }
+
+  /**
+   * The holder session's Stop (#181 §2), for an ear with a swap under way: its seam, run after
+   * any swap step before it. Returns what to add to the hook's answer, or undefined.
+   */
+  private swapStop(
+    ear: string,
+    sessionId: string,
+    hostPid: unknown,
+  ): string | undefined {
+    if (this.swapStopping || !this.accountSwap.active(ear)) return undefined;
+    const pid =
+      typeof hostPid === "number" && Number.isSafeInteger(hostPid)
+        ? hostPid
+        : 0;
+    this.runSwap(ear, async () => {
+      this.afterSwapStep(ear, await this.accountSwap.seam(ear, sessionId, pid));
+    });
+    return "account swap seam noted";
+  }
+
+  /** Runs one swap step for the ear after any queued before it. A throw is logged. */
+  private runSwap(ear: string, step: () => Promise<void>): void {
+    if (this.swapStopping) return;
+    const before = this.swapRuns.get(ear) ?? Promise.resolve();
+    const run = before.then(async () => {
+      if (this.swapStopping) return;
+      try {
+        await step();
+      } catch (error) {
+        this.logger.log("warn", "account_swap.step_failed", {
+          ear,
+          failure: error instanceof Error ? error.name : "unknown",
+        });
+      }
+    });
+    this.swapRuns.set(ear, run);
+    void run.finally(() => {
+      if (this.swapRuns.get(ear) === run) this.swapRuns.delete(ear);
+    });
+  }
+
+  /** The ear's next swap poll in `ms`, replacing any set before. */
+  private scheduleSwap(ear: string, ms: number): void {
+    if (this.swapStopping) return;
+    const prior = this.swapTimers.get(ear);
+    if (prior !== undefined) this.timers.clearTimeout(prior);
+    this.swapTimers.set(
+      ear,
+      this.timers.setTimeout(
+        () => {
+          this.swapTimers.delete(ear);
+          this.runSwap(ear, () => this.pollSwap(ear));
+        },
+        Math.max(0, ms),
+      ),
+    );
+  }
+
+  /**
+   * What a swap step left decides the next poll: an armed swap at its window's end; a resume or
+   * verify, or a due rollback, every `SWAP_LIMITS.resumePollMs`; one parked on a hold not its
+   * own every `swap.heldPollMs`; anything settled (or unreadable): none.
+   */
+  private afterSwapStep(ear: string, left: string): void {
+    switch (left) {
+      case "armed": {
+        const view = this.accountSwap.view(ear) as { armExpiresAt?: unknown };
+        const until =
+          typeof view.armExpiresAt === "number"
+            ? view.armExpiresAt - this.clock.now()
+            : SWAP_LIMITS.armMs;
+        this.scheduleSwap(ear, until + 1_000);
+        return;
+      }
+      case "written":
+        // The resume relabels while the seat is still stopped, then releases the hold: now.
+        this.scheduleSwap(ear, 0);
+        return;
+      case "held_elsewhere":
+        this.scheduleSwap(
+          ear,
+          this.config.ears[ear]?.accountFlip.swap.heldPollMs ??
+            SWAP_LIMITS.resumePollMs,
+        );
+        return;
+      case "stopping":
+      case "stopped":
+      case "writing":
+      case "relabelling":
+      case "resuming":
+      case "verifying":
+      case "rollback_due":
+      case "rolling_back":
+        this.scheduleSwap(ear, SWAP_LIMITS.resumePollMs);
+        return;
+      default:
+        // Settled, none, or a state that can't be read: nothing more until the next arm.
+        return;
+    }
+  }
+
+  /** One poll of the ear's swap: whichever step its recorded phase calls for. */
+  private async pollSwap(ear: string): Promise<void> {
+    const view = this.accountSwap.view(ear) as {
+      phase?: unknown;
+      why?: unknown;
+      rolledBack?: unknown;
+    };
+    const phase = view.phase;
+    let left: string;
+    if (phase === "armed") {
+      left = await this.accountSwap.expire(ear);
+    } else if (
+      phase === "written" ||
+      phase === "relabelling" ||
+      phase === "resuming" ||
+      phase === "held_elsewhere" ||
+      phase === "verifying"
+    ) {
+      left = await this.accountSwap.resume(ear);
+    } else if (
+      phase === "rollback_due" ||
+      (phase === "rolling_back" && view.rolledBack === true)
+    ) {
+      left = await this.accountSwap.rollback(
+        ear,
+        typeof view.why === "string" ? view.why : "a rollback was due",
+      );
+    } else if (
+      phase === "stopping" ||
+      phase === "stopped" ||
+      phase === "writing" ||
+      phase === "rolling_back"
+    ) {
+      // A step of its own runs now (a seam, a restore): looked at again next poll.
+      left = phase;
+    } else {
+      return;
+    }
+    this.afterSwapStep(ear, left);
+  }
+
+  /** Shutdown: no swap step starts, no swap wait ends; recover settles them at the next start. */
+  private stopSwaps(): void {
+    this.swapStopping = true;
+    for (const handle of this.swapTimers.values()) {
+      this.timers.clearTimeout(handle);
+    }
+    this.swapTimers.clear();
+    for (const handle of this.swapSleeps) {
+      this.timers.clearTimeout(handle);
+    }
+    this.swapSleeps.clear();
+  }
+
+  /** Every swap step queued now has run (for tests: a step that waits on a timer never does). */
+  public async swapSettled(): Promise<void> {
+    while (this.swapRuns.size > 0) {
+      await Promise.allSettled([...this.swapRuns.values()]);
+    }
   }
 
   /**
@@ -7556,6 +7934,7 @@ export class Daemon {
           compaction: this.elective.view(name),
           quotaAlert: this.quotaAlert.view(name),
           accountFlip: this.accountFlip.view(name),
+          swap: this.accountSwap.view(name),
           ...(canticleDelivery ? { canticleDelivery } : {}),
           ...(canticleCustody ? { canticleCustody } : {}),
           ...(canticleExposure ? { canticleExposure } : {}),
@@ -7706,6 +8085,7 @@ export class Daemon {
     this.elective.shutdown();
     this.quotaAlert.shutdown();
     this.accountFlip.shutdown();
+    this.stopSwaps();
     let drained = true;
     // Quota alerts run outside any tool call (🌫 on #180): a post in flight is drained with
     // the calls, under the same bound, so its receipt and state are written before the store

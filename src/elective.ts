@@ -1140,6 +1140,14 @@ export class ElectiveCompaction {
     return this.requests.get(ear)?.state === "firing";
   }
 
+  /**
+   * Whether a request for the ear is armed, firing or fired (not settled yet): an account
+   * swap (#181) never arms or stops the seat meanwhile.
+   */
+  public busy(ear: string): boolean {
+    return this.requests.has(ear);
+  }
+
   /** ear_status's view: the state, never the focus text. */
   public view(ear: string): object {
     const config = this.deps.config(ear);

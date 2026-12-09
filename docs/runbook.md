@@ -67,7 +67,7 @@ new place each save. Like a read-back report, it is about the ear itself, so it 
 | `ears.<name>.sendFileRoots` | Absolute directories a `reply`'s `files` may come from. Empty (the default): this ear sends no files. See **Sending files** below.                                                                                                                                                                                         |
 | `ears.<name>.quotaAlert`    | `{ enabled, chatId, claudeConfigDir, mentions?, repeatExhaustedMinutes?, webhookUrlFile? }`: the daemon posts the seat's quota level to `chatId` (one of this ear's channels) when it changes, pinging `mentions`, repeating while exhausted, by a webhook if set. Off by default. See **Quota alerts to the room** below. |
 | `ears.<name>.accounts`      | `[{ label, credentialsFile, accountUuid }]`: the seat's stored logins, in order; the one in use is recognised by its uuid. Only labels are ever shown. See **Account flip, dry run** below.                                                                                                                                |
-| `ears.<name>.accountFlip`   | `{ enabled, dryRun, on, swap }`: says in the quota alert's chat which account an exhausted seat would move to. Dry run only; `swap` refused. Off by default. See **Account flip, dry run** below.                                                                                                                          |
+| `ears.<name>.accountFlip`   | `{ enabled, dryRun, on, swap }`: says in the quota alert's chat which account an exhausted seat would move to; with `swap` on (and `dryRun: false`), moves it there at a seam. Off by default. See **Account flip, dry run** and **Account flip, the swap** below.                                                         |
 
 **Modes**
 
@@ -1393,12 +1393,12 @@ by default**, per ear, needs `quotaAlert` enabled, and is refused for an ear tha
   look at this: a login changed during its read can make it post one line for the old account,
   and the fresh read that follows corrects it.
 
-### Account flip, the swap (built, not on)
+### Account flip, the swap (off by default)
 
 The swap moves a seat's live login to the dry run's target at a seam (#181, `src/account-swap.ts`).
-It is built and proven on fakes only: a config with `accountFlip.swap.enabled: true` is refused at
-load until its resume-and-verify step and the daemon's wiring land, so no seat can turn it on.
-Its config shape, checked in this order before that last refusal:
+It is off by default, per ear. It is proven on fakes, and no live trial has been run yet (#181
+§7.3): leave it off on a seat until that trial has been run with the owner's go. Its config shape,
+checked in this order (each missing piece is refused at load, by name):
 
 ```json
 "accountFlip": {
@@ -1427,8 +1427,25 @@ Its config shape, checked in this order before that last refusal:
   hold, after taking it (it must read held, or the swap releases it and abandons without stopping
   anything) and after every release; the room hears what rez said, never an assumption. An older
   rez answers `--is-held` with a usage error, and the swap refuses to arm. A swap can't check
-  which frond-fleet a seat's rez and pulse came from beyond that answer, so turning it on also
-  stays gated by the wiring above.
+  which frond-fleet a seat's rez and pulse came from beyond that answer: check it before you turn
+  the swap on.
+- `swap.provedVersions` lists the Claude Code versions (`x.y.z`) the relabel was proved on. It is
+  empty by default, and the swap arms on no version that isn't listed, so an ear with the swap on
+  and no version listed still only posts the dry run's line.
+- **How the daemon drives it.** Each quota alert reading that the dry run decides is a `flip`
+  arms the swap. An abandoned swap is armed again by the next such reading; a swap already under
+  way refuses a second. The seam is the Stop hook (`frond-ear compact-seam --hook`) of the session
+  holding the ear. The hook passes `CLAUDE_PID`, and the swap stops only that pid, and only if it
+  is among the holder shim's host pids. A Stop from an older hook without the pid is recorded as
+  skipped, and nothing is stopped. Only a Stop heard while the swap is armed counts: a Stop from
+  before the arm is never replayed. An exhausted seat that takes no turn therefore waits, until
+  the arm window ends (#181 §8 q1 is still open). The SessionStart hook (`frond-ear release
+--hook`) feeds the resume wait. A poll carries the arm window's end, the resume and verify,
+  a rollback, and a swap parked on a hold not its own (every `swap.heldPollMs`). The daemon's
+  start calls `recover` for every ear. `request_compaction` is refused while a swap is under way,
+  and the swap won't arm or stop beside an armed elective compaction or a standing
+  `hold_compaction`. `ear_status` shows the swap under `swap`, beside `accountFlip`, as labels,
+  phase, times and why. The swap's room lines go to the quota alert's chat.
 - Order, at a Stop of the session holding the ear with its Claude Code's pid: every dry-run check
   again, the pane read idle, the target re-read uncached, the hold set (a seat rez already reads
   as held is held down on purpose: stop), the pane and every check read again, `SIGTERM`, a
