@@ -440,6 +440,7 @@ async function runDaemon(argv: string[]): Promise<void> {
       },
       onReady: () => daemon.gatewayReady(),
       onResumed: () => daemon.gatewayResumed(),
+      onClosed: () => daemon.gatewayClosed(),
       onThread: (threadId, parentId) => daemon.recordThread(threadId, parentId),
       onFatal: (code) => {
         logger.log("error", "daemon.exit_gateway_fatal", { closeCode: code });

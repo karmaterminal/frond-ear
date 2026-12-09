@@ -174,6 +174,27 @@ import {
   type PollOutcome,
 } from "./github.ts";
 import type { Schedule, Wake } from "./wake-store.ts";
+import {
+  BUILTIN_CHECKS,
+  PROMISE_LIMITS,
+  PROMISE_LINE,
+  LIVE_TAIL_MS,
+  snowflakeAt,
+  isLive,
+  listPromises,
+  observe,
+  parseNote as parsePromiseNote,
+  parsePromise,
+  parseWanted,
+  renderPromise,
+  renderPromiseWake,
+  results,
+  type EvidenceReader,
+  type Observation,
+  type PromiseLine,
+  type SettleCheck,
+} from "./promises.ts";
+import type { PromiseRow } from "./promise-store.ts";
 import type {
   AmbiguousSend,
   CompactionBoundary,
@@ -275,6 +296,11 @@ export interface DaemonOptions {
    * tests pass a fake. Only ever called by `readQuota`, with GET to QUOTA_URL.
    */
   quotaFetch?: QuotaFetch;
+  /**
+   * Extra promise settle checks (#205), for tests only: cli.ts never passes it. They join
+   * the built-ins and can't replace one. A promise names a check; it never carries code.
+   */
+  promiseChecks?: Readonly<Record<string, SettleCheck>>;
 }
 
 interface Client {
@@ -821,6 +847,12 @@ export class Daemon {
    */
   private sessionsStarted = 0;
   private lastCatchUp: CatchUpRun | undefined;
+  /** When the current Gateway session became READY or RESUMED; undefined while none is (#206). */
+  private hearingSince: number | undefined;
+  /** When each (ear, configured channel) became routed in this process. */
+  private readonly routedSince = new Map<string, number>();
+  /** (ear, chat) keys whose live hearing is open: spares ingest a store read per message. */
+  private readonly hearingOpen = new Set<string>();
   /** Canticle's push to sessions (frond-ear#65); present whenever a receptor runs. */
   private readonly canticle: CanticleDelivery | undefined;
   /** Derived publications this process is still working on, by row id (#161). */
@@ -1024,6 +1056,10 @@ export class Daemon {
         })
       : undefined;
     this.canticle?.start();
+    // Hearing a previous process left open ended with it (#206); this one hears nothing
+    // live until its Gateway session is READY, and each chat is routed from now.
+    this.closeStaleHearing();
+    this.rerouteHearing(this.clock.now());
     // Schedules that came due while the daemon was down are owed now, coalesced.
     this.wakeTick();
     this.quotaAlert.start();
@@ -1223,6 +1259,7 @@ export class Daemon {
       }
     }
     this.reconcileRouting();
+    this.rerouteHearing(this.clock.now());
     this.prune();
     this.tick();
     this.canticle?.reconfigured();
@@ -1418,6 +1455,7 @@ export class Daemon {
           message.guild_id ?? null,
           message.id,
         );
+        this.heardFirst(message.channel_id, now);
       }
       return "rejected";
     }
@@ -1432,6 +1470,7 @@ export class Daemon {
       );
       return admitted;
     });
+    this.heardFirst(message.channel_id, now);
     if (outcome === "duplicate") {
       this.store.increment("duplicates");
       // A crash between insert and scheduling is impossible now (one
@@ -1524,6 +1563,169 @@ export class Daemon {
     return "inserted";
   }
 
+  // ---- hearing: what is proven heard live (#206) --------------------------------------
+
+  /**
+   * The ear that hears `chatId` as one of its configured channels, or undefined. Live
+   * hearing is proven only for configured channels: a thread or a DM has no hearing row,
+   * so its absence rests on a read-back alone.
+   */
+  private hearingEar(chatId: string): string | undefined {
+    const ear = this.earForChat(chatId);
+    return ear !== undefined &&
+      Object.hasOwn(this.config.ears[ear]?.channels ?? {}, chatId)
+      ? ear
+      : undefined;
+  }
+
+  /**
+   * A Gateway session is READY or RESUMED: from now on Discord delivers every message
+   * created in a chat the bot can read. Opens live hearing for each configured, routed
+   * channel the ear has heard before (its anchor proves the bot can read it), from the
+   * later of now and when the chat became routed. Hearing ends at a socket close, an
+   * unroute or rebind, a stop, or a crash (`closeStaleHearing` at the next start).
+   */
+  private startHearing(): void {
+    // A new session is a new hearing, whether or not a close was seen first (an invalid
+    // session re-identifies on the same socket): what came between is not proven heard.
+    this.stopHearing();
+    const now = this.clock.now();
+    this.hearingSince = now;
+    this.openHearing(now);
+  }
+
+  private openHearing(now: number): void {
+    if (this.hearingSince === undefined) {
+      return;
+    }
+    for (const [ear, config] of Object.entries(this.config.ears)) {
+      for (const chatId of Object.keys(config.channels)) {
+        this.openHearingFor(ear, chatId, now);
+      }
+    }
+  }
+
+  private openHearingFor(ear: string, chatId: string, now: number): void {
+    const key = `${ear}\u0000${chatId}`;
+    if (
+      this.hearingSince === undefined ||
+      this.hearingOpen.has(key) ||
+      this.hearingEar(chatId) !== ear ||
+      this.store.chatAnchor(chatId) === null
+    ) {
+      return;
+    }
+    const since = Math.max(this.hearingSince, this.routedSince.get(key) ?? now);
+    this.store.openHearing(
+      ear,
+      chatId,
+      snowflakeAt(since),
+      this.admissionEpoch(),
+    );
+    this.hearingOpen.add(key);
+  }
+
+  /**
+   * A configured chat with no anchor at READY isn't heard live until something in it
+   * proves the bot can read it: its first message does, and hearing opens (from when the
+   * session or the route began, whichever is later). A no-op when it is open already.
+   */
+  private heardFirst(chatId: string, now: number): void {
+    if (this.hearingSince === undefined) {
+      return;
+    }
+    const ear = this.hearingEar(chatId);
+    if (ear !== undefined) {
+      this.openHearingFor(ear, chatId, now);
+    }
+  }
+
+  /** Ends live hearing (all of it, or the rows `which` picks) at now less the live tail. */
+  private stopHearing(
+    which?: (row: { ear: string; chatId: string }) => boolean,
+  ): void {
+    const through = (
+      BigInt(snowflakeAt(this.clock.now() - LIVE_TAIL_MS)) - 1n
+    ).toString();
+    this.store.closeHearing(through, which);
+    for (const key of [...this.hearingOpen]) {
+      const [ear = "", chatId = ""] = key.split("\u0000");
+      if (!which || which({ ear, chatId })) {
+        this.hearingOpen.delete(key);
+      }
+    }
+  }
+
+  /** The Gateway socket closed: nothing is heard live until the next READY or RESUMED. */
+  public gatewayClosed(): void {
+    this.hearingSince = undefined;
+    // Once shutting down, shutdown has ended hearing, and the store may be closed already.
+    if (!this.closing) {
+      this.stopHearing();
+    }
+  }
+
+  /**
+   * At start: hearing a previous process left open ended when it stopped, which it never
+   * recorded (a crash). It is closed at the chat's anchor, the newest message that process
+   * provably heard; past that nothing is proven.
+   */
+  private closeStaleHearing(): void {
+    this.store.closeHearing((row) => this.store.chatAnchor(row.chatId) ?? "-1");
+  }
+
+  /** After a config change: hearing ends for every chat no longer routed to the same ear. */
+  private rerouteHearing(now: number): void {
+    const routed = new Set<string>();
+    for (const [ear, config] of Object.entries(this.config.ears)) {
+      for (const chatId of Object.keys(config.channels)) {
+        if (this.hearingEar(chatId) === ear) {
+          const key = `${ear}\u0000${chatId}`;
+          routed.add(key);
+          if (!this.routedSince.has(key)) {
+            this.routedSince.set(key, now);
+          }
+        }
+      }
+    }
+    for (const key of [...this.routedSince.keys()]) {
+      if (!routed.has(key)) {
+        this.routedSince.delete(key);
+      }
+    }
+    this.stopHearing((row) => !routed.has(`${row.ear}\u0000${row.chatId}`));
+    // The trust list decides whose messages are kept: open hearing heard under another
+    // list is split here, so each row speaks only for the authors its list kept (#206).
+    const epoch = this.admissionEpoch();
+    const members = new Set(this.alwaysStoredSet());
+    this.store.splitHearing(
+      epoch,
+      snowflakeAt(now),
+      snowflakeAt(now - LIVE_TAIL_MS),
+      (old) =>
+        this.store.admissionEpoch(
+          this.store.epochMembers(old).filter((author) => members.has(author)),
+        ),
+    );
+    this.openHearing(now);
+  }
+
+  /**
+   * The authors whose every message frond-ear keeps under the config now: principals and
+   * peer agents (classify refuses only the bot's own messages, unlisted bots, and ambient
+   * DMs, none of these in a routed channel).
+   */
+  private alwaysStoredSet(): string[] {
+    return [...this.config.principals, ...this.config.peerAgents].filter(
+      (author) => author !== this.config.botUserId,
+    );
+  }
+
+  /** The durable admission epoch for the current always-kept set (#206). */
+  private admissionEpoch(): number {
+    return this.store.admissionEpoch(this.alwaysStoredSet());
+  }
+
   // ---- read-back after a fresh Gateway session -------------------------------------
 
   /**
@@ -1534,6 +1736,7 @@ export class Daemon {
    */
   public gatewayReady(): void {
     this.sessionsStarted += 1;
+    this.startHearing();
     if (this.config.limits.catchUpMessages > 0) {
       const owed = this.store.oweCatchUp();
       if (owed > 0) {
@@ -1548,6 +1751,7 @@ export class Daemon {
    * left unfinished (the daemon stopped part-way through one) is still owed.
    */
   public gatewayResumed(): void {
+    this.startHearing();
     this.startCatchUp();
   }
 
@@ -1592,6 +1796,8 @@ export class Daemon {
       owed: { chatId: string; guildId: string | null; after: string };
       /** Fresh sessions so far when the page was requested. */
       started: number;
+      /** When the page was requested: it holds every message created before then. */
+      requestedAt: number;
       page: unknown[] | { failed: string };
     }> = [];
     const skipped: Array<{ ear: string; chatId: string }> = [];
@@ -1607,12 +1813,14 @@ export class Daemon {
         skipped.push({ ear, chatId: owed.chatId });
       } else {
         const requested = this.sessionsStarted;
+        const requestedAt = this.clock.now();
         try {
           const page = await this.rest.fetchMessages(owed.chatId, { limit });
           pages.push({
             ear,
             owed,
             started: requested,
+            requestedAt,
             page: Array.isArray(page) ? page : [],
           });
         } catch (error) {
@@ -1620,7 +1828,13 @@ export class Daemon {
             error instanceof RestError
               ? `Discord answered ${error.status}`
               : "Discord did not answer";
-          pages.push({ ear, owed, started: requested, page: { failed } });
+          pages.push({
+            ear,
+            owed,
+            started: requested,
+            requestedAt,
+            page: { failed },
+          });
         }
       }
     }
@@ -1637,13 +1851,35 @@ export class Daemon {
     };
     // A fresh session that began after a chat's page was requested owes that chat what was
     // sent in between, so it stays owed and the next run reads it again.
-    const settle = (chatId: string, since: number): void => {
+    const settle = (chatId: string, since: number): boolean => {
       if (this.sessionsStarted === since) {
         this.store.settleCatchUp(chatId);
+        return true;
       }
+      return false;
     };
+    // What a page proves (#206): every message it could hold, created before it was
+    // requested, from just after where it began reading. A failed, skipped, turned-off or
+    // unrouted read-back proves nothing, so it writes nothing: absence stays unproven.
+    const proven = (
+      ear: string,
+      chatId: string,
+      from: bigint,
+      requestedAt: number,
+      source: string,
+    ) =>
+      this.store.addCoverage(ear, chatId, {
+        from: from.toString(),
+        through: (BigInt(snowflakeAt(requestedAt)) - 1n).toString(),
+        source,
+        // The page was classified just now, under the trust list in force now.
+        epochId: this.admissionEpoch(),
+        // History as it stands: a message deleted before the read is not in it. A read-back
+        // row records what was read; it is never proof of absence (#206, 🪨).
+        kind: "readback",
+      });
     try {
-      for (const { ear, owed, started: since, page } of pages) {
+      for (const { ear, owed, started: since, requestedAt, page } of pages) {
         if (!Array.isArray(page)) {
           run.chats.push({
             ear,
@@ -1659,6 +1895,26 @@ export class Daemon {
           continue;
         }
         const chat = this.readBack(owed, page, limit);
+        if (chat.missing) {
+          // A full page that stopped short proves only its own span: from its oldest
+          // message to when it was requested.
+          proven(
+            ear,
+            owed.chatId,
+            BigInt(chat.missing.before),
+            requestedAt,
+            "read-back (a full page, partial)",
+          );
+        } else {
+          // Complete: every message after the anchor, up to the request.
+          proven(
+            ear,
+            owed.chatId,
+            BigInt(owed.after) + 1n,
+            requestedAt,
+            "read-back (complete)",
+          );
+        }
         settle(owed.chatId, since);
         if (chat.read > 0 || chat.missing) {
           run.chats.push({ ear, chat });
@@ -1670,6 +1926,10 @@ export class Daemon {
           truncated: chat.missing !== undefined,
         });
       }
+      // Coverage older than any promise could reach back is no one's evidence any more.
+      this.store.pruneCoverage(
+        snowflakeAt(this.clock.now() - LETTER_LIMITS.maxTtlSeconds * 1_000),
+      );
       for (const { chatId } of skipped) {
         settle(chatId, started);
       }
@@ -2108,7 +2368,12 @@ export class Daemon {
         return;
       case "session":
         if (client.ear && typeof message.sessionId === "string") {
-          this.turnSession(client, client.ear, message.sessionId);
+          this.turnSession(
+            client,
+            client.ear,
+            message.sessionId,
+            `the shim's own session message${typeof message.source === "string" ? `, ${message.source}` : ""}`,
+          );
         }
         return;
       case "status": {
@@ -2439,7 +2704,13 @@ export class Daemon {
    * belongs to a session follows the change, as at attach. A wake never moves: it stays
    * its setter's, and the new session is told what is held (#111).
    */
-  private turnSession(client: Client, ear: string, sessionId: string): void {
+  private turnSession(
+    client: Client,
+    ear: string,
+    sessionId: string,
+    via: string,
+  ): void {
+    const previous = client.sessionId;
     if (this.attached.get(ear) === client) {
       if (this.pressure.get(ear)?.sessionId !== sessionId) {
         this.pressure.delete(ear);
@@ -2467,6 +2738,10 @@ export class Daemon {
         ear,
         sessionId,
       });
+      // Before the wakes go out: the receipts are owed to the reset session, not shown here.
+      if (previous !== undefined) {
+        this.orphanOwnedBy(ear, previous, sessionId, via);
+      }
       this.deliverWakes(ear, { all: true, held: true });
       this.armWakes();
       this.tellArrivingRefusal(ear, client);
@@ -2630,7 +2905,12 @@ export class Daemon {
       }
       // The session in the Claude Code process that spawned this shim changed under
       // it. Its wakes stay their setter's.
-      this.turnSession(client, ear, sessionId);
+      this.turnSession(
+        client,
+        ear,
+        sessionId,
+        `a ${source} hook from the holding shim's own Claude process`,
+      );
       return { kind: "turned" };
     }
     if (hostPid !== undefined && pids.length > 0) {
@@ -3871,13 +4151,10 @@ export class Daemon {
           continue;
         }
         const nonce = randomBytes(6).toString("hex");
-        const notification = renderWake(
-          schedule,
-          wakes,
-          nonce,
-          now,
-          this.targetText(schedule),
-        );
+        const promise = this.store.promises.bySchedule(scheduleId);
+        const notification = promise
+          ? this.promiseWake(promise, wakes, nonce, session)
+          : renderWake(schedule, wakes, nonce, now, this.targetText(schedule));
         this.store.wakes.deliver(
           {
             nonce,
@@ -3938,8 +4215,10 @@ export class Daemon {
     let failed = false;
     try {
       const holders = this.wakeHolders(now);
+      // A promise's schedule is stepped by its promise (promiseStep), never as a plain `at`.
+      const promised = this.store.promises.scheduleIds();
       for (const schedule of this.store.wakes.active()) {
-        if (!this.config.ears[schedule.ear]) {
+        if (!this.config.ears[schedule.ear] || promised.has(schedule.id)) {
           continue;
         }
         try {
@@ -4002,6 +4281,7 @@ export class Daemon {
           });
         }
       }
+      failed = this.promiseSteps(now, holders) || failed;
       for (const ear of this.attached.keys()) {
         this.deliverWakes(ear, { all: false, held: false });
       }
@@ -4046,8 +4326,9 @@ export class Daemon {
     }
     const pollable = this.config.github?.enabled === true;
     const backoff = this.githubBackoffUntil();
+    const promised = this.store.promises.scheduleIds();
     for (const schedule of this.store.wakes.active()) {
-      if (!this.config.ears[schedule.ear]) {
+      if (!this.config.ears[schedule.ear] || promised.has(schedule.id)) {
         continue;
       }
       if (schedule.kind === "github") {
@@ -4062,6 +4343,24 @@ export class Daemon {
       }
       if (holders.get(schedule.ear) !== schedule.setter) {
         consider(schedule.setterSeenAt + WAKE_LIMITS.orphanAfterMs);
+      }
+    }
+    // A promise needs the daemon at its expiry, and at its due time; once past due it
+    // waits for its owner to hold the ear (an attach or session change re-arms), so
+    // nothing spins while another session holds it.
+    for (const promise of this.store.promises.live()) {
+      if (!this.config.ears[promise.ear]) {
+        // Its ear's removal ends it (cancelled): now.
+        consider(now);
+        continue;
+      }
+      consider(promise.expiresAt);
+      if (
+        promise.state === "pending" &&
+        promise.dueAt !== null &&
+        (promise.dueAt > now || holders.get(promise.ear) === promise.owner)
+      ) {
+        consider(promise.dueAt);
       }
     }
     if (!this.config.paused) {
@@ -4165,6 +4464,12 @@ export class Daemon {
     };
     if (args.cancel !== undefined && args.cancel !== null) {
       const schedule = pick(args.cancel);
+      const promise = this.store.promises.bySchedule(schedule.id);
+      if (promise) {
+        throw new Error(
+          `schedule ${schedule.id} is promise ${promise.id}'s trigger: its owner drops it with promises (drop: ${promise.id}); nothing changed`,
+        );
+      }
       if (viewer === null || viewer !== schedule.setter) {
         throw new Error(
           `only the session that set schedule ${schedule.id} can cancel it${viewer === null ? " (frond-ear can't tell which session this is)" : ""}; nothing changed`,
@@ -4205,6 +4510,524 @@ export class Daemon {
       (schedule) =>
         viewer === schedule.setter ? this.targetText(schedule) : undefined,
     );
+  }
+
+  // ---- promises (#205) ---------------------------------------------------------------
+
+  /** The settle checks this daemon runs: the built-ins, then any a test adds (never replacing one). */
+  private get promiseChecks(): Readonly<Record<string, SettleCheck>> {
+    const extra = this.options.promiseChecks ?? {};
+    return {
+      ...Object.fromEntries(
+        Object.entries(extra).filter(([name]) => !(name in BUILTIN_CHECKS)),
+      ),
+      ...BUILTIN_CHECKS,
+    };
+  }
+
+  /** What a promise's checks may read: its owner's own ear, nothing else, all reads. */
+  private evidenceReader(
+    ear: string,
+    owner: string,
+    now: number,
+  ): EvidenceReader {
+    return {
+      ear,
+      owner,
+      now,
+      routed: (chatId) => this.earForChat(chatId) === ear,
+      anchor: (chatId) => this.store.chatAnchor(chatId),
+      messageAfter: (chatId, authorId, cursor) =>
+        this.store.messageAfter(ear, chatId, authorId, cursor),
+      coverage: (chatId) => this.store.coverage(ear, chatId),
+      alwaysStored: (authorId) =>
+        authorId !== this.config.botUserId &&
+        trustOf(this.config, authorId) !== "ambient",
+      eventsPrunedBefore: () => this.store.eventsPrunedBefore(),
+      schedule: (id) => {
+        const schedule = this.store.wakes.schedule(id);
+        return schedule
+          ? {
+              ear: schedule.ear,
+              setter: schedule.setter,
+              state: schedule.state,
+            }
+          : undefined;
+      },
+    };
+  }
+
+  /**
+   * Every line's evidence, read with the store refusing writes. `baseline` is the issue
+   * read (its pinned cursors), absent when this is that read.
+   */
+  private observePromise(
+    lines: readonly PromiseLine[],
+    ear: string,
+    owner: string,
+    now: number,
+    baseline?: readonly Observation[],
+  ): Observation[] {
+    const reader = this.evidenceReader(ear, owner, now);
+    const checks = this.promiseChecks;
+    return this.store.readOnly(() => observe(lines, reader, checks, baseline));
+  }
+
+  private promiseTool(client: Client, args: Record<string, unknown>): string {
+    const ear = this.requireHolder(client, "make a promise");
+    const owner = this.requireWakeSession(client, "make a promise");
+    const now = this.clock.now();
+    this.store.prunePromises(now, PROMISE_LIMITS.keepEndedMs);
+    const request = parsePromise(args, now, this.promiseChecks);
+    // Dedupe, not mutation: one key names one payload for as long as the row is kept.
+    const existing = this.store.promises.byKey(ear, owner, request.idemKey);
+    if (existing) {
+      if (existing.payloadHash !== request.payloadHash) {
+        throw new Error(
+          `hash-conflict: idem_key "${request.idemKey}" already names promise ${existing.id} (${existing.state}) with a different payload (sha256 ${existing.payloadHash.slice(0, 12)}…, this one ${request.payloadHash.slice(0, 12)}…). A promise is never rewritten under its key: nothing changed. To change it, drop it and make a new one under a new key`,
+        );
+      }
+      return `deduped: promise ${existing.id} (${existing.state}) already holds idem_key "${request.idemKey}" with this same payload; nothing new was made.${isLive(existing.state) ? "" : ` It has ended; to look again, make a new promise with a new idem_key and continues: ${existing.id}.`}`;
+    }
+    let chain = {
+      chainId: null as number | null,
+      hop: 1,
+      maxChain: request.maxChain ?? PROMISE_LIMITS.defaultMaxChain,
+      maxCost: request.maxCost ?? PROMISE_LIMITS.defaultMaxCost,
+      spent: 0,
+    };
+    if (request.continues !== null) {
+      const prior = this.store.promises.get(request.continues);
+      if (!prior || prior.ear !== ear || prior.owner !== owner) {
+        throw new Error(
+          `no promise ${request.continues} of this session on ear ${ear} to continue; nothing was made`,
+        );
+      }
+      if (isLive(prior.state)) {
+        throw new Error(
+          `promise ${prior.id} is still ${prior.state}: one live promise per chain. Settle or drop it first; nothing was made`,
+        );
+      }
+      if (prior.state === "bound-reached") {
+        throw new Error(
+          `promise ${prior.id} is its chain's bound-reached receipt: the chain has ended; nothing was made`,
+        );
+      }
+      const next = this.store.promises.continuedBy(prior.id);
+      if (next) {
+        throw new Error(
+          `promise ${prior.id} was already continued by promise ${next.id}: a chain doesn't fork; nothing was made`,
+        );
+      }
+      chain = {
+        chainId: prior.chainId ?? prior.id,
+        hop: prior.hop + 1,
+        maxChain: prior.maxChain,
+        maxCost: prior.maxCost,
+        spent: prior.chainCost,
+      };
+    }
+    const cost = request.lines.length * PROMISE_LIMITS.readsPerLine;
+    const bound =
+      chain.hop > chain.maxChain
+        ? `hop ${chain.hop} would pass the chain's max_chain of ${chain.maxChain}`
+        : chain.spent + cost > chain.maxCost
+          ? `its ${cost} evidence reads would bring the chain to ${chain.spent + cost}, past its max_cost of ${chain.maxCost}`
+          : undefined;
+    if (bound !== undefined) {
+      if (request.continues === null) {
+        throw new Error(`promise not made: ${bound}; nothing was made`);
+      }
+      // A continuation past the bound ends the chain with a receipt, never silently.
+      const id = this.store.recordBoundReached({
+        ear,
+        owner,
+        issuer: owner,
+        idemKey: request.idemKey,
+        payloadHash: request.payloadHash,
+        proposedFirstAct: request.proposedFirstAct,
+        lines: JSON.stringify(request.lines),
+        baseline: "[]",
+        dueAt: null,
+        expiresAt: now,
+        chainId: chain.chainId,
+        hop: chain.hop,
+        maxChain: chain.maxChain,
+        maxCost: chain.maxCost,
+        chainCost: chain.spent,
+        continues: request.continues,
+        state: "bound-reached",
+        createdAt: now,
+        endedAt: now,
+        endReason: bound,
+      });
+      this.logger.log("info", "promise.bound_reached", { ear, promiseId: id });
+      throw new Error(
+        `bound-reached: ${bound}. Promise ${id} records it as the chain's terminal receipt; no trigger was set and the chain takes no more continuations`,
+      );
+    }
+    const live = this.store.promises.live().filter((item) => item.ear === ear);
+    const mine = live.filter((item) => item.owner === owner).length;
+    if (mine >= PROMISE_LIMITS.maxLivePerSession) {
+      throw new Error(
+        `this session already has ${mine} live promises (the limit is ${PROMISE_LIMITS.maxLivePerSession}); settle or drop one first`,
+      );
+    }
+    if (live.length >= PROMISE_LIMITS.maxLivePerEar) {
+      throw new Error(
+        `ear ${ear} already holds ${live.length} live promises (the limit is ${PROMISE_LIMITS.maxLivePerEar})`,
+      );
+    }
+    this.checkWakeCaps(ear, owner);
+    // The letter half passes the letters' copy guard like any letter.
+    const unchecked = this.copyCheck(ear, client, owner, request.letter);
+    const baseline = this.observePromise(request.lines, ear, owner, now);
+    const { id, scheduleId } = this.store.issuePromise(
+      {
+        ear,
+        sessionId: owner,
+        reason: request.letter.reason,
+        body: request.letter.body,
+        bytes: request.letter.bytes,
+        assumed: request.letter.assumed,
+        heard: request.letter.heard,
+        leftAt: now,
+        expiresAt: request.expiresAt,
+        releasesAtLeave: releaseCount(this.store, ear),
+        copyUnchecked: unchecked,
+      },
+      {
+        ear,
+        setter: owner,
+        kind: "at",
+        note: `promise: ${request.letter.reason}`,
+        periodMs: null,
+        firstDue: request.dueAt,
+        nextDue: request.dueAt,
+        target: null,
+        cursor: null,
+        createdAt: now,
+        expiresAt: request.expiresAt,
+      },
+      {
+        ear,
+        owner,
+        issuer: owner,
+        idemKey: request.idemKey,
+        payloadHash: request.payloadHash,
+        proposedFirstAct: request.proposedFirstAct,
+        lines: JSON.stringify(request.lines),
+        baseline: JSON.stringify(baseline),
+        dueAt: request.dueAt,
+        expiresAt: request.expiresAt,
+        chainId: chain.chainId,
+        hop: chain.hop,
+        maxChain: chain.maxChain,
+        maxCost: chain.maxCost,
+        chainCost: chain.spent + cost,
+        continues: request.continues,
+        state: "pending",
+        createdAt: now,
+      },
+    );
+    this.logger.log("info", "promise.made", {
+      ear,
+      promiseId: id,
+      scheduleId,
+      hop: chain.hop,
+    });
+    this.armWakes();
+    const unreadable = baseline.filter((item) => !item.ok).length;
+    return `promise ${id} made: due ${iso(request.dueAt)}, expires ${iso(request.expiresAt)}; hop ${chain.hop} of ${chain.maxChain}, evidence reads ${chain.spent + cost} of ${chain.maxCost}${unchecked === null ? "" : `; copy check: ${unchecked}`}. ${unreadable === 0 ? "Every line's baseline was read." : `${unreadable} line${unreadable === 1 ? "'s" : "s'"} evidence could not be read now; if it still can't be when the promise comes due, that line is unknown.`} When it comes due and this session holds the ear, frond-ear reads each line again and wakes you with the letter and what it observed. It is one-shot, and ${PROMISE_LINE}. If another session holds the ear then, it waits for this one and is handed to no one; it ends orphaned if this session is reset in its own Claude process, cancelled if the ear is removed, and expired-unsettled if unanswered at expiry. promises lists, reads, settles and drops it.`;
+  }
+
+  private promisesTool(client: Client, args: Record<string, unknown>): string {
+    const ear = this.requireHolder(client, "read its promises");
+    const viewer = this.wakeSession(client);
+    const now = this.clock.now();
+    this.store.prunePromises(now, PROMISE_LIMITS.keepEndedMs);
+    const pick = (value: unknown): PromiseRow => {
+      const id = Number(value);
+      const promise = Number.isSafeInteger(id)
+        ? this.store.promises.get(id)
+        : undefined;
+      if (!promise || promise.ear !== ear) {
+        throw new Error(`no promise ${String(value)} on ear ${ear}`);
+      }
+      return promise;
+    };
+    // Owner, issuer and observer are kept apart: only the owner settles or drops.
+    const ownerOnly = (promise: PromiseRow, what: string): string => {
+      if (viewer === null || viewer !== promise.owner) {
+        throw new Error(
+          `only the session that owns promise ${promise.id} can ${what} it${viewer === null ? " (frond-ear can't tell which session this is)" : ""}; nothing changed`,
+        );
+      }
+      return viewer;
+    };
+    if (args.settle !== undefined && args.settle !== null) {
+      const promise = pick(args.settle);
+      const session = ownerOnly(promise, "settle");
+      const wanted = parseWanted(args.wanted);
+      const note = parsePromiseNote(args.note);
+      if (promise.state !== "fired") {
+        throw new Error(
+          `promise ${promise.id} is ${promise.state}: only a fired promise is settled, on the wake that showed it${promise.state === "pending" ? "; drop it if you no longer want it" : ""}. Nothing changed`,
+        );
+      }
+      const nonce = stringArg(args, "nonce");
+      if (!nonce) {
+        throw new Error(
+          "nonce is required: the wake's nonce, so your answer is on what it showed you; nothing changed",
+        );
+      }
+      const delivery = this.store.wakes.delivery(ear, nonce);
+      if (
+        !delivery ||
+        delivery.scheduleId !== promise.scheduleId ||
+        delivery.sessionId !== session
+      ) {
+        throw new Error(
+          `nonce "${nonce}" is not a delivery of promise ${promise.id} to this session; nothing changed`,
+        );
+      }
+      const seen = this.store.promises.settle(
+        promise,
+        nonce,
+        wanted,
+        note,
+        now,
+      );
+      this.logger.log("info", "promise.settled", {
+        ear,
+        promiseId: promise.id,
+        wanted,
+      });
+      this.armWakes();
+      return `promise ${promise.id} ${wanted === "drop" ? "dropped" : "settled"}: still wanted? ${wanted}, recorded as your answer. ${seen.length} wake occurrence${seen.length === 1 ? "" : "s"} marked seen. It was one-shot and nothing renews it${wanted === "drop" ? "." : `; to look again, make a new promise with continues: ${promise.id} (it would be hop ${promise.hop + 1} of ${promise.maxChain}).`}`;
+    }
+    if (args.drop !== undefined && args.drop !== null) {
+      const promise = pick(args.drop);
+      ownerOnly(promise, "drop");
+      if (!isLive(promise.state)) {
+        throw new Error(
+          `promise ${promise.id} already ended ${promise.state}; nothing changed`,
+        );
+      }
+      this.store.promises.drop(promise, parsePromiseNote(args.note), now);
+      this.logger.log("info", "promise.dropped", {
+        ear,
+        promiseId: promise.id,
+      });
+      this.armWakes();
+      return `promise ${promise.id} dropped: still wanted? drop, recorded as your answer. Its trigger is cancelled; a wake it already owes stays owed until you ack it.`;
+    }
+    if (args.read !== undefined && args.read !== null) {
+      const promise = pick(args.read);
+      if (viewer === null || viewer !== promise.owner) {
+        return listPromises([promise], viewer);
+      }
+      return renderPromise(
+        promise,
+        this.store.promiseLetter(promise.letterId),
+        viewer,
+      );
+    }
+    return listPromises(this.store.promises.all(ear), viewer);
+  }
+
+  /** One promise's owed occurrences as its wake, for its owner. */
+  private promiseWake(
+    promise: PromiseRow,
+    wakes: Wake[],
+    nonce: string,
+    viewer: string,
+  ): ReturnType<typeof renderPromiseWake> {
+    const receipts: string[] = [];
+    for (const wake of wakes) {
+      if (wake.kind === "ended" && wake.facts !== null) {
+        try {
+          const facts = JSON.parse(wake.facts) as WakeFacts;
+          receipts.push(...facts.lines);
+        } catch {
+          // an unreadable receipt is skipped; the state in the header still says it ended
+        }
+      }
+    }
+    return renderPromiseWake(
+      promise,
+      this.store.promiseLetter(promise.letterId),
+      receipts,
+      nonce,
+      wakes.map((wake) => wake.id),
+      Math.max(...wakes.map((wake) => wake.deliveries)),
+      viewer,
+    );
+  }
+
+  /** Every live promise's step; true when one failed (the tick retries later). */
+  private promiseSteps(now: number, holders: Map<string, string>): boolean {
+    let failed = false;
+    for (const promise of this.store.promises.live()) {
+      try {
+        this.promiseStep(promise, now, holders.get(promise.ear) ?? null);
+      } catch (error) {
+        failed = true;
+        this.logger.log("error", "promise.step_failed", {
+          ear: promise.ear,
+          promiseId: promise.id,
+          reason: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    return failed;
+  }
+
+  /**
+   * One promise at `now`, given the ear's known holder (null: nobody, unknown, or in
+   * doubt). Expired: expired-unsettled, whatever it was. Its ear removed from the config:
+   * cancelled (authority revoked). Due and its owner holds the ear: it fires. Due and anyone
+   * else or nobody holds it: it waits for its owner, until its expiry. Another holder at
+   * the due time is no evidence that the owner's authority ended (a stray attach looks the
+   * same); only positive evidence ends it: the ear's removal here, or the owner's own
+   * Claude process turning to another session (`orphanOwnedBy`, from `turnSession`).
+   */
+  private promiseStep(
+    promise: PromiseRow,
+    now: number,
+    holder: string | null,
+  ): void {
+    const schedule =
+      promise.scheduleId === null
+        ? undefined
+        : this.store.wakes.schedule(promise.scheduleId);
+    const facts = (line: string) => JSON.stringify({ lines: [line] });
+    if (now >= promise.expiresAt) {
+      const reason =
+        promise.state === "fired"
+          ? "it fired and its owner recorded no answer before it expired"
+          : "it never fired: its owner did not hold the ear between its due time and its expiry";
+      this.store.promises.endWithReceipt(
+        promise,
+        schedule,
+        "expired-unsettled",
+        reason,
+        facts(
+          `promise ${promise.id} ended expired-unsettled at ${iso(now)}: ${reason}. frond-ear infers neither keep nor drop; make a new promise if you still want one`,
+        ),
+        now,
+      );
+      this.logger.log("info", "promise.expired_unsettled", {
+        ear: promise.ear,
+        promiseId: promise.id,
+      });
+      return;
+    }
+    if (!this.config.ears[promise.ear]) {
+      const reason = `its ear ${promise.ear} was removed from this daemon's config, which revokes the authority it was made under`;
+      this.store.promises.endWithReceipt(
+        promise,
+        schedule,
+        "cancelled",
+        reason,
+        facts(
+          `promise ${promise.id} ended cancelled at ${iso(now)}: ${reason}. It is handed to no one; make a new promise if you still want one`,
+        ),
+        now,
+      );
+      this.logger.log("info", "promise.cancelled", {
+        ear: promise.ear,
+        promiseId: promise.id,
+      });
+      return;
+    }
+    if (
+      promise.state !== "pending" ||
+      promise.dueAt === null ||
+      now < promise.dueAt
+    ) {
+      return;
+    }
+    if (holder === promise.owner) {
+      if (!schedule) {
+        throw new Error(`promise ${promise.id}'s schedule is gone`);
+      }
+      const lines = JSON.parse(promise.lines) as PromiseLine[];
+      const baseline = JSON.parse(promise.baseline) as Observation[];
+      const observed = this.observePromise(
+        lines,
+        promise.ear,
+        promise.owner,
+        now,
+        baseline,
+      );
+      const held = results(lines, baseline, observed);
+      this.store.promises.fire(
+        promise,
+        schedule,
+        JSON.stringify({
+          lines: held.map(
+            (result, index) => `line ${index + 1}: ${result.held}`,
+          ),
+        }),
+        JSON.stringify(observed),
+        now,
+      );
+      this.logger.log("info", "promise.fired", {
+        ear: promise.ear,
+        promiseId: promise.id,
+        held: held.map((result) => result.held).join(","),
+      });
+      return;
+    }
+  }
+
+  /**
+   * Positive evidence that `previous`, the session the ear's holding shim spoke for, was
+   * reset: that shim's own Claude process now speaks for `successor` (a SessionStart hook
+   * proven to come from it, or the shim's own session message). Every live promise
+   * `previous` owns on the ear ends orphaned, with a receipt owed to `previous` alone:
+   * never handed to the successor. A stray attach from another process is not this.
+   */
+  private orphanOwnedBy(
+    ear: string,
+    previous: string,
+    successor: string,
+    via: string,
+  ): void {
+    const now = this.clock.now();
+    for (const promise of this.store.promises.live()) {
+      if (promise.ear !== ear || promise.owner !== previous) {
+        continue;
+      }
+      const reason = `its owner's session ${shortSession(previous)} was reset: the Claude process holding the ear turned to session ${shortSession(successor)} (${via}). A promise is never handed to a successor`;
+      try {
+        this.store.promises.endWithReceipt(
+          promise,
+          promise.scheduleId === null
+            ? undefined
+            : this.store.wakes.schedule(promise.scheduleId),
+          "orphaned",
+          reason,
+          JSON.stringify({
+            lines: [
+              `promise ${promise.id} ended orphaned at ${iso(now)}: ${reason}. Make a new promise if you still want one`,
+            ],
+          }),
+          now,
+        );
+        this.logger.log("info", "promise.orphaned", {
+          ear,
+          promiseId: promise.id,
+        });
+      } catch (error) {
+        this.logger.log("error", "promise.orphan_failed", {
+          ear,
+          promiseId: promise.id,
+          reason: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
   }
 
   /** An ack naming a wake delivery's nonce: only its own session settles it. */
@@ -4853,6 +5676,10 @@ export class Daemon {
         return this.scheduleTool(client, args);
       case "schedules":
         return this.schedulesTool(client, args);
+      case "promise":
+        return this.promiseTool(client, args);
+      case "promises":
+        return this.promisesTool(client, args);
       case "wake_on":
         return this.wakeOnTool(client, args);
       case "ear_status":
@@ -6668,6 +7495,12 @@ export class Daemon {
    * connections closed.
    */
   public async shutdown(drainMs = 10_000): Promise<{ drained: boolean }> {
+    if (!this.closing) {
+      // A stopped daemon hears nothing: live hearing ends now (#206). Only the first call:
+      // a later one may come after the store was handed back and closed.
+      this.hearingSince = undefined;
+      this.stopHearing();
+    }
     this.closing = true;
     this.logger.log("info", "daemon.draining", {
       inFlight: this.inFlight.size,

@@ -422,3 +422,21 @@ test("thread messages route through the learned parent", () => {
     h.dispose();
   }
 });
+
+test("every socket close calls onClosed, so the daemon stops counting live hearing (#206)", () => {
+  const store = new EventStore(":memory:", new FakeClock());
+  let closed = 0;
+  const { gateway, sockets, timers } = gatewayWith(store, {
+    onClosed: () => {
+      closed += 1;
+    },
+  });
+  gateway.start();
+  sockets[0]?.emitClose(1_006);
+  assert.equal(closed, 1, "an ordinary close");
+  timers.shift()?.callback();
+  sockets[1]?.emitClose(4_014);
+  assert.equal(closed, 2, "a fatal close too");
+  gateway.stop();
+  store.close();
+});

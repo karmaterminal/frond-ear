@@ -72,6 +72,8 @@ export interface GatewayOptions {
   onReady?: () => void;
   /** A session resumed (RESUMED): Discord has replayed what was missed. */
   onResumed?: () => void;
+  /** The socket closed: nothing is heard live until the next READY or RESUMED (#206). */
+  onClosed?: () => void;
   onThread?: (threadId: string, parentId: string) => void;
   onFatal?: (closeCode: number) => void;
   socketFactory?: GatewaySocketFactory;
@@ -166,6 +168,7 @@ export class DiscordGateway {
       this.socket = undefined;
       this.clearHeartbeat();
       this.awaitingHeartbeatAck = false;
+      this.options.onClosed?.();
       if (FATAL_CLOSE_CODES.has(event.code)) {
         this.stopped = true;
         this.statusValue.state = "failed";

@@ -16,6 +16,7 @@ import type {
   DaemonMessage,
 } from "../src/protocol.ts";
 import { RecordingRest } from "../src/rest.ts";
+import type { SettleCheck } from "../src/promises.ts";
 import type { QuotaFetch } from "../src/quota.ts";
 import { EventStore } from "../src/store.ts";
 import type { Clock, DiscordMessage, Timers } from "../src/types.ts";
@@ -247,6 +248,8 @@ export function harness(
     tmux?: TmuxRunner;
     /** A fake usage endpoint for quota alerts; tests never reach the real one. */
     quotaFetch?: QuotaFetch;
+    /** Extra promise settle checks (#205), joining the built-ins. */
+    promiseChecks?: Readonly<Record<string, SettleCheck>>;
   } = {},
 ): Harness {
   const clock = new FakeClock(options.now);
@@ -292,6 +295,7 @@ export function harness(
     ...(options.githubToken ? { githubToken: options.githubToken } : {}),
     // Never the real tmux in a test: a harness without a fake gets one that refuses.
     tmux: options.tmux ?? (async () => ({ code: 1, stdout: "" })),
+    ...(options.promiseChecks ? { promiseChecks: options.promiseChecks } : {}),
     // Never the real usage endpoint in a test: a harness without a fake gets one that fails.
     quotaFetch:
       options.quotaFetch ??

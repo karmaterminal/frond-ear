@@ -123,7 +123,7 @@ function parsePeriod(raw: unknown): number {
   return ms;
 }
 
-function parseAt(raw: unknown): number {
+export function parseAt(raw: unknown): number {
   if (typeof raw === "number" && Number.isSafeInteger(raw) && raw > 0) {
     return raw;
   }

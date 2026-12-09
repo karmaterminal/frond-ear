@@ -21,6 +21,11 @@ import {
   setStoreAside,
   type StoreReset,
 } from "./store-recovery.ts";
+import {
+  PROMISE_LETTER_IDS,
+  PromiseStore,
+  type NewPromise,
+} from "./promise-store.ts";
 import { WakeStore } from "./wake-store.ts";
 import type {
   BatchKind,
@@ -982,11 +987,28 @@ function newerSnowflake(a: string, b: string): string {
   return `(length(${a}) > length(${b}) OR (length(${a}) = length(${b}) AND ${a} > ${b}))`;
 }
 
+/**
+ * What a coverage row is proof of (#206). `live`: every message created in the range was
+ * delivered as it was created (a MESSAGE_CREATE), so a message deleted later was still
+ * heard (frond-ear keeps no MESSAGE_DELETE). `readback`: the range's history as it stood
+ * when read, which a deletion before the read hides: it shows what survived, never that
+ * nothing was said.
+ */
+export type CoverageKind = "live" | "readback";
+
+/** Coverage rows kept per ear and chat; past it the oldest closed ones go (#206). */
+export const COVERAGE_KEPT = 64;
+
+/** runtime_state key: the latest cutoff the event prune used (#206). */
+const EVENTS_PRUNED_BEFORE = "events.pruned_before";
+
 export class EventStore {
   private readonly database: DatabaseSync;
   private readonly clock: Clock;
   /** Daemon-held schedules, watches and the wakes they owe (#111). */
   public readonly wakes: WakeStore;
+  /** Promises (#205): a letter and a one-shot schedule, linked, with settle checks. */
+  public readonly promises: PromiseStore;
   /** Set when this open found the store corrupt and set it aside (#115). */
   public readonly reset: StoreReset | undefined;
   /**
@@ -1015,6 +1037,11 @@ export class EventStore {
     }
     this.database = new DatabaseSync(path);
     this.wakes = this.migrate();
+    this.promises = new PromiseStore(
+      this.database,
+      <T>(work: () => T): T => this.transaction(work),
+      this.wakes,
+    );
     this.reset = reset;
     const markers =
       path === ":memory:"
@@ -1180,6 +1207,23 @@ export class EventStore {
         message_id TEXT NOT NULL,
         catch_up_after TEXT,
         updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS chat_coverage (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ear TEXT NOT NULL,
+        chat_id TEXT NOT NULL,
+        from_id TEXT NOT NULL,
+        through_id TEXT,
+        source TEXT NOT NULL,
+        opened_at INTEGER NOT NULL,
+        closed_at INTEGER,
+        epoch_id INTEGER,
+        kind TEXT CHECK (kind IN ('live', 'readback'))
+      );
+      CREATE INDEX IF NOT EXISTS chat_coverage_chat ON chat_coverage (ear, chat_id);
+      CREATE TABLE IF NOT EXISTS admission_epochs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        members TEXT NOT NULL UNIQUE
       );
       CREATE TABLE IF NOT EXISTS counters (
         name TEXT PRIMARY KEY,
@@ -1369,6 +1413,28 @@ export class EventStore {
     if (!eventColumns.has("given_back")) {
       this.database.exec(
         "ALTER TABLE events ADD COLUMN given_back INTEGER NOT NULL DEFAULT 0 CHECK (given_back IN (0, 1))",
+      );
+    }
+    // Coverage rows from before admission epochs (#206) name no epoch: they prove nothing
+    // for any author (`epochMembers(null)` is empty), so they fail closed.
+    const coverageColumns = new Set(
+      (
+        this.database
+          .prepare("PRAGMA table_info(chat_coverage)")
+          .all() as Array<{
+          name: string;
+        }>
+      ).map((column) => column.name),
+    );
+    if (!coverageColumns.has("epoch_id")) {
+      this.database.exec(
+        "ALTER TABLE chat_coverage ADD COLUMN epoch_id INTEGER",
+      );
+    }
+    // Rows from before the kind (#206) are of no known kind: none counts as live hearing.
+    if (!coverageColumns.has("kind")) {
+      this.database.exec(
+        "ALTER TABLE chat_coverage ADD COLUMN kind TEXT CHECK (kind IN ('live', 'readback'))",
       );
     }
     // A reset recorded from a marker says so (Deep Dive No. 2 §08); a store made before
@@ -1853,6 +1919,369 @@ export class EventStore {
         "UPDATE chat_anchors SET catch_up_after = NULL WHERE chat_id = ?",
       )
       .run(chatId);
+  }
+
+  // ---- coverage: what the ledger is proven to hold (#206) ---------------------
+
+  /**
+   * A range of a chat's message ids (inclusive, source order) proven heard for `ear`:
+   * every message created in it was admitted or refused by the ledger. `source` names the
+   * proof (a complete read-back, a read-back's partial page). Only proofs are written;
+   * anything not covered is a hole, so a path that proves nothing fails closed.
+   */
+  public addCoverage(
+    ear: string,
+    chatId: string,
+    range: {
+      from: string;
+      through: string;
+      source: string;
+      epochId: number;
+      kind: CoverageKind;
+    },
+  ): void {
+    if (BigInt(range.through) < BigInt(range.from)) {
+      return;
+    }
+    const now = this.clock.now();
+    this.transaction(() => {
+      this.insertCoverage(ear, chatId, range, now);
+      this.capCoverage(ear, chatId);
+    });
+  }
+
+  private insertCoverage(
+    ear: string,
+    chatId: string,
+    range: {
+      from: string;
+      through: string | null;
+      source: string;
+      epochId: number;
+      kind: CoverageKind;
+    },
+    now: number,
+  ): void {
+    this.database
+      .prepare(
+        `INSERT INTO chat_coverage (ear, chat_id, from_id, through_id, source, opened_at,
+           closed_at, epoch_id, kind) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        ear,
+        chatId,
+        range.from,
+        range.through,
+        range.source,
+        now,
+        range.through === null ? null : now,
+        range.epochId,
+        range.kind,
+      );
+  }
+
+  /**
+   * The admission epoch for `members`, the authors whose every message frond-ear keeps
+   * (#206): one durable row per distinct set, so a coverage row names the set it was
+   * proven under. Members are sorted, so the same set is always the same epoch.
+   */
+  public admissionEpoch(members: readonly string[]): number {
+    const key = JSON.stringify([...new Set(members)].sort());
+    // `whole`: a split asks for its bridge's epoch inside its own transaction.
+    return this.whole(() => {
+      this.database
+        .prepare("INSERT OR IGNORE INTO admission_epochs (members) VALUES (?)")
+        .run(key);
+      return (
+        this.database
+          .prepare("SELECT id FROM admission_epochs WHERE members = ?")
+          .get(key) as { id: number }
+      ).id;
+    });
+  }
+
+  /** An epoch's members, or [] for an unknown one (it admits no one: fail closed). */
+  public epochMembers(epochId: number | null): string[] {
+    if (epochId === null) {
+      return [];
+    }
+    const row = this.database
+      .prepare("SELECT members FROM admission_epochs WHERE id = ?")
+      .get(epochId) as { members: string } | undefined;
+    if (!row) {
+      return [];
+    }
+    try {
+      const members = JSON.parse(row.members) as unknown;
+      return Array.isArray(members)
+        ? members.filter((item): item is string => typeof item === "string")
+        : [];
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * The admission set changed (#206): each open hearing row under another epoch is split at
+   * `at` (a snowflake) so no row speaks for a set it wasn't heard under. The old row ends
+   * `tail` ids before `at` (a message created then may be classified under the new set);
+   * a bridge row covers the tail for the authors both sets admit (`bridgeEpochOf`); a new
+   * open row starts at `at` under `epochId`. Authors the change didn't touch keep an
+   * unbroken cover. Returns how many rows were split.
+   */
+  public splitHearing(
+    epochId: number,
+    at: string,
+    tailFrom: string,
+    bridgeEpochOf: (oldEpochId: number | null) => number,
+  ): number {
+    const now = this.clock.now();
+    return this.transaction(() => {
+      const rows = this.database
+        .prepare(
+          `SELECT id, ear, chat_id AS chatId, from_id AS "from", epoch_id AS epochId
+             FROM chat_coverage WHERE through_id IS NULL`,
+        )
+        .all() as Array<{
+        id: number;
+        ear: string;
+        chatId: string;
+        from: string;
+        epochId: number | null;
+      }>;
+      let split = 0;
+      for (const row of rows) {
+        if (row.epochId === epochId) {
+          continue;
+        }
+        split += 1;
+        const start = BigInt(row.from);
+        const endOld = BigInt(tailFrom) - 1n;
+        if (endOld < start) {
+          this.database
+            .prepare("DELETE FROM chat_coverage WHERE id = ?")
+            .run(row.id);
+        } else {
+          this.database
+            .prepare(
+              "UPDATE chat_coverage SET through_id = ?, closed_at = ? WHERE id = ?",
+            )
+            .run(endOld.toString(), now, row.id);
+        }
+        const bridgeFrom = start > BigInt(tailFrom) ? start : BigInt(tailFrom);
+        const bridgeThrough = BigInt(at) - 1n;
+        if (bridgeThrough >= bridgeFrom) {
+          this.insertCoverage(
+            row.ear,
+            row.chatId,
+            {
+              from: bridgeFrom.toString(),
+              through: bridgeThrough.toString(),
+              source: "live (across an admission change)",
+              epochId: bridgeEpochOf(row.epochId),
+              kind: "live",
+            },
+            now,
+          );
+        }
+        this.insertCoverage(
+          row.ear,
+          row.chatId,
+          {
+            from: (start > BigInt(at) ? start : BigInt(at)).toString(),
+            through: null,
+            source: "live",
+            epochId,
+            kind: "live",
+          },
+          now,
+        );
+        this.capCoverage(row.ear, row.chatId);
+      }
+      return split;
+    });
+  }
+
+  /**
+   * Opens live hearing of `chatId` for `ear` from id `from`, unless it is open already.
+   * An open row covers through the observation horizon until it is closed.
+   */
+  public openHearing(
+    ear: string,
+    chatId: string,
+    from: string,
+    epochId: number,
+  ): boolean {
+    return this.transaction(() => {
+      const open = this.database
+        .prepare(
+          `SELECT 1 AS open FROM chat_coverage
+            WHERE ear = ? AND chat_id = ? AND through_id IS NULL`,
+        )
+        .get(ear, chatId);
+      if (open !== undefined) {
+        return false;
+      }
+      this.insertCoverage(
+        ear,
+        chatId,
+        { from, through: null, source: "live", epochId, kind: "live" },
+        this.clock.now(),
+      );
+      this.capCoverage(ear, chatId);
+      return true;
+    });
+  }
+
+  /** Open live-hearing rows: `{ear, chatId, from}`. */
+  public openHearings(): Array<{ ear: string; chatId: string; from: string }> {
+    return this.database
+      .prepare(
+        `SELECT ear, chat_id AS chatId, from_id AS "from" FROM chat_coverage
+          WHERE through_id IS NULL ORDER BY id`,
+      )
+      .all() as Array<{ ear: string; chatId: string; from: string }>;
+  }
+
+  /**
+   * Ends live hearing of the rows `which` picks (all when omitted) at id `through`
+   * (each row's own when `through` is a function). A row that would end before it began
+   * proves nothing and goes.
+   */
+  public closeHearing(
+    through: string | ((row: { ear: string; chatId: string }) => string),
+    which?: (row: { ear: string; chatId: string }) => boolean,
+  ): number {
+    const now = this.clock.now();
+    return this.transaction(() => {
+      let closed = 0;
+      const rows = this.database
+        .prepare(
+          `SELECT id, ear, chat_id AS chatId, from_id AS "from" FROM chat_coverage
+            WHERE through_id IS NULL`,
+        )
+        .all() as Array<{
+        id: number;
+        ear: string;
+        chatId: string;
+        from: string;
+      }>;
+      for (const row of rows) {
+        if (which && !which(row)) continue;
+        const end = typeof through === "function" ? through(row) : through;
+        if (BigInt(end) < BigInt(row.from)) {
+          this.database
+            .prepare("DELETE FROM chat_coverage WHERE id = ?")
+            .run(row.id);
+        } else {
+          this.database
+            .prepare(
+              "UPDATE chat_coverage SET through_id = ?, closed_at = ? WHERE id = ?",
+            )
+            .run(end, now, row.id);
+        }
+        // Hearing ends at `end` for this chat, whatever closed rows claimed past it: a
+        // bridge an admission change wrote just before the stop speaks for ids a message
+        // still in flight at the stop may have held, and that message is lost.
+        const later = this.database
+          .prepare(
+            `SELECT id, from_id AS "from", through_id AS through FROM chat_coverage
+              WHERE ear = ? AND chat_id = ? AND kind = 'live' AND through_id IS NOT NULL`,
+          )
+          .all(row.ear, row.chatId) as Array<{
+          id: number;
+          from: string;
+          through: string;
+        }>;
+        for (const claim of later) {
+          if (BigInt(claim.through) <= BigInt(end)) continue;
+          if (BigInt(claim.from) > BigInt(end)) {
+            this.database
+              .prepare("DELETE FROM chat_coverage WHERE id = ?")
+              .run(claim.id);
+          } else {
+            this.database
+              .prepare("UPDATE chat_coverage SET through_id = ? WHERE id = ?")
+              .run(end, claim.id);
+          }
+        }
+        closed += 1;
+      }
+      return closed;
+    });
+  }
+
+  /**
+   * A chat's coverage for `ear`: closed ranges, and an open one with `through` null, each
+   * with the authors its admission epoch kept every message of (`admits`).
+   */
+  public coverage(
+    ear: string,
+    chatId: string,
+  ): Array<{
+    from: string;
+    through: string | null;
+    source: string;
+    admits: string[];
+    kind: CoverageKind | null;
+  }> {
+    return (
+      this.database
+        .prepare(
+          `SELECT from_id AS "from", through_id AS through, source, epoch_id AS epochId, kind
+             FROM chat_coverage WHERE ear = ? AND chat_id = ? ORDER BY id`,
+        )
+        .all(ear, chatId) as Array<{
+        from: string;
+        through: string | null;
+        source: string;
+        epochId: number | null;
+        kind: CoverageKind | null;
+      }>
+    ).map(({ epochId, ...row }) => ({
+      ...row,
+      admits: this.epochMembers(epochId),
+    }));
+  }
+
+  /** Past `COVERAGE_KEPT` rows per chat, the oldest closed ones go: less proof, never more. */
+  private capCoverage(ear: string, chatId: string): void {
+    this.database
+      .prepare(
+        `DELETE FROM chat_coverage WHERE id IN (
+           SELECT id FROM chat_coverage WHERE ear = ? AND chat_id = ?
+              AND through_id IS NOT NULL
+            ORDER BY id DESC LIMIT -1 OFFSET ?)`,
+      )
+      .run(ear, chatId, COVERAGE_KEPT);
+  }
+
+  /** Forgets closed coverage that ends at or before id `before`: no promise reaches back there. */
+  public pruneCoverage(before: string): number {
+    const limit = BigInt(before);
+    return this.transaction(() => {
+      let gone = 0;
+      const rows = this.database
+        .prepare(
+          "SELECT id, through_id AS through FROM chat_coverage WHERE through_id IS NOT NULL",
+        )
+        .all() as Array<{ id: number; through: string }>;
+      for (const row of rows) {
+        if (BigInt(row.through) <= limit) {
+          this.database
+            .prepare("DELETE FROM chat_coverage WHERE id = ?")
+            .run(row.id);
+          gone += 1;
+        }
+      }
+      return gone;
+    });
+  }
+
+  /** The latest retention cutoff the event prune has used (ms), or 0: rows before it may be gone. */
+  public eventsPrunedBefore(): number {
+    const value = Number(this.runtimeState(EVENTS_PRUNED_BEFORE) ?? 0);
+    return Number.isFinite(value) ? value : 0;
   }
 
   public recordDmChannel(channelId: string, userId: string): void {
@@ -3446,7 +3875,8 @@ export class EventStore {
                   expires_at AS expiresAt, delivered_at AS deliveredAt, deliveries, nonce,
                   acked_at AS ackedAt, releases_at_leave AS releasesAtLeave,
                   copy_unchecked AS copyUnchecked
-             FROM letters WHERE ear = ? ORDER BY id`,
+             FROM letters WHERE ear = ? AND id NOT IN (${PROMISE_LETTER_IDS})
+            ORDER BY id`,
         )
         .all(ear) as Array<Record<string, unknown>>
     ).map((row) => ({
@@ -3472,7 +3902,8 @@ export class EventStore {
   public ackLetters(ear: string, nonce: string, now: number): number {
     const result = this.database
       .prepare(
-        "UPDATE letters SET acked_at = ? WHERE ear = ? AND nonce = ? AND acked_at IS NULL",
+        `UPDATE letters SET acked_at = ? WHERE ear = ? AND nonce = ? AND acked_at IS NULL
+           AND id NOT IN (${PROMISE_LETTER_IDS})`,
       )
       .run(now, ear, nonce);
     return Number(result.changes);
@@ -3481,7 +3912,7 @@ export class EventStore {
   /** Deletes letters by id. */
   public deleteLetters(ear: string, ids: number[]): number {
     const statement = this.database.prepare(
-      "DELETE FROM letters WHERE ear = ? AND id = ?",
+      `DELETE FROM letters WHERE ear = ? AND id = ? AND id NOT IN (${PROMISE_LETTER_IDS})`,
     );
     let changes = 0;
     this.atomically(() => {
@@ -3490,6 +3921,114 @@ export class EventStore {
       }
     });
     return changes;
+  }
+
+  // ---- promises (#205) ---------------------------------------------------------------
+
+  /**
+   * Runs `work` with this connection refusing every write (PRAGMA query_only): a promise's
+   * settle checks read evidence and can't change it, whatever a check tries. Not inside a
+   * transaction, and never across an await.
+   */
+  public readOnly<T>(work: () => T): T {
+    if (this.database.isTransaction) {
+      throw new Error("readOnly runs outside a transaction");
+    }
+    this.database.exec("PRAGMA query_only = ON");
+    try {
+      return work();
+    } finally {
+      this.database.exec("PRAGMA query_only = OFF");
+    }
+  }
+
+  /**
+   * One promise made: its letter, its one-shot schedule and its row, in one transaction.
+   * Returns the promise's id.
+   */
+  public issuePromise(
+    letter: Parameters<EventStore["leaveLetter"]>[0],
+    schedule: Parameters<WakeStore["addSchedule"]>[0],
+    promise: Omit<NewPromise, "letterId" | "scheduleId">,
+  ): { id: number; letterId: number; scheduleId: number } {
+    return this.transaction(() => {
+      const letterId = this.leaveLetter(letter);
+      const scheduleId = this.wakes.addSchedule(schedule);
+      const id = this.promises.insert({ ...promise, letterId, scheduleId });
+      return { id, letterId, scheduleId };
+    });
+  }
+
+  /** A refused continuation's terminal receipt (bound-reached): a row, no letter, no trigger. */
+  public recordBoundReached(
+    promise: Omit<NewPromise, "letterId" | "scheduleId">,
+  ): number {
+    return this.transaction(() =>
+      this.promises.insert({ ...promise, letterId: null, scheduleId: null }),
+    );
+  }
+
+  /** A promise's letter half (the letters tools never show it): its reason and body. */
+  public promiseLetter(
+    letterId: number | null,
+  ): { reason: string; body: string } | undefined {
+    if (letterId === null) {
+      return undefined;
+    }
+    return this.database
+      .prepare(
+        `SELECT reason, body FROM letters
+          WHERE id = ? AND id IN (${PROMISE_LETTER_IDS})`,
+      )
+      .get(letterId) as { reason: string; body: string } | undefined;
+  }
+
+  /** Ended promises past `keepEndedMs`, and their letters. Returns the ids dropped. */
+  public prunePromises(now: number, keepEndedMs: number): number[] {
+    return this.transaction(() => this.promises.pruneEnded(now, keepEndedMs));
+  }
+
+  /**
+   * The newest message `authorId` sent in `chatId` on `ear` whose id comes after `cursor`
+   * in source order (snowflake order, never admission order), or null: a read of the ear's
+   * own ledger, for a promise's settle check. A message read back late keeps its own id.
+   */
+  public messageAfter(
+    ear: string,
+    chatId: string,
+    authorId: string,
+    cursor: string,
+  ): string | null {
+    const row = this.database
+      .prepare(
+        `SELECT message_id AS id FROM events
+          WHERE ear = $ear AND chat_id = $chat AND author_id = $author
+            AND ${newerSnowflake("message_id", "$cursor")}
+          ORDER BY length(message_id) DESC, message_id DESC LIMIT 1`,
+      )
+      .get({ $ear: ear, $chat: chatId, $author: authorId, $cursor: cursor }) as
+      | { id: string }
+      | undefined;
+    return row?.id ?? null;
+  }
+
+  /** A chat's anchor: the newest message id heard there (it only moves forward), or null. */
+  public chatAnchor(chatId: string): string | null {
+    const row = this.database
+      .prepare("SELECT message_id AS id FROM chat_anchors WHERE chat_id = ?")
+      .get(chatId) as { id: string } | undefined;
+    return row?.id ?? null;
+  }
+
+  /** Whether a chat owes a read-back after a fresh Gateway session. */
+  public catchUpOwed(chatId: string): boolean {
+    return (
+      this.database
+        .prepare(
+          "SELECT 1 AS owed FROM chat_anchors WHERE chat_id = ? AND catch_up_after IS NOT NULL",
+        )
+        .get(chatId) !== undefined
+    );
   }
 
   // ---- held canticle records (the held state) ----------------------------------------
@@ -4332,6 +4871,10 @@ export class EventStore {
   public prune(retentionMs: number): number {
     const cutoff = this.clock.now() - retentionMs;
     return this.transaction(() => {
+      // Kept first: a promise's absence check reads it to know events may be gone (#206).
+      if (cutoff > this.eventsPrunedBefore()) {
+        this.setRuntimeState(EVENTS_PRUNED_BEFORE, String(cutoff));
+      }
       const events = Number(
         this.database
           .prepare(
