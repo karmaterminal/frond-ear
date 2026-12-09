@@ -1093,10 +1093,10 @@ test("promise: room_message counts by source order: a pre-promise message a reco
     assert.match(
       wake.content,
       new RegExp(
-        `- line 1: broken · room_message expected present · observed absent \\(heard through id \\d+\\) · baseline absent`,
+        `- line 1: unknown · room_message expected present · observed unreadable: absence can't be shown: .*a read-back shows only history that survived, so it never proves absence`,
         "u",
       ),
-      "figs's pre-promise message, read back late, is not fresh evidence",
+      "figs's pre-promise message, read back late, is not fresh evidence (and the read-back proves no absence)",
     );
     assert.match(
       wake.content,
@@ -1305,7 +1305,7 @@ test("promise coverage: a temporary unroute then rebind leaves the unrouted span
   }
 });
 
-test("promise coverage: continuous live hearing from issue to observation proves absence; so does a restart stitched by READY's complete read-back", async () => {
+test("promise coverage: continuous live hearing from issue to observation proves absence; a restart that only READY's complete read-back stitches does not (🪨)", async () => {
   const g = generations(testConfig(), T - 10 * MINUTE);
   try {
     let shim = g.h.attach("scribe", { sessionId: A });
@@ -1330,10 +1330,10 @@ test("promise coverage: continuous live hearing from issue to observation proves
 
     const next = g.restart();
     shim = next.attach("scribe", { sessionId: A });
-    next.daemon.gatewayReady(); // reads back from the anchor: proves the restart's seam
+    next.daemon.gatewayReady(); // reads back from the anchor: shows what survived, no more
     await settled();
     next.timers.advance(20 * MINUTE);
-    assert.match(wakeFor(shim, stitched).content, SATISFIED_ABSENT);
+    assert.match(wakeFor(shim, stitched).content, UNKNOWN_HOLE);
   } finally {
     g.dispose();
   }
@@ -1487,7 +1487,7 @@ test("promise coverage: a truncated read-back proves only its page: unknown acro
   }
 });
 
-test("promise coverage: a later partial run proves nothing new; a complete run from below the cursor proves the span, and only then is absence absent", async () => {
+test("promise coverage: neither a later partial run nor a complete read-back from below the cursor proves absence: a read-back shows only history that survived (🪨)", async () => {
   const g = generations(testConfig());
   try {
     let shim = g.h.attach("scribe", { sessionId: A });
@@ -1526,11 +1526,12 @@ test("promise coverage: a later partial run proves nothing new; a complete run f
         .some(
           (row) =>
             row.from === (BigInt(anchor.id) + 1n).toString() &&
-            /complete/u.test(row.source),
+            row.kind === "readback",
         ),
+      "the read-back is recorded, as a read-back",
     );
     next.timers.advance(20 * MINUTE);
-    assert.match(wakeFor(shim, afterwards).content, SATISFIED_ABSENT);
+    assert.match(wakeFor(shim, afterwards).content, UNKNOWN_HOLE);
   } finally {
     g.dispose();
   }
@@ -1707,7 +1708,7 @@ test("promise admission: a message created just before an unlist but delivered a
   }
 });
 
-test("promise admission: an author unlisted when the promise is made and added later: unknown for the span before the add, until a read-back under the new list re-proves it (the promise is not refused)", async () => {
+test("promise admission: an author unlisted when the promise is made and added later: unknown for the span before the add, and a read-back after it doesn't re-prove it (the promise is not refused)", async () => {
   const unlisted = trust([]);
   const listed = trust([PEER_BOT]);
   const { g, shim: first } = await heardFrom(unlisted);
@@ -1731,21 +1732,38 @@ test("promise admission: an author unlisted when the promise is made and added l
     assert.match(wakeFor(first, before).content, UNKNOWN_HOLE);
 
     // Across a restart, READY's complete read-back from below the cursor reads the room
-    // again under the list in force now (the peer is kept): that is proof, and absence holds.
-    // Had the peer spoken while unlisted, its refused message would have moved the anchor
-    // past it, and no read-back would cover it (the control above).
+    // again under the list in force now; it still proves no absence (🪨).
     const next = g.restart(listed);
     const shim = next.attach("scribe", { sessionId: A });
     next.daemon.gatewayReady();
     await settled();
     next.timers.advance(30 * MINUTE);
-    assert.match(wakeFor(shim, later).content, SATISFIED_ABSENT);
+    assert.match(wakeFor(shim, later).content, UNKNOWN_HOLE);
   } finally {
     g.dispose();
   }
 });
 
-test("promise admission: a trust-list change that doesn't touch the author leaves its proof whole, across a restart", async () => {
+test("promise admission: a trust-list change that doesn't touch the author leaves its live proof whole (no restart: absence across one is never proven)", async () => {
+  const listed = trust([PEER_BOT]);
+  const { g, shim } = await heardFrom(listed);
+  try {
+    const id = await make(g.h, shim, {
+      assumed: [PEER_ABSENT],
+      in_seconds: 1800,
+    });
+    g.h.timers.advance(2 * MINUTE);
+    g.h.daemon.reloadConfig(trust([PEER_BOT, OTHER_BOT])); // another peer added
+    g.h.timers.advance(2 * MINUTE);
+    g.h.daemon.reloadConfig(listed); // and removed
+    g.h.timers.advance(30 * MINUTE);
+    assert.match(wakeFor(shim, id).content, SATISFIED_ABSENT);
+  } finally {
+    g.dispose();
+  }
+});
+
+test("promise admission: a stop at the instant of a trust-list change ends the change's 5 s bridge too: a message in flight at the stop is not proven absent", async () => {
   const listed = trust([PEER_BOT]);
   const { g, shim: first } = await heardFrom(listed);
   try {
@@ -1754,15 +1772,72 @@ test("promise admission: a trust-list change that doesn't touch the author leave
       in_seconds: 1800,
     });
     g.h.timers.advance(2 * MINUTE);
-    g.h.daemon.reloadConfig(trust([PEER_BOT, OTHER_BOT])); // another peer added
+    g.h.daemon.reloadConfig(trust([PEER_BOT, OTHER_BOT])); // the peer stays listed
+    // Created two seconds ago, still in flight; the daemon stops now and never hears it.
+    void peerSays(g.h.clock.now() - 2_000);
+    g.setHistory({}); // and the restart's read-back can't be had
+    const next = g.restart(trust([PEER_BOT, OTHER_BOT]));
+    const shim = next.attach("scribe", { sessionId: A });
+    next.daemon.gatewayReady();
+    await settled();
+    next.timers.advance(30 * MINUTE);
+    assert.match(wakeFor(shim, id).content, UNKNOWN_HOLE);
+  } finally {
+    g.dispose();
+  }
+});
+
+test("promise coverage: 🪨's control: the author speaks and deletes while the Gateway is down; READY's complete read-back can't see it, so absence stays unknown", async () => {
+  const listed = trust([PEER_BOT]);
+  const { g, shim } = await heardFrom(listed);
+  try {
+    const id = await make(g.h, shim, {
+      assumed: [PEER_ABSENT],
+      in_seconds: 1800,
+    });
     g.h.timers.advance(2 * MINUTE);
-    g.h.daemon.reloadConfig(listed); // and removed
+    gatewayClosed(g.h);
+    g.h.timers.advance(MINUTE);
+    // Sent and deleted while nothing listened: never delivered, and gone from history.
+    void peerSays(g.h.clock.now());
+    g.h.timers.advance(MINUTE);
+    g.setHistory({ [ROOM]: [early()] }); // history as it stands: the anchor only
+    g.h.daemon.gatewayReady(); // complete: it reads back everything that survived
+    await settled();
+    assert.equal(g.h.store.catchUpOwed(ROOM), false);
+    g.h.timers.advance(30 * MINUTE);
+    assert.match(wakeFor(shim, id).content, UNKNOWN_HOLE);
+  } finally {
+    g.dispose();
+  }
+});
+
+test("promise coverage: a message heard live and deleted later still counts as present: frond-ear keeps what it heard, and keeps no MESSAGE_DELETE", async () => {
+  const listed = trust([PEER_BOT]);
+  const { g, shim: first } = await heardFrom(listed);
+  try {
+    const id = await make(g.h, first, {
+      assumed: [PEER_ABSENT],
+      in_seconds: 1800,
+    });
+    g.h.timers.advance(2 * MINUTE);
+    const said = peerSays(g.h.clock.now());
+    assert.equal(g.h.daemon.ingest(said), "inserted", "heard live and kept");
+    g.h.timers.advance(MINUTE);
+    // Deleted on Discord: gone from history. A restart's read-back can't see it.
+    g.setHistory({ [ROOM]: [early()] });
     const next = g.restart(listed);
     const shim = next.attach("scribe", { sessionId: A });
     next.daemon.gatewayReady();
     await settled();
     next.timers.advance(30 * MINUTE);
-    assert.match(wakeFor(shim, id).content, SATISFIED_ABSENT);
+    assert.match(
+      wakeFor(shim, id).content,
+      new RegExp(
+        `- line 1: changed · room_message expected absent · observed present \\(message ${said.id}\\)`,
+        "u",
+      ),
+    );
   } finally {
     g.dispose();
   }
@@ -1802,6 +1877,7 @@ test("promise coverage property: over random connects, disconnects, unroutes, re
     "peer",
     "unlist-peer",
     "relist-peer",
+    "deleted",
   ] as const;
   // Trials about the trust list: the peer is the author, and hearing rarely breaks, so a
   // relisting that would hide an unlisted message isn't masked by some other hole.
@@ -1814,10 +1890,12 @@ test("promise coverage property: over random connects, disconnects, unroutes, re
     "relist-peer",
     "relist-peer",
     "relist-peer",
+    "deleted",
   ] as const;
   const counts: Record<string, number> = {};
   const violations: string[] = [];
   let spokeUnadmitted = 0;
+  let deletedSpoken = 0;
   for (let trial = 0; trial < 160; trial += 1) {
     const catchUpMessages = pick([0, 2, 50]);
     const focus = trial % 2 === 1;
@@ -1834,6 +1912,8 @@ test("promise coverage property: over random connects, disconnects, unroutes, re
       message: DiscordMessage;
       at: number;
       admitted: boolean;
+      /** Sent, then deleted on Discord: history no longer holds it. */
+      deleted?: boolean;
     }> = [];
     let n = 0;
     let connected = false;
@@ -1849,7 +1929,7 @@ test("promise coverage property: over random connects, disconnects, unroutes, re
             ? {}
             : {
                 [ROOM]: world
-                  .filter((item) => item.at <= g.h.clock.now())
+                  .filter((item) => item.at <= g.h.clock.now() && !item.deleted)
                   .map((item) => item.message),
               },
         );
@@ -1895,6 +1975,25 @@ test("promise coverage property: over random connects, disconnects, unroutes, re
             message: said,
             at: now,
             admitted: op !== "peer" || peerListed,
+          });
+          if (connected) {
+            g.h.daemon.ingest(said);
+          }
+        } else if (op === "deleted") {
+          // The author speaks, and deletes it: heard only if live hearing caught it.
+          const said = message({
+            id: sf(now, (n += 1)),
+            channel_id: ROOM,
+            author:
+              author === PRINCIPAL
+                ? { id: PRINCIPAL, username: "figs" }
+                : { id: PEER_BOT, username: "peer", bot: true },
+          });
+          world.push({
+            message: said,
+            at: now,
+            admitted: author === PRINCIPAL || peerListed,
+            deleted: true,
           });
           if (connected) {
             g.h.daemon.ingest(said);
@@ -1945,6 +2044,9 @@ test("promise coverage property: over random connects, disconnects, unroutes, re
       if (unadmitted) {
         spokeUnadmitted += 1;
       }
+      if (said.some((item) => item.deleted)) {
+        deletedSpoken += 1;
+      }
       const which = author === PRINCIPAL ? "figs" : "the peer";
       if (held === "satisfied" && unadmitted) {
         violations.push(
@@ -1973,6 +2075,10 @@ test("promise coverage property: over random connects, disconnects, unroutes, re
   assert.ok(
     spokeUnadmitted > 0,
     "some trials had the peer speak while unlisted",
+  );
+  assert.ok(
+    deletedSpoken > 0,
+    "some trials had the author speak and delete it",
   );
   // Not vacuous: some trials proved absence, and some couldn't.
   assert.ok((counts.satisfied ?? 0) > 0, JSON.stringify(counts));

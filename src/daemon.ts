@@ -1874,6 +1874,9 @@ export class Daemon {
         source,
         // The page was classified just now, under the trust list in force now.
         epochId: this.admissionEpoch(),
+        // History as it stands: a message deleted before the read is not in it. A read-back
+        // row records what was read; it is never proof of absence (#206, 🪨).
+        kind: "readback",
       });
     try {
       for (const { ear, owed, started: since, requestedAt, page } of pages) {

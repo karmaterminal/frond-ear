@@ -987,6 +987,15 @@ function newerSnowflake(a: string, b: string): string {
   return `(length(${a}) > length(${b}) OR (length(${a}) = length(${b}) AND ${a} > ${b}))`;
 }
 
+/**
+ * What a coverage row is proof of (#206). `live`: every message created in the range was
+ * delivered as it was created (a MESSAGE_CREATE), so a message deleted later was still
+ * heard (frond-ear keeps no MESSAGE_DELETE). `readback`: the range's history as it stood
+ * when read, which a deletion before the read hides: it shows what survived, never that
+ * nothing was said.
+ */
+export type CoverageKind = "live" | "readback";
+
 /** Coverage rows kept per ear and chat; past it the oldest closed ones go (#206). */
 export const COVERAGE_KEPT = 64;
 
@@ -1208,7 +1217,8 @@ export class EventStore {
         source TEXT NOT NULL,
         opened_at INTEGER NOT NULL,
         closed_at INTEGER,
-        epoch_id INTEGER
+        epoch_id INTEGER,
+        kind TEXT CHECK (kind IN ('live', 'readback'))
       );
       CREATE INDEX IF NOT EXISTS chat_coverage_chat ON chat_coverage (ear, chat_id);
       CREATE TABLE IF NOT EXISTS admission_epochs (
@@ -1419,6 +1429,12 @@ export class EventStore {
     if (!coverageColumns.has("epoch_id")) {
       this.database.exec(
         "ALTER TABLE chat_coverage ADD COLUMN epoch_id INTEGER",
+      );
+    }
+    // Rows from before the kind (#206) are of no known kind: none counts as live hearing.
+    if (!coverageColumns.has("kind")) {
+      this.database.exec(
+        "ALTER TABLE chat_coverage ADD COLUMN kind TEXT CHECK (kind IN ('live', 'readback'))",
       );
     }
     // A reset recorded from a marker says so (Deep Dive No. 2 §08); a store made before
@@ -1916,7 +1932,13 @@ export class EventStore {
   public addCoverage(
     ear: string,
     chatId: string,
-    range: { from: string; through: string; source: string; epochId: number },
+    range: {
+      from: string;
+      through: string;
+      source: string;
+      epochId: number;
+      kind: CoverageKind;
+    },
   ): void {
     if (BigInt(range.through) < BigInt(range.from)) {
       return;
@@ -1936,13 +1958,14 @@ export class EventStore {
       through: string | null;
       source: string;
       epochId: number;
+      kind: CoverageKind;
     },
     now: number,
   ): void {
     this.database
       .prepare(
         `INSERT INTO chat_coverage (ear, chat_id, from_id, through_id, source, opened_at,
-           closed_at, epoch_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+           closed_at, epoch_id, kind) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         ear,
@@ -1953,6 +1976,7 @@ export class EventStore {
         now,
         range.through === null ? null : now,
         range.epochId,
+        range.kind,
       );
   }
 
@@ -2055,6 +2079,7 @@ export class EventStore {
               through: bridgeThrough.toString(),
               source: "live (across an admission change)",
               epochId: bridgeEpochOf(row.epochId),
+              kind: "live",
             },
             now,
           );
@@ -2067,6 +2092,7 @@ export class EventStore {
             through: null,
             source: "live",
             epochId,
+            kind: "live",
           },
           now,
         );
@@ -2099,7 +2125,7 @@ export class EventStore {
       this.insertCoverage(
         ear,
         chatId,
-        { from, through: null, source: "live", epochId },
+        { from, through: null, source: "live", epochId, kind: "live" },
         this.clock.now(),
       );
       this.capCoverage(ear, chatId);
@@ -2154,6 +2180,31 @@ export class EventStore {
             )
             .run(end, now, row.id);
         }
+        // Hearing ends at `end` for this chat, whatever closed rows claimed past it: a
+        // bridge an admission change wrote just before the stop speaks for ids a message
+        // still in flight at the stop may have held, and that message is lost.
+        const later = this.database
+          .prepare(
+            `SELECT id, from_id AS "from", through_id AS through FROM chat_coverage
+              WHERE ear = ? AND chat_id = ? AND kind = 'live' AND through_id IS NOT NULL`,
+          )
+          .all(row.ear, row.chatId) as Array<{
+          id: number;
+          from: string;
+          through: string;
+        }>;
+        for (const claim of later) {
+          if (BigInt(claim.through) <= BigInt(end)) continue;
+          if (BigInt(claim.from) > BigInt(end)) {
+            this.database
+              .prepare("DELETE FROM chat_coverage WHERE id = ?")
+              .run(claim.id);
+          } else {
+            this.database
+              .prepare("UPDATE chat_coverage SET through_id = ? WHERE id = ?")
+              .run(end, claim.id);
+          }
+        }
         closed += 1;
       }
       return closed;
@@ -2172,11 +2223,12 @@ export class EventStore {
     through: string | null;
     source: string;
     admits: string[];
+    kind: CoverageKind | null;
   }> {
     return (
       this.database
         .prepare(
-          `SELECT from_id AS "from", through_id AS through, source, epoch_id AS epochId
+          `SELECT from_id AS "from", through_id AS through, source, epoch_id AS epochId, kind
              FROM chat_coverage WHERE ear = ? AND chat_id = ? ORDER BY id`,
         )
         .all(ear, chatId) as Array<{
@@ -2184,6 +2236,7 @@ export class EventStore {
         through: string | null;
         source: string;
         epochId: number | null;
+        kind: CoverageKind | null;
       }>
     ).map(({ epochId, ...row }) => ({
       ...row,

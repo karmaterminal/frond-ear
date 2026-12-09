@@ -117,6 +117,8 @@ export interface EvidenceReader {
     source: string;
     /** The authors the row's admission epoch kept every message of. */
     admits: readonly string[];
+    /** `live` (heard as created) or `readback` (history as it stood when read). */
+    kind: "live" | "readback" | null;
   }>;
   /** Whether frond-ear keeps every message `authorId` sends (principals and peer agents). */
   alwaysStored(authorId: string): boolean;
@@ -219,8 +221,9 @@ export function firstHole(
  * - frond-ear keeps every message the author sends (a principal or peer agent; it refuses
  *   its own and unlisted bots' messages, so their absence can't be read);
  * - no event from after the promise was made can have been pruned;
- * - the chat's proven coverage, counting only rows whose admission epoch kept every message
- *   of this author, spans every id after the cursor through the horizon (now less
+ * - the chat's proven coverage, counting only live hearing (a read-back sees only history
+ *   that survived: a message sent and deleted while nothing listened is not in it) and only
+ *   rows whose admission epoch kept every message of this author, spans every id after the cursor through the horizon (now less
  *   `LIVE_TAIL_MS`) with no hole: a trust-list change that dropped the author for a while
  *   leaves that while unproven, whatever the list says now.
  */
@@ -245,13 +248,16 @@ export function proveAbsence(
   const hi = BigInt(horizonId(reader.now));
   // A row proves the author's absence only if its admission epoch kept every message the
   // author sent: hearing the room under a trust list that refused the author proves nothing.
+  // Only live hearing proves absence: a read-back sees history as it stands, and a message
+  // sent and deleted while nothing was listening is not in it (🪨). A row from before the
+  // kind names none and proves nothing.
   const rows = reader
     .coverage(chat)
-    .filter((row) => row.admits.includes(author));
+    .filter((row) => row.kind === "live" && row.admits.includes(author));
   const hole = firstHole(rows, lo, hi, hi);
   return hole === null
     ? null
-    : `nothing proves frond-ear heard chat ${chat} for ear ${reader.ear}, keeping every message author ${author} sent, from id ${hole[0]} through ${hole[1]} (no live hearing or complete read-back under a trust list that kept them covers it)`;
+    : `nothing proves frond-ear heard chat ${chat} for ear ${reader.ear}, keeping every message author ${author} sent, from id ${hole[0]} through ${hole[1]} (no live hearing under a trust list that kept them covers it; a read-back shows only history that survived, so it never proves absence)`;
 }
 
 /** The built-in checks. Each reads only the owner's ear's own ledger. */
