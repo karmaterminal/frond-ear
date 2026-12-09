@@ -1530,6 +1530,86 @@ test("promise coverage: a later partial run proves nothing new; a complete run f
   }
 });
 
+/**
+ * One hearing break: live hearing proven from before the promise, then `brk` runs while figs
+ * speaks unheard (no delivery, and any read-back fails), then the promise fires. Returns its
+ * line 1 verdict and a sanity count of figs's stored messages (0: never heard).
+ */
+async function hearingBreak(
+  brk: (g: ReturnType<typeof generations>, said: DiscordMessage) => Promise<H>,
+): Promise<{ held: string; stored: number }> {
+  const g = generations(testConfig(), T - 10 * MINUTE);
+  try {
+    let shim = g.h.attach("scribe", { sessionId: A });
+    const anchor = early();
+    assert.equal(g.h.daemon.ingest(anchor), "inserted");
+    g.setHistory({ [ROOM]: [anchor] });
+    g.h.daemon.gatewayReady();
+    await settled();
+    g.h.timers.advance(10 * MINUTE);
+    const id = await make(g.h, shim, {
+      assumed: [ABSENT_LINE],
+      in_seconds: 1800,
+    });
+    g.h.timers.advance(5 * MINUTE);
+    const said = message({
+      id: sf(g.h.clock.now()),
+      channel_id: ROOM,
+      author: { id: PRINCIPAL, username: "figs" },
+    });
+    g.setHistory({}); // any read-back from here on fails
+    const after = await brk(g, said);
+    shim = after.attach("scribe", { sessionId: A });
+    after.timers.advance(30 * MINUTE);
+    return {
+      held: verdict(wakeFor(shim, id).content),
+      stored:
+        after.store.messageAfter("scribe", ROOM, PRINCIPAL, "0") === null
+          ? 0
+          : 1,
+    };
+  } finally {
+    g.dispose();
+  }
+}
+
+test("promise coverage: every hearing break leaves a hole: a socket close, a crash, a READY with no close before it, a stop", async () => {
+  // The socket closes; figs speaks while nothing is delivered; no reconnect.
+  const closed = await hearingBreak(async (g) => {
+    gatewayClosed(g.h);
+    return g.h;
+  });
+  // The daemon crashes with hearing open; figs speaks while it is down; it starts again
+  // and no Gateway session comes up (a READY would end the old hearing itself).
+  const crashed = await hearingBreak(async (g) => {
+    g.h.clock.value += 5 * MINUTE; // down five minutes: nothing ran, nothing was recorded
+    return g.crash();
+  });
+  // A READY arrives with no close seen first (an invalid session re-identifies on the same
+  // socket); figs's message in between was never delivered, and the read-back fails.
+  const reidentified = await hearingBreak(async (g) => {
+    g.h.daemon.gatewayReady();
+    await settled();
+    return g.h;
+  });
+  // A stop and a start, with no Gateway session after it.
+  const stopped = await hearingBreak(async (g) => {
+    const next = g.restart();
+    next.clock.value += 5 * MINUTE;
+    return next;
+  });
+  assert.deepEqual(
+    { closed, crashed, reidentified, stopped },
+    {
+      closed: { held: "unknown", stored: 0 },
+      crashed: { held: "unknown", stored: 0 },
+      reidentified: { held: "unknown", stored: 0 },
+      stopped: { held: "unknown", stored: 0 },
+    },
+    "figs spoke unheard in each: absence must not be proven",
+  );
+});
+
 test("promise coverage property: over random connects, disconnects, unroutes, rebinds, restarts, crashes and read-backs, absent is never returned while figs spoke after the cursor", async () => {
   let seed = 0x20_6_2009;
   const rand = (): number => {
@@ -1558,7 +1638,7 @@ test("promise coverage property: over random connects, disconnects, unroutes, re
   ] as const;
   const counts: Record<string, number> = {};
   const violations: string[] = [];
-  for (let trial = 0; trial < 48; trial += 1) {
+  for (let trial = 0; trial < 160; trial += 1) {
     const catchUpMessages = pick([0, 2, 50]);
     const config = testConfig({ limits: { catchUpMessages } });
     const unrouted = withoutRoom({ catchUpMessages });
