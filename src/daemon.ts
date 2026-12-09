@@ -178,7 +178,7 @@ import {
   BUILTIN_CHECKS,
   PROMISE_LIMITS,
   PROMISE_LINE,
-  laterSnowflake,
+  LIVE_TAIL_MS,
   snowflakeAt,
   isLive,
   listPromises,
@@ -431,12 +431,6 @@ interface CatchUpRun {
 
 /** Rejections that mean no ear hears the chat, so it has no anchor to move. */
 const UNROUTED = new Set(["channel_not_bound", "dm_not_routed"]);
-
-/**
- * How far past the read-back's own time a failed or skipped chat's gap reaches: the clocks
- * of the daemon and Discord may disagree, and a gap errs wide (#206).
- */
-const READ_BACK_GAP_SKEW_MS = 60_000;
 
 /** Read-back entries kept for an ear whose session has not attached since. */
 const CATCH_UP_KEPT = 100;
@@ -853,6 +847,12 @@ export class Daemon {
    */
   private sessionsStarted = 0;
   private lastCatchUp: CatchUpRun | undefined;
+  /** When the current Gateway session became READY or RESUMED; undefined while none is (#206). */
+  private hearingSince: number | undefined;
+  /** When each (ear, configured channel) became routed in this process. */
+  private readonly routedSince = new Map<string, number>();
+  /** (ear, chat) keys whose live hearing is open: spares ingest a store read per message. */
+  private readonly hearingOpen = new Set<string>();
   /** Canticle's push to sessions (frond-ear#65); present whenever a receptor runs. */
   private readonly canticle: CanticleDelivery | undefined;
   /** Derived publications this process is still working on, by row id (#161). */
@@ -1056,6 +1056,10 @@ export class Daemon {
         })
       : undefined;
     this.canticle?.start();
+    // Hearing a previous process left open ended with it (#206); this one hears nothing
+    // live until its Gateway session is READY, and each chat is routed from now.
+    this.closeStaleHearing();
+    this.rerouteHearing(this.clock.now());
     // Schedules that came due while the daemon was down are owed now, coalesced.
     this.wakeTick();
     this.quotaAlert.start();
@@ -1255,6 +1259,7 @@ export class Daemon {
       }
     }
     this.reconcileRouting();
+    this.rerouteHearing(this.clock.now());
     this.prune();
     this.tick();
     this.canticle?.reconfigured();
@@ -1450,6 +1455,7 @@ export class Daemon {
           message.guild_id ?? null,
           message.id,
         );
+        this.heardFirst(message.channel_id, now);
       }
       return "rejected";
     }
@@ -1464,6 +1470,7 @@ export class Daemon {
       );
       return admitted;
     });
+    this.heardFirst(message.channel_id, now);
     if (outcome === "duplicate") {
       this.store.increment("duplicates");
       // A crash between insert and scheduling is impossible now (one
@@ -1556,6 +1563,132 @@ export class Daemon {
     return "inserted";
   }
 
+  // ---- hearing: what is proven heard live (#206) --------------------------------------
+
+  /**
+   * The ear that hears `chatId` as one of its configured channels, or undefined. Live
+   * hearing is proven only for configured channels: a thread or a DM has no hearing row,
+   * so its absence rests on a read-back alone.
+   */
+  private hearingEar(chatId: string): string | undefined {
+    const ear = this.earForChat(chatId);
+    return ear !== undefined &&
+      Object.hasOwn(this.config.ears[ear]?.channels ?? {}, chatId)
+      ? ear
+      : undefined;
+  }
+
+  /**
+   * A Gateway session is READY or RESUMED: from now on Discord delivers every message
+   * created in a chat the bot can read. Opens live hearing for each configured, routed
+   * channel the ear has heard before (its anchor proves the bot can read it), from the
+   * later of now and when the chat became routed. Hearing ends at a socket close, an
+   * unroute or rebind, a stop, or a crash (`closeStaleHearing` at the next start).
+   */
+  private startHearing(): void {
+    // A new session is a new hearing, whether or not a close was seen first (an invalid
+    // session re-identifies on the same socket): what came between is not proven heard.
+    this.stopHearing();
+    const now = this.clock.now();
+    this.hearingSince = now;
+    this.openHearing(now);
+  }
+
+  private openHearing(now: number): void {
+    if (this.hearingSince === undefined) {
+      return;
+    }
+    for (const [ear, config] of Object.entries(this.config.ears)) {
+      for (const chatId of Object.keys(config.channels)) {
+        this.openHearingFor(ear, chatId, now);
+      }
+    }
+  }
+
+  private openHearingFor(ear: string, chatId: string, now: number): void {
+    const key = `${ear}\u0000${chatId}`;
+    if (
+      this.hearingSince === undefined ||
+      this.hearingOpen.has(key) ||
+      this.hearingEar(chatId) !== ear ||
+      this.store.chatAnchor(chatId) === null
+    ) {
+      return;
+    }
+    const since = Math.max(this.hearingSince, this.routedSince.get(key) ?? now);
+    this.store.openHearing(ear, chatId, snowflakeAt(since));
+    this.hearingOpen.add(key);
+  }
+
+  /**
+   * A configured chat with no anchor at READY isn't heard live until something in it
+   * proves the bot can read it: its first message does, and hearing opens (from when the
+   * session or the route began, whichever is later). A no-op when it is open already.
+   */
+  private heardFirst(chatId: string, now: number): void {
+    if (this.hearingSince === undefined) {
+      return;
+    }
+    const ear = this.hearingEar(chatId);
+    if (ear !== undefined) {
+      this.openHearingFor(ear, chatId, now);
+    }
+  }
+
+  /** Ends live hearing (all of it, or the rows `which` picks) at now less the live tail. */
+  private stopHearing(
+    which?: (row: { ear: string; chatId: string }) => boolean,
+  ): void {
+    const through = (
+      BigInt(snowflakeAt(this.clock.now() - LIVE_TAIL_MS)) - 1n
+    ).toString();
+    this.store.closeHearing(through, which);
+    for (const key of [...this.hearingOpen]) {
+      const [ear = "", chatId = ""] = key.split("\u0000");
+      if (!which || which({ ear, chatId })) {
+        this.hearingOpen.delete(key);
+      }
+    }
+  }
+
+  /** The Gateway socket closed: nothing is heard live until the next READY or RESUMED. */
+  public gatewayClosed(): void {
+    this.hearingSince = undefined;
+    this.stopHearing();
+  }
+
+  /**
+   * At start: hearing a previous process left open ended when it stopped, which it never
+   * recorded (a crash). It is closed at the chat's anchor, the newest message that process
+   * provably heard; past that nothing is proven.
+   */
+  private closeStaleHearing(): void {
+    this.store.closeHearing((row) => this.store.chatAnchor(row.chatId) ?? "-1");
+  }
+
+  /** After a config change: hearing ends for every chat no longer routed to the same ear. */
+  private rerouteHearing(now: number): void {
+    const routed = new Set<string>();
+    for (const [ear, config] of Object.entries(this.config.ears)) {
+      for (const chatId of Object.keys(config.channels)) {
+        if (this.hearingEar(chatId) === ear) {
+          const key = `${ear}\u0000${chatId}`;
+          routed.add(key);
+          if (!this.routedSince.has(key)) {
+            this.routedSince.set(key, now);
+          }
+        }
+      }
+    }
+    for (const key of [...this.routedSince.keys()]) {
+      if (!routed.has(key)) {
+        this.routedSince.delete(key);
+      }
+    }
+    this.stopHearing((row) => !routed.has(`${row.ear}\u0000${row.chatId}`));
+    this.openHearing(now);
+  }
+
   // ---- read-back after a fresh Gateway session -------------------------------------
 
   /**
@@ -1566,6 +1699,7 @@ export class Daemon {
    */
   public gatewayReady(): void {
     this.sessionsStarted += 1;
+    this.startHearing();
     if (this.config.limits.catchUpMessages > 0) {
       const owed = this.store.oweCatchUp();
       if (owed > 0) {
@@ -1580,6 +1714,7 @@ export class Daemon {
    * left unfinished (the daemon stopped part-way through one) is still owed.
    */
   public gatewayResumed(): void {
+    this.startHearing();
     this.startCatchUp();
   }
 
@@ -1624,10 +1759,11 @@ export class Daemon {
       owed: { chatId: string; guildId: string | null; after: string };
       /** Fresh sessions so far when the page was requested. */
       started: number;
+      /** When the page was requested: it holds every message created before then. */
+      requestedAt: number;
       page: unknown[] | { failed: string };
     }> = [];
     const skipped: Array<{ ear: string; chatId: string }> = [];
-    const skippedAfter = new Map<string, string>();
     const started = this.sessionsStarted;
     for (const owed of this.store.owedCatchUps()) {
       if (this.closing) {
@@ -1638,15 +1774,16 @@ export class Daemon {
         this.store.settleCatchUp(owed.chatId);
       } else if (pages.length === this.config.limits.catchUpChats) {
         skipped.push({ ear, chatId: owed.chatId });
-        skippedAfter.set(owed.chatId, owed.after);
       } else {
         const requested = this.sessionsStarted;
+        const requestedAt = this.clock.now();
         try {
           const page = await this.rest.fetchMessages(owed.chatId, { limit });
           pages.push({
             ear,
             owed,
             started: requested,
+            requestedAt,
             page: Array.isArray(page) ? page : [],
           });
         } catch (error) {
@@ -1654,7 +1791,13 @@ export class Daemon {
             error instanceof RestError
               ? `Discord answered ${error.status}`
               : "Discord did not answer";
-          pages.push({ ear, owed, started: requested, page: { failed } });
+          pages.push({
+            ear,
+            owed,
+            started: requested,
+            requestedAt,
+            page: { failed },
+          });
         }
       }
     }
@@ -1678,19 +1821,23 @@ export class Daemon {
       }
       return false;
     };
-    // A read-back that leaves a chat short settles it all the same (the session is told of
-    // the gap), so the gap itself is kept, durably (#206): a promise's absence check reads
-    // it after a restart or a later run. Failed or skipped: everything after the anchor up
-    // to now (plus skew), since what came after the fresh session was heard live.
-    const until = snowflakeAt(this.clock.now() + READ_BACK_GAP_SKEW_MS);
-    const gapOf = (owed: { chatId: string; after: string }, reason: string) =>
-      this.store.addChatGap(owed.chatId, {
-        after: owed.after,
-        through: laterSnowflake(owed.after, until),
-        reason,
+    // What a page proves (#206): every message it could hold, created before it was
+    // requested, from just after where it began reading. A failed, skipped, turned-off or
+    // unrouted read-back proves nothing, so it writes nothing: absence stays unproven.
+    const proven = (
+      ear: string,
+      chatId: string,
+      from: bigint,
+      requestedAt: number,
+      source: string,
+    ) =>
+      this.store.addCoverage(ear, chatId, {
+        from: from.toString(),
+        through: (BigInt(snowflakeAt(requestedAt)) - 1n).toString(),
+        source,
       });
     try {
-      for (const { ear, owed, started: since, page } of pages) {
+      for (const { ear, owed, started: since, requestedAt, page } of pages) {
         if (!Array.isArray(page)) {
           run.chats.push({
             ear,
@@ -1702,25 +1849,31 @@ export class Daemon {
             chatId: owed.chatId,
             reason: page.failed,
           });
-          gapOf(owed, `read-back at ${run.at} failed: ${page.failed}`);
           settle(owed.chatId, since);
           continue;
         }
         const chat = this.readBack(owed, page, limit);
         if (chat.missing) {
-          // A full page that stopped short: the ids between are unread.
-          this.store.addChatGap(owed.chatId, {
-            after: chat.missing.after,
-            through: (BigInt(chat.missing.before) - 1n).toString(),
-            reason: `read-back at ${run.at} stopped short (a full page)`,
-          });
+          // A full page that stopped short proves only its own span: from its oldest
+          // message to when it was requested.
+          proven(
+            ear,
+            owed.chatId,
+            BigInt(chat.missing.before),
+            requestedAt,
+            "read-back (a full page, partial)",
+          );
+        } else {
+          // Complete: every message after the anchor, up to the request.
+          proven(
+            ear,
+            owed.chatId,
+            BigInt(owed.after) + 1n,
+            requestedAt,
+            "read-back (complete)",
+          );
         }
-        const settledNow = settle(owed.chatId, since);
-        if (settledNow && !chat.missing) {
-          // Complete: every message after its anchor was read, and what follows is live.
-          // Only this clears a recorded gap, and only above where it started reading.
-          this.store.coverChatGaps(owed.chatId, owed.after);
-        }
+        settle(owed.chatId, since);
         if (chat.read > 0 || chat.missing) {
           run.chats.push({ ear, chat });
         }
@@ -1731,22 +1884,11 @@ export class Daemon {
           truncated: chat.missing !== undefined,
         });
       }
-      // A gap older than any promise could be is no one's evidence any more.
-      this.store.pruneChatGaps(
-        snowflakeAt(
-          this.clock.now() -
-            LETTER_LIMITS.maxTtlSeconds * 1_000 -
-            READ_BACK_GAP_SKEW_MS,
-        ),
+      // Coverage older than any promise could reach back is no one's evidence any more.
+      this.store.pruneCoverage(
+        snowflakeAt(this.clock.now() - LETTER_LIMITS.maxTtlSeconds * 1_000),
       );
       for (const { chatId } of skipped) {
-        const after = skippedAfter.get(chatId);
-        if (after !== undefined) {
-          gapOf(
-            { chatId, after },
-            `read-back at ${run.at} skipped it (limits.catchUpChats)`,
-          );
-        }
         settle(chatId, started);
       }
     } finally {
@@ -4355,8 +4497,11 @@ export class Daemon {
       anchor: (chatId) => this.store.chatAnchor(chatId),
       messageAfter: (chatId, authorId, cursor) =>
         this.store.messageAfter(ear, chatId, authorId, cursor),
-      catchUpOwed: (chatId) => this.store.catchUpOwed(chatId),
-      readBackGap: (chatId, cursor) => this.readBackGap(chatId, cursor),
+      coverage: (chatId) => this.store.coverage(ear, chatId),
+      alwaysStored: (authorId) =>
+        authorId !== this.config.botUserId &&
+        trustOf(this.config, authorId) !== "ambient",
+      eventsPrunedBefore: () => this.store.eventsPrunedBefore(),
       schedule: (id) => {
         const schedule = this.store.wakes.schedule(id);
         return schedule
@@ -4368,18 +4513,6 @@ export class Daemon {
           : undefined;
       },
     };
-  }
-
-  /**
-   * Why `chatId`'s ledger may lack messages after `cursor`: a read-back gap the store kept
-   * (#206: failed, skipped, or a full page that stopped short) reaching past the cursor,
-   * until a later complete read-back covers it. Durable across restarts and later runs.
-   */
-  private readBackGap(chatId: string, cursor: string): string | null {
-    const gap = this.store.chatGapAfter(chatId, cursor);
-    return gap === undefined
-      ? null
-      : `ids after ${gap.after} through ${gap.through} may be unread: ${gap.reason}`;
   }
 
   /**
@@ -7321,6 +7454,9 @@ export class Daemon {
    */
   public async shutdown(drainMs = 10_000): Promise<{ drained: boolean }> {
     this.closing = true;
+    // A stopped daemon hears nothing: live hearing ends now (#206).
+    this.hearingSince = undefined;
+    this.stopHearing();
     this.logger.log("info", "daemon.draining", {
       inFlight: this.inFlight.size,
     });

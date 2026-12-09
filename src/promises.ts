@@ -107,14 +107,17 @@ export interface EvidenceReader {
   anchor(chatId: string): string | null;
   /** The newest message `authorId` sent in the chat with an id after `cursor`, in source order. */
   messageAfter(chatId: string, authorId: string, cursor: string): string | null;
-  /** Whether the chat owes a read-back (a fresh Gateway session): the ledger may lack messages. */
-  catchUpOwed(chatId: string): boolean;
   /**
-   * Why this chat's ledger may lack messages after `cursor`: a durable read-back gap (its
-   * history failed, it was skipped, or a full page stopped short) not yet covered by a
-   * later complete read-back. Null when there is none.
+   * The chat's proven coverage for this ear (#206): id ranges every message of which the
+   * ledger admitted or refused. `through` null is live hearing still open.
    */
-  readBackGap(chatId: string, cursor: string): string | null;
+  coverage(
+    chatId: string,
+  ): Array<{ from: string; through: string | null; source: string }>;
+  /** Whether frond-ear keeps every message `authorId` sends (principals and peer agents). */
+  alwaysStored(authorId: string): boolean;
+  /** The latest retention cutoff (ms) the event prune used: rows before it may be gone. */
+  eventsPrunedBefore(): number;
   schedule(
     id: number,
   ): { ear: string; setter: string; state: ScheduleState } | undefined;
@@ -156,6 +159,90 @@ const SCHEDULE_STATES: readonly ScheduleState[] = [
   "failed",
 ];
 
+/**
+ * How far before an observation live hearing is trusted to have delivered: a message
+ * created in the last few seconds may still be in flight (#206).
+ */
+export const LIVE_TAIL_MS = 5_000;
+
+/** The newest id an observation at `now` speaks for: everything created before now - tail. */
+export function horizonId(now: number): string {
+  const lowest = BigInt(snowflakeAt(now - LIVE_TAIL_MS));
+  return (lowest > 0n ? lowest - 1n : 0n).toString();
+}
+
+/**
+ * The first id range in [lo, hi] no row covers, or null when the rows cover all of it.
+ * Ranges are inclusive; an open row (`through` null) covers through `open`.
+ */
+export function firstHole(
+  rows: ReadonlyArray<{ from: string; through: string | null }>,
+  lo: bigint,
+  hi: bigint,
+  open: bigint,
+): [bigint, bigint] | null {
+  const ranges = rows
+    .map(
+      (row) =>
+        [
+          BigInt(row.from),
+          row.through === null ? open : BigInt(row.through),
+        ] as const,
+    )
+    .filter(([from, through]) => through >= from)
+    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  let need = lo;
+  for (const [from, through] of ranges) {
+    if (need > hi) {
+      return null;
+    }
+    if (from > need) {
+      return [need, from - 1n < hi ? from - 1n : hi];
+    }
+    if (through + 1n > need) {
+      need = through + 1n;
+    }
+  }
+  return need > hi ? null : [need, hi];
+}
+
+/**
+ * Why absence of `author` in `chat` after `cursor` can't be shown at `reader.now`, or null
+ * when it can. Absence is shown only by positive proof (#206), so every path that proves
+ * nothing (a read-back that failed, was skipped or is turned off, an unrouted span, a
+ * restart, a path nobody thought of) leaves a hole and reads unknown:
+ * - the daemon's clock is past Discord's epoch (ids can be placed in time);
+ * - frond-ear keeps every message the author sends (a principal or peer agent; it refuses
+ *   its own and unlisted bots' messages, so their absence can't be read);
+ * - no event from after the promise was made can have been pruned;
+ * - the chat's proven coverage spans every id after the cursor through the horizon (now
+ *   less `LIVE_TAIL_MS`) with no hole.
+ */
+export function proveAbsence(
+  reader: EvidenceReader,
+  chat: string,
+  author: string,
+  cursor: string,
+  issuedAt: number,
+): string | null {
+  if (snowflakeAt(reader.now - LIVE_TAIL_MS) === "0") {
+    return "the daemon's clock is before Discord's epoch, so ids can't be placed in time";
+  }
+  if (!reader.alwaysStored(author)) {
+    return `frond-ear doesn't keep every message author ${author} sends (only principals' and peer agents' are kept whatever they are), so their absence can't be read`;
+  }
+  const pruned = reader.eventsPrunedBefore();
+  if (pruned > issuedAt) {
+    return `events from after the promise was made may have been pruned (retention cut at ${iso(pruned)})`;
+  }
+  const lo = BigInt(cursor) + 1n;
+  const hi = BigInt(horizonId(reader.now));
+  const hole = firstHole(reader.coverage(chat), lo, hi, hi);
+  return hole === null
+    ? null
+    : `nothing proves frond-ear heard chat ${chat} for ear ${reader.ear} from id ${hole[0]} through ${hole[1]} (no live hearing or complete read-back covers it)`;
+}
+
 /** The built-in checks. Each reads only the owner's ear's own ledger. */
 export const BUILTIN_CHECKS: Readonly<Record<string, SettleCheck>> = {
   /**
@@ -165,9 +252,8 @@ export const BUILTIN_CHECKS: Readonly<Record<string, SettleCheck>> = {
    * could give a message created then, and afterwards counts only messages whose ids come
    * after it. A message from before the promise that a reconnect's read-back admits later
    * has an id before the cursor, so it is excluded. A chat the ear doesn't route is not this
-   * promise's evidence (unknown); a chat that owes a read-back, or whose last read-back
-   * failed or left a gap past the cursor, can't show absence (unknown), though a message
-   * found after the cursor still shows presence.
+   * promise's evidence (unknown). A message found after the cursor shows presence. Absence
+   * needs positive proof (#206): `proveAbsence`; anything short of it is unknown.
    */
   room_message: {
     expects: ["present", "absent"],
@@ -212,27 +298,28 @@ export const BUILTIN_CHECKS: Readonly<Record<string, SettleCheck>> = {
           cursor,
         };
       }
-      if (baseline !== undefined && reader.catchUpOwed(chat)) {
+      if (baseline === undefined) {
+        // At issue the window is empty by definition: the cursor is now.
+        return { ok: true, value: "absent", source, at: reader.now, cursor };
+      }
+      const unproven = proveAbsence(reader, chat, author, cursor, baseline.at);
+      if (unproven !== null) {
         return {
           ok: false,
-          why: `chat ${chat} owes a read-back since a fresh Gateway session: absence after the cursor can't be shown yet`,
+          why: `absence can't be shown: ${unproven}`,
           source,
           at: reader.now,
           cursor,
         };
       }
-      const gap =
-        baseline === undefined ? null : reader.readBackGap(chat, cursor);
-      if (gap !== null) {
-        return {
-          ok: false,
-          why: `chat ${chat}'s ledger may lack messages after the cursor (${gap}): absence can't be shown`,
-          source,
-          at: reader.now,
-          cursor,
-        };
-      }
-      return { ok: true, value: "absent", source, at: reader.now, cursor };
+      return {
+        ok: true,
+        value: "absent",
+        detail: `heard through id ${horizonId(reader.now)}`,
+        source,
+        at: reader.now,
+        cursor,
+      };
     },
   },
   /**

@@ -987,18 +987,11 @@ function newerSnowflake(a: string, b: string): string {
   return `(length(${a}) > length(${b}) OR (length(${a}) = length(${b}) AND ${a} > ${b}))`;
 }
 
-/** A read-back gap (#206): ids after `after` through `through` may be missing from the ledger. */
-export interface ChatGap {
-  id: number;
-  chatId: string;
-  after: string;
-  through: string;
-  reason: string;
-  recordedAt: number;
-}
+/** Coverage rows kept per ear and chat; past it the oldest closed ones go (#206). */
+export const COVERAGE_KEPT = 64;
 
-/** Gaps kept per chat before they merge into one hull. */
-export const CHAT_GAPS_KEPT = 16;
+/** runtime_state key: the latest cutoff the event prune used (#206). */
+const EVENTS_PRUNED_BEFORE = "events.pruned_before";
 
 export class EventStore {
   private readonly database: DatabaseSync;
@@ -1206,15 +1199,17 @@ export class EventStore {
         catch_up_after TEXT,
         updated_at INTEGER NOT NULL
       );
-      CREATE TABLE IF NOT EXISTS chat_gaps (
+      CREATE TABLE IF NOT EXISTS chat_coverage (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ear TEXT NOT NULL,
         chat_id TEXT NOT NULL,
-        after_id TEXT NOT NULL,
-        through_id TEXT NOT NULL,
-        reason TEXT NOT NULL,
-        recorded_at INTEGER NOT NULL
+        from_id TEXT NOT NULL,
+        through_id TEXT,
+        source TEXT NOT NULL,
+        opened_at INTEGER NOT NULL,
+        closed_at INTEGER
       );
-      CREATE INDEX IF NOT EXISTS chat_gaps_chat ON chat_gaps (chat_id);
+      CREATE INDEX IF NOT EXISTS chat_coverage_chat ON chat_coverage (ear, chat_id);
       CREATE TABLE IF NOT EXISTS counters (
         name TEXT PRIMARY KEY,
         value INTEGER NOT NULL
@@ -1889,111 +1884,156 @@ export class EventStore {
       .run(chatId);
   }
 
-  // ---- read-back gaps: what the ledger may lack (#206) ------------------------
+  // ---- coverage: what the ledger is proven to hold (#206) ---------------------
 
   /**
-   * Records that a read-back left a chat's ids after `after` through `through` (snowflakes,
-   * source order) possibly unread: its history failed, it was skipped, or a full page
-   * stopped short. Durable, so a restart or a later run can't forget it. Overlapping or
-   * touching gaps merge into their hull; past `CHAT_GAPS_KEPT` per chat, all of a chat's
-   * gaps merge into one (a superset: conservative, never smaller).
+   * A range of a chat's message ids (inclusive, source order) proven heard for `ear`:
+   * every message created in it was admitted or refused by the ledger. `source` names the
+   * proof (a complete read-back, a read-back's partial page). Only proofs are written;
+   * anything not covered is a hole, so a path that proves nothing fails closed.
    */
-  public addChatGap(
+  public addCoverage(
+    ear: string,
     chatId: string,
-    gap: { after: string; through: string; reason: string },
+    range: { from: string; through: string; source: string },
   ): void {
-    if (BigInt(gap.through) <= BigInt(gap.after)) {
+    if (BigInt(range.through) < BigInt(range.from)) {
       return;
     }
+    const now = this.clock.now();
     this.transaction(() => {
-      const rows = this.chatGaps(chatId);
-      let after = BigInt(gap.after);
-      let through = BigInt(gap.through);
-      const reasons = [gap.reason];
-      const absorbed: number[] = [];
-      const overlaps = (row: ChatGap) =>
-        BigInt(row.after) <= through + 1n && BigInt(row.through) + 1n >= after;
-      const merge = (row: ChatGap) => {
-        after = BigInt(row.after) < after ? BigInt(row.after) : after;
-        through = BigInt(row.through) > through ? BigInt(row.through) : through;
-        reasons.push(row.reason);
-        absorbed.push(row.id);
-      };
-      // Repeat until stable: a widened hull can reach another gap.
-      for (let changed = true; changed; ) {
-        changed = false;
-        for (const row of rows) {
-          if (!absorbed.includes(row.id) && overlaps(row)) {
-            merge(row);
-            changed = true;
-          }
-        }
-      }
-      if (rows.length - absorbed.length + 1 > CHAT_GAPS_KEPT) {
-        for (const row of rows) {
-          if (!absorbed.includes(row.id)) merge(row);
-        }
-      }
-      const drop = this.database.prepare("DELETE FROM chat_gaps WHERE id = ?");
-      for (const id of absorbed) drop.run(id);
       this.database
         .prepare(
-          `INSERT INTO chat_gaps (chat_id, after_id, through_id, reason, recorded_at)
-           VALUES (?, ?, ?, ?, ?)`,
+          `INSERT INTO chat_coverage (ear, chat_id, from_id, through_id, source, opened_at,
+             closed_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
         )
-        .run(
-          chatId,
-          after.toString(),
-          through.toString(),
-          [...new Set(reasons)].join("; ").slice(0, 500),
-          this.clock.now(),
-        );
+        .run(ear, chatId, range.from, range.through, range.source, now, now);
+      this.capCoverage(ear, chatId);
     });
   }
 
   /**
-   * A complete read-back of `chatId` read every message with an id after `from`: what any
-   * gap held above `from` is covered. A gap wholly above it goes; one straddling it keeps
-   * only its part through `from`. Only a complete read-back calls this, never a partial one.
+   * Opens live hearing of `chatId` for `ear` from id `from`, unless it is open already.
+   * An open row covers through the observation horizon until it is closed.
    */
-  public coverChatGaps(chatId: string, from: string): number {
-    const covered = BigInt(from);
+  public openHearing(ear: string, chatId: string, from: string): boolean {
     return this.transaction(() => {
-      let changed = 0;
-      for (const row of this.chatGaps(chatId)) {
-        if (BigInt(row.through) <= covered) {
-          continue;
-        }
-        changed += 1;
-        if (BigInt(row.after) >= covered) {
+      const open = this.database
+        .prepare(
+          `SELECT 1 AS open FROM chat_coverage
+            WHERE ear = ? AND chat_id = ? AND through_id IS NULL`,
+        )
+        .get(ear, chatId);
+      if (open !== undefined) {
+        return false;
+      }
+      this.database
+        .prepare(
+          `INSERT INTO chat_coverage (ear, chat_id, from_id, through_id, source, opened_at)
+           VALUES (?, ?, ?, NULL, 'live', ?)`,
+        )
+        .run(ear, chatId, from, this.clock.now());
+      this.capCoverage(ear, chatId);
+      return true;
+    });
+  }
+
+  /** Open live-hearing rows: `{ear, chatId, from}`. */
+  public openHearings(): Array<{ ear: string; chatId: string; from: string }> {
+    return this.database
+      .prepare(
+        `SELECT ear, chat_id AS chatId, from_id AS "from" FROM chat_coverage
+          WHERE through_id IS NULL ORDER BY id`,
+      )
+      .all() as Array<{ ear: string; chatId: string; from: string }>;
+  }
+
+  /**
+   * Ends live hearing of the rows `which` picks (all when omitted) at id `through`
+   * (each row's own when `through` is a function). A row that would end before it began
+   * proves nothing and goes.
+   */
+  public closeHearing(
+    through: string | ((row: { ear: string; chatId: string }) => string),
+    which?: (row: { ear: string; chatId: string }) => boolean,
+  ): number {
+    const now = this.clock.now();
+    return this.transaction(() => {
+      let closed = 0;
+      const rows = this.database
+        .prepare(
+          `SELECT id, ear, chat_id AS chatId, from_id AS "from" FROM chat_coverage
+            WHERE through_id IS NULL`,
+        )
+        .all() as Array<{
+        id: number;
+        ear: string;
+        chatId: string;
+        from: string;
+      }>;
+      for (const row of rows) {
+        if (which && !which(row)) continue;
+        const end = typeof through === "function" ? through(row) : through;
+        if (BigInt(end) < BigInt(row.from)) {
           this.database
-            .prepare("DELETE FROM chat_gaps WHERE id = ?")
+            .prepare("DELETE FROM chat_coverage WHERE id = ?")
             .run(row.id);
         } else {
           this.database
-            .prepare("UPDATE chat_gaps SET through_id = ? WHERE id = ?")
-            .run(from, row.id);
+            .prepare(
+              "UPDATE chat_coverage SET through_id = ?, closed_at = ? WHERE id = ?",
+            )
+            .run(end, now, row.id);
         }
+        closed += 1;
       }
-      return changed;
+      return closed;
     });
   }
 
-  /**
-   * Forgets gaps that end at or before `before` (a snowflake): no live promise's cursor can
-   * be that old, since a promise lives at most a letter's 7 days. Returns how many went.
-   */
-  public pruneChatGaps(before: string): number {
+  /** A chat's coverage for `ear`: closed ranges, and an open one with `through` null. */
+  public coverage(
+    ear: string,
+    chatId: string,
+  ): Array<{ from: string; through: string | null; source: string }> {
+    return this.database
+      .prepare(
+        `SELECT from_id AS "from", through_id AS through, source FROM chat_coverage
+          WHERE ear = ? AND chat_id = ? ORDER BY id`,
+      )
+      .all(ear, chatId) as Array<{
+      from: string;
+      through: string | null;
+      source: string;
+    }>;
+  }
+
+  /** Past `COVERAGE_KEPT` rows per chat, the oldest closed ones go: less proof, never more. */
+  private capCoverage(ear: string, chatId: string): void {
+    this.database
+      .prepare(
+        `DELETE FROM chat_coverage WHERE id IN (
+           SELECT id FROM chat_coverage WHERE ear = ? AND chat_id = ?
+              AND through_id IS NOT NULL
+            ORDER BY id DESC LIMIT -1 OFFSET ?)`,
+      )
+      .run(ear, chatId, COVERAGE_KEPT);
+  }
+
+  /** Forgets closed coverage that ends at or before id `before`: no promise reaches back there. */
+  public pruneCoverage(before: string): number {
     const limit = BigInt(before);
     return this.transaction(() => {
       let gone = 0;
       const rows = this.database
-        .prepare("SELECT id, through_id AS through FROM chat_gaps")
+        .prepare(
+          "SELECT id, through_id AS through FROM chat_coverage WHERE through_id IS NOT NULL",
+        )
         .all() as Array<{ id: number; through: string }>;
       for (const row of rows) {
         if (BigInt(row.through) <= limit) {
           this.database
-            .prepare("DELETE FROM chat_gaps WHERE id = ?")
+            .prepare("DELETE FROM chat_coverage WHERE id = ?")
             .run(row.id);
           gone += 1;
         }
@@ -2002,21 +2042,10 @@ export class EventStore {
     });
   }
 
-  /** A chat's recorded read-back gaps, oldest first. */
-  public chatGaps(chatId: string): ChatGap[] {
-    return this.database
-      .prepare(
-        `SELECT id, chat_id AS chatId, after_id AS after, through_id AS through, reason,
-                recorded_at AS recordedAt
-           FROM chat_gaps WHERE chat_id = ? ORDER BY id`,
-      )
-      .all(chatId) as unknown as ChatGap[];
-  }
-
-  /** The first recorded gap of `chatId` that reaches an id after `cursor`, or undefined. */
-  public chatGapAfter(chatId: string, cursor: string): ChatGap | undefined {
-    const after = BigInt(cursor);
-    return this.chatGaps(chatId).find((row) => BigInt(row.through) > after);
+  /** The latest retention cutoff the event prune has used (ms), or 0: rows before it may be gone. */
+  public eventsPrunedBefore(): number {
+    const value = Number(this.runtimeState(EVENTS_PRUNED_BEFORE) ?? 0);
+    return Number.isFinite(value) ? value : 0;
   }
 
   public recordDmChannel(channelId: string, userId: string): void {
@@ -4606,6 +4635,10 @@ export class EventStore {
   public prune(retentionMs: number): number {
     const cutoff = this.clock.now() - retentionMs;
     return this.transaction(() => {
+      // Kept first: a promise's absence check reads it to know events may be gone (#206).
+      if (cutoff > this.eventsPrunedBefore()) {
+        this.setRuntimeState(EVENTS_PRUNED_BEFORE, String(cutoff));
+      }
       const events = Number(
         this.database
           .prepare(

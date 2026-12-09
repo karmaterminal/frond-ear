@@ -742,8 +742,9 @@ test("promise: a settle check reads and never writes: the store refuses a check'
       anchor: (chat) => h.store.chatAnchor(chat),
       messageAfter: (chat, author, cursor) =>
         h.store.messageAfter("scribe", chat, author, cursor),
-      catchUpOwed: (chat) => h.store.catchUpOwed(chat),
-      readBackGap: () => null,
+      coverage: (chat) => h.store.coverage("scribe", chat),
+      alwaysStored: () => true,
+      eventsPrunedBefore: () => h.store.eventsPrunedBefore(),
       schedule: (scheduleId) => h.store.wakes.schedule(scheduleId),
     };
     const before = storeHash(h);
@@ -1091,7 +1092,7 @@ test("promise: room_message counts by source order: a pre-promise message a reco
     assert.match(
       wake.content,
       new RegExp(
-        `- line 1: broken · room_message expected present · observed absent · baseline absent`,
+        `- line 1: broken · room_message expected present · observed absent \\(heard through id \\d+\\) · baseline absent`,
         "u",
       ),
       "figs's pre-promise message, read back late, is not fresh evidence",
@@ -1121,42 +1122,7 @@ test("promise: room_message counts by source order: a pre-promise message a reco
   }
 });
 
-test("promise: room_message reads unknown, not absent, when its chat's read-back after a reconnect failed", async () => {
-  const h = harness(testConfig(), { now: T, history: historyOf({}) });
-  try {
-    const shim = h.attach("scribe", { sessionId: A });
-    const early = message({
-      id: sf(T - HOUR),
-      channel_id: ROOM,
-      author: { id: AMBIENT, username: "someone" },
-    });
-    assert.equal(h.daemon.ingest(early), "inserted");
-    const id = await make(h, shim);
-    // A fresh Gateway session, and the room's history can't be read. The read-back still
-    // settles the chat (the session is told of the gap), so the gap is the evidence.
-    h.timers.advance(MINUTE);
-    h.daemon.gatewayReady();
-    await settled();
-    assert.equal(
-      h.store.catchUpOwed(ROOM),
-      false,
-      "a failed read-back settles",
-    );
-    h.timers.advance(10 * MINUTE);
-    assert.match(
-      lastPromiseWake(shim).content,
-      new RegExp(
-        `- line 1: unknown · room_message expected present · observed unreadable: chat ${ROOM}'s ledger may lack messages after the cursor \\(ids after \\d+ through \\d+ may be unread: read-back at .* failed: Discord did not answer\\): absence can't be shown`,
-        "u",
-      ),
-    );
-    assert.equal(row(h, id).state, "fired");
-  } finally {
-    h.dispose();
-  }
-});
-
-// ---- read-back gaps are durable: a restart or a later run can't turn unknown into absent ----
+// ---- absence needs positive proof: coverage, never the lack of a recorded gap ----
 
 const ABSENT_LINE = {
   claim: "figs has not answered yet",
@@ -1178,46 +1144,74 @@ function wakeFor(shim: Shim, id: number) {
   return event;
 }
 
-const UNKNOWN_GAP = new RegExp(
-  `- line 1: unknown · room_message expected absent · observed unreadable: chat ${ROOM}'s ledger may lack messages after the cursor`,
+/** Line 1's held? verdict in a promise wake. */
+function verdict(content: string): string {
+  const found = /- line 1: (\w+) ·/u.exec(content)?.[1];
+  assert.ok(found, content);
+  return found;
+}
+
+const UNKNOWN_HOLE = new RegExp(
+  `- line 1: unknown · room_message expected absent · observed unreadable: absence can't be shown: nothing proves frond-ear heard chat ${ROOM} for ear scribe from id \\d+ through \\d+`,
   "u",
 );
 const SATISFIED_ABSENT =
-  /- line 1: satisfied · room_message expected absent · observed absent/u;
+  /- line 1: satisfied · room_message expected absent · observed absent \(heard through id \d+\)/u;
+
+/** The scribe ear with ROOM taken out of its channels: ROOM is unrouted. */
+function withoutRoom(limits: Record<string, number> = {}): Config {
+  return testConfig({
+    ears: {
+      scribe: {
+        target: "claude-channel",
+        dms: true,
+        attachCanary: false,
+        channels: {
+          [CHANNEL]: { mode: "mentions" },
+          [SILENT]: { mode: "silent" },
+        },
+      },
+    },
+    limits,
+  });
+}
 
 /**
- * Daemon generations on one store file: `next` stops the current daemon and closes its
- * store, then opens the same file in a new daemon at the same time (a restart).
+ * Daemon generations on one store file. `restart` stops the current daemon and closes its
+ * store, then opens the same file in a new daemon at the same time; `crash` closes the store
+ * without stopping the daemon first (nothing it would record at a stop is recorded).
  */
-function generations(config: Config) {
+function generations(config: Config, start = T) {
   const all: H[] = [];
   let history: Record<string, DiscordMessage[]> = {};
-  const first = harness(config, {
-    now: T,
-    history: (chat, limit) => historyOf(history)(chat, limit),
-  });
+  const read = (chat: string, limit: number) => historyOf(history)(chat, limit);
+  const first = harness(config, { now: start, history: read });
   all.push(first);
   const path = join(first.directory, "ear.db");
+  const next = (stop: boolean): H => {
+    const previous = all[all.length - 1]!;
+    if (stop) {
+      previous.daemon.shutdown();
+    }
+    previous.store.close();
+    const opened = harness(config, {
+      path,
+      now: previous.clock.now(),
+      history: read,
+    });
+    all.push(opened);
+    return opened;
+  };
   return {
     path,
     get h(): H {
       return all[all.length - 1]!;
     },
-    setHistory(next: Record<string, DiscordMessage[]>) {
-      history = next;
+    setHistory(value: Record<string, DiscordMessage[]>) {
+      history = value;
     },
-    restart(): H {
-      const previous = all[all.length - 1]!;
-      previous.daemon.shutdown();
-      previous.store.close();
-      const next = harness(config, {
-        path,
-        now: previous.clock.now(),
-        history: (chat, limit) => historyOf(history)(chat, limit),
-      });
-      all.push(next);
-      return next;
-    },
+    restart: () => next(true),
+    crash: () => next(false),
     dispose() {
       const last = all[all.length - 1]!;
       try {
@@ -1249,170 +1243,441 @@ function ambientAt(ms: number, chat = ROOM): DiscordMessage {
   });
 }
 
-test("promise gap: a failed read-back stays unknown across a daemon restart", async () => {
-  const g = generations(testConfig());
+/** The Gateway closed, where the build knows how to say so (an older one has no hook). */
+function gatewayClosed(h: H): void {
+  (h.daemon as unknown as { gatewayClosed?: () => void }).gatewayClosed?.();
+}
+
+test("promise coverage: 🕯's control: with catchUpMessages 0 a fresh READY reads nothing back, so absence after a restart is unknown", async () => {
+  const g = generations(testConfig({ limits: { catchUpMessages: 0 } }));
   try {
-    const first = g.h;
-    let shim = first.attach("scribe", { sessionId: A });
-    const anchor = early();
-    assert.equal(first.daemon.ingest(anchor), "inserted");
-    const id = await make(first, shim, {
+    let shim = g.h.attach("scribe", { sessionId: A });
+    assert.equal(g.h.daemon.ingest(early()), "inserted");
+    const id = await make(g.h, shim, {
       assumed: [ABSENT_LINE],
       in_seconds: 1200,
     });
-    first.timers.advance(MINUTE);
-    first.daemon.gatewayReady(); // ROOM's history is unavailable: the read-back fails
+    g.h.timers.advance(MINUTE);
+    const next = g.restart();
+    shim = next.attach("scribe", { sessionId: A });
+    next.daemon.gatewayReady(); // nothing owed, nothing read: no proof of the minute before
+    await settled();
+    next.timers.advance(20 * MINUTE);
+    assert.match(wakeFor(shim, id).content, UNKNOWN_HOLE);
+  } finally {
+    g.dispose();
+  }
+});
+
+test("promise coverage: a temporary unroute then rebind leaves the unrouted span unproven: unknown", async () => {
+  const g = generations(testConfig(), T - 10 * MINUTE);
+  try {
+    let shim = g.h.attach("scribe", { sessionId: A });
+    const anchor = early();
+    assert.equal(g.h.daemon.ingest(anchor), "inserted");
+    g.setHistory({ [ROOM]: [anchor] });
+    g.h.daemon.gatewayReady();
+    await settled();
+    g.h.timers.advance(10 * MINUTE);
+    const id = await make(g.h, shim, {
+      assumed: [ABSENT_LINE],
+      in_seconds: 1800,
+    });
+    // Across a restart, the READY's complete read-back proves the seam: no hole yet.
+    const next = g.restart();
+    shim = next.attach("scribe", { sessionId: A });
+    next.daemon.gatewayReady();
+    await settled();
+    next.timers.advance(2 * MINUTE);
+    next.daemon.reloadConfig(withoutRoom()); // ROOM unrouted: nothing there is kept
+    next.timers.advance(3 * MINUTE);
+    next.daemon.reloadConfig(testConfig()); // rebound: heard again from now
+    next.timers.advance(25 * MINUTE);
+    assert.match(wakeFor(shim, id).content, UNKNOWN_HOLE);
+  } finally {
+    g.dispose();
+  }
+});
+
+test("promise coverage: continuous live hearing from issue to observation proves absence; so does a restart stitched by READY's complete read-back", async () => {
+  const g = generations(testConfig(), T - 10 * MINUTE);
+  try {
+    let shim = g.h.attach("scribe", { sessionId: A });
+    const anchor = early();
+    assert.equal(g.h.daemon.ingest(anchor), "inserted");
+    g.setHistory({ [ROOM]: [anchor] });
+    g.h.daemon.gatewayReady();
+    await settled();
+    g.h.timers.advance(10 * MINUTE);
+    const live = await make(g.h, shim, {
+      idem_key: "live",
+      assumed: [ABSENT_LINE],
+      in_seconds: 600,
+    });
+    const stitched = await make(g.h, shim, {
+      idem_key: "stitched",
+      assumed: [ABSENT_LINE],
+      in_seconds: 1800,
+    });
+    g.h.timers.advance(10 * MINUTE);
+    assert.match(wakeFor(shim, live).content, SATISFIED_ABSENT);
+
+    const next = g.restart();
+    shim = next.attach("scribe", { sessionId: A });
+    next.daemon.gatewayReady(); // reads back from the anchor: proves the restart's seam
+    await settled();
+    next.timers.advance(20 * MINUTE);
+    assert.match(wakeFor(shim, stitched).content, SATISFIED_ABSENT);
+  } finally {
+    g.dispose();
+  }
+});
+
+test("promise coverage: absence is unknown for an author frond-ear doesn't always keep, and once events after the promise may have been pruned", async () => {
+  const g = generations(testConfig(), T - 10 * MINUTE);
+  try {
+    const shim = g.h.attach("scribe", { sessionId: A });
+    const anchor = early();
+    assert.equal(g.h.daemon.ingest(anchor), "inserted");
+    g.setHistory({ [ROOM]: [anchor] });
+    g.h.daemon.gatewayReady();
+    await settled();
+    g.h.timers.advance(10 * MINUTE);
+    const ambient = await make(g.h, shim, {
+      idem_key: "ambient",
+      assumed: [
+        {
+          ...ABSENT_LINE,
+          settle: { ...ABSENT_LINE.settle, author_id: AMBIENT },
+        },
+      ],
+      in_seconds: 600,
+    });
+    const pruned = await make(g.h, shim, {
+      idem_key: "pruned",
+      assumed: [ABSENT_LINE],
+      in_seconds: 1200,
+    });
+    g.h.timers.advance(10 * MINUTE);
+    assert.match(
+      wakeFor(shim, ambient).content,
+      /- line 1: unknown · room_message expected absent · observed unreadable: absence can't be shown: frond-ear doesn't keep every message author \d+ sends/u,
+    );
+    g.h.daemon.reloadConfig(testConfig({ limits: { retentionMs: 60_000 } }));
+    g.h.timers.advance(10 * MINUTE);
+    assert.match(
+      wakeFor(shim, pruned).content,
+      /- line 1: unknown · room_message expected absent · observed unreadable: absence can't be shown: events from after the promise was made may have been pruned/u,
+    );
+  } finally {
+    g.dispose();
+  }
+});
+
+test("promise coverage: a failed read-back proves nothing: unknown across a daemon restart", async () => {
+  const g = generations(testConfig());
+  try {
+    let shim = g.h.attach("scribe", { sessionId: A });
+    assert.equal(g.h.daemon.ingest(early()), "inserted");
+    const id = await make(g.h, shim, {
+      assumed: [ABSENT_LINE],
+      in_seconds: 1200,
+    });
+    g.h.timers.advance(MINUTE);
+    g.h.daemon.gatewayReady(); // ROOM's history is unavailable: the read-back fails
     await settled();
     assert.equal(
-      first.store.catchUpOwed(ROOM),
+      g.h.store.catchUpOwed(ROOM),
       false,
       "a failed read-back settles",
     );
-    assert.equal(
-      first.store.chatGaps(ROOM)[0]?.after,
-      anchor.id,
-      "but its gap is kept",
-    );
-
-    const second = g.restart();
-    shim = second.attach("scribe", { sessionId: A });
-    second.timers.advance(20 * MINUTE);
-    assert.match(wakeFor(shim, id).content, UNKNOWN_GAP);
-    assert.doesNotMatch(wakeFor(shim, id).content, SATISFIED_ABSENT);
+    const next = g.restart();
+    shim = next.attach("scribe", { sessionId: A });
+    next.daemon.gatewayReady(); // fails again; live hearing alone can't reach back
+    await settled();
+    next.timers.advance(20 * MINUTE);
+    assert.match(wakeFor(shim, id).content, UNKNOWN_HOLE);
   } finally {
     g.dispose();
   }
 });
 
-test("promise gap: a chat the read-back skipped (limits.catchUpChats) stays unknown across a daemon restart", async () => {
+test("promise coverage: a chat the read-back skipped (limits.catchUpChats) proves nothing: unknown across a daemon restart", async () => {
   const g = generations(testConfig({ limits: { catchUpChats: 1 } }));
   try {
-    const first = g.h;
-    let shim = first.attach("scribe", { sessionId: A });
-    assert.equal(first.daemon.ingest(early()), "inserted");
+    let shim = g.h.attach("scribe", { sessionId: A });
+    assert.equal(g.h.daemon.ingest(early()), "inserted");
     // A more recently active chat takes the one read-back slot; ROOM is skipped.
     const busier = ambientAt(T - 30 * MINUTE, SILENT);
-    assert.equal(first.daemon.ingest(busier), "inserted");
+    assert.equal(g.h.daemon.ingest(busier), "inserted");
     g.setHistory({ [SILENT]: [busier], [ROOM]: [early()] });
-    const id = await make(first, shim, {
+    const id = await make(g.h, shim, {
       assumed: [ABSENT_LINE],
       in_seconds: 1200,
     });
-    first.timers.advance(MINUTE);
-    first.daemon.gatewayReady();
+    g.h.timers.advance(MINUTE);
+    g.h.daemon.gatewayReady();
     await settled();
     assert.deepEqual(
-      first.rest.calls.map((call) => call.channelId),
+      g.h.rest.calls.map((call) => call.channelId),
       [SILENT],
       "only the busier chat was read",
     );
-
-    const second = g.restart();
-    shim = second.attach("scribe", { sessionId: A });
-    second.timers.advance(20 * MINUTE);
-    assert.match(wakeFor(shim, id).content, UNKNOWN_GAP);
+    const next = g.restart();
+    shim = next.attach("scribe", { sessionId: A });
+    next.timers.advance(20 * MINUTE);
+    assert.match(wakeFor(shim, id).content, UNKNOWN_HOLE);
   } finally {
     g.dispose();
   }
 });
 
-test("promise gap: a truncated read-back stays unknown across a restart, and a later complete run that starts above the gap can't clear it", async () => {
+test("promise coverage: a truncated read-back proves only its page: unknown across a restart, and a later complete run from the moved anchor can't fill the hole", async () => {
   const g = generations(testConfig({ limits: { catchUpMessages: 2 } }));
   try {
-    const first = g.h;
-    let shim = first.attach("scribe", { sessionId: A });
+    let shim = g.h.attach("scribe", { sessionId: A });
     const anchor = early();
-    assert.equal(first.daemon.ingest(anchor), "inserted");
-    const late = await make(first, shim, {
+    assert.equal(g.h.daemon.ingest(anchor), "inserted");
+    const late = await make(g.h, shim, {
       idem_key: "late",
       assumed: [ABSENT_LINE],
       in_seconds: 3600,
     });
     // Three messages after the promise while the Gateway session was down; a page holds two.
-    first.timers.advance(4 * MINUTE);
+    g.h.timers.advance(4 * MINUTE);
     const after = [1, 2, 3].map((n) => ambientAt(T + n * MINUTE));
     g.setHistory({ [ROOM]: [anchor, ...after] });
-    first.daemon.gatewayReady();
+    g.h.daemon.gatewayReady();
     await settled();
-    const gaps = first.store.chatGaps(ROOM);
-    assert.equal(gaps.length, 1, "the full page's gap is recorded");
-    assert.equal(gaps[0]!.after, anchor.id);
-    assert.equal(gaps[0]!.through, (BigInt(after[1]!.id) - 1n).toString());
-    // A promise made after the gap has its cursor past it.
-    const fresh = await make(first, shim, {
+    assert.ok(
+      g.h.store
+        .coverage("scribe", ROOM)
+        .some(
+          (row) => row.from === after[1]!.id && /partial/u.test(row.source),
+        ),
+      "the page proves only from its oldest message",
+    );
+    // A promise made after the hole has its cursor past it.
+    const fresh = await make(g.h, shim, {
       idem_key: "fresh",
       assumed: [ABSENT_LINE],
       in_seconds: 600,
     });
-
     let next = g.restart();
     shim = next.attach("scribe", { sessionId: A });
+    next.daemon.gatewayReady(); // complete from the anchor (now the newest read back)
+    await settled();
     next.timers.advance(10 * MINUTE);
-    assert.match(
-      wakeFor(shim, fresh).content,
-      SATISFIED_ABSENT,
-      "a gap below a promise's cursor is not its concern",
-    );
+    assert.match(wakeFor(shim, fresh).content, SATISFIED_ABSENT);
 
-    // Restart again; a complete read-back now starts at the moved anchor (the newest
-    // message read back), above the gap: it can't show the gap was read, so it stays.
     next = g.restart();
     shim = next.attach("scribe", { sessionId: A });
     next.daemon.gatewayReady();
     await settled();
-    assert.equal(next.store.catchUpOwed(ROOM), false, "the run was complete");
-    assert.equal(next.store.chatGaps(ROOM).length, 1, "the gap is kept");
     next.timers.advance(50 * MINUTE);
-    assert.match(wakeFor(shim, late).content, UNKNOWN_GAP);
+    assert.match(wakeFor(shim, late).content, UNKNOWN_HOLE);
   } finally {
     g.dispose();
   }
 });
 
-test("promise gap: a later partial run doesn't clear a gap; a later complete run from below it does, and only then is absence absent", async () => {
+test("promise coverage: a later partial run proves nothing new; a complete run from below the cursor proves the span, and only then is absence absent", async () => {
   const g = generations(testConfig());
   try {
-    const first = g.h;
-    let shim = first.attach("scribe", { sessionId: A });
+    let shim = g.h.attach("scribe", { sessionId: A });
     const anchor = early();
-    assert.equal(first.daemon.ingest(anchor), "inserted");
-    const before = await make(first, shim, {
+    assert.equal(g.h.daemon.ingest(anchor), "inserted");
+    const before = await make(g.h, shim, {
       idem_key: "before-complete",
       assumed: [ABSENT_LINE],
       in_seconds: 20 * 60,
     });
-    const afterwards = await make(first, shim, {
+    const afterwards = await make(g.h, shim, {
       idem_key: "after-complete",
       assumed: [ABSENT_LINE],
       in_seconds: 40 * 60,
     });
-    first.timers.advance(MINUTE);
-    first.daemon.gatewayReady(); // fails: a gap
+    g.h.timers.advance(MINUTE);
+    g.h.daemon.gatewayReady(); // fails
     await settled();
 
-    // Restart; the next read-back fails again: a partial run, which must not clear.
     let next = g.restart();
     shim = next.attach("scribe", { sessionId: A });
     next.timers.advance(5 * MINUTE);
-    next.daemon.gatewayReady();
+    next.daemon.gatewayReady(); // fails again: a partial run
     await settled();
-    next.timers.advance(15 * MINUTE);
-    assert.match(wakeFor(shim, before).content, UNKNOWN_GAP);
+    next.timers.advance(14 * MINUTE);
+    assert.match(wakeFor(shim, before).content, UNKNOWN_HOLE);
 
-    // Restart; this read-back reads the whole room from the anchor (below the gap).
     next = g.restart();
     shim = next.attach("scribe", { sessionId: A });
     g.setHistory({ [ROOM]: [anchor] });
-    next.daemon.gatewayReady();
+    next.daemon.gatewayReady(); // reads the whole room from the anchor, below the cursor
     await settled();
-    assert.equal(next.store.chatGaps(ROOM).length, 0, "covered and cleared");
-
-    // Restart once more: cleared stays cleared, and only now is absence absent.
-    next = g.restart();
-    shim = next.attach("scribe", { sessionId: A });
+    assert.ok(
+      next.store
+        .coverage("scribe", ROOM)
+        .some(
+          (row) =>
+            row.from === (BigInt(anchor.id) + 1n).toString() &&
+            /complete/u.test(row.source),
+        ),
+    );
     next.timers.advance(20 * MINUTE);
     assert.match(wakeFor(shim, afterwards).content, SATISFIED_ABSENT);
   } finally {
     g.dispose();
   }
+});
+
+test("promise coverage property: over random connects, disconnects, unroutes, rebinds, restarts, crashes and read-backs, absent is never returned while figs spoke after the cursor", async () => {
+  let seed = 0x20_6_2009;
+  const rand = (): number => {
+    seed = (Math.imul(seed, 1_103_515_245) + 12_345) >>> 0;
+    return seed / 2 ** 32;
+  };
+  const pick = <V>(values: readonly V[]): V =>
+    values[Math.floor(rand() * values.length)]!;
+  // Weighted toward what keeps hearing, so some trials can prove absence at all.
+  const OPS = [
+    "principal",
+    "ambient",
+    "ambient",
+    "ambient",
+    "ambient",
+    "disconnect",
+    "connect",
+    "connect",
+    "connect",
+    "connect-failing",
+    "unroute",
+    "rebind",
+    "rebind",
+    "restart",
+    "crash",
+  ] as const;
+  const counts: Record<string, number> = {};
+  const violations: string[] = [];
+  for (let trial = 0; trial < 48; trial += 1) {
+    const catchUpMessages = pick([0, 2, 50]);
+    const config = testConfig({ limits: { catchUpMessages } });
+    const unrouted = withoutRoom({ catchUpMessages });
+    const g = generations(config, T - 10 * MINUTE);
+    const world: Array<{ message: DiscordMessage; at: number }> = [];
+    let n = 0;
+    let connected = false;
+    let routed = true;
+    const ops: string[] = [];
+    try {
+      let shim = g.h.attach("scribe", { sessionId: A });
+      const anchor = early();
+      world.push({ message: anchor, at: T - HOUR });
+      assert.equal(g.h.daemon.ingest(anchor), "inserted");
+      const room = (failing: boolean) =>
+        g.setHistory(
+          failing
+            ? {}
+            : {
+                [ROOM]: world
+                  .filter((item) => item.at <= g.h.clock.now())
+                  .map((item) => item.message),
+              },
+        );
+      room(false);
+      g.h.daemon.gatewayReady();
+      await settled();
+      connected = true;
+      g.h.timers.advance(10 * MINUTE);
+      const id = await make(g.h, shim, {
+        assumed: [ABSENT_LINE],
+        in_seconds: 3600,
+      });
+      const due = g.h.clock.now() + HOUR;
+      const cursor = BigInt(
+        (
+          JSON.parse(String(row(g.h, id).baseline)) as Array<{ cursor: string }>
+        )[0]!.cursor,
+      );
+      const steps = 1 + Math.floor(rand() * 8);
+      for (let step = 0; step < steps; step += 1) {
+        g.h.timers.advance(30_000 + Math.floor(rand() * 210_000));
+        const op = pick(OPS);
+        ops.push(op);
+        const now = g.h.clock.now();
+        if (op === "principal" || op === "ambient") {
+          const author =
+            op === "principal"
+              ? { id: PRINCIPAL, username: "figs" }
+              : { id: AMBIENT, username: "someone" };
+          const said = message({
+            id: sf(now, (n += 1)),
+            channel_id: ROOM,
+            author,
+          });
+          world.push({ message: said, at: now });
+          if (connected) {
+            g.h.daemon.ingest(said);
+          }
+        } else if (op === "disconnect" && connected) {
+          gatewayClosed(g.h);
+          connected = false;
+        } else if (
+          (op === "connect" || op === "connect-failing") &&
+          !connected
+        ) {
+          room(op === "connect-failing");
+          g.h.daemon.gatewayReady();
+          await settled();
+          connected = true;
+        } else if (op === "unroute" && routed) {
+          g.h.daemon.reloadConfig(unrouted);
+          routed = false;
+        } else if (op === "rebind" && !routed) {
+          g.h.daemon.reloadConfig(config);
+          routed = true;
+        } else if (op === "restart" || op === "crash") {
+          const next = op === "restart" ? g.restart() : g.crash();
+          shim = next.attach("scribe", { sessionId: A });
+          connected = false;
+          routed = true;
+        }
+      }
+      g.h.timers.advance(due - g.h.clock.now() + 1);
+      const held = verdict(wakeFor(shim, id).content);
+      counts[held] = (counts[held] ?? 0) + 1;
+      const horizon = BigInt(sf(due - 5_000)) - 1n;
+      const spoke = world.some(
+        (item) =>
+          item.message.author.id === PRINCIPAL &&
+          BigInt(item.message.id) > cursor &&
+          BigInt(item.message.id) <= horizon,
+      );
+      const spokeAtAll = world.some(
+        (item) =>
+          item.message.author.id === PRINCIPAL &&
+          BigInt(item.message.id) > cursor,
+      );
+      if (held === "satisfied" && spoke) {
+        violations.push(
+          `trial ${trial} (catchUpMessages ${catchUpMessages}) absent though figs spoke: ${ops.join(" ")}`,
+        );
+      }
+      if (held === "changed" && !spokeAtAll) {
+        violations.push(
+          `trial ${trial} (catchUpMessages ${catchUpMessages}) present though figs never spoke: ${ops.join(" ")}`,
+        );
+      }
+    } finally {
+      g.dispose();
+    }
+  }
+  assert.deepEqual(
+    violations,
+    [],
+    "absent while figs had spoken after the cursor",
+  );
+  // Not vacuous: some trials proved absence, and some couldn't.
+  assert.ok((counts.satisfied ?? 0) > 0, JSON.stringify(counts));
+  assert.ok((counts.unknown ?? 0) > 0, JSON.stringify(counts));
+  assert.ok((counts.changed ?? 0) > 0, JSON.stringify(counts));
 });
