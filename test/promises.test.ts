@@ -1803,13 +1803,26 @@ test("promise coverage property: over random connects, disconnects, unroutes, re
     "unlist-peer",
     "relist-peer",
   ] as const;
+  // Trials about the trust list: the peer is the author, and hearing rarely breaks, so a
+  // relisting that would hide an unlisted message isn't masked by some other hole.
+  const TRUST_OPS = [
+    "peer",
+    "peer",
+    "ambient",
+    "unlist-peer",
+    "unlist-peer",
+    "relist-peer",
+    "relist-peer",
+    "relist-peer",
+  ] as const;
   const counts: Record<string, number> = {};
   const violations: string[] = [];
   let spokeUnadmitted = 0;
   for (let trial = 0; trial < 160; trial += 1) {
     const catchUpMessages = pick([0, 2, 50]);
+    const focus = trial % 2 === 1;
     // The promise's author: figs (always kept), or the peer (kept only while listed).
-    const author = pick([PRINCIPAL, PEER_BOT]);
+    const author = focus ? PEER_BOT : pick([PRINCIPAL, PEER_BOT]);
     let routed = true;
     let peerListed = true;
     const configNow = (): Config =>
@@ -1863,7 +1876,7 @@ test("promise coverage property: over random connects, disconnects, unroutes, re
       const steps = 1 + Math.floor(rand() * 8);
       for (let step = 0; step < steps; step += 1) {
         g.h.timers.advance(30_000 + Math.floor(rand() * 210_000));
-        const op = pick(OPS);
+        const op = focus ? pick(TRUST_OPS) : pick(OPS);
         ops.push(op);
         const now = g.h.clock.now();
         if (op === "principal" || op === "ambient" || op === "peer") {
