@@ -1029,6 +1029,8 @@ function places() {
   writeFileSync(join(worktree, ".git"), "gitdir: ../repo/.git/worktrees/w\n");
   const plain = join(base, "plain");
   mkdirSync(plain);
+  // explicit 0700: the valid directory must not depend on the runner's umask (🩸, #207)
+  chmodSync(plain, 0o700);
   for (const dir of [join(repo, "secrets"), join(worktree, "secrets"), plain]) {
     writeFileSync(join(dir, "hook"), `${WEBHOOK}\n`, { mode: 0o600 });
     chmodSync(join(dir, "hook"), 0o600);
