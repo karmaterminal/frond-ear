@@ -1681,6 +1681,32 @@ test("promise admission: 🕯's control: a peer listed at issue, unlisted, speak
   }
 });
 
+test("promise admission: a message created just before an unlist but delivered after it (refused) is not proven absent: the 5 s seam admits only authors both lists keep", async () => {
+  const listed = trust([PEER_BOT]);
+  const { g, shim } = await heardFrom(listed);
+  try {
+    const id = await make(g.h, shim, {
+      assumed: [PEER_ABSENT],
+      in_seconds: 1800,
+    });
+    g.h.timers.advance(2 * MINUTE);
+    g.h.daemon.reloadConfig(trust([])); // unlisted now
+    // In flight: created two seconds before the reload, delivered just after it.
+    const said = peerSays(g.h.clock.now() - 2_000);
+    assert.equal(g.h.daemon.ingest(said), "rejected");
+    g.h.timers.advance(MINUTE);
+    g.h.daemon.reloadConfig(listed);
+    const next = g.restart(listed);
+    const again = next.attach("scribe", { sessionId: A });
+    next.daemon.gatewayReady();
+    await settled();
+    next.timers.advance(30 * MINUTE);
+    assert.match(wakeFor(again, id).content, UNKNOWN_HOLE);
+  } finally {
+    g.dispose();
+  }
+});
+
 test("promise admission: an author unlisted when the promise is made and added later: unknown for the span before the add, until a read-back under the new list re-proves it (the promise is not refused)", async () => {
   const unlisted = trust([]);
   const listed = trust([PEER_BOT]);
