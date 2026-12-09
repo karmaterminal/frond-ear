@@ -145,7 +145,11 @@ or drop), the tests hash every table of the store before and after it.
     - a restart stitched by READY's read-back.
   - Continuous live hearing proves absence.
   - An ambient author, and a prune past the issue, read **unknown**.
-  - A property test runs 48 seeded trials of random connects, disconnects, unroutes, rebinds,
+  - A targeted test breaks hearing each way while figs speaks unheard: a socket close, a crash
+    with no session after it, a READY with no close seen first, and a stop. Absence must stay
+    unproven in each. A stop is covered twice: the stop's own close, and the crash close at the
+    next start.
+  - A property test runs 160 seeded trials of random connects, disconnects, unroutes, rebinds,
     restarts, crashes, messages and failing or working read-backs. It checks two things: `absent`
     never while a principal spoke after the cursor, and `present` never when one didn't. It also
     checks that some trials prove absence, so the property isn't vacuous.

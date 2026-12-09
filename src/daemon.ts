@@ -1654,7 +1654,10 @@ export class Daemon {
   /** The Gateway socket closed: nothing is heard live until the next READY or RESUMED. */
   public gatewayClosed(): void {
     this.hearingSince = undefined;
-    this.stopHearing();
+    // Once shutting down, shutdown has ended hearing, and the store may be closed already.
+    if (!this.closing) {
+      this.stopHearing();
+    }
   }
 
   /**
@@ -7453,10 +7456,13 @@ export class Daemon {
    * connections closed.
    */
   public async shutdown(drainMs = 10_000): Promise<{ drained: boolean }> {
+    if (!this.closing) {
+      // A stopped daemon hears nothing: live hearing ends now (#206). Only the first call:
+      // a later one may come after the store was handed back and closed.
+      this.hearingSince = undefined;
+      this.stopHearing();
+    }
     this.closing = true;
-    // A stopped daemon hears nothing: live hearing ends now (#206).
-    this.hearingSince = undefined;
-    this.stopHearing();
     this.logger.log("info", "daemon.draining", {
       inFlight: this.inFlight.size,
     });
