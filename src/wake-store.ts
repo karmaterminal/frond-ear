@@ -352,6 +352,40 @@ export class WakeStore {
     });
   }
 
+  /**
+   * One occurrence a caller decides on (a promise's fire or its terminal receipt, #205):
+   * written with its facts, the schedule advanced or ended (`advance`, or left as it is
+   * when null), and `linked` run, in one transaction. `linked` throwing undoes all of it.
+   */
+  public recordOccurrence(
+    schedule: Schedule,
+    kind: "tick" | "ended",
+    facts: string,
+    advance: ScheduleAdvance | null,
+    now: number,
+    linked: () => void,
+  ): number {
+    return this.transaction(() => {
+      const generation = this.generation(schedule.id) + 1;
+      const id = this.insertWake(schedule, generation, kind, {
+        firstDue: now,
+        latestDue: now,
+        ticks: kind === "tick" ? 1 : 0,
+        facts,
+        now,
+      });
+      if (advance !== null) {
+        this.advance(schedule.id, generation, advance, now);
+      } else {
+        this.database
+          .prepare("UPDATE schedules SET generation = ? WHERE id = ?")
+          .run(generation, schedule.id);
+      }
+      linked();
+      return id;
+    });
+  }
+
   /** A watch's poll changed nothing that wakes: its cursor, next poll and failure count. */
   public updateWatch(
     id: number,
@@ -513,8 +547,11 @@ export class WakeStore {
       .get(ear, nonce) as WakeDelivery | undefined;
   }
 
-  /** Settles the occurrences delivery `nonce` showed and nothing else. Returns their ids. */
-  public ack(nonce: string, now: number): number[] {
+  /**
+   * Settles the occurrences delivery `nonce` showed and nothing else. Returns their ids.
+   * `linked` runs in the same transaction (a promise's verdict, #205); throwing undoes both.
+   */
+  public ack(nonce: string, now: number, linked?: () => void): number[] {
     return this.transaction(() => {
       const delivery = this.database
         .prepare(
@@ -541,6 +578,7 @@ export class WakeStore {
              AND acked_at IS NULL AND delivered_at IS NOT NULL`,
         )
         .run(now, delivery.scheduleId, delivery.through);
+      linked?.();
       return ids;
     });
   }

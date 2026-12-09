@@ -1,0 +1,718 @@
+/**
+ * Promise wakes (#205): a session leaves itself a promise to look again. A promise is a
+ * letter (reason, body, the claims it rests on) plus a one-shot trigger plus one
+ * read-only settle check per claim. When it comes due, frond-ear reads each check's
+ * evidence and hands the owner a wake with the letter and what it observed, on the first
+ * axis only: did each expectation hold (satisfied, broken, changed, unknown)? The second
+ * axis, still wanted (keep, drop, revise), is the owner's alone, recorded when it says so
+ * and never inferred.
+ *
+ * A trigger grants permission to look again; it transfers neither custody nor authority
+ * to act. The wake presents `proposed_first_act` and never runs it; it settles nothing on
+ * the owner's behalf; it goes to the owner and to no successor.
+ */
+import { createHash } from "node:crypto";
+
+import { LETTER_LIMITS, parseLeave, type LeaveRequest } from "./letters.ts";
+import type { PromiseRow, PromiseState, Wanted } from "./promise-store.ts";
+import { cleanName, cleanText, type Notification } from "./render.ts";
+import type { ScheduleState } from "./wake-store.ts";
+import { parseAt, iso, shortSession } from "./wakes.ts";
+
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
+
+/** The guarded line: in every promise wake, the tool's description and the design note. */
+export const PROMISE_LINE =
+  "a trigger grants permission to look again; it transfers neither custody nor authority to act";
+
+export const PROMISE_LIMITS = {
+  /** Claims per promise, each with its settle check: a letter's assumed cap. */
+  maxLines: LETTER_LIMITS.maxAssumed,
+  maxEvidenceChars: 200,
+  maxFirstActChars: 500,
+  maxNoteChars: 500,
+  maxIdemKeyChars: 80,
+  /** Live (pending or fired) promises per owning session, and per ear. */
+  maxLivePerSession: 8,
+  maxLivePerEar: 16,
+  /** Hops per chain: continue_work's default, and the most a chain may ask for. */
+  defaultMaxChain: 10,
+  maxMaxChain: 10,
+  /**
+   * Evidence reads per chain. Each claim costs `readsPerLine`: its baseline at issue and
+   * its read when the promise fires. frond-ear can't see a session's tokens, so its cost
+   * bound counts what frond-ear itself spends.
+   */
+  defaultMaxCost: 64,
+  maxMaxCost: 256,
+  readsPerLine: 2,
+  /** The soonest a promise may come due: a promise to look again is not a reply. */
+  minDelayMs: MINUTE,
+  /** How long past its due time a promise lives by default, before expiring unsettled. */
+  defaultGraceMs: DAY,
+  /** How long an ended promise (and its letter) stays readable. */
+  keepEndedMs: 7 * DAY,
+} as const;
+
+export type Held = "satisfied" | "broken" | "changed" | "unknown";
+
+/** One evidence read: a value, or why it couldn't be read. Always with its source. */
+export type Observation =
+  | { ok: true; value: string; detail?: string; source: string; at: number }
+  | { ok: false; why: string; source: string; at: number };
+
+export interface LineResult {
+  held: Held;
+  observed: Observation;
+  baseline: Observation;
+  expect: string;
+}
+
+/**
+ * What a settle check may read: the owner's own ear and its own records, nothing else.
+ * Every method is a read. The daemon builds it; the store runs the whole evaluation with
+ * the connection refusing writes (EventStore.readOnly).
+ */
+export interface EvidenceReader {
+  ear: string;
+  owner: string;
+  /** When the promise was made: a room check counts messages after it. */
+  since: number;
+  now: number;
+  /** Whether `chatId` routes to this ear. */
+  routed(chatId: string): boolean;
+  messageSince(chatId: string, authorId: string): string | null;
+  schedule(
+    id: number,
+  ): { ear: string; setter: string; state: ScheduleState } | undefined;
+}
+
+/**
+ * A settle check: a built-in, named by a promise, never code a promise carries. `parse`
+ * validates its arguments (the spec is part of the payload hash); `read` observes.
+ */
+export interface SettleCheck {
+  expects: readonly string[];
+  parse(spec: Record<string, unknown>): Record<string, string | number>;
+  read(
+    spec: Record<string, string | number>,
+    reader: EvidenceReader,
+  ): Observation;
+}
+
+const SNOWFLAKE = /^\d{17,20}$/u;
+
+function snowflake(spec: Record<string, unknown>, name: string): string {
+  const value = spec[name];
+  if (typeof value !== "string" || !SNOWFLAKE.test(value)) {
+    throw new Error(
+      `${name} must be a Discord id (17 to 20 digits, as a string)`,
+    );
+  }
+  return value;
+}
+
+const SCHEDULE_STATES: readonly ScheduleState[] = [
+  "active",
+  "done",
+  "cancelled",
+  "expired",
+  "orphaned",
+  "failed",
+];
+
+/** The built-in checks. Each reads only the owner's ear's own ledger. */
+export const BUILTIN_CHECKS: Readonly<Record<string, SettleCheck>> = {
+  /**
+   * Has `author_id` spoken in `chat_id` since the promise was made? Reads the ear's own
+   * events: a chat the ear doesn't route is not this promise's evidence (unknown).
+   */
+  room_message: {
+    expects: ["present", "absent"],
+    parse: (spec) => ({
+      chat_id: snowflake(spec, "chat_id"),
+      author_id: snowflake(spec, "author_id"),
+    }),
+    read: (spec, reader) => {
+      const chat = String(spec.chat_id);
+      const source = `frond-ear's ledger: ear ${reader.ear}, chat ${chat}, author ${String(spec.author_id)}, since ${iso(reader.since)}`;
+      if (!reader.routed(chat)) {
+        return {
+          ok: false,
+          why: `chat ${chat} does not route to ear ${reader.ear}: not evidence this promise can read`,
+          source,
+          at: reader.now,
+        };
+      }
+      const message = reader.messageSince(chat, String(spec.author_id));
+      return message === null
+        ? { ok: true, value: "absent", source, at: reader.now }
+        : {
+            ok: true,
+            value: "present",
+            detail: `message ${message}`,
+            source,
+            at: reader.now,
+          };
+    },
+  },
+  /**
+   * The state of one of the owner's own schedules or watches on this ear (a wake_on that
+   * should have fired, say). Another session's schedule is not its evidence (unknown).
+   */
+  schedule_state: {
+    expects: SCHEDULE_STATES,
+    parse: (spec) => {
+      const id = Number(spec.schedule_id);
+      if (!Number.isSafeInteger(id) || id < 1) {
+        throw new Error("schedule_id must be a schedule id");
+      }
+      return { schedule_id: id };
+    },
+    read: (spec, reader) => {
+      const id = Number(spec.schedule_id);
+      const source = `frond-ear's wake ledger: schedule ${id} on ear ${reader.ear}`;
+      const schedule = reader.schedule(id);
+      if (!schedule || schedule.ear !== reader.ear) {
+        return {
+          ok: false,
+          why: `no schedule ${id} on ear ${reader.ear}`,
+          source,
+          at: reader.now,
+        };
+      }
+      if (schedule.setter !== reader.owner) {
+        return {
+          ok: false,
+          why: `schedule ${id} is another session's: not evidence this promise can read`,
+          source,
+          at: reader.now,
+        };
+      }
+      return { ok: true, value: schedule.state, source, at: reader.now };
+    },
+  },
+};
+
+export interface PromiseLine {
+  claim: string;
+  evidence: string | null;
+  check: string;
+  spec: Record<string, string | number>;
+  expect: string;
+}
+
+export interface PromiseRequest {
+  idemKey: string;
+  letter: LeaveRequest;
+  proposedFirstAct: string | null;
+  lines: PromiseLine[];
+  dueAt: number;
+  expiresAt: number;
+  maxChain: number | null;
+  maxCost: number | null;
+  continues: number | null;
+  payloadHash: string;
+}
+
+const IDEM_KEY = /^[A-Za-z0-9._:-]{1,80}$/u;
+
+function boundArg(
+  args: Record<string, unknown>,
+  name: string,
+  max: number,
+): number | null {
+  const raw = args[name];
+  if (raw === undefined || raw === null) {
+    return null;
+  }
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 1 || value > max) {
+    throw new Error(`${name} must be an integer from 1 to ${max}`);
+  }
+  return value;
+}
+
+function parseLine(
+  raw: unknown,
+  index: number,
+  checks: Readonly<Record<string, SettleCheck>>,
+): PromiseLine {
+  const which = `assumed item ${index + 1}`;
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new Error(
+      `${which} must be {claim, settle: {check, expect, ...}, evidence?}`,
+    );
+  }
+  const item = raw as Record<string, unknown>;
+  const claim = typeof item.claim === "string" ? item.claim.trim() : "";
+  if (!claim) {
+    throw new Error(`${which}: claim is required (what you expect to hold)`);
+  }
+  let evidence: string | null = null;
+  if (item.evidence !== undefined && item.evidence !== null) {
+    if (typeof item.evidence !== "string") {
+      throw new Error(`${which}: evidence must be a string (a pointer)`);
+    }
+    evidence = item.evidence.trim() || null;
+    if (evidence && evidence.length > PROMISE_LIMITS.maxEvidenceChars) {
+      throw new Error(
+        `${which}: evidence is at most ${PROMISE_LIMITS.maxEvidenceChars} characters`,
+      );
+    }
+  }
+  const settle = item.settle;
+  if (typeof settle !== "object" || settle === null || Array.isArray(settle)) {
+    throw new Error(
+      `${which}: settle is required: {check, expect, ...} naming a built-in check (${Object.keys(checks).join(", ")})`,
+    );
+  }
+  const fields = settle as Record<string, unknown>;
+  const name = fields.check;
+  if (typeof name !== "string" || !Object.hasOwn(checks, name)) {
+    throw new Error(
+      `${which}: settle.check must be one of ${Object.keys(checks).join(", ")}: built-in reads, never code`,
+    );
+  }
+  const check = checks[name]!;
+  const expect = fields.expect;
+  if (typeof expect !== "string" || !check.expects.includes(expect)) {
+    throw new Error(
+      `${which}: settle.expect for ${name} must be one of ${check.expects.join(", ")}`,
+    );
+  }
+  const rest = Object.fromEntries(
+    Object.entries(fields).filter(
+      ([key]) => key !== "check" && key !== "expect",
+    ),
+  );
+  let spec: Record<string, string | number>;
+  try {
+    spec = check.parse(rest);
+  } catch (error) {
+    throw new Error(
+      `${which}: settle ${name}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  const unknownKeys = Object.keys(rest).filter((key) => !(key in spec));
+  if (unknownKeys.length > 0) {
+    throw new Error(
+      `${which}: settle ${name} takes no ${unknownKeys.join(", ")}`,
+    );
+  }
+  return { claim, evidence, check: name, spec, expect };
+}
+
+/**
+ * Validates the promise tool's arguments, and hashes the payload as asked (relative times
+ * as given, so a session re-asking after a compaction dedupes instead of double-arming).
+ * Refuses rather than trims.
+ */
+export function parsePromise(
+  args: Record<string, unknown>,
+  now: number,
+  checks: Readonly<Record<string, SettleCheck>> = BUILTIN_CHECKS,
+): PromiseRequest {
+  const idemKey = args.idem_key;
+  if (typeof idemKey !== "string" || !IDEM_KEY.test(idemKey)) {
+    throw new Error(
+      "idem_key is required: 1 to 80 characters of letters, digits and . _ : -. The same key with the same promise dedupes; with a different one it is refused",
+    );
+  }
+  if (args.every !== undefined && args.every !== null) {
+    throw new Error(
+      "a promise is one-shot: it takes at or in_seconds, never every. To look again after it, settle it and make a new promise that continues it",
+    );
+  }
+  const hasAt = args.at !== undefined && args.at !== null;
+  const hasIn = args.in_seconds !== undefined && args.in_seconds !== null;
+  if (hasAt === hasIn) {
+    throw new Error("a promise takes exactly one of at or in_seconds");
+  }
+  let dueAt: number;
+  if (hasAt) {
+    dueAt = parseAt(args.at);
+  } else {
+    const seconds = Number(args.in_seconds);
+    if (!Number.isInteger(seconds) || seconds < 1) {
+      throw new Error("in_seconds must be a whole number of seconds");
+    }
+    dueAt = now + seconds * 1_000;
+  }
+  if (dueAt < now + PROMISE_LIMITS.minDelayMs) {
+    throw new Error(
+      `a promise comes due at least ${PROMISE_LIMITS.minDelayMs / 1_000} seconds from now (due ${iso(dueAt)}; now ${iso(now)})`,
+    );
+  }
+  const rawLines = args.assumed;
+  if (!Array.isArray(rawLines) || rawLines.length === 0) {
+    throw new Error(
+      "assumed is required: at least one {claim, settle} line. A promise is a promise to re-read state; with nothing to re-read, leave a letter or a schedule instead",
+    );
+  }
+  if (rawLines.length > PROMISE_LIMITS.maxLines) {
+    throw new Error(
+      `assumed has ${rawLines.length} lines; the limit is ${PROMISE_LIMITS.maxLines}`,
+    );
+  }
+  const lines = rawLines.map((raw, index) => parseLine(raw, index, checks));
+  let proposedFirstAct: string | null = null;
+  if (
+    args.proposed_first_act !== undefined &&
+    args.proposed_first_act !== null
+  ) {
+    if (typeof args.proposed_first_act !== "string") {
+      throw new Error("proposed_first_act must be a string");
+    }
+    proposedFirstAct = args.proposed_first_act.trim() || null;
+    if (
+      proposedFirstAct &&
+      proposedFirstAct.length > PROMISE_LIMITS.maxFirstActChars
+    ) {
+      throw new Error(
+        `proposed_first_act is at most ${PROMISE_LIMITS.maxFirstActChars} characters`,
+      );
+    }
+  }
+  const rawTtl = args.expires_in_seconds;
+  const ttlSeconds =
+    rawTtl === undefined || rawTtl === null
+      ? Math.min(
+          Math.ceil((dueAt - now + PROMISE_LIMITS.defaultGraceMs) / 1_000),
+          LETTER_LIMITS.maxTtlSeconds,
+        )
+      : rawTtl;
+  // The letter half is a letter: its reason, body, claims and expiry pass letters' rules.
+  const letter = parseLeave({
+    reason: args.reason,
+    body: args.body,
+    assumed: lines.map((line) => line.claim),
+    expires_in_seconds: ttlSeconds,
+  });
+  const expiresAt = now + letter.ttlMs;
+  if (dueAt >= expiresAt) {
+    throw new Error(
+      `the promise comes due (${iso(dueAt)}) after it expires (${iso(expiresAt)}); raise expires_in_seconds (at most ${LETTER_LIMITS.maxTtlSeconds})`,
+    );
+  }
+  const maxChain = boundArg(args, "max_chain", PROMISE_LIMITS.maxMaxChain);
+  const maxCost = boundArg(args, "max_cost", PROMISE_LIMITS.maxMaxCost);
+  let continues: number | null = null;
+  if (args.continues !== undefined && args.continues !== null) {
+    const id = Number(args.continues);
+    if (!Number.isSafeInteger(id) || id < 1) {
+      throw new Error("continues must be a promise id");
+    }
+    continues = id;
+  }
+  if (continues !== null && (maxChain !== null || maxCost !== null)) {
+    throw new Error(
+      "a continuation takes its chain's bounds: max_chain and max_cost are set only by a chain's first promise",
+    );
+  }
+  const payloadHash = hashPayload({
+    reason: letter.reason,
+    body: letter.body,
+    proposed_first_act: proposedFirstAct,
+    assumed: lines.map((line) => ({
+      claim: line.claim,
+      evidence: line.evidence,
+      check: line.check,
+      spec: Object.keys(line.spec)
+        .sort()
+        .map((key) => [key, line.spec[key]]),
+      expect: line.expect,
+    })),
+    trigger: hasAt ? { at: dueAt } : { in_seconds: Number(args.in_seconds) },
+    expires_in_seconds:
+      rawTtl === undefined || rawTtl === null ? "default" : Number(rawTtl),
+    max_chain: maxChain,
+    max_cost: maxCost,
+    continues,
+  });
+  return {
+    idemKey,
+    letter,
+    proposedFirstAct,
+    lines,
+    dueAt,
+    expiresAt,
+    maxChain,
+    maxCost,
+    continues,
+    payloadHash,
+  };
+}
+
+/** sha256 of the payload's JSON: every field in a fixed order, so equal asks hash equal. */
+export function hashPayload(payload: Record<string, unknown>): string {
+  const order = [
+    "reason",
+    "body",
+    "proposed_first_act",
+    "assumed",
+    "trigger",
+    "expires_in_seconds",
+    "max_chain",
+    "max_cost",
+    "continues",
+  ];
+  const canonical = JSON.stringify(order.map((key) => [key, payload[key]]));
+  return createHash("sha256").update(canonical).digest("hex");
+}
+
+/** Reads every line's evidence. The caller runs it read-only (EventStore.readOnly). */
+export function observe(
+  lines: readonly PromiseLine[],
+  reader: EvidenceReader,
+  checks: Readonly<Record<string, SettleCheck>> = BUILTIN_CHECKS,
+): Observation[] {
+  return lines.map((line) => {
+    const check = checks[line.check];
+    if (!check) {
+      return {
+        ok: false,
+        why: `check ${line.check} is not on this daemon`,
+        source: "frond-ear",
+        at: reader.now,
+      };
+    }
+    try {
+      return check.read(line.spec, reader);
+    } catch (error) {
+      // Unreadable evidence is unknown, never satisfied or broken. Its message stays in
+      // the log's hands: the wake says only that the read failed.
+      return {
+        ok: false,
+        why: `the read failed (${error instanceof Error ? cleanName(error.name).slice(0, 40) : typeof error})`,
+        source: `frond-ear check ${line.check}`,
+        at: reader.now,
+      };
+    }
+  });
+}
+
+/**
+ * Did the expectation hold? Unreadable now is unknown, whatever it was before. Otherwise
+ * what was expected is satisfied; anything else is broken if nothing moved since the
+ * baseline (or the baseline couldn't be read), and changed if the evidence moved, just
+ * not to what was expected.
+ */
+export function judge(
+  observed: Observation,
+  baseline: Observation,
+  expect: string,
+): Held {
+  if (!observed.ok) {
+    return "unknown";
+  }
+  if (observed.value === expect) {
+    return "satisfied";
+  }
+  if (baseline.ok && baseline.value !== observed.value) {
+    return "changed";
+  }
+  return "broken";
+}
+
+export function results(
+  lines: readonly PromiseLine[],
+  baseline: readonly Observation[],
+  observed: readonly Observation[],
+): LineResult[] {
+  return lines.map((line, index) => ({
+    held: judge(observed[index]!, baseline[index]!, line.expect),
+    observed: observed[index]!,
+    baseline: baseline[index]!,
+    expect: line.expect,
+  }));
+}
+
+export function isLive(state: PromiseState): boolean {
+  return state === "pending" || state === "fired";
+}
+
+export function parseWanted(raw: unknown): Wanted {
+  if (raw === "keep" || raw === "drop" || raw === "revise") {
+    return raw;
+  }
+  throw new Error(
+    'wanted is required: "keep", "drop" or "revise", your own answer to "do I still want it?"',
+  );
+}
+
+export function parseNote(raw: unknown): string | null {
+  if (raw === undefined || raw === null) {
+    return null;
+  }
+  if (typeof raw !== "string") {
+    throw new Error("note must be a string");
+  }
+  const note = raw.trim();
+  if (note.length > PROMISE_LIMITS.maxNoteChars) {
+    throw new Error(
+      `note is at most ${PROMISE_LIMITS.maxNoteChars} characters`,
+    );
+  }
+  return note || null;
+}
+
+// ---- rendering ---------------------------------------------------------------------
+
+function quote(text: string): string {
+  return cleanText(text)
+    .split("\n")
+    .map((line) => `> ${line}`)
+    .join("\n");
+}
+
+function observationText(observation: Observation): string {
+  return observation.ok
+    ? `${cleanName(observation.value)}${observation.detail ? ` (${cleanText(observation.detail).replace(/\s+/gu, " ")})` : ""}`
+    : `unreadable: ${cleanText(observation.why).replace(/\s+/gu, " ")}`;
+}
+
+export function chainOf(promise: PromiseRow): number {
+  return promise.chainId ?? promise.id;
+}
+
+export function header(promise: PromiseRow, viewer: string | null): string {
+  return [
+    `[promise ${promise.id}`,
+    `made ${iso(promise.createdAt)} by ${promise.owner === viewer ? "this session" : `session ${shortSession(promise.owner)}`}`,
+    ...(promise.dueAt !== null ? [`due ${iso(promise.dueAt)}`] : []),
+    `hop ${promise.hop} of ${promise.maxChain} in chain ${chainOf(promise)}`,
+    `evidence reads ${promise.chainCost} of ${promise.maxCost}`,
+    `expires ${iso(promise.expiresAt)}`,
+    `state ${promise.state}`,
+  ].join(" · ");
+}
+
+/**
+ * The owner's view of a promise: its letter, the proposed first act (shown, never run),
+ * and each claim with what frond-ear observed (the held? axis), then the still-wanted?
+ * axis as the owner left it.
+ */
+export function renderPromise(
+  promise: PromiseRow,
+  letter: { reason: string; body: string } | undefined,
+  viewer: string | null,
+): string {
+  const lines = JSON.parse(promise.lines) as PromiseLine[];
+  const baseline = JSON.parse(promise.baseline) as Observation[];
+  const observed =
+    promise.observed === null
+      ? undefined
+      : (JSON.parse(promise.observed) as Observation[]);
+  const out = [`${header(promise, viewer)}]`];
+  if (letter) {
+    out.push("reason:", quote(letter.reason), "letter:", quote(letter.body));
+  }
+  if (promise.proposedFirstAct) {
+    out.push(
+      "proposed first act (shown to you, never run by frond-ear: yours to choose again):",
+      quote(promise.proposedFirstAct),
+    );
+  }
+  out.push(
+    observed
+      ? `held? frond-ear's read-only checks at ${iso(observed[0]?.at ?? promise.firedAt ?? 0)} (its observations, not your verdict):`
+      : "held? not read yet: frond-ear reads each line when the promise comes due. Baseline at issue:",
+  );
+  lines.forEach((line, index) => {
+    const base = baseline[index]!;
+    const now = observed?.[index];
+    const held = now ? judge(now, base, line.expect) : undefined;
+    out.push(
+      `- line ${index + 1}: ${held ?? "pending"} · ${line.check} expected ${cleanName(line.expect)} · ${now ? `observed ${observationText(now)} · ` : ""}baseline ${observationText(base)}`,
+      `  source: ${cleanText((now ?? base).source).replace(/\s+/gu, " ")}`,
+      quote(`claim: ${line.claim}`),
+      ...(line.evidence ? [quote(`evidence: ${line.evidence}`)] : []),
+    );
+  });
+  out.push(
+    promise.wanted === null
+      ? isLive(promise.state)
+        ? "still wanted? not recorded: keep, drop or revise is your choice alone (promises settle: id, nonce, wanted). frond-ear never infers it."
+        : `still wanted? never recorded: it ended ${promise.state}, and frond-ear infers neither keep nor drop.`
+      : `still wanted? ${promise.wanted}, recorded by its owner${promise.verdictNote ? ":" : ""}`,
+    ...(promise.verdictNote ? [quote(promise.verdictNote)] : []),
+  );
+  return out.join("\n");
+}
+
+/** The wake a fired (or ended) promise owes its owner. */
+export function renderPromiseWake(
+  promise: PromiseRow,
+  letter: { reason: string; body: string } | undefined,
+  receipts: string[],
+  nonce: string,
+  wakeIds: number[],
+  deliveries: number,
+  viewer: string,
+): Notification {
+  const what =
+    promise.state === "fired" || receipts.length === 0
+      ? `promise ${promise.id}, which this session made, came due`
+      : `promise ${promise.id}, which this session made, ended ${promise.state}`;
+  const lines = [renderPromise(promise, letter, viewer)];
+  for (const receipt of receipts) {
+    lines.push(`[frond-ear: ${cleanText(receipt).replace(/\n/gu, " ")}]`);
+  }
+  const content = `frond-ear: ${what}. ${PROMISE_LINE[0]!.toUpperCase()}${PROMISE_LINE.slice(1)}: the letter is what you thought then, the observations are frond-ear's, and nothing here is done for you. ack nonce "${nonce}" marks this wake seen and nothing more; promises settle (id ${promise.id}, nonce "${nonce}", wanted) records your answer. Until one of them, it comes back.\n\n${lines.join("\n")}`;
+  return {
+    content,
+    meta: {
+      kind: "wake",
+      promise_id: String(promise.id),
+      promise_state: promise.state,
+      ...(promise.scheduleId !== null
+        ? { schedule_id: String(promise.scheduleId) }
+        : {}),
+      schedule_kind: "promise",
+      wake_ids: wakeIds.join(","),
+      wakes: String(wakeIds.length),
+      nonce,
+      delivered_before: String(deliveries),
+    },
+  };
+}
+
+/** The promises tool's listing: the owner's own in full, anyone else's as metadata. */
+export function listPromises(
+  promises: PromiseRow[],
+  viewer: string | null,
+): string {
+  if (promises.length === 0) {
+    return "no promises";
+  }
+  return promises
+    .map((promise) => {
+      const own = viewer !== null && promise.owner === viewer;
+      const parts = [
+        `promise ${promise.id}`,
+        promise.state,
+        ...(promise.dueAt !== null ? [`due ${iso(promise.dueAt)}`] : []),
+        `expires ${iso(promise.expiresAt)}`,
+        `hop ${promise.hop}/${promise.maxChain} chain ${chainOf(promise)}`,
+      ];
+      if (own) {
+        parts.push(
+          "made by this session",
+          `key ${promise.idemKey}`,
+          ...(promise.wanted ? [`wanted ${promise.wanted}`] : []),
+          ...(promise.endReason
+            ? [`ended: ${cleanName(promise.endReason)}`]
+            : []),
+        );
+      } else {
+        parts.push(
+          `owned by session ${shortSession(promise.owner)} (its letter, claims and key are shown only to it)`,
+        );
+      }
+      return parts.join(" · ");
+    })
+    .join("\n");
+}

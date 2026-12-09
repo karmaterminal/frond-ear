@@ -21,6 +21,11 @@ import {
   setStoreAside,
   type StoreReset,
 } from "./store-recovery.ts";
+import {
+  PROMISE_LETTER_IDS,
+  PromiseStore,
+  type NewPromise,
+} from "./promise-store.ts";
 import { WakeStore } from "./wake-store.ts";
 import type {
   BatchKind,
@@ -987,6 +992,8 @@ export class EventStore {
   private readonly clock: Clock;
   /** Daemon-held schedules, watches and the wakes they owe (#111). */
   public readonly wakes: WakeStore;
+  /** Promises (#205): a letter and a one-shot schedule, linked, with settle checks. */
+  public readonly promises: PromiseStore;
   /** Set when this open found the store corrupt and set it aside (#115). */
   public readonly reset: StoreReset | undefined;
   /**
@@ -1015,6 +1022,11 @@ export class EventStore {
     }
     this.database = new DatabaseSync(path);
     this.wakes = this.migrate();
+    this.promises = new PromiseStore(
+      this.database,
+      <T>(work: () => T): T => this.transaction(work),
+      this.wakes,
+    );
     this.reset = reset;
     const markers =
       path === ":memory:"
@@ -3446,7 +3458,8 @@ export class EventStore {
                   expires_at AS expiresAt, delivered_at AS deliveredAt, deliveries, nonce,
                   acked_at AS ackedAt, releases_at_leave AS releasesAtLeave,
                   copy_unchecked AS copyUnchecked
-             FROM letters WHERE ear = ? ORDER BY id`,
+             FROM letters WHERE ear = ? AND id NOT IN (${PROMISE_LETTER_IDS})
+            ORDER BY id`,
         )
         .all(ear) as Array<Record<string, unknown>>
     ).map((row) => ({
@@ -3472,7 +3485,8 @@ export class EventStore {
   public ackLetters(ear: string, nonce: string, now: number): number {
     const result = this.database
       .prepare(
-        "UPDATE letters SET acked_at = ? WHERE ear = ? AND nonce = ? AND acked_at IS NULL",
+        `UPDATE letters SET acked_at = ? WHERE ear = ? AND nonce = ? AND acked_at IS NULL
+           AND id NOT IN (${PROMISE_LETTER_IDS})`,
       )
       .run(now, ear, nonce);
     return Number(result.changes);
@@ -3481,7 +3495,7 @@ export class EventStore {
   /** Deletes letters by id. */
   public deleteLetters(ear: string, ids: number[]): number {
     const statement = this.database.prepare(
-      "DELETE FROM letters WHERE ear = ? AND id = ?",
+      `DELETE FROM letters WHERE ear = ? AND id = ? AND id NOT IN (${PROMISE_LETTER_IDS})`,
     );
     let changes = 0;
     this.atomically(() => {
@@ -3490,6 +3504,91 @@ export class EventStore {
       }
     });
     return changes;
+  }
+
+  // ---- promises (#205) ---------------------------------------------------------------
+
+  /**
+   * Runs `work` with this connection refusing every write (PRAGMA query_only): a promise's
+   * settle checks read evidence and can't change it, whatever a check tries. Not inside a
+   * transaction, and never across an await.
+   */
+  public readOnly<T>(work: () => T): T {
+    if (this.database.isTransaction) {
+      throw new Error("readOnly runs outside a transaction");
+    }
+    this.database.exec("PRAGMA query_only = ON");
+    try {
+      return work();
+    } finally {
+      this.database.exec("PRAGMA query_only = OFF");
+    }
+  }
+
+  /**
+   * One promise made: its letter, its one-shot schedule and its row, in one transaction.
+   * Returns the promise's id.
+   */
+  public issuePromise(
+    letter: Parameters<EventStore["leaveLetter"]>[0],
+    schedule: Parameters<WakeStore["addSchedule"]>[0],
+    promise: Omit<NewPromise, "letterId" | "scheduleId">,
+  ): { id: number; letterId: number; scheduleId: number } {
+    return this.transaction(() => {
+      const letterId = this.leaveLetter(letter);
+      const scheduleId = this.wakes.addSchedule(schedule);
+      const id = this.promises.insert({ ...promise, letterId, scheduleId });
+      return { id, letterId, scheduleId };
+    });
+  }
+
+  /** A refused continuation's terminal receipt (bound-reached): a row, no letter, no trigger. */
+  public recordBoundReached(
+    promise: Omit<NewPromise, "letterId" | "scheduleId">,
+  ): number {
+    return this.transaction(() =>
+      this.promises.insert({ ...promise, letterId: null, scheduleId: null }),
+    );
+  }
+
+  /** A promise's letter half (the letters tools never show it): its reason and body. */
+  public promiseLetter(
+    letterId: number | null,
+  ): { reason: string; body: string } | undefined {
+    if (letterId === null) {
+      return undefined;
+    }
+    return this.database
+      .prepare(
+        `SELECT reason, body FROM letters
+          WHERE id = ? AND id IN (${PROMISE_LETTER_IDS})`,
+      )
+      .get(letterId) as { reason: string; body: string } | undefined;
+  }
+
+  /** Ended promises past `keepEndedMs`, and their letters. Returns the ids dropped. */
+  public prunePromises(now: number, keepEndedMs: number): number[] {
+    return this.transaction(() => this.promises.pruneEnded(now, keepEndedMs));
+  }
+
+  /**
+   * The newest message `authorId` sent in `chatId` on `ear` that frond-ear admitted after
+   * `since`, or null: a read of the ear's own ledger, for a promise's settle check.
+   */
+  public messageSince(
+    ear: string,
+    chatId: string,
+    authorId: string,
+    since: number,
+  ): string | null {
+    const row = this.database
+      .prepare(
+        `SELECT message_id AS id FROM events
+          WHERE ear = ? AND chat_id = ? AND author_id = ? AND created_at > ?
+          ORDER BY id DESC LIMIT 1`,
+      )
+      .get(ear, chatId, authorId, since) as { id: string } | undefined;
+    return row?.id ?? null;
   }
 
   // ---- held canticle records (the held state) ----------------------------------------

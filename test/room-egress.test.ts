@@ -66,6 +66,8 @@ const NOT_ROOM_OUTPUT = [
   "inbox",
   "leave_letter",
   "letters",
+  "promise",
+  "promises",
   "request_compaction",
   "schedule",
   "schedules",

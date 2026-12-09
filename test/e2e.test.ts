@@ -201,6 +201,8 @@ test("dry-run daemon + channel shim + MCP client: inject → <channel> notificat
     "inbox",
     "leave_letter",
     "letters",
+    "promise",
+    "promises",
     "react",
     "reply",
     "request_compaction",

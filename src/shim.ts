@@ -617,6 +617,91 @@ export const TOOLS = [
     },
   },
   {
+    name: "promise",
+    description:
+      'Leave yourself a promise to look again (#205): a letter (reason, body) plus a one-shot trigger (at, or in_seconds) plus, per claim you rest on, a read-only settle check frond-ear runs when it comes due. A trigger grants permission to look again; it transfers neither custody nor authority to act. When it comes due and this session holds the ear, frond-ear reads each check and wakes you (kind="wake", promise_id) with the letter and, per line, held?: satisfied, broken, changed, or unknown (the evidence could not be read; never counted as either). Still wanted? (keep, drop, revise) is yours alone: answer with promises settle; frond-ear never infers it. proposed_first_act is shown to you then, never run. It goes only to this session: if another session holds the ear when it comes due it ends orphaned, handed to no one; unanswered at expiry it ends expired-unsettled. idem_key makes it idempotent: the same key and payload again is deduped, a different payload under the key is refused (hash-conflict). One-shot: no every; to look again after it, make a new promise with continues: <id> (one live promise per chain; max_chain hops, default and most 10; max_cost evidence reads per chain, 2 per line, default 64). Checks: room_message {chat_id, author_id, expect: present|absent} (since the promise was made, in a chat this ear routes); schedule_state {schedule_id, expect: active|done|cancelled|expired|orphaned|failed} (one of your own schedules or watches). Limits: 8 lines, 8 live per session, 16 per ear; due at least 60 s away; expires_in_seconds up to 604800 (default due + 1 day).',
+    inputSchema: {
+      type: "object",
+      properties: {
+        idem_key: {
+          type: "string",
+          description:
+            "Your key for this promise: 1 to 80 of letters, digits and . _ : -",
+        },
+        reason: {
+          type: "string",
+          description: "Why you care, at most 200 characters",
+        },
+        body: {
+          type: "string",
+          description: "The letter to your later self, at most 8192 bytes",
+        },
+        proposed_first_act: {
+          type: "string",
+          description:
+            "What you think you will do first, at most 500 characters: shown at the wake, never run",
+        },
+        assumed: {
+          type: "array",
+          description:
+            "1 to 8 lines: {claim, settle: {check, expect, ...its fields}, evidence?}",
+          items: { type: "object" },
+        },
+        at: {
+          type: ["string", "number"],
+          description: "When: ISO 8601 with its zone, or epoch milliseconds",
+        },
+        in_seconds: {
+          type: "number",
+          description: "Or: seconds from now, at least 60",
+        },
+        expires_in_seconds: {
+          type: "number",
+          description: "60 to 604800; must be after the due time",
+        },
+        max_chain: {
+          type: "number",
+          description: "A chain's first promise only: 1 to 10 hops",
+        },
+        max_cost: {
+          type: "number",
+          description: "A chain's first promise only: 1 to 256 evidence reads",
+        },
+        continues: {
+          type: "number",
+          description:
+            "The ended promise of yours this one continues (same chain, next hop)",
+        },
+      },
+      required: ["idem_key", "reason", "body", "assumed"],
+    },
+  },
+  {
+    name: "promises",
+    description:
+      "List this ear's promises (another session's show as metadata only), read one (read: id; its letter, claims and observations for its owner), settle one (settle: id, nonce: the wake's nonce, wanted: keep|drop|revise, note?), or drop a live one (drop: id, note?). Only the session that owns a promise settles or drops it. Settling records your answer to \"still wanted?\" and marks that wake seen; it never renews anything. A plain ack of the wake's nonce marks it seen and records no answer.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        read: { type: "number", description: "Promise id to show" },
+        settle: { type: "number", description: "Promise id to settle" },
+        nonce: {
+          type: "string",
+          description: "settle: the nonce of the wake that showed it",
+        },
+        wanted: {
+          type: "string",
+          description: 'settle: "keep", "drop" or "revise"',
+        },
+        drop: { type: "number", description: "Live promise id to drop" },
+        note: {
+          type: "string",
+          description: "settle or drop: your note, at most 500 characters",
+        },
+      },
+    },
+  },
+  {
     name: "ear_status",
     description:
       'Check that your ear works: after a restart, resume or compaction, and whenever Discord has been quiet longer than you expect. Healthy: gateway.state "connected" ("dry-run" under --dry-run) and your ear\'s delivery "confirmed" ("pending": attached under 2 minutes ago, confirmed by acking the kind="attach" event\'s nonce; "unconfirmed": read its hint; "detached": no session holds the ear). Also shows who holds the ear (sessionId, shimPid), attention, heldNotices (frond-ear\'s notices your set_attention silence held, by kind and time: inbox reads them), event counts, ambiguousSends, and the session\'s last context reading (pressure: tokens, ageMs from the transcript row\'s time, and idleCompactDueAt, a forecast; reported by the pressure hook run with --ear), the session\'s compaction hold if it set one (hold: reason, expiresAt, blocksAnswered), reloadRejected while the daemon refuses an edit of its config file (it runs on the config it had, but its next restart would exit 1: tell whoever keeps the config), and, where canticle runs, canticleCustody (how many canticle records you were shown and echoed in the last hour, history, and the receipt layers it rests on: records host_returned at most, push tokens prince_encountered when a call named them after their return, model_seen unknown; canticle_custody lists them). It shows your ear only, the view frond-ear status --ear prints: your ear\'s row, and of the daemon-wide fields only those not about another ear (no other ear\'s tune, sends or counters, and canticle stations and live-set streams only as far as your tune takes them in, and no canticle count that tallies stations\' records). Read-only. Never start a second session or shim for this ear to check it (in Claude Code, claude mcp list and claude mcp get each start one): the newest attach takes the ear.',
