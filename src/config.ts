@@ -82,6 +82,10 @@ export function seatCredentialPaths(config: Config): string[] {
       paths.add(join(dir, SWAP_TEMP_NAME));
       paths.add(join(dir, RELABEL_TEMP_NAME));
     }
+    // The quota webhook's URL is a secret too: never a reply's file.
+    if (ear.quotaAlert.webhookUrlFile !== undefined) {
+      paths.add(ear.quotaAlert.webhookUrlFile);
+    }
     const backups = ear.accountFlip.swap.backupDir;
     if (backups !== null) paths.add(backups);
   }

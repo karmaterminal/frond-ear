@@ -8,7 +8,9 @@ export interface DiscordRest {
    * `nonce` is sent with `enforce_nonce`, so Discord returns the original
    * message instead of creating a second one when the same nonce is retried
    * within its dedupe window. `files`, when given, go up as multipart attachments on
-   * this message (frond-ear#99).
+   * this message (frond-ear#99). `allowedUsers`, when given, are the only mentions that ping:
+   * exactly those user ids, never a role or @everyone, nor any other user the text names. When
+   * it is left out, any user named pings (the reply default), and no role or @everyone does.
    */
   sendMessage(
     channelId: string,
@@ -16,6 +18,7 @@ export interface DiscordRest {
     replyTo?: string,
     nonce?: string,
     files?: readonly OutboundFile[],
+    allowedUsers?: readonly string[],
   ): Promise<{ id: string }>;
   addReaction(
     channelId: string,
@@ -191,10 +194,14 @@ export class HttpDiscordRest implements DiscordRest {
     replyTo?: string,
     nonce?: string,
     files?: readonly OutboundFile[],
+    allowedUsers?: readonly string[],
   ): Promise<{ id: string }> {
     const body: Record<string, unknown> = {
       content,
-      allowed_mentions: { parse: ["users"], replied_user: false },
+      allowed_mentions:
+        allowedUsers === undefined
+          ? { parse: ["users"], replied_user: false }
+          : { parse: [], users: [...allowedUsers], replied_user: false },
     };
     if (nonce) {
       body.nonce = nonce;
@@ -338,6 +345,8 @@ export interface RecordedCall {
   emoji?: string;
   /** Names, sizes and digests of the files a send carried. */
   files?: { name: string; size: number; sha256: string }[];
+  /** The only users a send let ping, when it named them (`allowedUsers`). */
+  allowedUsers?: string[];
 }
 
 /** Dry-run and test double: records outbound calls, sends nothing. */
@@ -371,6 +380,7 @@ export class RecordingRest implements DiscordRest {
     replyTo?: string,
     nonce?: string,
     files?: readonly OutboundFile[],
+    allowedUsers?: readonly string[],
   ): Promise<{ id: string }> {
     // Mirror Discord's enforce_nonce: a repeated nonce returns the original.
     const existing = nonce
@@ -398,6 +408,9 @@ export class RecordingRest implements DiscordRest {
               sha256: file.sha256,
             })),
           }
+        : {}),
+      ...(allowedUsers !== undefined
+        ? { allowedUsers: [...allowedUsers] }
         : {}),
     });
     return { id };

@@ -62,6 +62,11 @@ export type RoomOutput =
       replyTo: string | undefined;
       /** The reply's identity hash (chat, reply_to, whole text, files): never its text. */
       identity: string;
+      /**
+       * The only users this reply may ping (Discord `allowed_mentions.users`), bound to the
+       * permit; undefined keeps the reply default. A quota alert names its configured ids.
+       */
+      allowedUsers?: readonly string[];
     }
   | { tool: "react"; chatId: string; messageId: string; emoji: string }
   | { tool: "edit_message"; chatId: string; messageId: string; text: string };
@@ -285,7 +290,14 @@ export class RoomEgress {
           throw new Error(`a ${output.tool} permit sends no message`);
         }
         const sent = await write(nonce, () =>
-          writes.sendMessage(output.chatId, content, replyTo, nonce, files),
+          writes.sendMessage(
+            output.chatId,
+            content,
+            replyTo,
+            nonce,
+            files,
+            output.allowedUsers,
+          ),
         );
         if (owner === egressId) written.push(sent.id);
         else resent.push({ egressId: owner, messageId: sent.id });

@@ -37,6 +37,17 @@
           "accountUuid": "00000000-0000-4000-8000-000000000002"
         }
       ],
+      "quotaAlert": {
+        "enabled": false,
+        "chatId": "700000000000000007",
+        "claudeConfigDir": "/path/to/seat/.claude",
+        "mentions": {
+          "near": ["200000000000000002"],
+          "exhausted": ["200000000000000002", "300000000000000003"]
+        },
+        "repeatExhaustedMinutes": 30,
+        "webhookUrlFile": "/path/to/private/quota-webhook-url"
+      },
       "accountFlip": { "enabled": false, "dryRun": true, "on": "exhausted" }
     }
   },

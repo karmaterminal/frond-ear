@@ -85,6 +85,12 @@ import {
   readLiveGeneration,
 } from "./account-flip.ts";
 import { QuotaAlert } from "./quota-alert.ts";
+import {
+  postWebhook,
+  readWebhookUrl,
+  WebhookError,
+  webhookUsername,
+} from "./quota-webhook.ts";
 import { readAccountQuota, readQuota, type QuotaFetch } from "./quota.ts";
 import {
   WakeLimiter,
@@ -296,6 +302,11 @@ export interface DaemonOptions {
    * tests pass a fake. Only ever called by `readQuota`, with GET to QUOTA_URL.
    */
   quotaFetch?: QuotaFetch;
+  /**
+   * The quota alert's webhook POST (`quotaAlert.webhookUrlFile`): the global fetch by
+   * default; tests pass a fake. Only ever called by `postWebhook`, with the URL from that file.
+   */
+  quotaWebhookFetch?: QuotaFetch;
   /**
    * Extra promise settle checks (#205), for tests only: cli.ts never passes it. They join
    * the built-ins and can't replace one. A promise names a check; it never carries code.
@@ -797,6 +808,10 @@ export class Daemon {
   private readonly elective: ElectiveCompaction;
   /** Quota alerts to the room (`ears.<ear>.quotaAlert`), off unless an ear enables them. */
   private readonly quotaAlert: QuotaAlert;
+  /** The fetch for quota alert webhooks; the global fetch unless a test passes one. */
+  private readonly quotaWebhookFetch: QuotaFetch;
+  /** Ears with a quota webhook POST out now: never two at once for one ear. */
+  private readonly quotaWebhooksInFlight = new Set<string>();
   /** Account flip (#181), dry run: rides on the quota alert's reads, says what it would do. */
   private readonly accountFlip: AccountFlip;
   /** Ears whose pane the daemon is typing into: their Discord batches wait (#176). */
@@ -970,6 +985,8 @@ export class Daemon {
         this.store.setRuntimeState(`account_flip.${ear}`, value),
       log: (level, event, fields) => this.logger.log(level, event, fields),
     });
+    this.quotaWebhookFetch =
+      options.quotaWebhookFetch ?? ((url, init) => fetch(url, init));
     this.quotaAlert = new QuotaAlert({
       clock: this.clock,
       timers: this.timers,
@@ -982,7 +999,9 @@ export class Daemon {
           now,
           options.quotaFetch,
         ),
-      post: (ear, chatId, text) => this.postQuotaAlert(ear, chatId, text),
+      // Only the configured mention ids may ping, never anything the line itself names.
+      post: (ear, chatId, text, mentions) =>
+        this.postQuotaLine(ear, chatId, text, mentions),
       load: (ear) => this.store.runtimeState(`quota_alert.${ear}`),
       save: (ear, value) =>
         this.store.setRuntimeState(`quota_alert.${ear}`, value),
@@ -6929,17 +6948,138 @@ export class Daemon {
   }
 
   /**
+   * A quota alert's line, by the ear's webhook when `quotaAlert.webhookUrlFile` is set (figs,
+   * 2026-12-09), else by the bot. A webhook that fails (its file refused, a non-2xx answer, a
+   * timeout) is logged as `quota_alert.webhook_failed`, with its label at most and never its
+   * URL, and the bot posts the line instead. A webhook that times out may still have posted,
+   * so that one line can come twice; a missed alert is the worse failure. A refusal by the
+   * room-output gate is final: the bot would be refused too.
+   */
+  private async postQuotaLine(
+    ear: string,
+    chatId: string,
+    text: string,
+    mentions: readonly string[],
+  ): Promise<void> {
+    const file = this.config.ears[ear]?.quotaAlert.webhookUrlFile;
+    if (file !== undefined) {
+      const failure = await this.postQuotaWebhook(
+        ear,
+        chatId,
+        text,
+        mentions,
+        file,
+      );
+      if (failure === undefined) return;
+      this.logger.log("warn", "quota_alert.webhook_failed", {
+        ear,
+        chatId,
+        ...failure,
+        fallback: "bot",
+      });
+      this.store.increment(`quota_alert_webhook_failed.${ear}`);
+    }
+    await this.postQuotaAlert(
+      ear,
+      chatId,
+      text,
+      "quota_alerts_posted",
+      mentions,
+    );
+  }
+
+  /**
+   * One quota line by the webhook, through the room-output gate like any room write (the
+   * permit is opened and settled; the POST is the webhook's, not the bot's). Undefined when it
+   * posted; else why not, as a fixed reason and the webhook's label at most.
+   */
+  private async postQuotaWebhook(
+    ear: string,
+    chatId: string,
+    text: string,
+    mentions: readonly string[],
+    file: string,
+  ): Promise<{ reason: string; webhook?: string } | undefined> {
+    if (this.closing || this.stopped) {
+      throw new Error("the daemon is shutting down");
+    }
+    if (this.earForChat(chatId) !== ear) {
+      throw new Error(`chat ${chatId} does not route to ear ${ear}`);
+    }
+    if (this.quotaWebhooksInFlight.has(ear)) {
+      return { reason: "a webhook post is already in flight" };
+    }
+    let webhook;
+    try {
+      webhook = readWebhookUrl(file);
+    } catch (error) {
+      return {
+        reason:
+          error instanceof WebhookError
+            ? error.reason
+            : "no readable webhook URL file",
+      };
+    }
+    this.quotaWebhooksInFlight.add(ear);
+    try {
+      await this.roomOutput(
+        undefined,
+        ear,
+        {
+          tool: "reply",
+          chatId,
+          replyTo: undefined,
+          identity: replyKey(chatId, undefined, text, []),
+          allowedUsers: mentions,
+        },
+        async () => {
+          const sent = await postWebhook({
+            webhook,
+            content: text,
+            users: mentions,
+            username: webhookUsername(ear),
+            fetch: this.quotaWebhookFetch,
+            timers: this.timers,
+          });
+          if (sent.channelId !== undefined && sent.channelId !== chatId) {
+            // Posted, but where the webhook points, not in the configured chat.
+            this.logger.log("warn", "quota_alert.webhook_other_channel", {
+              ear,
+              chatId,
+              webhook: webhook.label,
+            });
+          }
+        },
+      );
+    } catch (error) {
+      if (error instanceof RoomRefused) throw error;
+      return {
+        reason: error instanceof WebhookError ? error.reason : "request failed",
+        webhook: webhook.label,
+      };
+    } finally {
+      this.quotaWebhooksInFlight.delete(ear);
+    }
+    this.store.increment(`quota_alerts_posted.${ear}`);
+    this.store.increment(`quota_alerts_webhook.${ear}`);
+    return undefined;
+  }
+
+  /**
    * A quota alert (quota-alert.ts): one line from the daemon itself, through the same path
    * a reply takes, the egress gate (as a speaker with no session, like `frond-ear send`),
    * the write-ahead send ledger and the bot's REST client. Only to a chat that routes to
    * this ear now (`earForChat`, the rule `reply` keeps). Throws when nothing was posted.
    * The account flip's dry-run line (#181) goes the same way, counted on its own.
+   * `allowedUsers`, for a quota alert, are the only users its line may ping: its configured
+   * mention ids, bound to this output's permit. Undefined (the account flip) keeps the default.
    */
   private async postQuotaAlert(
     ear: string,
     chatId: string,
     text: string,
     counter = "quota_alerts_posted",
+    allowedUsers?: readonly string[],
   ): Promise<void> {
     if (this.closing || this.stopped) {
       throw new Error("the daemon is shutting down");
@@ -6955,6 +7095,7 @@ export class Daemon {
         chatId,
         replyTo: undefined,
         identity: replyKey(chatId, undefined, text, []),
+        ...(allowedUsers !== undefined ? { allowedUsers } : {}),
       },
       (permit) => this.sendReply(permit, chatId, text, undefined, null),
     );
