@@ -19,6 +19,7 @@ import {
   type PromiseLine,
   type SettleCheck,
 } from "../src/promises.ts";
+import type { Config } from "../src/config.ts";
 import type { DiscordMessage } from "../src/types.ts";
 import {
   AMBIENT,
@@ -26,6 +27,7 @@ import {
   PEER_BOT,
   PRINCIPAL,
   ROOM,
+  SILENT,
   harness,
   message,
   testConfig,
@@ -1144,12 +1146,273 @@ test("promise: room_message reads unknown, not absent, when its chat's read-back
     assert.match(
       lastPromiseWake(shim).content,
       new RegExp(
-        `- line 1: unknown · room_message expected present · observed unreadable: chat ${ROOM}'s last read-back left the ledger short after the cursor \\(the read-back at .* failed: Discord did not answer\\): absence can't be shown`,
+        `- line 1: unknown · room_message expected present · observed unreadable: chat ${ROOM}'s ledger may lack messages after the cursor \\(ids after \\d+ through \\d+ may be unread: read-back at .* failed: Discord did not answer\\): absence can't be shown`,
         "u",
       ),
     );
     assert.equal(row(h, id).state, "fired");
   } finally {
     h.dispose();
+  }
+});
+
+// ---- read-back gaps are durable: a restart or a later run can't turn unknown into absent ----
+
+const ABSENT_LINE = {
+  claim: "figs has not answered yet",
+  settle: {
+    check: "room_message",
+    chat_id: ROOM,
+    author_id: PRINCIPAL,
+    expect: "absent",
+  },
+};
+
+/** The promise wake for `id`, the last one pushed to `shim`. */
+function wakeFor(shim: Shim, id: number) {
+  const all = promiseWakes(shim).filter(
+    (event) => event.meta.promise_id === String(id),
+  );
+  const event = all[all.length - 1];
+  assert.ok(event, `a wake for promise ${id}`);
+  return event;
+}
+
+const UNKNOWN_GAP = new RegExp(
+  `- line 1: unknown · room_message expected absent · observed unreadable: chat ${ROOM}'s ledger may lack messages after the cursor`,
+  "u",
+);
+const SATISFIED_ABSENT =
+  /- line 1: satisfied · room_message expected absent · observed absent/u;
+
+/**
+ * Daemon generations on one store file: `next` stops the current daemon and closes its
+ * store, then opens the same file in a new daemon at the same time (a restart).
+ */
+function generations(config: Config) {
+  const all: H[] = [];
+  let history: Record<string, DiscordMessage[]> = {};
+  const first = harness(config, {
+    now: T,
+    history: (chat, limit) => historyOf(history)(chat, limit),
+  });
+  all.push(first);
+  const path = join(first.directory, "ear.db");
+  return {
+    path,
+    get h(): H {
+      return all[all.length - 1]!;
+    },
+    setHistory(next: Record<string, DiscordMessage[]>) {
+      history = next;
+    },
+    restart(): H {
+      const previous = all[all.length - 1]!;
+      previous.daemon.shutdown();
+      previous.store.close();
+      const next = harness(config, {
+        path,
+        now: previous.clock.now(),
+        history: (chat, limit) => historyOf(history)(chat, limit),
+      });
+      all.push(next);
+      return next;
+    },
+    dispose() {
+      const last = all[all.length - 1]!;
+      try {
+        last.daemon.shutdown();
+        last.store.close();
+      } catch {
+        // already closed
+      }
+      for (const item of all) {
+        rmSync(item.directory, { recursive: true, force: true });
+      }
+    },
+  };
+}
+
+function early(): DiscordMessage {
+  return message({
+    id: sf(T - HOUR),
+    channel_id: ROOM,
+    author: { id: AMBIENT, username: "someone" },
+  });
+}
+
+function ambientAt(ms: number, chat = ROOM): DiscordMessage {
+  return message({
+    id: sf(ms),
+    channel_id: chat,
+    author: { id: AMBIENT, username: "someone" },
+  });
+}
+
+test("promise gap: a failed read-back stays unknown across a daemon restart", async () => {
+  const g = generations(testConfig());
+  try {
+    const first = g.h;
+    let shim = first.attach("scribe", { sessionId: A });
+    const anchor = early();
+    assert.equal(first.daemon.ingest(anchor), "inserted");
+    const id = await make(first, shim, {
+      assumed: [ABSENT_LINE],
+      in_seconds: 1200,
+    });
+    first.timers.advance(MINUTE);
+    first.daemon.gatewayReady(); // ROOM's history is unavailable: the read-back fails
+    await settled();
+    assert.equal(
+      first.store.catchUpOwed(ROOM),
+      false,
+      "a failed read-back settles",
+    );
+    assert.equal(
+      first.store.chatGaps(ROOM)[0]?.after,
+      anchor.id,
+      "but its gap is kept",
+    );
+
+    const second = g.restart();
+    shim = second.attach("scribe", { sessionId: A });
+    second.timers.advance(20 * MINUTE);
+    assert.match(wakeFor(shim, id).content, UNKNOWN_GAP);
+    assert.doesNotMatch(wakeFor(shim, id).content, SATISFIED_ABSENT);
+  } finally {
+    g.dispose();
+  }
+});
+
+test("promise gap: a chat the read-back skipped (limits.catchUpChats) stays unknown across a daemon restart", async () => {
+  const g = generations(testConfig({ limits: { catchUpChats: 1 } }));
+  try {
+    const first = g.h;
+    let shim = first.attach("scribe", { sessionId: A });
+    assert.equal(first.daemon.ingest(early()), "inserted");
+    // A more recently active chat takes the one read-back slot; ROOM is skipped.
+    const busier = ambientAt(T - 30 * MINUTE, SILENT);
+    assert.equal(first.daemon.ingest(busier), "inserted");
+    g.setHistory({ [SILENT]: [busier], [ROOM]: [early()] });
+    const id = await make(first, shim, {
+      assumed: [ABSENT_LINE],
+      in_seconds: 1200,
+    });
+    first.timers.advance(MINUTE);
+    first.daemon.gatewayReady();
+    await settled();
+    assert.deepEqual(
+      first.rest.calls.map((call) => call.channelId),
+      [SILENT],
+      "only the busier chat was read",
+    );
+
+    const second = g.restart();
+    shim = second.attach("scribe", { sessionId: A });
+    second.timers.advance(20 * MINUTE);
+    assert.match(wakeFor(shim, id).content, UNKNOWN_GAP);
+  } finally {
+    g.dispose();
+  }
+});
+
+test("promise gap: a truncated read-back stays unknown across a restart, and a later complete run that starts above the gap can't clear it", async () => {
+  const g = generations(testConfig({ limits: { catchUpMessages: 2 } }));
+  try {
+    const first = g.h;
+    let shim = first.attach("scribe", { sessionId: A });
+    const anchor = early();
+    assert.equal(first.daemon.ingest(anchor), "inserted");
+    const late = await make(first, shim, {
+      idem_key: "late",
+      assumed: [ABSENT_LINE],
+      in_seconds: 3600,
+    });
+    // Three messages after the promise while the Gateway session was down; a page holds two.
+    first.timers.advance(4 * MINUTE);
+    const after = [1, 2, 3].map((n) => ambientAt(T + n * MINUTE));
+    g.setHistory({ [ROOM]: [anchor, ...after] });
+    first.daemon.gatewayReady();
+    await settled();
+    const gaps = first.store.chatGaps(ROOM);
+    assert.equal(gaps.length, 1, "the full page's gap is recorded");
+    assert.equal(gaps[0]!.after, anchor.id);
+    assert.equal(gaps[0]!.through, (BigInt(after[1]!.id) - 1n).toString());
+    // A promise made after the gap has its cursor past it.
+    const fresh = await make(first, shim, {
+      idem_key: "fresh",
+      assumed: [ABSENT_LINE],
+      in_seconds: 600,
+    });
+
+    let next = g.restart();
+    shim = next.attach("scribe", { sessionId: A });
+    next.timers.advance(10 * MINUTE);
+    assert.match(
+      wakeFor(shim, fresh).content,
+      SATISFIED_ABSENT,
+      "a gap below a promise's cursor is not its concern",
+    );
+
+    // Restart again; a complete read-back now starts at the moved anchor (the newest
+    // message read back), above the gap: it can't show the gap was read, so it stays.
+    next = g.restart();
+    shim = next.attach("scribe", { sessionId: A });
+    next.daemon.gatewayReady();
+    await settled();
+    assert.equal(next.store.catchUpOwed(ROOM), false, "the run was complete");
+    assert.equal(next.store.chatGaps(ROOM).length, 1, "the gap is kept");
+    next.timers.advance(50 * MINUTE);
+    assert.match(wakeFor(shim, late).content, UNKNOWN_GAP);
+  } finally {
+    g.dispose();
+  }
+});
+
+test("promise gap: a later partial run doesn't clear a gap; a later complete run from below it does, and only then is absence absent", async () => {
+  const g = generations(testConfig());
+  try {
+    const first = g.h;
+    let shim = first.attach("scribe", { sessionId: A });
+    const anchor = early();
+    assert.equal(first.daemon.ingest(anchor), "inserted");
+    const before = await make(first, shim, {
+      idem_key: "before-complete",
+      assumed: [ABSENT_LINE],
+      in_seconds: 20 * 60,
+    });
+    const afterwards = await make(first, shim, {
+      idem_key: "after-complete",
+      assumed: [ABSENT_LINE],
+      in_seconds: 40 * 60,
+    });
+    first.timers.advance(MINUTE);
+    first.daemon.gatewayReady(); // fails: a gap
+    await settled();
+
+    // Restart; the next read-back fails again: a partial run, which must not clear.
+    let next = g.restart();
+    shim = next.attach("scribe", { sessionId: A });
+    next.timers.advance(5 * MINUTE);
+    next.daemon.gatewayReady();
+    await settled();
+    next.timers.advance(15 * MINUTE);
+    assert.match(wakeFor(shim, before).content, UNKNOWN_GAP);
+
+    // Restart; this read-back reads the whole room from the anchor (below the gap).
+    next = g.restart();
+    shim = next.attach("scribe", { sessionId: A });
+    g.setHistory({ [ROOM]: [anchor] });
+    next.daemon.gatewayReady();
+    await settled();
+    assert.equal(next.store.chatGaps(ROOM).length, 0, "covered and cleared");
+
+    // Restart once more: cleared stays cleared, and only now is absence absent.
+    next = g.restart();
+    shim = next.attach("scribe", { sessionId: A });
+    next.timers.advance(20 * MINUTE);
+    assert.match(wakeFor(shim, afterwards).content, SATISFIED_ABSENT);
+  } finally {
+    g.dispose();
   }
 });

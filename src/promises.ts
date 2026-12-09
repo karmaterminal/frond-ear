@@ -110,8 +110,9 @@ export interface EvidenceReader {
   /** Whether the chat owes a read-back (a fresh Gateway session): the ledger may lack messages. */
   catchUpOwed(chatId: string): boolean;
   /**
-   * Why the daemon's last read-back left this chat's ledger short after `cursor` (its page
-   * failed, it was skipped, or a full page left a gap reaching past the cursor), or null.
+   * Why this chat's ledger may lack messages after `cursor`: a durable read-back gap (its
+   * history failed, it was skipped, or a full page stopped short) not yet covered by a
+   * later complete read-back. Null when there is none.
    */
   readBackGap(chatId: string, cursor: string): string | null;
   schedule(
@@ -225,7 +226,7 @@ export const BUILTIN_CHECKS: Readonly<Record<string, SettleCheck>> = {
       if (gap !== null) {
         return {
           ok: false,
-          why: `chat ${chat}'s last read-back left the ledger short after the cursor (${gap}): absence can't be shown`,
+          why: `chat ${chat}'s ledger may lack messages after the cursor (${gap}): absence can't be shown`,
           source,
           at: reader.now,
           cursor,

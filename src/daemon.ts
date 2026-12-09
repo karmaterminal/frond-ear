@@ -178,6 +178,8 @@ import {
   BUILTIN_CHECKS,
   PROMISE_LIMITS,
   PROMISE_LINE,
+  laterSnowflake,
+  snowflakeAt,
   isLive,
   listPromises,
   observe,
@@ -429,6 +431,12 @@ interface CatchUpRun {
 
 /** Rejections that mean no ear hears the chat, so it has no anchor to move. */
 const UNROUTED = new Set(["channel_not_bound", "dm_not_routed"]);
+
+/**
+ * How far past the read-back's own time a failed or skipped chat's gap reaches: the clocks
+ * of the daemon and Discord may disagree, and a gap errs wide (#206).
+ */
+const READ_BACK_GAP_SKEW_MS = 60_000;
 
 /** Read-back entries kept for an ear whose session has not attached since. */
 const CATCH_UP_KEPT = 100;
@@ -1619,6 +1627,7 @@ export class Daemon {
       page: unknown[] | { failed: string };
     }> = [];
     const skipped: Array<{ ear: string; chatId: string }> = [];
+    const skippedAfter = new Map<string, string>();
     const started = this.sessionsStarted;
     for (const owed of this.store.owedCatchUps()) {
       if (this.closing) {
@@ -1629,6 +1638,7 @@ export class Daemon {
         this.store.settleCatchUp(owed.chatId);
       } else if (pages.length === this.config.limits.catchUpChats) {
         skipped.push({ ear, chatId: owed.chatId });
+        skippedAfter.set(owed.chatId, owed.after);
       } else {
         const requested = this.sessionsStarted;
         try {
@@ -1661,11 +1671,24 @@ export class Daemon {
     };
     // A fresh session that began after a chat's page was requested owes that chat what was
     // sent in between, so it stays owed and the next run reads it again.
-    const settle = (chatId: string, since: number): void => {
+    const settle = (chatId: string, since: number): boolean => {
       if (this.sessionsStarted === since) {
         this.store.settleCatchUp(chatId);
+        return true;
       }
+      return false;
     };
+    // A read-back that leaves a chat short settles it all the same (the session is told of
+    // the gap), so the gap itself is kept, durably (#206): a promise's absence check reads
+    // it after a restart or a later run. Failed or skipped: everything after the anchor up
+    // to now (plus skew), since what came after the fresh session was heard live.
+    const until = snowflakeAt(this.clock.now() + READ_BACK_GAP_SKEW_MS);
+    const gapOf = (owed: { chatId: string; after: string }, reason: string) =>
+      this.store.addChatGap(owed.chatId, {
+        after: owed.after,
+        through: laterSnowflake(owed.after, until),
+        reason,
+      });
     try {
       for (const { ear, owed, started: since, page } of pages) {
         if (!Array.isArray(page)) {
@@ -1679,11 +1702,25 @@ export class Daemon {
             chatId: owed.chatId,
             reason: page.failed,
           });
+          gapOf(owed, `read-back at ${run.at} failed: ${page.failed}`);
           settle(owed.chatId, since);
           continue;
         }
         const chat = this.readBack(owed, page, limit);
-        settle(owed.chatId, since);
+        if (chat.missing) {
+          // A full page that stopped short: the ids between are unread.
+          this.store.addChatGap(owed.chatId, {
+            after: chat.missing.after,
+            through: (BigInt(chat.missing.before) - 1n).toString(),
+            reason: `read-back at ${run.at} stopped short (a full page)`,
+          });
+        }
+        const settledNow = settle(owed.chatId, since);
+        if (settledNow && !chat.missing) {
+          // Complete: every message after its anchor was read, and what follows is live.
+          // Only this clears a recorded gap, and only above where it started reading.
+          this.store.coverChatGaps(owed.chatId, owed.after);
+        }
         if (chat.read > 0 || chat.missing) {
           run.chats.push({ ear, chat });
         }
@@ -1694,7 +1731,22 @@ export class Daemon {
           truncated: chat.missing !== undefined,
         });
       }
+      // A gap older than any promise could be is no one's evidence any more.
+      this.store.pruneChatGaps(
+        snowflakeAt(
+          this.clock.now() -
+            LETTER_LIMITS.maxTtlSeconds * 1_000 -
+            READ_BACK_GAP_SKEW_MS,
+        ),
+      );
       for (const { chatId } of skipped) {
+        const after = skippedAfter.get(chatId);
+        if (after !== undefined) {
+          gapOf(
+            { chatId, after },
+            `read-back at ${run.at} skipped it (limits.catchUpChats)`,
+          );
+        }
         settle(chatId, started);
       }
     } finally {
@@ -4319,35 +4371,15 @@ export class Daemon {
   }
 
   /**
-   * Why the daemon's last read-back (`lastCatchUp`, kept in memory) left `chatId` short
-   * after `cursor`: its history failed, it was skipped past the per-run chat cap, or a full
-   * page left messages unread up to an id after the cursor. Null when it did not, or when
-   * this process has run no read-back. A failed or truncated read-back still settles its
-   * chat (the session is told of the gap), so the anchor's owed mark can't show this.
+   * Why `chatId`'s ledger may lack messages after `cursor`: a read-back gap the store kept
+   * (#206: failed, skipped, or a full page that stopped short) reaching past the cursor,
+   * until a later complete read-back covers it. Durable across restarts and later runs.
    */
   private readBackGap(chatId: string, cursor: string): string | null {
-    const run = this.lastCatchUp;
-    if (!run) {
-      return null;
-    }
-    if (run.skipped.some((entry) => entry.chatId === chatId)) {
-      return `skipped by the read-back at ${run.at}`;
-    }
-    for (const { chat } of run.chats) {
-      if (chat.chatId !== chatId) {
-        continue;
-      }
-      if (chat.failed !== undefined) {
-        return `the read-back at ${run.at} failed: ${chat.failed}`;
-      }
-      if (
-        chat.missing !== undefined &&
-        BigInt(chat.missing.before) > BigInt(cursor)
-      ) {
-        return `the read-back at ${run.at} left ids ${chat.missing.after} to ${chat.missing.before} unread`;
-      }
-    }
-    return null;
+    const gap = this.store.chatGapAfter(chatId, cursor);
+    return gap === undefined
+      ? null
+      : `ids after ${gap.after} through ${gap.through} may be unread: ${gap.reason}`;
   }
 
   /**

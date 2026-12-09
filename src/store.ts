@@ -987,6 +987,19 @@ function newerSnowflake(a: string, b: string): string {
   return `(length(${a}) > length(${b}) OR (length(${a}) = length(${b}) AND ${a} > ${b}))`;
 }
 
+/** A read-back gap (#206): ids after `after` through `through` may be missing from the ledger. */
+export interface ChatGap {
+  id: number;
+  chatId: string;
+  after: string;
+  through: string;
+  reason: string;
+  recordedAt: number;
+}
+
+/** Gaps kept per chat before they merge into one hull. */
+export const CHAT_GAPS_KEPT = 16;
+
 export class EventStore {
   private readonly database: DatabaseSync;
   private readonly clock: Clock;
@@ -1193,6 +1206,15 @@ export class EventStore {
         catch_up_after TEXT,
         updated_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS chat_gaps (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        chat_id TEXT NOT NULL,
+        after_id TEXT NOT NULL,
+        through_id TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        recorded_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS chat_gaps_chat ON chat_gaps (chat_id);
       CREATE TABLE IF NOT EXISTS counters (
         name TEXT PRIMARY KEY,
         value INTEGER NOT NULL
@@ -1865,6 +1887,136 @@ export class EventStore {
         "UPDATE chat_anchors SET catch_up_after = NULL WHERE chat_id = ?",
       )
       .run(chatId);
+  }
+
+  // ---- read-back gaps: what the ledger may lack (#206) ------------------------
+
+  /**
+   * Records that a read-back left a chat's ids after `after` through `through` (snowflakes,
+   * source order) possibly unread: its history failed, it was skipped, or a full page
+   * stopped short. Durable, so a restart or a later run can't forget it. Overlapping or
+   * touching gaps merge into their hull; past `CHAT_GAPS_KEPT` per chat, all of a chat's
+   * gaps merge into one (a superset: conservative, never smaller).
+   */
+  public addChatGap(
+    chatId: string,
+    gap: { after: string; through: string; reason: string },
+  ): void {
+    if (BigInt(gap.through) <= BigInt(gap.after)) {
+      return;
+    }
+    this.transaction(() => {
+      const rows = this.chatGaps(chatId);
+      let after = BigInt(gap.after);
+      let through = BigInt(gap.through);
+      const reasons = [gap.reason];
+      const absorbed: number[] = [];
+      const overlaps = (row: ChatGap) =>
+        BigInt(row.after) <= through + 1n && BigInt(row.through) + 1n >= after;
+      const merge = (row: ChatGap) => {
+        after = BigInt(row.after) < after ? BigInt(row.after) : after;
+        through = BigInt(row.through) > through ? BigInt(row.through) : through;
+        reasons.push(row.reason);
+        absorbed.push(row.id);
+      };
+      // Repeat until stable: a widened hull can reach another gap.
+      for (let changed = true; changed; ) {
+        changed = false;
+        for (const row of rows) {
+          if (!absorbed.includes(row.id) && overlaps(row)) {
+            merge(row);
+            changed = true;
+          }
+        }
+      }
+      if (rows.length - absorbed.length + 1 > CHAT_GAPS_KEPT) {
+        for (const row of rows) {
+          if (!absorbed.includes(row.id)) merge(row);
+        }
+      }
+      const drop = this.database.prepare("DELETE FROM chat_gaps WHERE id = ?");
+      for (const id of absorbed) drop.run(id);
+      this.database
+        .prepare(
+          `INSERT INTO chat_gaps (chat_id, after_id, through_id, reason, recorded_at)
+           VALUES (?, ?, ?, ?, ?)`,
+        )
+        .run(
+          chatId,
+          after.toString(),
+          through.toString(),
+          [...new Set(reasons)].join("; ").slice(0, 500),
+          this.clock.now(),
+        );
+    });
+  }
+
+  /**
+   * A complete read-back of `chatId` read every message with an id after `from`: what any
+   * gap held above `from` is covered. A gap wholly above it goes; one straddling it keeps
+   * only its part through `from`. Only a complete read-back calls this, never a partial one.
+   */
+  public coverChatGaps(chatId: string, from: string): number {
+    const covered = BigInt(from);
+    return this.transaction(() => {
+      let changed = 0;
+      for (const row of this.chatGaps(chatId)) {
+        if (BigInt(row.through) <= covered) {
+          continue;
+        }
+        changed += 1;
+        if (BigInt(row.after) >= covered) {
+          this.database
+            .prepare("DELETE FROM chat_gaps WHERE id = ?")
+            .run(row.id);
+        } else {
+          this.database
+            .prepare("UPDATE chat_gaps SET through_id = ? WHERE id = ?")
+            .run(from, row.id);
+        }
+      }
+      return changed;
+    });
+  }
+
+  /**
+   * Forgets gaps that end at or before `before` (a snowflake): no live promise's cursor can
+   * be that old, since a promise lives at most a letter's 7 days. Returns how many went.
+   */
+  public pruneChatGaps(before: string): number {
+    const limit = BigInt(before);
+    return this.transaction(() => {
+      let gone = 0;
+      const rows = this.database
+        .prepare("SELECT id, through_id AS through FROM chat_gaps")
+        .all() as Array<{ id: number; through: string }>;
+      for (const row of rows) {
+        if (BigInt(row.through) <= limit) {
+          this.database
+            .prepare("DELETE FROM chat_gaps WHERE id = ?")
+            .run(row.id);
+          gone += 1;
+        }
+      }
+      return gone;
+    });
+  }
+
+  /** A chat's recorded read-back gaps, oldest first. */
+  public chatGaps(chatId: string): ChatGap[] {
+    return this.database
+      .prepare(
+        `SELECT id, chat_id AS chatId, after_id AS after, through_id AS through, reason,
+                recorded_at AS recordedAt
+           FROM chat_gaps WHERE chat_id = ? ORDER BY id`,
+      )
+      .all(chatId) as unknown as ChatGap[];
+  }
+
+  /** The first recorded gap of `chatId` that reaches an id after `cursor`, or undefined. */
+  public chatGapAfter(chatId: string, cursor: string): ChatGap | undefined {
+    const after = BigInt(cursor);
+    return this.chatGaps(chatId).find((row) => BigInt(row.through) > after);
   }
 
   public recordDmChannel(channelId: string, userId: string): void {
