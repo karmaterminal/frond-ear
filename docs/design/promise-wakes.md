@@ -159,9 +159,10 @@ or drop), the tests hash every table of the store before and after it.
   - A property test runs 160 seeded trials of random connects, disconnects, unroutes, rebinds,
     restarts, crashes, trust-list changes, messages (some sent and deleted) and failing or working
     read-backs, with the
-    author (figs, or a peer that can be unlisted) picked per trial. Half the trials are about the
-    trust list: the peer is the author, and hearing rarely breaks, so a hole from another cause
-    can't hide an unlisted message. It checks two things:
+    author (figs, or a peer that can be unlisted) picked per trial. A third of the trials are about
+    the trust list: the peer is the author, and hearing rarely breaks, so a hole from another
+    cause can't hide an unlisted message. A third are about deletion: the Gateway drops, the
+    author speaks and deletes it, and a reconnect's read-back, which can't see it, is complete. It checks two things:
     `absent` never while the author spoke after the cursor, listed or not, and `present` never
     when it didn't. It also checks that some trials prove absence and some had the peer speak
     while unlisted, so neither check is vacuous.

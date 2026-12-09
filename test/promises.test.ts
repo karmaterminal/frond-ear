@@ -1892,13 +1892,24 @@ test("promise coverage property: over random connects, disconnects, unroutes, re
     "relist-peer",
     "deleted",
   ] as const;
+  // Trials about deletion: the Gateway drops, the author speaks and deletes it, and a
+  // reconnect's read-back (which can't see it) is complete (🪨).
+  const DELETE_OPS = [
+    "ambient",
+    "disconnect",
+    "deleted",
+    "deleted",
+    "connect",
+    "connect",
+  ] as const;
   const counts: Record<string, number> = {};
   const violations: string[] = [];
   let spokeUnadmitted = 0;
   let deletedSpoken = 0;
   for (let trial = 0; trial < 160; trial += 1) {
-    const catchUpMessages = pick([0, 2, 50]);
-    const focus = trial % 2 === 1;
+    const catchUpMessages = trial % 3 === 2 ? 50 : pick([0, 2, 50]);
+    const focus = trial % 3 === 1;
+    const deletes = trial % 3 === 2;
     // The promise's author: figs (always kept), or the peer (kept only while listed).
     const author = focus ? PEER_BOT : pick([PRINCIPAL, PEER_BOT]);
     let routed = true;
@@ -1956,7 +1967,11 @@ test("promise coverage property: over random connects, disconnects, unroutes, re
       const steps = 1 + Math.floor(rand() * 8);
       for (let step = 0; step < steps; step += 1) {
         g.h.timers.advance(30_000 + Math.floor(rand() * 210_000));
-        const op = focus ? pick(TRUST_OPS) : pick(OPS);
+        const op = focus
+          ? pick(TRUST_OPS)
+          : deletes
+            ? pick(DELETE_OPS)
+            : pick(OPS);
         ops.push(op);
         const now = g.h.clock.now();
         if (op === "principal" || op === "ambient" || op === "peer") {
