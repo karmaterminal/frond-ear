@@ -1616,7 +1616,12 @@ export class Daemon {
       return;
     }
     const since = Math.max(this.hearingSince, this.routedSince.get(key) ?? now);
-    this.store.openHearing(ear, chatId, snowflakeAt(since));
+    this.store.openHearing(
+      ear,
+      chatId,
+      snowflakeAt(since),
+      this.admissionEpoch(),
+    );
     this.hearingOpen.add(key);
   }
 
@@ -1689,7 +1694,36 @@ export class Daemon {
       }
     }
     this.stopHearing((row) => !routed.has(`${row.ear}\u0000${row.chatId}`));
+    // The trust list decides whose messages are kept: open hearing heard under another
+    // list is split here, so each row speaks only for the authors its list kept (#206).
+    const epoch = this.admissionEpoch();
+    const members = new Set(this.alwaysStoredSet());
+    this.store.splitHearing(
+      epoch,
+      snowflakeAt(now),
+      snowflakeAt(now - LIVE_TAIL_MS),
+      (old) =>
+        this.store.admissionEpoch(
+          this.store.epochMembers(old).filter((author) => members.has(author)),
+        ),
+    );
     this.openHearing(now);
+  }
+
+  /**
+   * The authors whose every message frond-ear keeps under the config now: principals and
+   * peer agents (classify refuses only the bot's own messages, unlisted bots, and ambient
+   * DMs, none of these in a routed channel).
+   */
+  private alwaysStoredSet(): string[] {
+    return [...this.config.principals, ...this.config.peerAgents].filter(
+      (author) => author !== this.config.botUserId,
+    );
+  }
+
+  /** The durable admission epoch for the current always-kept set (#206). */
+  private admissionEpoch(): number {
+    return this.store.admissionEpoch(this.alwaysStoredSet());
   }
 
   // ---- read-back after a fresh Gateway session -------------------------------------
@@ -1838,6 +1872,8 @@ export class Daemon {
         from: from.toString(),
         through: (BigInt(snowflakeAt(requestedAt)) - 1n).toString(),
         source,
+        // The page was classified just now, under the trust list in force now.
+        epochId: this.admissionEpoch(),
       });
     try {
       for (const { ear, owed, started: since, requestedAt, page } of pages) {

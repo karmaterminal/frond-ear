@@ -1207,9 +1207,14 @@ export class EventStore {
         through_id TEXT,
         source TEXT NOT NULL,
         opened_at INTEGER NOT NULL,
-        closed_at INTEGER
+        closed_at INTEGER,
+        epoch_id INTEGER
       );
       CREATE INDEX IF NOT EXISTS chat_coverage_chat ON chat_coverage (ear, chat_id);
+      CREATE TABLE IF NOT EXISTS admission_epochs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        members TEXT NOT NULL UNIQUE
+      );
       CREATE TABLE IF NOT EXISTS counters (
         name TEXT PRIMARY KEY,
         value INTEGER NOT NULL
@@ -1398,6 +1403,22 @@ export class EventStore {
     if (!eventColumns.has("given_back")) {
       this.database.exec(
         "ALTER TABLE events ADD COLUMN given_back INTEGER NOT NULL DEFAULT 0 CHECK (given_back IN (0, 1))",
+      );
+    }
+    // Coverage rows from before admission epochs (#206) name no epoch: they prove nothing
+    // for any author (`epochMembers(null)` is empty), so they fail closed.
+    const coverageColumns = new Set(
+      (
+        this.database
+          .prepare("PRAGMA table_info(chat_coverage)")
+          .all() as Array<{
+          name: string;
+        }>
+      ).map((column) => column.name),
+    );
+    if (!coverageColumns.has("epoch_id")) {
+      this.database.exec(
+        "ALTER TABLE chat_coverage ADD COLUMN epoch_id INTEGER",
       );
     }
     // A reset recorded from a marker says so (Deep Dive No. 2 §08); a store made before
@@ -1895,20 +1916,163 @@ export class EventStore {
   public addCoverage(
     ear: string,
     chatId: string,
-    range: { from: string; through: string; source: string },
+    range: { from: string; through: string; source: string; epochId: number },
   ): void {
     if (BigInt(range.through) < BigInt(range.from)) {
       return;
     }
     const now = this.clock.now();
     this.transaction(() => {
-      this.database
-        .prepare(
-          `INSERT INTO chat_coverage (ear, chat_id, from_id, through_id, source, opened_at,
-             closed_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(ear, chatId, range.from, range.through, range.source, now, now);
+      this.insertCoverage(ear, chatId, range, now);
       this.capCoverage(ear, chatId);
+    });
+  }
+
+  private insertCoverage(
+    ear: string,
+    chatId: string,
+    range: {
+      from: string;
+      through: string | null;
+      source: string;
+      epochId: number;
+    },
+    now: number,
+  ): void {
+    this.database
+      .prepare(
+        `INSERT INTO chat_coverage (ear, chat_id, from_id, through_id, source, opened_at,
+           closed_at, epoch_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        ear,
+        chatId,
+        range.from,
+        range.through,
+        range.source,
+        now,
+        range.through === null ? null : now,
+        range.epochId,
+      );
+  }
+
+  /**
+   * The admission epoch for `members`, the authors whose every message frond-ear keeps
+   * (#206): one durable row per distinct set, so a coverage row names the set it was
+   * proven under. Members are sorted, so the same set is always the same epoch.
+   */
+  public admissionEpoch(members: readonly string[]): number {
+    const key = JSON.stringify([...new Set(members)].sort());
+    // `whole`: a split asks for its bridge's epoch inside its own transaction.
+    return this.whole(() => {
+      this.database
+        .prepare("INSERT OR IGNORE INTO admission_epochs (members) VALUES (?)")
+        .run(key);
+      return (
+        this.database
+          .prepare("SELECT id FROM admission_epochs WHERE members = ?")
+          .get(key) as { id: number }
+      ).id;
+    });
+  }
+
+  /** An epoch's members, or [] for an unknown one (it admits no one: fail closed). */
+  public epochMembers(epochId: number | null): string[] {
+    if (epochId === null) {
+      return [];
+    }
+    const row = this.database
+      .prepare("SELECT members FROM admission_epochs WHERE id = ?")
+      .get(epochId) as { members: string } | undefined;
+    if (!row) {
+      return [];
+    }
+    try {
+      const members = JSON.parse(row.members) as unknown;
+      return Array.isArray(members)
+        ? members.filter((item): item is string => typeof item === "string")
+        : [];
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * The admission set changed (#206): each open hearing row under another epoch is split at
+   * `at` (a snowflake) so no row speaks for a set it wasn't heard under. The old row ends
+   * `tail` ids before `at` (a message created then may be classified under the new set);
+   * a bridge row covers the tail for the authors both sets admit (`bridgeEpochOf`); a new
+   * open row starts at `at` under `epochId`. Authors the change didn't touch keep an
+   * unbroken cover. Returns how many rows were split.
+   */
+  public splitHearing(
+    epochId: number,
+    at: string,
+    tailFrom: string,
+    bridgeEpochOf: (oldEpochId: number | null) => number,
+  ): number {
+    const now = this.clock.now();
+    return this.transaction(() => {
+      const rows = this.database
+        .prepare(
+          `SELECT id, ear, chat_id AS chatId, from_id AS "from", epoch_id AS epochId
+             FROM chat_coverage WHERE through_id IS NULL`,
+        )
+        .all() as Array<{
+        id: number;
+        ear: string;
+        chatId: string;
+        from: string;
+        epochId: number | null;
+      }>;
+      let split = 0;
+      for (const row of rows) {
+        if (row.epochId === epochId) {
+          continue;
+        }
+        split += 1;
+        const start = BigInt(row.from);
+        const endOld = BigInt(tailFrom) - 1n;
+        if (endOld < start) {
+          this.database
+            .prepare("DELETE FROM chat_coverage WHERE id = ?")
+            .run(row.id);
+        } else {
+          this.database
+            .prepare(
+              "UPDATE chat_coverage SET through_id = ?, closed_at = ? WHERE id = ?",
+            )
+            .run(endOld.toString(), now, row.id);
+        }
+        const bridgeFrom = start > BigInt(tailFrom) ? start : BigInt(tailFrom);
+        const bridgeThrough = BigInt(at) - 1n;
+        if (bridgeThrough >= bridgeFrom) {
+          this.insertCoverage(
+            row.ear,
+            row.chatId,
+            {
+              from: bridgeFrom.toString(),
+              through: bridgeThrough.toString(),
+              source: "live (across an admission change)",
+              epochId: bridgeEpochOf(row.epochId),
+            },
+            now,
+          );
+        }
+        this.insertCoverage(
+          row.ear,
+          row.chatId,
+          {
+            from: (start > BigInt(at) ? start : BigInt(at)).toString(),
+            through: null,
+            source: "live",
+            epochId,
+          },
+          now,
+        );
+        this.capCoverage(row.ear, row.chatId);
+      }
+      return split;
     });
   }
 
@@ -1916,7 +2080,12 @@ export class EventStore {
    * Opens live hearing of `chatId` for `ear` from id `from`, unless it is open already.
    * An open row covers through the observation horizon until it is closed.
    */
-  public openHearing(ear: string, chatId: string, from: string): boolean {
+  public openHearing(
+    ear: string,
+    chatId: string,
+    from: string,
+    epochId: number,
+  ): boolean {
     return this.transaction(() => {
       const open = this.database
         .prepare(
@@ -1927,12 +2096,12 @@ export class EventStore {
       if (open !== undefined) {
         return false;
       }
-      this.database
-        .prepare(
-          `INSERT INTO chat_coverage (ear, chat_id, from_id, through_id, source, opened_at)
-           VALUES (?, ?, ?, NULL, 'live', ?)`,
-        )
-        .run(ear, chatId, from, this.clock.now());
+      this.insertCoverage(
+        ear,
+        chatId,
+        { from, through: null, source: "live", epochId },
+        this.clock.now(),
+      );
       this.capCoverage(ear, chatId);
       return true;
     });
@@ -1991,21 +2160,35 @@ export class EventStore {
     });
   }
 
-  /** A chat's coverage for `ear`: closed ranges, and an open one with `through` null. */
+  /**
+   * A chat's coverage for `ear`: closed ranges, and an open one with `through` null, each
+   * with the authors its admission epoch kept every message of (`admits`).
+   */
   public coverage(
     ear: string,
     chatId: string,
-  ): Array<{ from: string; through: string | null; source: string }> {
-    return this.database
-      .prepare(
-        `SELECT from_id AS "from", through_id AS through, source FROM chat_coverage
-          WHERE ear = ? AND chat_id = ? ORDER BY id`,
-      )
-      .all(ear, chatId) as Array<{
-      from: string;
-      through: string | null;
-      source: string;
-    }>;
+  ): Array<{
+    from: string;
+    through: string | null;
+    source: string;
+    admits: string[];
+  }> {
+    return (
+      this.database
+        .prepare(
+          `SELECT from_id AS "from", through_id AS through, source, epoch_id AS epochId
+             FROM chat_coverage WHERE ear = ? AND chat_id = ? ORDER BY id`,
+        )
+        .all(ear, chatId) as Array<{
+        from: string;
+        through: string | null;
+        source: string;
+        epochId: number | null;
+      }>
+    ).map(({ epochId, ...row }) => ({
+      ...row,
+      admits: this.epochMembers(epochId),
+    }));
   }
 
   /** Past `COVERAGE_KEPT` rows per chat, the oldest closed ones go: less proof, never more. */

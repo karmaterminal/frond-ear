@@ -24,6 +24,7 @@ import type { DiscordMessage } from "../src/types.ts";
 import {
   AMBIENT,
   CHANNEL,
+  OTHER_BOT,
   PEER_BOT,
   PRINCIPAL,
   ROOM,
@@ -1152,15 +1153,19 @@ function verdict(content: string): string {
 }
 
 const UNKNOWN_HOLE = new RegExp(
-  `- line 1: unknown · room_message expected absent · observed unreadable: absence can't be shown: nothing proves frond-ear heard chat ${ROOM} for ear scribe from id \\d+ through \\d+`,
+  `- line 1: unknown · room_message expected absent · observed unreadable: absence can't be shown: nothing proves frond-ear heard chat ${ROOM} for ear scribe, keeping every message author \\d+ sent, from id \\d+ through \\d+`,
   "u",
 );
 const SATISFIED_ABSENT =
   /- line 1: satisfied · room_message expected absent · observed absent \(heard through id \d+\)/u;
 
 /** The scribe ear with ROOM taken out of its channels: ROOM is unrouted. */
-function withoutRoom(limits: Record<string, number> = {}): Config {
+function withoutRoom(
+  limits: Record<string, number> = {},
+  peers: string[] = [PEER_BOT],
+): Config {
   return testConfig({
+    peerAgents: peers,
     ears: {
       scribe: {
         target: "claude-channel",
@@ -1188,13 +1193,13 @@ function generations(config: Config, start = T) {
   const first = harness(config, { now: start, history: read });
   all.push(first);
   const path = join(first.directory, "ear.db");
-  const next = (stop: boolean): H => {
+  const next = (stop: boolean, with_: Config = config): H => {
     const previous = all[all.length - 1]!;
     if (stop) {
       previous.daemon.shutdown();
     }
     previous.store.close();
-    const opened = harness(config, {
+    const opened = harness(with_, {
       path,
       now: previous.clock.now(),
       history: read,
@@ -1210,8 +1215,9 @@ function generations(config: Config, start = T) {
     setHistory(value: Record<string, DiscordMessage[]>) {
       history = value;
     },
-    restart: () => next(true),
-    crash: () => next(false),
+    /** A restart, opening the new daemon on `with_` (the first config by default). */
+    restart: (with_?: Config) => next(true, with_),
+    crash: (with_?: Config) => next(false, with_),
     dispose() {
       const last = all[all.length - 1]!;
       try {
@@ -1610,7 +1616,138 @@ test("promise coverage: every hearing break leaves a hole: a socket close, a cra
   );
 });
 
-test("promise coverage property: over random connects, disconnects, unroutes, rebinds, restarts, crashes and read-backs, absent is never returned while figs spoke after the cursor", async () => {
+// ---- admission: absence is proven only for the authors each proof's trust list kept ----
+
+const PEER_ABSENT = {
+  claim: "the peer has not answered yet",
+  settle: { ...ABSENT_LINE.settle, author_id: PEER_BOT },
+};
+
+/** The default ear, with `peers` as the peer agents (the trust list). */
+function trust(peers: string[], limits: Record<string, number> = {}): Config {
+  return testConfig({ peerAgents: peers, limits });
+}
+
+function peerSays(ms: number): DiscordMessage {
+  return message({
+    id: sf(ms),
+    channel_id: ROOM,
+    author: { id: PEER_BOT, username: "peer", bot: true },
+    content: "said while unlisted",
+  });
+}
+
+/** Hearing proven from T-10m (a READY with a complete read-back) on `config`. */
+async function heardFrom(config: Config) {
+  const g = generations(config, T - 10 * MINUTE);
+  const shim = g.h.attach("scribe", { sessionId: A });
+  const anchor = early();
+  assert.equal(g.h.daemon.ingest(anchor), "inserted");
+  g.setHistory({ [ROOM]: [anchor] });
+  g.h.daemon.gatewayReady();
+  await settled();
+  g.h.timers.advance(10 * MINUTE);
+  return { g, shim, anchor };
+}
+
+test("promise admission: 🕯's control: a peer listed at issue, unlisted, speaks (refused, not kept), relisted: unknown across a restart", async () => {
+  const listed = trust([PEER_BOT]);
+  const { g, shim: first } = await heardFrom(listed);
+  try {
+    const id = await make(g.h, first, {
+      assumed: [PEER_ABSENT],
+      in_seconds: 1800,
+    });
+    g.h.timers.advance(2 * MINUTE);
+    g.h.daemon.reloadConfig(trust([]));
+    g.h.timers.advance(MINUTE);
+    const said = peerSays(g.h.clock.now());
+    assert.equal(
+      g.h.daemon.ingest(said),
+      "rejected",
+      "an unlisted bot is refused",
+    );
+    g.h.timers.advance(MINUTE);
+    g.h.daemon.reloadConfig(listed);
+    const next = g.restart(listed);
+    const shim = next.attach("scribe", { sessionId: A });
+    next.daemon.gatewayReady(); // complete, from the anchor (the refused message moved it)
+    await settled();
+    next.timers.advance(30 * MINUTE);
+    assert.equal(next.store.messageAfter("scribe", ROOM, PEER_BOT, "0"), null);
+    assert.match(wakeFor(shim, id).content, UNKNOWN_HOLE);
+  } finally {
+    g.dispose();
+  }
+});
+
+test("promise admission: an author unlisted when the promise is made and added later: unknown for the span before the add, until a read-back under the new list re-proves it (the promise is not refused)", async () => {
+  const unlisted = trust([]);
+  const listed = trust([PEER_BOT]);
+  const { g, shim: first } = await heardFrom(unlisted);
+  try {
+    const made = await h_call(g.h, first, {
+      idem_key: "before-readback",
+      assumed: [PEER_ABSENT],
+      in_seconds: 600,
+    });
+    assert.equal(made.ok, true, made.text);
+    const before = Number(/^promise (\d+) made/u.exec(made.text)?.[1]);
+    const later = await make(g.h, first, {
+      idem_key: "after-readback",
+      assumed: [PEER_ABSENT],
+      in_seconds: 1800,
+    });
+    g.h.timers.advance(3 * MINUTE);
+    g.h.daemon.reloadConfig(listed);
+    g.h.timers.advance(7 * MINUTE);
+    // Live hearing before the add kept nothing the peer said: no proof for that span.
+    assert.match(wakeFor(first, before).content, UNKNOWN_HOLE);
+
+    // Across a restart, READY's complete read-back from below the cursor reads the room
+    // again under the list in force now (the peer is kept): that is proof, and absence holds.
+    // Had the peer spoken while unlisted, its refused message would have moved the anchor
+    // past it, and no read-back would cover it (the control above).
+    const next = g.restart(listed);
+    const shim = next.attach("scribe", { sessionId: A });
+    next.daemon.gatewayReady();
+    await settled();
+    next.timers.advance(30 * MINUTE);
+    assert.match(wakeFor(shim, later).content, SATISFIED_ABSENT);
+  } finally {
+    g.dispose();
+  }
+});
+
+test("promise admission: a trust-list change that doesn't touch the author leaves its proof whole, across a restart", async () => {
+  const listed = trust([PEER_BOT]);
+  const { g, shim: first } = await heardFrom(listed);
+  try {
+    const id = await make(g.h, first, {
+      assumed: [PEER_ABSENT],
+      in_seconds: 1800,
+    });
+    g.h.timers.advance(2 * MINUTE);
+    g.h.daemon.reloadConfig(trust([PEER_BOT, OTHER_BOT])); // another peer added
+    g.h.timers.advance(2 * MINUTE);
+    g.h.daemon.reloadConfig(listed); // and removed
+    const next = g.restart(listed);
+    const shim = next.attach("scribe", { sessionId: A });
+    next.daemon.gatewayReady();
+    await settled();
+    next.timers.advance(30 * MINUTE);
+    assert.match(wakeFor(shim, id).content, SATISFIED_ABSENT);
+  } finally {
+    g.dispose();
+  }
+});
+
+/** The promise tool's raw result. */
+async function h_call(h: H, shim: Shim, args: Record<string, unknown>) {
+  return h.call(shim, "promise", { ...BASE, ...args });
+}
+
+test("promise coverage property: over random connects, disconnects, unroutes, rebinds, restarts, crashes, read-backs and trust-list changes, absent is never returned while the author spoke after the cursor", async () => {
   let seed = 0x20_6_2009;
   const rand = (): number => {
     seed = (Math.imul(seed, 1_103_515_245) + 12_345) >>> 0;
@@ -1635,23 +1772,37 @@ test("promise coverage property: over random connects, disconnects, unroutes, re
     "rebind",
     "restart",
     "crash",
+    "peer",
+    "peer",
+    "unlist-peer",
+    "relist-peer",
   ] as const;
   const counts: Record<string, number> = {};
   const violations: string[] = [];
+  let spokeUnadmitted = 0;
   for (let trial = 0; trial < 160; trial += 1) {
     const catchUpMessages = pick([0, 2, 50]);
-    const config = testConfig({ limits: { catchUpMessages } });
-    const unrouted = withoutRoom({ catchUpMessages });
-    const g = generations(config, T - 10 * MINUTE);
-    const world: Array<{ message: DiscordMessage; at: number }> = [];
+    // The promise's author: figs (always kept), or the peer (kept only while listed).
+    const author = pick([PRINCIPAL, PEER_BOT]);
+    let routed = true;
+    let peerListed = true;
+    const configNow = (): Config =>
+      routed
+        ? trust(peerListed ? [PEER_BOT] : [], { catchUpMessages })
+        : withoutRoom({ catchUpMessages }, peerListed ? [PEER_BOT] : []);
+    const g = generations(configNow(), T - 10 * MINUTE);
+    const world: Array<{
+      message: DiscordMessage;
+      at: number;
+      admitted: boolean;
+    }> = [];
     let n = 0;
     let connected = false;
-    let routed = true;
     const ops: string[] = [];
     try {
       let shim = g.h.attach("scribe", { sessionId: A });
       const anchor = early();
-      world.push({ message: anchor, at: T - HOUR });
+      world.push({ message: anchor, at: T - HOUR, admitted: true });
       assert.equal(g.h.daemon.ingest(anchor), "inserted");
       const room = (failing: boolean) =>
         g.setHistory(
@@ -1669,7 +1820,12 @@ test("promise coverage property: over random connects, disconnects, unroutes, re
       connected = true;
       g.h.timers.advance(10 * MINUTE);
       const id = await make(g.h, shim, {
-        assumed: [ABSENT_LINE],
+        assumed: [
+          {
+            ...ABSENT_LINE,
+            settle: { ...ABSENT_LINE.settle, author_id: author },
+          },
+        ],
         in_seconds: 3600,
       });
       const due = g.h.clock.now() + HOUR;
@@ -1684,20 +1840,32 @@ test("promise coverage property: over random connects, disconnects, unroutes, re
         const op = pick(OPS);
         ops.push(op);
         const now = g.h.clock.now();
-        if (op === "principal" || op === "ambient") {
-          const author =
+        if (op === "principal" || op === "ambient" || op === "peer") {
+          const who =
             op === "principal"
               ? { id: PRINCIPAL, username: "figs" }
-              : { id: AMBIENT, username: "someone" };
+              : op === "peer"
+                ? { id: PEER_BOT, username: "peer", bot: true }
+                : { id: AMBIENT, username: "someone" };
           const said = message({
             id: sf(now, (n += 1)),
             channel_id: ROOM,
-            author,
+            author: who,
           });
-          world.push({ message: said, at: now });
+          world.push({
+            message: said,
+            at: now,
+            admitted: op !== "peer" || peerListed,
+          });
           if (connected) {
             g.h.daemon.ingest(said);
           }
+        } else if (op === "unlist-peer" && peerListed) {
+          peerListed = false;
+          g.h.daemon.reloadConfig(configNow());
+        } else if (op === "relist-peer" && !peerListed) {
+          peerListed = true;
+          g.h.daemon.reloadConfig(configNow());
         } else if (op === "disconnect" && connected) {
           gatewayClosed(g.h);
           connected = false;
@@ -1710,41 +1878,47 @@ test("promise coverage property: over random connects, disconnects, unroutes, re
           await settled();
           connected = true;
         } else if (op === "unroute" && routed) {
-          g.h.daemon.reloadConfig(unrouted);
           routed = false;
+          g.h.daemon.reloadConfig(configNow());
         } else if (op === "rebind" && !routed) {
-          g.h.daemon.reloadConfig(config);
           routed = true;
+          g.h.daemon.reloadConfig(configNow());
         } else if (op === "restart" || op === "crash") {
-          const next = op === "restart" ? g.restart() : g.crash();
+          // The new daemon starts on the config in force (routes and trust list kept).
+          const next =
+            op === "restart" ? g.restart(configNow()) : g.crash(configNow());
           shim = next.attach("scribe", { sessionId: A });
           connected = false;
-          routed = true;
         }
       }
       g.h.timers.advance(due - g.h.clock.now() + 1);
       const held = verdict(wakeFor(shim, id).content);
       counts[held] = (counts[held] ?? 0) + 1;
       const horizon = BigInt(sf(due - 5_000)) - 1n;
-      const spoke = world.some(
+      const said = world.filter(
         (item) =>
-          item.message.author.id === PRINCIPAL &&
-          BigInt(item.message.id) > cursor &&
-          BigInt(item.message.id) <= horizon,
+          item.message.author.id === author && BigInt(item.message.id) > cursor,
       );
-      const spokeAtAll = world.some(
-        (item) =>
-          item.message.author.id === PRINCIPAL &&
-          BigInt(item.message.id) > cursor,
+      const spoke = said.some((item) => BigInt(item.message.id) <= horizon);
+      const unadmitted = said.some(
+        (item) => !item.admitted && BigInt(item.message.id) <= horizon,
       );
-      if (held === "satisfied" && spoke) {
+      if (unadmitted) {
+        spokeUnadmitted += 1;
+      }
+      const which = author === PRINCIPAL ? "figs" : "the peer";
+      if (held === "satisfied" && unadmitted) {
         violations.push(
-          `trial ${trial} (catchUpMessages ${catchUpMessages}) absent though figs spoke: ${ops.join(" ")}`,
+          `trial ${trial} (catchUpMessages ${catchUpMessages}) absent though ${which} spoke while unlisted: ${ops.join(" ")}`,
+        );
+      } else if (held === "satisfied" && spoke) {
+        violations.push(
+          `trial ${trial} (catchUpMessages ${catchUpMessages}) absent though ${which} spoke: ${ops.join(" ")}`,
         );
       }
-      if (held === "changed" && !spokeAtAll) {
+      if (held === "changed" && said.length === 0) {
         violations.push(
-          `trial ${trial} (catchUpMessages ${catchUpMessages}) present though figs never spoke: ${ops.join(" ")}`,
+          `trial ${trial} (catchUpMessages ${catchUpMessages}) present though ${which} never spoke: ${ops.join(" ")}`,
         );
       }
     } finally {
@@ -1754,7 +1928,12 @@ test("promise coverage property: over random connects, disconnects, unroutes, re
   assert.deepEqual(
     violations,
     [],
-    "absent while figs had spoken after the cursor",
+    "absent while the author had spoken after the cursor",
+  );
+  // The trust-list ops reached the case they are for.
+  assert.ok(
+    spokeUnadmitted > 0,
+    "some trials had the peer speak while unlisted",
   );
   // Not vacuous: some trials proved absence, and some couldn't.
   assert.ok((counts.satisfied ?? 0) > 0, JSON.stringify(counts));
