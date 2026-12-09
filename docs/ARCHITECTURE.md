@@ -301,7 +301,8 @@ session, because a push there starts a turn (`pressure.warnings: "none"`).
   `RoomOutput.allowedUsers`, bound to its permit); `exhausted` is repeated every
   `repeatExhaustedMinutes`, at most 24 times an episode; and with `webhookUrlFile` the line goes
   by a Discord webhook (`src/quota-webhook.ts`, through the same egress gate) with the bot's send
-  as the fallback.
+  as the fallback. Before each webhook POST the daemon reads the webhook's own `channel_id` (a GET
+  of it) and posts only when it is the alert's chat; the URL file is judged at its resolved path.
 
 - **Account flip, dry run** (off by default, `ears.<ear>.accounts` + `accountFlip`, #181).
   `AccountFlip` (`src/account-flip.ts`) runs inside each quota alert read (`afterRead`). When the

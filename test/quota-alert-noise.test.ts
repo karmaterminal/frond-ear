@@ -8,6 +8,7 @@ import {
   chmodSync,
   mkdirSync,
   mkdtempSync,
+  renameSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -23,7 +24,10 @@ import {
   quotaAlertPlain,
   type QuotaAlertConfig,
 } from "../src/quota-alert.ts";
-import { QUOTA_WEBHOOK_TIMEOUT_MS } from "../src/quota-webhook.ts";
+import {
+  QUOTA_WEBHOOK_TIMEOUT_MS,
+  readWebhookUrl,
+} from "../src/quota-webhook.ts";
 import { HttpDiscordRest } from "../src/rest.ts";
 import {
   LIVE_TOKEN_REFUSED,
@@ -111,27 +115,60 @@ class FakeUsage {
   };
 }
 
+/**
+ * A fake webhook: a GET answers with the webhook object (its channel, and its token, as
+ * Discord's does), a POST with the message. `requests` holds the POSTs alone.
+ */
 class FakeWebhook {
   public readonly requests: { url: string; body: Record<string, unknown> }[] =
     [];
+  public readonly gets: string[] = [];
+  /** GET and POST, in the order they came. */
+  public readonly order: string[] = [];
   public status = 200;
   public hang = false;
+  /** The channel the webhook posts in, as its GET says. */
+  public channel: string = CHANNEL;
+  public getStatus = 200;
+  public getHang = false;
+  /** A GET reply body in place of the webhook object. */
+  public getBody: string | undefined;
   public readonly impl: QuotaFetch = async (url, init) => {
-    this.requests.push({
-      url,
-      body: JSON.parse(String(init.body)) as Record<string, unknown>,
-    });
-    if (this.hang) {
-      return await new Promise<Response>((_resolve, reject) => {
+    const hang = () =>
+      new Promise<Response>((_resolve, reject) => {
         init.signal?.addEventListener("abort", () =>
           reject(new Error(`aborted ${url}`)),
         );
       });
+    if (init.method === "GET") {
+      this.gets.push(url);
+      this.order.push("GET");
+      if (this.getHang) return await hang();
+      return new Response(
+        this.getBody ??
+          JSON.stringify(
+            this.getStatus < 300
+              ? {
+                  type: 1,
+                  id: "1",
+                  channel_id: this.channel,
+                  token: "fake-webhook-secret",
+                }
+              : { message: `refused ${url}` },
+          ),
+        { status: this.getStatus },
+      );
     }
+    this.order.push("POST");
+    this.requests.push({
+      url,
+      body: JSON.parse(String(init.body)) as Record<string, unknown>,
+    });
+    if (this.hang) return await hang();
     return new Response(
       JSON.stringify(
         this.status < 300
-          ? { id: "900000000000000001", channel_id: CHANNEL }
+          ? { id: "900000000000000001", channel_id: this.channel }
           : { message: `refused ${url}` },
       ),
       { status: this.status },
@@ -820,4 +857,249 @@ test("webhook: its URL is never in a log, the stored state, ear_status, status o
   } finally {
     h.dispose();
   }
+});
+
+// ---- 🩸 on #207: the webhook's destination, checked before every POST ----------------------
+
+/** Exhausted once the ear is read: one alert line, then the harness's sends and the hook's. */
+async function oneAlert(h: Harness, api: FakeUsage): Promise<void> {
+  await poll(h, 0);
+  api.next = usage(100, 100);
+  await poll(h, POLL);
+}
+
+const failedReason = (h: Harness) =>
+  h.logs
+    .filter((l) => l.includes("quota_alert.webhook_failed"))
+    .map((l) => /"reason":"([^"]*)"/u.exec(l)?.[1]);
+
+test("webhook destination: a GET of the webhook comes before every POST, and a matching channel posts", async () => {
+  const { api, h, hook } = hooked();
+  try {
+    await oneAlert(h, api);
+    api.next = usage(3, 0);
+    await poll(h, FAST);
+    assert.deepEqual(hook.order, ["GET", "POST", "GET", "POST"]);
+    assert.deepEqual(hook.gets, [WEBHOOK, WEBHOOK], "the webhook's own URL");
+    assert.equal(hook.requests.length, 2);
+    assert.deepEqual(posts(h), [], "nothing by the bot");
+  } finally {
+    h.dispose();
+  }
+});
+
+test("webhook destination: a webhook bound to another channel gets no POST at all, and the bot posts", async () => {
+  const hook = new FakeWebhook();
+  hook.channel = ROOM; // one of this ear's own channels, but not quotaAlert.chatId
+  const { api, h } = hooked({}, webhookFile(), hook);
+  try {
+    await oneAlert(h, api);
+    assert.equal(hook.gets.length, 1);
+    assert.equal(hook.requests.length, 0, "no POST to the wrong room");
+    assert.equal(posts(h).length, 1, "the bot posted it, in chatId");
+    assert.equal(sends(h)[0]!.channelId, CHANNEL);
+    assert.deepEqual(sends(h)[0]!.allowedUsers, [PEER_BOT, OTHER_BOT]);
+    assert.deepEqual(failedReason(h), [
+      "webhook posts in another channel than chatId",
+    ]);
+    assert.equal(h.store.counters()["quota_alerts_webhook.scribe"], undefined);
+  } finally {
+    h.dispose();
+  }
+});
+
+for (const [name, set, reason] of [
+  [
+    "a 4xx",
+    (hook: FakeWebhook) => (hook.getStatus = 404),
+    "binding check HTTP 404",
+  ],
+  [
+    "a 5xx",
+    (hook: FakeWebhook) => (hook.getStatus = 502),
+    "binding check HTTP 502",
+  ],
+  [
+    "an unparsable reply",
+    (hook: FakeWebhook) => (hook.getBody = "not json"),
+    "binding check reply unreadable",
+  ],
+  [
+    "a reply with no channel",
+    (hook: FakeWebhook) => (hook.getBody = JSON.stringify({ id: "1" })),
+    "binding check reply unreadable",
+  ],
+] as const) {
+  test(`webhook destination: ${name} to the GET means no POST, and the bot posts`, async () => {
+    const hook = new FakeWebhook();
+    set(hook);
+    const { api, h } = hooked({}, webhookFile(), hook);
+    try {
+      await oneAlert(h, api);
+      assert.equal(hook.gets.length, 1);
+      assert.equal(hook.requests.length, 0, "no POST");
+      assert.equal(posts(h).length, 1, "the bot posted it");
+      assert.deepEqual(failedReason(h), [reason]);
+    } finally {
+      h.dispose();
+    }
+  });
+}
+
+test("webhook destination: a GET that times out means no POST, and the bot posts", async () => {
+  const hook = new FakeWebhook();
+  hook.getHang = true;
+  const { api, h } = hooked({}, webhookFile(), hook);
+  try {
+    await poll(h, 0);
+    api.next = usage(100, 100);
+    h.timers.advance(POLL);
+    for (let n = 0; n < 5; n += 1) await flush();
+    assert.equal(hook.gets.length, 1);
+    assert.deepEqual(posts(h), [], "not yet timed out");
+    h.timers.advance(QUOTA_WEBHOOK_TIMEOUT_MS);
+    await alert(h).settled();
+    await flush();
+    assert.equal(hook.requests.length, 0, "no POST");
+    assert.equal(posts(h).length, 1, "the bot posted it");
+    assert.deepEqual(failedReason(h), ["binding check timed out"]);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("webhook destination: the same URL moved to another channel between two alerts: the second goes by the bot", async () => {
+  const { api, h, hook } = hooked();
+  try {
+    await oneAlert(h, api);
+    assert.equal(hook.requests.length, 1, "first alert by the webhook");
+    hook.channel = ROOM; // moved on Discord's side; the file is unchanged
+    api.next = usage(3, 0);
+    await poll(h, FAST);
+    assert.deepEqual(hook.order, ["GET", "POST", "GET"]);
+    assert.equal(hook.requests.length, 1, "no second POST");
+    assert.equal(posts(h).length, 1);
+    assert.match(posts(h)[0]!, /^scribe quota back: /u);
+    assert.deepEqual(failedReason(h), [
+      "webhook posts in another channel than chatId",
+    ]);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("webhook destination: a changed file is checked again, at its own URL, before its first POST", async () => {
+  const file = webhookFile();
+  const { api, h, hook } = hooked({}, file);
+  try {
+    await oneAlert(h, api);
+    const other = "https://discord.invalid/api/webhooks/2/fake-webhook-secret";
+    writeFileSync(file, `${other}\n`);
+    api.next = usage(3, 0);
+    await poll(h, FAST);
+    assert.deepEqual(hook.gets, [WEBHOOK, other]);
+    assert.deepEqual(hook.order, ["GET", "POST", "GET", "POST"]);
+    assert.equal(hook.requests[1]!.url, `${other}?wait=true`);
+  } finally {
+    h.dispose();
+  }
+});
+
+// ---- 🩸 on #207: where the URL file really is --------------------------------------------
+
+/** A base directory with a checkout, a linked worktree and a plain place, each with a hook. */
+function places() {
+  const base = mkdtempSync(join(tmpdir(), "quota-noise-real-"));
+  const repo = join(base, "repo");
+  mkdirSync(join(repo, ".git"), { recursive: true });
+  mkdirSync(join(repo, "secrets"));
+  const worktree = join(base, "worktree");
+  mkdirSync(join(worktree, "secrets"), { recursive: true });
+  writeFileSync(join(worktree, ".git"), "gitdir: ../repo/.git/worktrees/w\n");
+  const plain = join(base, "plain");
+  mkdirSync(plain);
+  for (const dir of [join(repo, "secrets"), join(worktree, "secrets"), plain]) {
+    writeFileSync(join(dir, "hook"), `${WEBHOOK}\n`, { mode: 0o600 });
+    chmodSync(join(dir, "hook"), 0o600);
+  }
+  return { base, repo, worktree, plain };
+}
+
+test("URL file: a symlinked parent that leads into a checkout or a linked worktree is refused, and nothing is sent to it", async () => {
+  const { base, repo, worktree } = places();
+  symlinkSync(join(repo, "secrets"), join(base, "alias"));
+  symlinkSync(join(worktree, "secrets"), join(base, "wt-alias"));
+  for (const file of [
+    join(base, "alias", "hook"),
+    join(base, "wt-alias", "hook"),
+  ]) {
+    assert.throws(
+      () => readWebhookUrl(file),
+      /webhook URL file is inside a git checkout/u,
+      file,
+    );
+    const { api, h, hook } = hooked({}, file);
+    try {
+      await oneAlert(h, api);
+      assert.deepEqual(hook.order, [], "neither GET nor POST");
+      assert.equal(posts(h).length, 1, "the bot posted it");
+      assert.deepEqual(failedReason(h), [
+        "webhook URL file is inside a git checkout",
+      ]);
+    } finally {
+      h.dispose();
+    }
+  }
+});
+
+test("URL file: a symlinked parent that leads outside any checkout is allowed (the resolved place is judged)", async () => {
+  const { base, plain } = places();
+  symlinkSync(plain, join(base, "plain-alias"));
+  const file = join(base, "plain-alias", "hook");
+  assert.equal(readWebhookUrl(file).label, "webhook:1");
+  const { api, h, hook } = hooked({}, file);
+  try {
+    await oneAlert(h, api);
+    assert.deepEqual(hook.order, ["GET", "POST"]);
+    assert.deepEqual(posts(h), []);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("URL file: a file replaced between its open and the check of where it is, is refused", () => {
+  const { plain } = places();
+  const file = join(plain, "hook");
+  const swap = join(plain, "swap");
+  writeFileSync(swap, `${WEBHOOK}\n`, { mode: 0o600 });
+  chmodSync(swap, 0o600);
+  assert.throws(
+    () =>
+      readWebhookUrl(file, undefined, {
+        afterOpen: () => renameSync(swap, file),
+      }),
+    /webhook URL file changed while it was checked/u,
+  );
+  // Control: the same file, left alone, reads.
+  assert.equal(readWebhookUrl(file).label, "webhook:1");
+});
+
+test("URL file: a directory above it writable by group or others, and not sticky, is refused; a sticky one is not", () => {
+  const { base } = places();
+  const shared = join(base, "shared");
+  mkdirSync(shared);
+  writeFileSync(join(shared, "hook"), `${WEBHOOK}\n`, { mode: 0o600 });
+  chmodSync(join(shared, "hook"), 0o600);
+  for (const mode of [0o770, 0o757, 0o777]) {
+    chmodSync(shared, mode);
+    assert.throws(
+      () => readWebhookUrl(join(shared, "hook")),
+      /a directory above the webhook URL file is writable by group or others/u,
+      mode.toString(8),
+    );
+  }
+  chmodSync(shared, 0o1777);
+  assert.equal(readWebhookUrl(join(shared, "hook")).label, "webhook:1");
+  chmodSync(shared, 0o700);
+  assert.equal(readWebhookUrl(join(shared, "hook")).label, "webhook:1");
 });

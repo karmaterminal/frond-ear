@@ -88,8 +88,10 @@ import { QuotaAlert } from "./quota-alert.ts";
 import {
   postWebhook,
   readWebhookUrl,
+  webhookChannel,
   WebhookError,
   webhookUsername,
+  type QuotaWebhook,
 } from "./quota-webhook.ts";
 import { readAccountQuota, readQuota, type QuotaFetch } from "./quota.ts";
 import {
@@ -6949,8 +6951,8 @@ export class Daemon {
 
   /**
    * A quota alert's line, by the ear's webhook when `quotaAlert.webhookUrlFile` is set (figs,
-   * 2026-12-09), else by the bot. A webhook that fails (its file refused, a non-2xx answer, a
-   * timeout) is logged as `quota_alert.webhook_failed`, with its label at most and never its
+   * 2026-12-09), else by the bot. A webhook that fails (its file refused, its channel not
+   * `chatId` or not readable just before the POST, a non-2xx answer, a timeout) is logged as `quota_alert.webhook_failed`, with its label at most and never its
    * URL, and the bot posts the line instead. A webhook that times out may still have posted,
    * so that one line can come twice; a missed alert is the worse failure. A refusal by the
    * room-output gate is final: the bot would be refused too.
@@ -7022,6 +7024,15 @@ export class Daemon {
     }
     this.quotaWebhooksInFlight.add(ear);
     try {
+      // Where the webhook posts, checked before anything is posted to it: a webhook bound to
+      // another channel, or one whose channel can't be read, gets no POST at all.
+      const unbound = await this.quotaWebhookUnbound(chatId, webhook);
+      if (unbound !== undefined) {
+        return { reason: unbound, webhook: webhook.label };
+      }
+      if (this.closing || this.stopped) {
+        throw new Error("the daemon is shutting down");
+      }
       await this.roomOutput(
         undefined,
         ear,
@@ -7042,7 +7053,8 @@ export class Daemon {
             timers: this.timers,
           });
           if (sent.channelId !== undefined && sent.channelId !== chatId) {
-            // Posted, but where the webhook points, not in the configured chat.
+            // Checked just before the POST, so only a webhook moved in between (the GET-to-POST
+            // race): posted where it points now. The next line's check finds it and uses the bot.
             this.logger.log("warn", "quota_alert.webhook_other_channel", {
               ear,
               chatId,
@@ -7063,6 +7075,32 @@ export class Daemon {
     this.store.increment(`quota_alerts_posted.${ear}`);
     this.store.increment(`quota_alerts_webhook.${ear}`);
     return undefined;
+  }
+
+  /**
+   * Why the webhook may not post for this chat, or undefined when it may: its channel, read
+   * from Discord just now (`webhookChannel`), is `chatId`. Checked before every POST and never
+   * cached (🩸 on #207): a webhook can be moved to another channel while its URL stays the same.
+   */
+  private async quotaWebhookUnbound(
+    chatId: string,
+    webhook: QuotaWebhook,
+  ): Promise<string | undefined> {
+    let channel: string;
+    try {
+      channel = await webhookChannel({
+        webhook,
+        fetch: this.quotaWebhookFetch,
+        timers: this.timers,
+      });
+    } catch (error) {
+      return error instanceof WebhookError
+        ? error.reason
+        : "binding check failed";
+    }
+    return channel === chatId
+      ? undefined
+      : "webhook posts in another channel than chatId";
   }
 
   /**

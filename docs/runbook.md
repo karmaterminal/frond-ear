@@ -1271,19 +1271,34 @@ as above:
   `ear_status` adds `repeats` and `lastRepeatAt` once there has been one.
 - `webhookUrlFile` names a file holding a Discord webhook URL, for the room's agents that act on a
   webhook's post where they don't on the ear bot's own. The URL is a secret: keep it out of the
-  config and every checkout. The file must be a regular file (not a symlink), owned by the
-  daemon's user, mode `0600`, outside any git checkout, and hold one `https://discord.com/api/webhooks/<id>/<token>`
-  URL; it is read at each post and never kept. Each line is one POST (`?wait=true`, 5 s
-  timeout, one in flight per ear) with the same text, `allowed_mentions` naming exactly the
-  configured users, and the name `frond-ear quota · <ear>`. It goes through the same room-output
-  gate as the bot's send (a refusal there is final). If the file is refused, or the webhook
-  answers non-2xx or times out, the bot posts the same line instead and the log says
-  `quota_alert.webhook_failed` with the reason and at most the label `webhook:<first digits of
-its id>`, never the URL; `quota_alert_webhook_failed.<ear>` counts those, and
-  `quota_alerts_webhook.<ear>` the posts it made. A webhook that timed out may still have posted,
-  so that one line can then appear twice. The webhook posts in its own channel: point it at
-  `chatId` (a post Discord reports in another channel is logged as
-  `quota_alert.webhook_other_channel`). `ear_status` shows `delivery: "webhook"` while it is set.
+  config and every checkout. It is read at each post and never kept.
+  - **The file.** It must be a regular file, not a symlink, owned by the daemon's user, mode
+    `0600`, holding one `https://discord.com/api/webhooks/<id>/<token>` URL. Where it is is
+    judged by its resolved path, not the name given: the opened file must be the very file that
+    path names (device and inode), no directory from it up to `/` may hold a `.git` (a checkout,
+    or a linked worktree's `.git` file), by either name, and every directory above it must be
+    owned by the daemon's user or root and not writable by group or others unless it is sticky
+    (as `/tmp` is). A symlinked directory on the way is allowed when the place it leads to passes
+    those checks.
+  - **Where it posts, checked before every post.** Before each line the daemon reads the webhook
+    object (a GET of the same URL, 5 s timeout) and posts to the webhook only if its `channel_id`
+    is `chatId`. Nothing is cached: a webhook can be moved to another channel while its URL stays
+    the same. A webhook in another channel, a GET that fails, times out or answers non-2xx, or a
+    reply with no readable channel gets no POST at all.
+  - **The post.** One POST per line (`?wait=true`, 5 s timeout, one in flight per ear) with the
+    same text, `allowed_mentions` naming exactly the configured users, and the name
+    `frond-ear quota · <ear>`. It goes through the same room-output gate as the bot's send (a
+    refusal there is final).
+  - **The fallback.** Whenever the file is refused, the check fails, or the POST answers non-2xx
+    or times out, the bot posts the same line in `chatId` instead. The log says
+    `quota_alert.webhook_failed` with a fixed reason and at most the label
+    `webhook:<first digits of its id>`, never the URL (nor the token Discord's GET reply
+    carries); `quota_alert_webhook_failed.<ear>` counts those, and `quota_alerts_webhook.<ear>`
+    the posts it made. `ear_status` shows `delivery: "webhook"` while it is set.
+  - **What is left.** A webhook moved to another channel in the moment between its check and its
+    POST (about one round trip) still gets that one POST. Discord's reply names the channel, so
+    it is logged as `quota_alert.webhook_other_channel`, and the next line's check refuses the
+    webhook. A POST that timed out may still have posted, so that one line can then appear twice.
 
 ### Account flip, dry run
 

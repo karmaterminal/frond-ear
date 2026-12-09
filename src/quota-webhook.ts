@@ -9,19 +9,32 @@
  * post, kept nowhere, and never put in a log, the stored state, ear_status or an error; at most
  * its label (`webhook:` and the first digits of its id) is. The file must be a regular file, not
  * a symlink, owned by the daemon's user, mode 0600, and outside any git checkout, or it is
- * refused and the bot posts instead.
+ * refused and the bot posts instead. "Outside" is judged where the file really is (🩸 on
+ * #207): the opened file must be the one its resolved path names (device and inode), no
+ * directory from it up to / may hold a `.git` (a checkout or a linked worktree), whether by the
+ * name given or the resolved one, and every directory above it must be owned by the daemon's
+ * user or root and not writable by group or others unless sticky, so nobody else can swap a
+ * directory on the way to it.
  *
- * One POST per line, bounded by QUOTA_WEBHOOK_TIMEOUT_MS on the daemon's timers, with
- * `allowed_mentions` naming exactly the configured users and never a role or @everyone. No
- * redirects are followed.
+ * Before every POST the daemon reads the webhook object itself (`webhookChannel`, a GET of the
+ * same URL) and posts only when its `channel_id` is the alert's chat (🩸 on #207); nothing is
+ * cached, since a webhook can be moved to another channel while its URL stays the same.
+ * Otherwise nothing is posted to the webhook. A move between that GET and its POST (about a
+ * round trip) is not caught before the POST; the POST's reply is checked and logged
+ * (`quota_alert.webhook_other_channel`), and the next line's GET then refuses the webhook.
+ * One POST per line; each request is bounded by
+ * QUOTA_WEBHOOK_TIMEOUT_MS on the daemon's timers, with `allowed_mentions` naming exactly the
+ * configured users and never a role or @everyone. No redirects are followed.
  */
 import {
   closeSync,
   constants as fsConstants,
   existsSync,
   fstatSync,
+  lstatSync,
   openSync,
   readSync,
+  realpathSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
 
@@ -58,21 +71,34 @@ export interface QuotaWebhook {
   label: string;
 }
 
-/** The first directory at or above `dir` that holds a `.git`, if any. */
-function checkoutAbove(dir: string): boolean {
+/** `dir` and every directory above it, up to /. */
+function upFrom(dir: string): string[] {
+  const dirs: string[] = [];
   let at = dir;
   for (;;) {
-    if (existsSync(join(at, ".git"))) return true;
+    dirs.push(at);
     const up = dirname(at);
-    if (up === at) return false;
+    if (up === at) return dirs;
     at = up;
   }
+}
+
+/** Whether `dir` or a directory above it holds a `.git`: a checkout's, or a linked worktree's file. */
+function checkoutAbove(dir: string): boolean {
+  return upFrom(dir).some((at) => existsSync(join(at, ".git")));
+}
+
+/** Test seams: what happens between the steps, to prove the checks hold across them. */
+export interface ReadWebhookSeams {
+  /** After the file is opened, before its resolved path is compared with it. */
+  afterOpen?: () => void;
 }
 
 /** Reads and checks the webhook URL file. Throws WebhookError with a fixed reason. */
 export function readWebhookUrl(
   file: string,
   uid: number = typeof process.getuid === "function" ? process.getuid() : -1,
+  seams: ReadWebhookSeams = {},
 ): QuotaWebhook {
   if (checkoutAbove(dirname(file))) {
     throw new WebhookError("webhook URL file is inside a git checkout");
@@ -107,6 +133,44 @@ export function readWebhookUrl(
     if (stat.size > MAX_FILE_BYTES) {
       throw new WebhookError("webhook URL file is too large");
     }
+    seams.afterOpen?.();
+    // Where the file really is: its resolved path must name the very file opened, and that
+    // place is what is judged, so a symlinked directory can't carry it into a checkout.
+    let real: string;
+    try {
+      real = realpathSync(file);
+      const there = lstatSync(real);
+      if (there.dev !== stat.dev || there.ino !== stat.ino) {
+        throw new WebhookError("webhook URL file changed while it was checked");
+      }
+    } catch (error) {
+      if (error instanceof WebhookError) throw error;
+      throw new WebhookError("webhook URL file changed while it was checked");
+    }
+    if (checkoutAbove(dirname(real))) {
+      throw new WebhookError("webhook URL file is inside a git checkout");
+    }
+    for (const dir of upFrom(dirname(real))) {
+      let mode: number;
+      let owner: number;
+      try {
+        const at = lstatSync(dir);
+        mode = at.mode;
+        owner = at.uid;
+      } catch {
+        throw new WebhookError("webhook URL file changed while it was checked");
+      }
+      if (owner !== uid && owner !== 0) {
+        throw new WebhookError(
+          "a directory above the webhook URL file is owned by another user",
+        );
+      }
+      if ((mode & 0o022) !== 0 && (mode & 0o1000) === 0) {
+        throw new WebhookError(
+          "a directory above the webhook URL file is writable by group or others",
+        );
+      }
+    }
     const buffer = Buffer.alloc(MAX_FILE_BYTES + 1);
     const length = readSync(fd, buffer, 0, buffer.length, 0);
     text = buffer.subarray(0, length).toString("utf8").trim();
@@ -124,7 +188,70 @@ export function readWebhookUrl(
       "webhook URL file does not hold a Discord webhook URL",
     );
   }
-  return { url: text, label: `webhook:${match[2]!.slice(0, 6)}` };
+  return {
+    url: text,
+    label: `webhook:${match[2]!.slice(0, 6)}`,
+  };
+}
+
+const CHANNEL_ID = /^\d{1,25}$/u;
+
+/**
+ * The channel a webhook posts in, read from Discord (a GET of the webhook's own URL, which
+ * needs no other credential) before anything is posted to it. Throws WebhookError: `binding
+ * check HTTP <status>`, `binding check timed out`, `binding check failed`, or `binding check
+ * reply unreadable`. The reply (which carries the webhook's token) is read for `channel_id`
+ * alone and kept nowhere.
+ */
+export async function webhookChannel(options: {
+  webhook: QuotaWebhook;
+  fetch: QuotaFetch;
+  timers: Timers;
+  timeoutMs?: number;
+}): Promise<string> {
+  const controller = new AbortController();
+  const timer = options.timers.setTimeout(
+    () => controller.abort(),
+    options.timeoutMs ?? QUOTA_WEBHOOK_TIMEOUT_MS,
+  );
+  try {
+    let response: Response;
+    try {
+      response = await options.fetch(options.webhook.url, {
+        method: "GET",
+        headers: { "User-Agent": "frond-ear-quota" },
+        redirect: "error",
+        signal: controller.signal,
+      });
+    } catch {
+      throw new WebhookError(
+        controller.signal.aborted
+          ? "binding check timed out"
+          : "binding check failed",
+      );
+    }
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      throw new WebhookError(`binding check HTTP ${response.status}`);
+    }
+    let channel: unknown;
+    try {
+      channel = ((await response.json()) as { channel_id?: unknown })
+        ?.channel_id;
+    } catch {
+      throw new WebhookError(
+        controller.signal.aborted
+          ? "binding check timed out"
+          : "binding check reply unreadable",
+      );
+    }
+    if (typeof channel !== "string" || !CHANNEL_ID.test(channel)) {
+      throw new WebhookError("binding check reply unreadable");
+    }
+    return channel;
+  } finally {
+    options.timers.clearTimeout(timer);
+  }
 }
 
 /** The name the post shows: within Discord's 80, and never a name Discord refuses. */
