@@ -19,7 +19,17 @@ import {
   type PromiseLine,
   type SettleCheck,
 } from "../src/promises.ts";
-import { PRINCIPAL, ROOM, harness, message, testConfig } from "./helpers.ts";
+import type { DiscordMessage } from "../src/types.ts";
+import {
+  AMBIENT,
+  CHANNEL,
+  PEER_BOT,
+  PRINCIPAL,
+  ROOM,
+  harness,
+  message,
+  testConfig,
+} from "./helpers.ts";
 
 const A = "aaaaaaaa-1111-2222-3333-444444444444";
 const B = "bbbbbbbb-1111-2222-3333-444444444444";
@@ -320,42 +330,185 @@ test("promise refusal: unknown: evidence that can't be read is unknown, never sa
   }
 });
 
-test("promise refusal: orphaned: due while another session holds the ear, it ends orphaned, handed to no one; the owner gets the receipt", async () => {
+/** A CLI client's SessionStart release, as `frond-ear release --hook` sends it. */
+async function release(
+  h: H,
+  fields: { sessionId: string; source: string; hostPid?: number },
+): Promise<{ ok: boolean; text: string }> {
+  const cli = h.attach(undefined, { role: "cli" });
+  const id = 9_000 + Math.floor(Math.random() * 1_000);
+  await cli.send({ type: "release", id, ear: "scribe", ...fields });
+  const result = cli.connection.results().find((item) => item.id === id);
+  assert.ok(result, "release answered");
+  return result;
+}
+
+const HOST_PID = 4242;
+const C = "cccccccc-1111-2222-3333-444444444444";
+
+test("promise custody: another session holding the ear at the due time is no proof the owner's authority ended: it waits, and fires for the owner when it is back", async () => {
   const h = harness();
   try {
     const a = h.attach("scribe", { sessionId: A });
     const id = await make(h, a);
-    const b = h.attach("scribe", { sessionId: B });
-    h.timers.advance(10 * MINUTE);
-    assert.equal(row(h, id).state, "orphaned");
-    assert.equal(row(h, id).wanted, null, "orphaned is not a drop");
-    // B, the successor, is never shown it: no promise wake, no letter text.
-    assert.equal(promiseWakes(b).length, 0);
-    for (const event of b.connection.events()) {
+    // A stray attach (another process; a claude mcp list, say) takes the ear before due.
+    const stray = h.attach("scribe", { sessionId: B });
+    h.timers.advance(30 * MINUTE);
+    assert.equal(row(h, id).state, "pending", "it waits for its owner");
+    assert.equal(row(h, id).observed, null, "nothing is read for the stray");
+    assert.equal(promiseWakes(stray).length, 0);
+    for (const event of stray.connection.events()) {
       assert.doesNotMatch(event.content, /Asked in the room/u);
     }
-    const refused = await h.call(b, "promises", {
+    const refused = await h.call(stray, "promises", { drop: id });
+    assert.equal(refused.ok, false);
+    assert.match(refused.text, /only the session that owns promise/u);
+
+    // The owner holds the ear again, within the expiry: it fires for the owner.
+    const back = h.attach("scribe", { sessionId: A });
+    h.timers.advance(0);
+    assert.equal(row(h, id).state, "fired");
+    const wake = lastPromiseWake(back);
+    assert.equal(wake.meta.promise_state, "fired");
+    assert.match(wake.content, /> Asked in the room for a look/u);
+    assert.equal(promiseWakes(stray).length, 0);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("promise custody: expiry while it waits behind another holder ends it expired-unsettled, never orphaned", async () => {
+  const h = harness();
+  try {
+    const a = h.attach("scribe", { sessionId: A });
+    const id = await make(h, a, { expires_in_seconds: 3600 });
+    h.attach("scribe", { sessionId: B });
+    h.timers.advance(30 * MINUTE);
+    assert.equal(row(h, id).state, "pending");
+    h.timers.advance(HOUR);
+    assert.equal(row(h, id).state, "expired-unsettled");
+    assert.equal(row(h, id).wanted, null);
+    const back = h.attach("scribe", { sessionId: A });
+    assert.match(
+      lastPromiseWake(back).content,
+      /it never fired: its owner did not hold the ear between its due time and its expiry/u,
+    );
+  } finally {
+    h.dispose();
+  }
+});
+
+test("promise refusal: orphaned: positive evidence the owner was reset (its own Claude process turned to another session) ends it orphaned, receipt to the owner alone", async () => {
+  const h = harness();
+  try {
+    const shim = h.attach("scribe", { sessionId: A, hostPids: [77, HOST_PID] });
+    const id = await make(h, shim);
+    // A hook from another Claude process is not evidence about this one: nothing moves.
+    const other = await release(h, {
+      sessionId: C,
+      source: "clear",
+      hostPid: 9999,
+    });
+    assert.equal(other.ok, false);
+    assert.equal(row(h, id).state, "pending");
+
+    // A /clear in the owner's own process: the SessionStart hook proves the turn.
+    const cleared = await release(h, {
+      sessionId: C,
+      source: "clear",
+      hostPid: HOST_PID,
+    });
+    assert.equal(cleared.ok, true, cleared.text);
+    const ended = row(h, id);
+    assert.equal(
+      ended.state,
+      "orphaned",
+      "ended at the evidence, not the due time",
+    );
+    assert.equal(ended.wanted, null, "orphaned is not a drop");
+    assert.equal(ended.observed, null, "never read for the successor");
+    assert.equal(
+      h.store.wakes.schedule(Number(ended.schedule_id))?.state,
+      "orphaned",
+    );
+    // The successor, through the very same shim, is never shown it.
+    h.timers.advance(30 * MINUTE);
+    assert.equal(promiseWakes(shim).length, 0);
+    for (const event of shim.connection.events()) {
+      assert.doesNotMatch(event.content, /Asked in the room/u);
+    }
+    const settle = await h.call(shim, "promises", {
       settle: id,
       nonce: "x",
       wanted: "keep",
     });
-    assert.equal(refused.ok, false);
-    assert.match(refused.text, /only the session that owns promise/u);
-    assert.equal(h.rest.calls.length, 0);
+    assert.equal(settle.ok, false);
 
-    // A comes back: its receipt, owed to it alone.
-    const back = h.attach("scribe", { sessionId: A });
-    const receipt = lastPromiseWake(back);
+    // The receipt is the reset owner's: shown if that session ever holds the ear again.
+    const resumed = await release(h, {
+      sessionId: A,
+      source: "resume",
+      hostPid: HOST_PID,
+    });
+    assert.equal(resumed.ok, true, resumed.text);
+    const receipt = lastPromiseWake(shim);
     assert.equal(receipt.meta.promise_state, "orphaned");
     assert.match(
       receipt.content,
-      /ended orphaned at .*: its owner \(session aaaaaaaa\) did not hold the ear when it came due; session bbbbbbbb did, and a promise is never handed to a successor/u,
+      /ended orphaned at .*: its owner's session aaaaaaaa was reset: the Claude process holding the ear turned to session cccccccc \(a clear hook from the holding shim's own Claude process\)\. A promise is never handed to a successor/u,
     );
-    assert.match(receipt.content, /still wanted\? never recorded/u);
     assert.equal(
-      row(h, id).observed,
-      null,
-      "an orphan is never read for its owner's successor",
+      row(h, id).state,
+      "orphaned",
+      "a resume back doesn't revive it",
+    );
+    assert.equal(h.rest.calls.length, 0);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("promise refusal: cancelled: its ear removed from the config revokes its authority; it ends cancelled with a receipt, distinct from orphaned", async () => {
+  const h = harness();
+  try {
+    const a = h.attach("scribe", { sessionId: A });
+    const id = await make(h, a);
+    h.daemon.reloadConfig(
+      testConfig({
+        ears: {
+          other: {
+            target: "claude-channel",
+            attachCanary: false,
+            channels: { [CHANNEL]: { mode: "mentions" } },
+          },
+        },
+      }),
+    );
+    const ended = row(h, id);
+    assert.equal(ended.state, "cancelled");
+    assert.equal(ended.wanted, null, "cancelled is not the owner's drop");
+    assert.match(
+      String(ended.end_reason),
+      /removed from this daemon's config/u,
+    );
+    assert.equal(
+      h.store.wakes.schedule(Number(ended.schedule_id))?.state,
+      "cancelled",
+    );
+    // Back in the config, nothing revives it; the owner gets the receipt.
+    h.daemon.reloadConfig(testConfig());
+    const back = h.attach("scribe", { sessionId: A });
+    h.timers.advance(30 * MINUTE);
+    assert.equal(row(h, id).state, "cancelled");
+    const receipt = lastPromiseWake(back);
+    assert.equal(receipt.meta.promise_state, "cancelled");
+    assert.match(
+      receipt.content,
+      /ended cancelled at .*: its ear scribe was removed from this daemon's config, which revokes the authority it was made under\. It is handed to no one/u,
+    );
+    assert.doesNotMatch(
+      receipt.content,
+      /line 1: (satisfied|broken|changed|unknown)/u,
     );
   } finally {
     h.dispose();
@@ -582,11 +735,13 @@ test("promise: a settle check reads and never writes: the store refuses a check'
     const reader: EvidenceReader = {
       ear: "scribe",
       owner: A,
-      since: 0,
       now: h.clock.now(),
       routed: () => true,
-      messageSince: (chat, author) =>
-        h.store.messageSince("scribe", chat, author, 0),
+      anchor: (chat) => h.store.chatAnchor(chat),
+      messageAfter: (chat, author, cursor) =>
+        h.store.messageAfter("scribe", chat, author, cursor),
+      catchUpOwed: (chat) => h.store.catchUpOwed(chat),
+      readBackGap: () => null,
       schedule: (scheduleId) => h.store.wakes.schedule(scheduleId),
     };
     const before = storeHash(h);
@@ -821,5 +976,180 @@ test("promise: a crash inside the fire transaction leaves it pending with no occ
       // already closed
     }
     rmSync(h1.directory, { recursive: true, force: true });
+  }
+});
+
+// ---- room_message freshness: source order, never admission order -----------------
+
+/** A real clock for snowflake order: Discord ids carry their creation time. */
+const T = Date.parse("2026-12-09T12:00:00Z");
+
+/** The lowest snowflake for a message created at `ms`, plus `n`. */
+function sf(ms: number, n = 0): string {
+  return ((BigInt(ms) - 1_420_070_400_000n) << 22n) + BigInt(n) + "";
+}
+
+/** Lets the read-back's awaits run (RecordingRest answers at once). */
+async function settled(): Promise<void> {
+  for (let index = 0; index < 10; index += 1) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+/** History as Discord's REST API returns it: newest first, at most `limit`, no guild_id. */
+function historyOf(
+  channels: Record<string, DiscordMessage[]>,
+): (channelId: string, limit: number) => DiscordMessage[] {
+  return (channelId, limit) => {
+    const list = channels[channelId];
+    if (list === undefined) {
+      throw new Error("history unavailable");
+    }
+    return [...list]
+      .reverse()
+      .slice(0, limit)
+      .map((item) => {
+        const copy = { ...item };
+        delete copy.guild_id;
+        return copy;
+      });
+  };
+}
+
+const LINE_FROM = (author: string, claim: string) => ({
+  claim,
+  settle: {
+    check: "room_message",
+    chat_id: ROOM,
+    author_id: author,
+    expect: "present",
+  },
+});
+
+test("promise: room_message counts by source order: a pre-promise message a reconnect's read-back admits after issue is excluded; a post-issue one read back counts", async () => {
+  const room: DiscordMessage[] = [];
+  const h = harness(testConfig(), {
+    now: T,
+    history: historyOf({ [ROOM]: room }),
+  });
+  try {
+    const shim = h.attach("scribe", { sessionId: A });
+    // The room's anchor: the newest message heard there before the promise.
+    const early = message({
+      id: sf(T - HOUR),
+      channel_id: ROOM,
+      author: { id: AMBIENT, username: "someone" },
+    });
+    room.push(early);
+    assert.equal(h.daemon.ingest(early), "inserted");
+    const id = await make(h, shim, {
+      assumed: [
+        LINE_FROM(PRINCIPAL, "figs speaks after my ask"),
+        LINE_FROM(PEER_BOT, "the peer speaks after my ask"),
+      ],
+    });
+
+    // The Gateway session dropped: figs had spoken 10 min BEFORE the promise, the peer 3 min after.
+    const before = message({
+      id: sf(T - 10 * MINUTE),
+      channel_id: ROOM,
+      author: { id: PRINCIPAL, username: "figs" },
+      content: "said before the promise",
+    });
+    const after = message({
+      id: sf(T + 3 * MINUTE),
+      channel_id: ROOM,
+      author: { id: PEER_BOT, username: "peer" },
+      content: "said after the promise",
+    });
+    room.push(before, after);
+    h.timers.advance(5 * MINUTE);
+    h.daemon.gatewayReady();
+    await settled();
+    // Both were admitted after the promise was made (the read-back ran at T+5m).
+    const db = new DatabaseSync(join(h.directory, "ear.db"), {
+      readOnly: true,
+    });
+    try {
+      const admitted = db
+        .prepare(
+          "SELECT message_id AS id, created_at AS at FROM events WHERE message_id IN (?, ?) ORDER BY id",
+        )
+        .all(before.id, after.id) as Array<{ id: string; at: number }>;
+      assert.equal(admitted.length, 2, "both read back");
+      for (const item of admitted) {
+        assert.ok(item.at > T, "admitted after issue");
+      }
+    } finally {
+      db.close();
+    }
+
+    h.timers.advance(5 * MINUTE);
+    const wake = lastPromiseWake(shim);
+    assert.match(
+      wake.content,
+      new RegExp(
+        `- line 1: broken · room_message expected present · observed absent · baseline absent`,
+        "u",
+      ),
+      "figs's pre-promise message, read back late, is not fresh evidence",
+    );
+    assert.match(
+      wake.content,
+      new RegExp(
+        `- line 2: satisfied · room_message expected present · observed present \\(message ${after.id}\\)`,
+        "u",
+      ),
+      "a post-issue message counts, however late it was admitted",
+    );
+    assert.match(
+      wake.content,
+      new RegExp(`ids after ${sf(T)} in source order`, "u"),
+    );
+    const cursor = (
+      JSON.parse(String(row(h, id).baseline)) as Array<{ cursor?: string }>
+    )[0]!.cursor;
+    assert.equal(
+      cursor,
+      sf(T),
+      "pinned at issue: the later of the anchor and the issue instant",
+    );
+  } finally {
+    h.dispose();
+  }
+});
+
+test("promise: room_message reads unknown, not absent, when its chat's read-back after a reconnect failed", async () => {
+  const h = harness(testConfig(), { now: T, history: historyOf({}) });
+  try {
+    const shim = h.attach("scribe", { sessionId: A });
+    const early = message({
+      id: sf(T - HOUR),
+      channel_id: ROOM,
+      author: { id: AMBIENT, username: "someone" },
+    });
+    assert.equal(h.daemon.ingest(early), "inserted");
+    const id = await make(h, shim);
+    // A fresh Gateway session, and the room's history can't be read. The read-back still
+    // settles the chat (the session is told of the gap), so the gap is the evidence.
+    h.timers.advance(MINUTE);
+    h.daemon.gatewayReady();
+    await settled();
+    assert.equal(
+      h.store.catchUpOwed(ROOM),
+      false,
+      "a failed read-back settles",
+    );
+    h.timers.advance(10 * MINUTE);
+    assert.match(
+      lastPromiseWake(shim).content,
+      new RegExp(
+        `- line 1: unknown · room_message expected present · observed unreadable: chat ${ROOM}'s last read-back left the ledger short after the cursor \\(the read-back at .* failed: Discord did not answer\\): absence can't be shown`,
+        "u",
+      ),
+    );
+    assert.equal(row(h, id).state, "fired");
+  } finally {
+    h.dispose();
   }
 });

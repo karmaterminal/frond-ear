@@ -3572,23 +3572,46 @@ export class EventStore {
   }
 
   /**
-   * The newest message `authorId` sent in `chatId` on `ear` that frond-ear admitted after
-   * `since`, or null: a read of the ear's own ledger, for a promise's settle check.
+   * The newest message `authorId` sent in `chatId` on `ear` whose id comes after `cursor`
+   * in source order (snowflake order, never admission order), or null: a read of the ear's
+   * own ledger, for a promise's settle check. A message read back late keeps its own id.
    */
-  public messageSince(
+  public messageAfter(
     ear: string,
     chatId: string,
     authorId: string,
-    since: number,
+    cursor: string,
   ): string | null {
     const row = this.database
       .prepare(
         `SELECT message_id AS id FROM events
-          WHERE ear = ? AND chat_id = ? AND author_id = ? AND created_at > ?
-          ORDER BY id DESC LIMIT 1`,
+          WHERE ear = $ear AND chat_id = $chat AND author_id = $author
+            AND ${newerSnowflake("message_id", "$cursor")}
+          ORDER BY length(message_id) DESC, message_id DESC LIMIT 1`,
       )
-      .get(ear, chatId, authorId, since) as { id: string } | undefined;
+      .get({ $ear: ear, $chat: chatId, $author: authorId, $cursor: cursor }) as
+      | { id: string }
+      | undefined;
     return row?.id ?? null;
+  }
+
+  /** A chat's anchor: the newest message id heard there (it only moves forward), or null. */
+  public chatAnchor(chatId: string): string | null {
+    const row = this.database
+      .prepare("SELECT message_id AS id FROM chat_anchors WHERE chat_id = ?")
+      .get(chatId) as { id: string } | undefined;
+    return row?.id ?? null;
+  }
+
+  /** Whether a chat owes a read-back after a fresh Gateway session. */
+  public catchUpOwed(chatId: string): boolean {
+    return (
+      this.database
+        .prepare(
+          "SELECT 1 AS owed FROM chat_anchors WHERE chat_id = ? AND catch_up_after IS NOT NULL",
+        )
+        .get(chatId) !== undefined
+    );
   }
 
   // ---- held canticle records (the held state) ----------------------------------------

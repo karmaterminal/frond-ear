@@ -349,14 +349,14 @@ export class PromiseStore {
   }
 
   /**
-   * A terminal state frond-ear reaches by itself (orphaned, expired-unsettled): a receipt
+   * A terminal state frond-ear reaches by itself (orphaned, cancelled, expired-unsettled): a receipt
    * owed to the owner, the schedule ended if it was still active, and the state, in one
    * transaction. Never a verdict: `wanted` stays null (the schema refuses anything else).
    */
   public endWithReceipt(
     promise: PromiseRow,
     schedule: Schedule | undefined,
-    state: "orphaned" | "expired-unsettled",
+    state: "orphaned" | "cancelled" | "expired-unsettled",
     reason: string,
     facts: string,
     now: number,
@@ -370,7 +370,12 @@ export class PromiseStore {
     const advance: ScheduleAdvance | null =
       schedule.state === "active"
         ? {
-            end: state === "orphaned" ? "orphaned" : "expired",
+            end:
+              state === "orphaned"
+                ? "orphaned"
+                : state === "cancelled"
+                  ? "cancelled"
+                  : "expired",
             reason,
           }
         : null;

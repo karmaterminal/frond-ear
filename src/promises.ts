@@ -60,8 +60,30 @@ export type Held = "satisfied" | "broken" | "changed" | "unknown";
 
 /** One evidence read: a value, or why it couldn't be read. Always with its source. */
 export type Observation =
-  | { ok: true; value: string; detail?: string; source: string; at: number }
-  | { ok: false; why: string; source: string; at: number };
+  | {
+      ok: true;
+      value: string;
+      detail?: string;
+      source: string;
+      at: number;
+      /** A source-order cursor pinned at issue (room_message): later reads count after it. */
+      cursor?: string;
+    }
+  | { ok: false; why: string; source: string; at: number; cursor?: string };
+
+/** Discord's epoch: a snowflake's top bits are milliseconds since it. */
+const DISCORD_EPOCH = 1_420_070_400_000n;
+
+/** The lowest snowflake Discord could give a message created at `ms`, as digits ("0" before its epoch). */
+export function snowflakeAt(ms: number): string {
+  const since = BigInt(Math.floor(ms)) - DISCORD_EPOCH;
+  return since <= 0n ? "0" : (since << 22n).toString();
+}
+
+/** The later of two snowflakes, in source order. */
+export function laterSnowflake(a: string, b: string): string {
+  return BigInt(a) >= BigInt(b) ? a : b;
+}
 
 export interface LineResult {
   held: Held;
@@ -78,12 +100,20 @@ export interface LineResult {
 export interface EvidenceReader {
   ear: string;
   owner: string;
-  /** When the promise was made: a room check counts messages after it. */
-  since: number;
   now: number;
   /** Whether `chatId` routes to this ear. */
   routed(chatId: string): boolean;
-  messageSince(chatId: string, authorId: string): string | null;
+  /** The newest message id frond-ear has heard in the chat (its forward-only anchor), or null. */
+  anchor(chatId: string): string | null;
+  /** The newest message `authorId` sent in the chat with an id after `cursor`, in source order. */
+  messageAfter(chatId: string, authorId: string, cursor: string): string | null;
+  /** Whether the chat owes a read-back (a fresh Gateway session): the ledger may lack messages. */
+  catchUpOwed(chatId: string): boolean;
+  /**
+   * Why the daemon's last read-back left this chat's ledger short after `cursor` (its page
+   * failed, it was skipped, or a full page left a gap reaching past the cursor), or null.
+   */
+  readBackGap(chatId: string, cursor: string): string | null;
   schedule(
     id: number,
   ): { ear: string; setter: string; state: ScheduleState } | undefined;
@@ -96,9 +126,11 @@ export interface EvidenceReader {
 export interface SettleCheck {
   expects: readonly string[];
   parse(spec: Record<string, unknown>): Record<string, string | number>;
+  /** `baseline` is the line's read at issue; undefined when this is that read. */
   read(
     spec: Record<string, string | number>,
     reader: EvidenceReader,
+    baseline?: Observation,
   ): Observation;
 }
 
@@ -127,7 +159,14 @@ const SCHEDULE_STATES: readonly ScheduleState[] = [
 export const BUILTIN_CHECKS: Readonly<Record<string, SettleCheck>> = {
   /**
    * Has `author_id` spoken in `chat_id` since the promise was made? Reads the ear's own
-   * events: a chat the ear doesn't route is not this promise's evidence (unknown).
+   * events in source order, never admission order: at issue it pins a cursor, the later
+   * of the chat's anchor (the newest message heard there) and the lowest snowflake Discord
+   * could give a message created then, and afterwards counts only messages whose ids come
+   * after it. A message from before the promise that a reconnect's read-back admits later
+   * has an id before the cursor, so it is excluded. A chat the ear doesn't route is not this
+   * promise's evidence (unknown); a chat that owes a read-back, or whose last read-back
+   * failed or left a gap past the cursor, can't show absence (unknown), though a message
+   * found after the cursor still shows presence.
    */
   room_message: {
     expects: ["present", "absent"],
@@ -135,27 +174,64 @@ export const BUILTIN_CHECKS: Readonly<Record<string, SettleCheck>> = {
       chat_id: snowflake(spec, "chat_id"),
       author_id: snowflake(spec, "author_id"),
     }),
-    read: (spec, reader) => {
+    read: (spec, reader, baseline) => {
       const chat = String(spec.chat_id);
-      const source = `frond-ear's ledger: ear ${reader.ear}, chat ${chat}, author ${String(spec.author_id)}, since ${iso(reader.since)}`;
+      const author = String(spec.author_id);
+      const anchor = reader.anchor(chat);
+      const cursor =
+        baseline === undefined
+          ? laterSnowflake(anchor ?? "0", snowflakeAt(reader.now))
+          : baseline.cursor;
+      const source = `frond-ear's ledger: ear ${reader.ear}, chat ${chat}, author ${author}, ids after ${cursor ?? "(no cursor)"} in source order (pinned at issue)`;
       if (!reader.routed(chat)) {
         return {
           ok: false,
           why: `chat ${chat} does not route to ear ${reader.ear}: not evidence this promise can read`,
           source,
           at: reader.now,
+          ...(cursor !== undefined ? { cursor } : {}),
         };
       }
-      const message = reader.messageSince(chat, String(spec.author_id));
-      return message === null
-        ? { ok: true, value: "absent", source, at: reader.now }
-        : {
-            ok: true,
-            value: "present",
-            detail: `message ${message}`,
-            source,
-            at: reader.now,
-          };
+      if (cursor === undefined || !/^\d{1,20}$/u.test(cursor)) {
+        return {
+          ok: false,
+          why: "no source-order cursor was pinned when the promise was made",
+          source,
+          at: reader.now,
+        };
+      }
+      const message = reader.messageAfter(chat, author, cursor);
+      if (message !== null) {
+        return {
+          ok: true,
+          value: "present",
+          detail: `message ${message}`,
+          source,
+          at: reader.now,
+          cursor,
+        };
+      }
+      if (baseline !== undefined && reader.catchUpOwed(chat)) {
+        return {
+          ok: false,
+          why: `chat ${chat} owes a read-back since a fresh Gateway session: absence after the cursor can't be shown yet`,
+          source,
+          at: reader.now,
+          cursor,
+        };
+      }
+      const gap =
+        baseline === undefined ? null : reader.readBackGap(chat, cursor);
+      if (gap !== null) {
+        return {
+          ok: false,
+          why: `chat ${chat}'s last read-back left the ledger short after the cursor (${gap}): absence can't be shown`,
+          source,
+          at: reader.now,
+          cursor,
+        };
+      }
+      return { ok: true, value: "absent", source, at: reader.now, cursor };
     },
   },
   /**
@@ -468,8 +544,9 @@ export function observe(
   lines: readonly PromiseLine[],
   reader: EvidenceReader,
   checks: Readonly<Record<string, SettleCheck>> = BUILTIN_CHECKS,
+  baseline?: readonly Observation[],
 ): Observation[] {
-  return lines.map((line) => {
+  return lines.map((line, index) => {
     const check = checks[line.check];
     if (!check) {
       return {
@@ -480,7 +557,7 @@ export function observe(
       };
     }
     try {
-      return check.read(line.spec, reader);
+      return check.read(line.spec, reader, baseline?.[index]);
     } catch (error) {
       // Unreadable evidence is unknown, never satisfied or broken. Its message stays in
       // the log's hands: the wake says only that the read failed.

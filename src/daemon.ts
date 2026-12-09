@@ -2132,7 +2132,12 @@ export class Daemon {
         return;
       case "session":
         if (client.ear && typeof message.sessionId === "string") {
-          this.turnSession(client, client.ear, message.sessionId);
+          this.turnSession(
+            client,
+            client.ear,
+            message.sessionId,
+            `the shim's own session message${typeof message.source === "string" ? `, ${message.source}` : ""}`,
+          );
         }
         return;
       case "status": {
@@ -2463,7 +2468,13 @@ export class Daemon {
    * belongs to a session follows the change, as at attach. A wake never moves: it stays
    * its setter's, and the new session is told what is held (#111).
    */
-  private turnSession(client: Client, ear: string, sessionId: string): void {
+  private turnSession(
+    client: Client,
+    ear: string,
+    sessionId: string,
+    via: string,
+  ): void {
+    const previous = client.sessionId;
     if (this.attached.get(ear) === client) {
       if (this.pressure.get(ear)?.sessionId !== sessionId) {
         this.pressure.delete(ear);
@@ -2491,6 +2502,10 @@ export class Daemon {
         ear,
         sessionId,
       });
+      // Before the wakes go out: the receipts are owed to the reset session, not shown here.
+      if (previous !== undefined) {
+        this.orphanOwnedBy(ear, previous, sessionId, via);
+      }
       this.deliverWakes(ear, { all: true, held: true });
       this.armWakes();
       this.tellArrivingRefusal(ear, client);
@@ -2654,7 +2669,12 @@ export class Daemon {
       }
       // The session in the Claude Code process that spawned this shim changed under
       // it. Its wakes stay their setter's.
-      this.turnSession(client, ear, sessionId);
+      this.turnSession(
+        client,
+        ear,
+        sessionId,
+        `a ${source} hook from the holding shim's own Claude process`,
+      );
       return { kind: "turned" };
     }
     if (hostPid !== undefined && pids.length > 0) {
@@ -4090,16 +4110,19 @@ export class Daemon {
       }
     }
     // A promise needs the daemon at its expiry, and at its due time; once past due it
-    // waits for a known holder (an attach or session change re-arms), so nothing spins.
+    // waits for its owner to hold the ear (an attach or session change re-arms), so
+    // nothing spins while another session holds it.
     for (const promise of this.store.promises.live()) {
       if (!this.config.ears[promise.ear]) {
+        // Its ear's removal ends it (cancelled): now.
+        consider(now);
         continue;
       }
       consider(promise.expiresAt);
       if (
         promise.state === "pending" &&
         promise.dueAt !== null &&
-        (promise.dueAt > now || holders.has(promise.ear))
+        (promise.dueAt > now || holders.get(promise.ear) === promise.owner)
       ) {
         consider(promise.dueAt);
       }
@@ -4270,17 +4293,18 @@ export class Daemon {
   private evidenceReader(
     ear: string,
     owner: string,
-    since: number,
     now: number,
   ): EvidenceReader {
     return {
       ear,
       owner,
-      since,
       now,
       routed: (chatId) => this.earForChat(chatId) === ear,
-      messageSince: (chatId, authorId) =>
-        this.store.messageSince(ear, chatId, authorId, since),
+      anchor: (chatId) => this.store.chatAnchor(chatId),
+      messageAfter: (chatId, authorId, cursor) =>
+        this.store.messageAfter(ear, chatId, authorId, cursor),
+      catchUpOwed: (chatId) => this.store.catchUpOwed(chatId),
+      readBackGap: (chatId, cursor) => this.readBackGap(chatId, cursor),
       schedule: (id) => {
         const schedule = this.store.wakes.schedule(id);
         return schedule
@@ -4294,17 +4318,52 @@ export class Daemon {
     };
   }
 
-  /** Every line's evidence, read with the store refusing writes. */
+  /**
+   * Why the daemon's last read-back (`lastCatchUp`, kept in memory) left `chatId` short
+   * after `cursor`: its history failed, it was skipped past the per-run chat cap, or a full
+   * page left messages unread up to an id after the cursor. Null when it did not, or when
+   * this process has run no read-back. A failed or truncated read-back still settles its
+   * chat (the session is told of the gap), so the anchor's owed mark can't show this.
+   */
+  private readBackGap(chatId: string, cursor: string): string | null {
+    const run = this.lastCatchUp;
+    if (!run) {
+      return null;
+    }
+    if (run.skipped.some((entry) => entry.chatId === chatId)) {
+      return `skipped by the read-back at ${run.at}`;
+    }
+    for (const { chat } of run.chats) {
+      if (chat.chatId !== chatId) {
+        continue;
+      }
+      if (chat.failed !== undefined) {
+        return `the read-back at ${run.at} failed: ${chat.failed}`;
+      }
+      if (
+        chat.missing !== undefined &&
+        BigInt(chat.missing.before) > BigInt(cursor)
+      ) {
+        return `the read-back at ${run.at} left ids ${chat.missing.after} to ${chat.missing.before} unread`;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Every line's evidence, read with the store refusing writes. `baseline` is the issue
+   * read (its pinned cursors), absent when this is that read.
+   */
   private observePromise(
     lines: readonly PromiseLine[],
     ear: string,
     owner: string,
-    since: number,
     now: number,
+    baseline?: readonly Observation[],
   ): Observation[] {
-    const reader = this.evidenceReader(ear, owner, since, now);
+    const reader = this.evidenceReader(ear, owner, now);
     const checks = this.promiseChecks;
-    return this.store.readOnly(() => observe(lines, reader, checks));
+    return this.store.readOnly(() => observe(lines, reader, checks, baseline));
   }
 
   private promiseTool(client: Client, args: Record<string, unknown>): string {
@@ -4415,7 +4474,7 @@ export class Daemon {
     this.checkWakeCaps(ear, owner);
     // The letter half passes the letters' copy guard like any letter.
     const unchecked = this.copyCheck(ear, client, owner, request.letter);
-    const baseline = this.observePromise(request.lines, ear, owner, now, now);
+    const baseline = this.observePromise(request.lines, ear, owner, now);
     const { id, scheduleId } = this.store.issuePromise(
       {
         ear,
@@ -4472,7 +4531,7 @@ export class Daemon {
     });
     this.armWakes();
     const unreadable = baseline.filter((item) => !item.ok).length;
-    return `promise ${id} made: due ${iso(request.dueAt)}, expires ${iso(request.expiresAt)}; hop ${chain.hop} of ${chain.maxChain}, evidence reads ${chain.spent + cost} of ${chain.maxCost}${unchecked === null ? "" : `; copy check: ${unchecked}`}. ${unreadable === 0 ? "Every line's baseline was read." : `${unreadable} line${unreadable === 1 ? "'s" : "s'"} evidence could not be read now; if it still can't be when the promise comes due, that line is unknown.`} When it comes due and this session holds the ear, frond-ear reads each line again and wakes you with the letter and what it observed. It is one-shot, and ${PROMISE_LINE}. If another session holds the ear then, it ends orphaned and is handed to no one; unsettled at expiry, it ends expired-unsettled. promises lists, reads, settles and drops it.`;
+    return `promise ${id} made: due ${iso(request.dueAt)}, expires ${iso(request.expiresAt)}; hop ${chain.hop} of ${chain.maxChain}, evidence reads ${chain.spent + cost} of ${chain.maxCost}${unchecked === null ? "" : `; copy check: ${unchecked}`}. ${unreadable === 0 ? "Every line's baseline was read." : `${unreadable} line${unreadable === 1 ? "'s" : "s'"} evidence could not be read now; if it still can't be when the promise comes due, that line is unknown.`} When it comes due and this session holds the ear, frond-ear reads each line again and wakes you with the letter and what it observed. It is one-shot, and ${PROMISE_LINE}. If another session holds the ear then, it waits for this one and is handed to no one; it ends orphaned if this session is reset in its own Claude process, cancelled if the ear is removed, and expired-unsettled if unanswered at expiry. promises lists, reads, settles and drops it.`;
   }
 
   private promisesTool(client: Client, args: Record<string, unknown>): string {
@@ -4603,9 +4662,6 @@ export class Daemon {
   private promiseSteps(now: number, holders: Map<string, string>): boolean {
     let failed = false;
     for (const promise of this.store.promises.live()) {
-      if (!this.config.ears[promise.ear]) {
-        continue;
-      }
       try {
         this.promiseStep(promise, now, holders.get(promise.ear) ?? null);
       } catch (error) {
@@ -4622,9 +4678,12 @@ export class Daemon {
 
   /**
    * One promise at `now`, given the ear's known holder (null: nobody, unknown, or in
-   * doubt). Expired: expired-unsettled, whatever it was. Due and its owner holds the ear:
-   * it fires. Due and another known session holds it: orphaned, handed to no one. Due and
-   * nobody known holds it: it waits.
+   * doubt). Expired: expired-unsettled, whatever it was. Its ear removed from the config:
+   * cancelled (authority revoked). Due and its owner holds the ear: it fires. Due and anyone
+   * else or nobody holds it: it waits for its owner, until its expiry. Another holder at
+   * the due time is no evidence that the owner's authority ended (a stray attach looks the
+   * same); only positive evidence ends it: the ear's removal here, or the owner's own
+   * Claude process turning to another session (`orphanOwnedBy`, from `turnSession`).
    */
   private promiseStep(
     promise: PromiseRow,
@@ -4657,6 +4716,24 @@ export class Daemon {
       });
       return;
     }
+    if (!this.config.ears[promise.ear]) {
+      const reason = `its ear ${promise.ear} was removed from this daemon's config, which revokes the authority it was made under`;
+      this.store.promises.endWithReceipt(
+        promise,
+        schedule,
+        "cancelled",
+        reason,
+        facts(
+          `promise ${promise.id} ended cancelled at ${iso(now)}: ${reason}. It is handed to no one; make a new promise if you still want one`,
+        ),
+        now,
+      );
+      this.logger.log("info", "promise.cancelled", {
+        ear: promise.ear,
+        promiseId: promise.id,
+      });
+      return;
+    }
     if (
       promise.state !== "pending" ||
       promise.dueAt === null ||
@@ -4674,8 +4751,8 @@ export class Daemon {
         lines,
         promise.ear,
         promise.owner,
-        promise.createdAt,
         now,
+        baseline,
       );
       const held = results(lines, baseline, observed);
       this.store.promises.fire(
@@ -4696,22 +4773,53 @@ export class Daemon {
       });
       return;
     }
-    if (holder !== null) {
-      const reason = `its owner (session ${shortSession(promise.owner)}) did not hold the ear when it came due; session ${shortSession(holder)} did, and a promise is never handed to a successor`;
-      this.store.promises.endWithReceipt(
-        promise,
-        schedule,
-        "orphaned",
-        reason,
-        facts(
-          `promise ${promise.id} ended orphaned at ${iso(now)}: ${reason}. Make a new promise if you still want one`,
-        ),
-        now,
-      );
-      this.logger.log("info", "promise.orphaned", {
-        ear: promise.ear,
-        promiseId: promise.id,
-      });
+  }
+
+  /**
+   * Positive evidence that `previous`, the session the ear's holding shim spoke for, was
+   * reset: that shim's own Claude process now speaks for `successor` (a SessionStart hook
+   * proven to come from it, or the shim's own session message). Every live promise
+   * `previous` owns on the ear ends orphaned, with a receipt owed to `previous` alone:
+   * never handed to the successor. A stray attach from another process is not this.
+   */
+  private orphanOwnedBy(
+    ear: string,
+    previous: string,
+    successor: string,
+    via: string,
+  ): void {
+    const now = this.clock.now();
+    for (const promise of this.store.promises.live()) {
+      if (promise.ear !== ear || promise.owner !== previous) {
+        continue;
+      }
+      const reason = `its owner's session ${shortSession(previous)} was reset: the Claude process holding the ear turned to session ${shortSession(successor)} (${via}). A promise is never handed to a successor`;
+      try {
+        this.store.promises.endWithReceipt(
+          promise,
+          promise.scheduleId === null
+            ? undefined
+            : this.store.wakes.schedule(promise.scheduleId),
+          "orphaned",
+          reason,
+          JSON.stringify({
+            lines: [
+              `promise ${promise.id} ended orphaned at ${iso(now)}: ${reason}. Make a new promise if you still want one`,
+            ],
+          }),
+          now,
+        );
+        this.logger.log("info", "promise.orphaned", {
+          ear,
+          promiseId: promise.id,
+        });
+      } catch (error) {
+        this.logger.log("error", "promise.orphan_failed", {
+          ear,
+          promiseId: promise.id,
+          reason: error instanceof Error ? error.message : String(error),
+        });
+      }
     }
   }
 
