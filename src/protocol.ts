@@ -79,6 +79,11 @@ export type ClientMessage =
       ear: string;
       sessionId?: string;
       event?: string;
+      /**
+       * The hook's CLAUDE_PID, as on a release (#111): an account swap's seam (#181) stops
+       * only that process, and only if it is among the holder shim's host pids.
+       */
+      hostPid?: number;
     }
   /**
    * A seat's pressure hook: its latest context reading, for ear_status (#98).

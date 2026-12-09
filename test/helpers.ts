@@ -5,6 +5,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import type {
+  AccountSwapDeps,
+  AccountSwapDriver,
+} from "../src/account-swap.ts";
 import { parseConfig, type Config } from "../src/config.ts";
 import { Daemon } from "../src/daemon.ts";
 import type { TmuxRunner } from "../src/elective.ts";
@@ -252,6 +256,8 @@ export function harness(
     quotaWebhookFetch?: QuotaFetch;
     /** Extra promise settle checks (#205), joining the built-ins. */
     promiseChecks?: Readonly<Record<string, SettleCheck>>;
+    /** A fake account swap (#181), given the deps the daemon built. */
+    accountSwap?: (deps: AccountSwapDeps) => AccountSwapDriver;
   } = {},
 ): Harness {
   const clock = new FakeClock(options.now);
@@ -298,6 +304,7 @@ export function harness(
     // Never the real tmux in a test: a harness without a fake gets one that refuses.
     tmux: options.tmux ?? (async () => ({ code: 1, stdout: "" })),
     ...(options.promiseChecks ? { promiseChecks: options.promiseChecks } : {}),
+    ...(options.accountSwap ? { accountSwap: options.accountSwap } : {}),
     // Never the real usage endpoint in a test: a harness without a fake gets one that fails.
     quotaFetch:
       options.quotaFetch ??

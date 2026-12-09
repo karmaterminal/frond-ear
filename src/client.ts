@@ -52,7 +52,14 @@ export type CliRequest =
       tokens?: number;
       ceiling?: number;
     }
-  | { type: "compact_seam"; ear: string; sessionId?: string; event?: string }
+  | {
+      type: "compact_seam";
+      ear: string;
+      sessionId?: string;
+      event?: string;
+      /** The hook's CLAUDE_PID, as on a release (#111). */
+      hostPid?: number;
+    }
   | {
       type: "pressure";
       ear: string;

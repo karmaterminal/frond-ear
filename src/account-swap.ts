@@ -3,9 +3,10 @@
  * to the account the dry run chose, at a seam, never mid-turn. The design is the #181 swap
  * comment, sections 1 to 6, with section 4's verification as the "§8 q3" comment changed it;
  * this module is those, proven on a fake process table, a fake fetch and planted dummy
- * credentials in temp dirs. Not here: the daemon's wiring. `accountFlip.swap.enabled` is
- * refused by config until it lands (`SWAP_WIRED`), so nothing in a running daemon reaches this
- * code yet.
+ * credentials in temp dirs. The daemon (`src/daemon.ts`) drives it for an ear whose
+ * `accountFlip.swap.enabled` is on (off by default): `arm` on the dry run's flip decision,
+ * `seam` from the holder session's Stop hook (with its CLAUDE_PID), `sessionStart` from the
+ * SessionStart hook, `resume`, `rollback` and `expire` from its poll, `recover` at its start.
  *
  * One swap, per ear, one phase at a time, written ahead to the ear's runtime state before each
  * step that touches anything:
@@ -1102,6 +1103,21 @@ const boundPassed = (cause: string): string =>
 
 const READER_TOO_OLD =
   "the seat's rez reader doesn't support the hold dir (needs frond-fleet >= 0.2.30)";
+
+/** What the daemon drives of an `AccountSwap` (a test passes a fake with the same shape). */
+export type AccountSwapDriver = Pick<
+  AccountSwap,
+  | "arm"
+  | "seam"
+  | "resume"
+  | "rollback"
+  | "sessionStart"
+  | "liveTrusted"
+  | "recover"
+  | "expire"
+  | "active"
+  | "view"
+>;
 
 export class AccountSwap {
   private readonly deps: AccountSwapDeps;
@@ -5314,6 +5330,56 @@ export class AccountSwap {
   private expectLabel(ear: string, uuid: string | null): void {
     const state = this.states.get(ear);
     if (state) state.expect = uuid;
+  }
+
+  /**
+   * Whether a swap is under way for the ear (armed, or any phase before it settles), or one of
+   * its steps runs now: the daemon arms no elective compaction meanwhile. A state that can't be
+   * read counts as one under way (fail closed). Never throws.
+   */
+  public active(ear: string): boolean {
+    try {
+      if (this.busy.has(ear)) return true;
+      const state = this.load(ear);
+      if ("unreadable" in state) return true;
+      const record = state.swap;
+      return record !== null && !SETTLED.includes(record.phase);
+    } catch (error) {
+      this.unexpected(ear, "active", error);
+      return true;
+    }
+  }
+
+  /**
+   * An armed swap whose arm window passed with no seam: abandoned, nothing touched (the daemon's
+   * timer for it, as elective compaction's arm expiry). Anything else is left as it is. Returns
+   * the phase it left. Never throws.
+   */
+  public async expire(ear: string): Promise<SwapPhase | "none" | "unreadable"> {
+    const state = this.load(ear);
+    if ("unreadable" in state) return "unreadable";
+    const record = state.swap;
+    if (!record) return "none";
+    if (
+      record.phase !== "armed" ||
+      this.busy.has(ear) ||
+      this.deps.clock.now() < record.armExpiresAt
+    ) {
+      return record.phase;
+    }
+    this.busy.add(ear);
+    try {
+      return await this.abandon(
+        ear,
+        record,
+        "no idle seam within the arm window",
+      );
+    } catch (error) {
+      this.unexpected(ear, "expire", error);
+      return record.phase;
+    } finally {
+      this.busy.delete(ear);
+    }
   }
 
   /** A person says the seat's `.claude.json` names the account in use again: trusted. */

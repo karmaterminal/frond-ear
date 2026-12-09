@@ -1619,7 +1619,7 @@ test("state: nothing stored is a fresh state; anything malformed is refused, nev
 
 // ---- config ------------------------------------------------------------------------------------
 
-test("config: the swap is off by default, refused when on (each missing piece named), and never names a path", () => {
+test("config: the swap is off by default, refused when on without each piece (each named), parses with all of them, and never names a path", () => {
   const seatRoot = mkdtempSync(join(tmpdir(), "account-swap-secret-dir-seat-"));
   after(() => rmSync(seatRoot, { recursive: true, force: true }));
   const dir = join(seatRoot, "config");
@@ -1731,11 +1731,10 @@ test("config: the swap is off by default, refused when on (each missing piece na
     flip({ ...swapOn, backupDir: "/stored/secret-dir" }),
     /backupDir must not hold a stored account's file/u,
   );
-  // Everything right: still refused, until the resume step and the daemon's wiring land.
-  refuses(
-    flip(swapOn),
-    /swap\.enabled must be false: .*not, so no seat can turn it on yet/u,
-  );
+  // Everything right: the daemon drives it now (SWAP_WIRED), so it parses, on for this ear.
+  const on = testConfig({ ears: { scribe: { ...base, ...flip(swapOn) } } });
+  assert.equal(on.ears.scribe?.accountFlip.swap.enabled, true);
+  assert.equal(on.ears.scribe?.accountFlip.dryRun, false);
   for (const message of messages) {
     assert.ok(!message.includes("secret-dir"), message);
   }
@@ -2916,10 +2915,11 @@ test("config: a home with no .claude passes the default-dir check; EACCES on it 
     const bare = join(root, "bare-home");
     mkdirSync(bare);
     process.env.HOME = bare;
-    // Past the default-dir check: the next refusal is the last one, the wiring gate.
-    assert.throws(
-      () => testConfig({ ears: { scribe: ear } }),
-      /swap\.enabled must be false: .*no seat can turn it on yet/u,
+    // Past the default-dir check, and nothing after it refuses: the swap parses, on.
+    assert.equal(
+      testConfig({ ears: { scribe: ear } }).ears.scribe?.accountFlip.swap
+        .enabled,
+      true,
     );
     const locked = join(root, "locked-home");
     mkdirSync(join(locked, ".claude"), { recursive: true });
