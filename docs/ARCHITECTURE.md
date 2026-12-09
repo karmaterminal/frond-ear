@@ -296,7 +296,16 @@ session, because a push there starts a turn (`pressure.warnings: "none"`).
   channel on a change to `near`, `exhausted`, back, or after 3 unknown reads that follow a known
   level. It posts through the daemon's reply path (egress gate, send ledger), and keeps what the
   room last heard in `runtime_state`, so a restart doesn't repeat it (runbook, "Quota alerts to
-  the room").
+  the room"). Optionally it makes noise: configured user ids are put in front of `near` and
+  `exhausted` lines and are the only users `allowed_mentions` lets ping (the reply's
+  `RoomOutput.allowedUsers`, bound to its permit); `exhausted` is repeated every
+  `repeatExhaustedMinutes`, at most 24 times an episode; and with `webhookUrlFile` the line goes
+  by a Discord webhook (`src/quota-webhook.ts`, through the same egress gate) with the bot's send
+  as the fallback. Before each webhook POST the daemon reads the webhook's own `channel_id` (a GET
+  of it) and posts only when it is the alert's chat; the URL file is judged at its resolved path.
+  The webhook's write goes through `RoomPermit.deliver`, so its egress row is `sent` (with the
+  message id), `error` (stopped by a check, or a 4xx/5xx), or `unconfirmed` (handed to fetch,
+  no answer), like the bot's own unanswered writes.
 
 - **Account flip, dry run** (off by default, `ears.<ear>.accounts` + `accountFlip`, #181).
   `AccountFlip` (`src/account-flip.ts`) runs inside each quota alert read (`afterRead`). When the

@@ -55,19 +55,19 @@ new place each save. Like a read-back report, it is about the ear itself, so it 
 
 **Ears**
 
-| Field                       | Meaning                                                                                                                                                                                              |
-| --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ears.<name>`               | One ear per session.                                                                                                                                                                                 |
-| `ears.<name>.target`        | `claude-channel` (the default, which `init` writes) or `copilot-extension`. This runbook attaches Claude Code; the [README](../README.md#github-copilot-cli) has the Copilot CLI steps.              |
-| `ears.<name>.channels`      | Channel IDs to modes: `silent`, `mentions` (the default) or `room`. Per-channel `quietWindowMs`, `maxDelayMs` and `historyLimit` are optional. Threads inherit their parent channel's settings.      |
-| `ears.<name>.dms`           | Whether this ear receives DMs from principals and peers.                                                                                                                                             |
-| `ears.<name>.dmMode`        | `mentions` (the default: every DM wakes the session) or `silent` (DMs are stored for `inbox` only).                                                                                                  |
-| `ears.<name>.attachCanary`  | Asks Claude to `ack` a nonce each time a session attaches. This proves the channel is actually registered, because a notification can otherwise be dropped with no error.                            |
-| `ears.<name>.instructions`  | Extra text you write, placed after frond-ear's trust rules and before its tool guidance. Claude Code cuts the instructions past 4,096 characters: keep it within about 600, and check with `doctor`. |
-| `ears.<name>.sendFileRoots` | Absolute directories a `reply`'s `files` may come from. Empty (the default): this ear sends no files. See **Sending files** below.                                                                   |
-| `ears.<name>.quotaAlert`    | `{ enabled, chatId, claudeConfigDir }`: the daemon posts the seat's quota level to `chatId` (one of this ear's channels) when it changes. Off by default. See **Quota alerts to the room** below.    |
-| `ears.<name>.accounts`      | `[{ label, credentialsFile, accountUuid }]`: the seat's stored logins, in order; the one in use is recognised by its uuid. Only labels are ever shown. See **Account flip, dry run** below.          |
-| `ears.<name>.accountFlip`   | `{ enabled, dryRun, on, swap }`: says in the quota alert's chat which account an exhausted seat would move to. Dry run only; `swap` refused. Off by default. See **Account flip, dry run** below.    |
+| Field                       | Meaning                                                                                                                                                                                                                                                                                                                    |
+| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ears.<name>`               | One ear per session.                                                                                                                                                                                                                                                                                                       |
+| `ears.<name>.target`        | `claude-channel` (the default, which `init` writes) or `copilot-extension`. This runbook attaches Claude Code; the [README](../README.md#github-copilot-cli) has the Copilot CLI steps.                                                                                                                                    |
+| `ears.<name>.channels`      | Channel IDs to modes: `silent`, `mentions` (the default) or `room`. Per-channel `quietWindowMs`, `maxDelayMs` and `historyLimit` are optional. Threads inherit their parent channel's settings.                                                                                                                            |
+| `ears.<name>.dms`           | Whether this ear receives DMs from principals and peers.                                                                                                                                                                                                                                                                   |
+| `ears.<name>.dmMode`        | `mentions` (the default: every DM wakes the session) or `silent` (DMs are stored for `inbox` only).                                                                                                                                                                                                                        |
+| `ears.<name>.attachCanary`  | Asks Claude to `ack` a nonce each time a session attaches. This proves the channel is actually registered, because a notification can otherwise be dropped with no error.                                                                                                                                                  |
+| `ears.<name>.instructions`  | Extra text you write, placed after frond-ear's trust rules and before its tool guidance. Claude Code cuts the instructions past 4,096 characters: keep it within about 600, and check with `doctor`.                                                                                                                       |
+| `ears.<name>.sendFileRoots` | Absolute directories a `reply`'s `files` may come from. Empty (the default): this ear sends no files. See **Sending files** below.                                                                                                                                                                                         |
+| `ears.<name>.quotaAlert`    | `{ enabled, chatId, claudeConfigDir, mentions?, repeatExhaustedMinutes?, webhookUrlFile? }`: the daemon posts the seat's quota level to `chatId` (one of this ear's channels) when it changes, pinging `mentions`, repeating while exhausted, by a webhook if set. Off by default. See **Quota alerts to the room** below. |
+| `ears.<name>.accounts`      | `[{ label, credentialsFile, accountUuid }]`: the seat's stored logins, in order; the one in use is recognised by its uuid. Only labels are ever shown. See **Account flip, dry run** below.                                                                                                                                |
+| `ears.<name>.accountFlip`   | `{ enabled, dryRun, on, swap }`: says in the quota alert's chat which account an exhausted seat would move to. Dry run only; `swap` refused. Off by default. See **Account flip, dry run** below.                                                                                                                          |
 
 **Modes**
 
@@ -1212,7 +1212,7 @@ the room hears both. It is **off by default**, per ear:
   at load. At post time the chat must still route to the ear, as for `reply`.
 - It reads every 10 minutes, every 2 while the last reading was `near` or `exhausted`, one read at a
   time per ear, each bounded at 2 s.
-- It posts one line, with no mention, only when the level changes to `near` or `exhausted`, or back
+- It posts one line, with no mention unless `mentions` is set (below), only when the level changes to `near` or `exhausted`, or back
   (to `ok` or `burn`) after one of them. `burn` and a routine `ok` are never posted. `unknown` is
   posted once, after 3 unknown reads in a row that follow a known level, with the reason (`HTTP 500`,
   `access token expired; …`), never the response:
@@ -1226,7 +1226,7 @@ the room hears both. It is **off by default**, per ear:
   as `quota_alert.post_failed`; a post that fails is tried again at the next read.
 - What the room was last told is kept in the daemon's store, so a restart doesn't post the same
   level again. `ear_status` shows
-  `quotaAlert: { enabled, level, lastReadAt, lastPostedLevel, lastPostedAt, problem? }`, and the
+  `quotaAlert: { enabled, level, lastReadAt, lastPostedLevel, lastPostedAt, repeats?, lastRepeatAt?, delivery?, problem? }`, and the
   counter `quota_alerts_posted.<ear>` counts the posts.
 - A config change that points the ear at another `claudeConfigDir` or `chatId` takes effect at
   once: a read of the old seat still out is dropped, and the new one is read right away. Another
@@ -1235,6 +1235,79 @@ the room hears both. It is **off by default**, per ear:
   nothing yet, so its first `near` or `exhausted` is posted there.
 - A daemon stop waits for an alert being sent, within the same bound as tool calls, so its
   receipt and state are written before the store closes.
+
+#### Making noise: mentions, repeats and a webhook
+
+An alert nobody is pinged by can sit for hours (figs, 2026-12-09: "it should be making noise at
+princes"). Three optional settings, each off when unset; with none of them every line is exactly
+as above:
+
+```json
+"quotaAlert": {
+  "enabled": true,
+  "chatId": "<one of this ear's channel ids>",
+  "claudeConfigDir": "<the seat's CLAUDE_CONFIG_DIR>",
+  "mentions": { "near": ["<user id>"], "exhausted": ["<user id>", "<user id>"] },
+  "repeatExhaustedMinutes": 30,
+  "webhookUrlFile": "<a 0600 file outside any checkout>"
+}
+```
+
+- `mentions.near` and `mentions.exhausted` are Discord user ids (digits, as strings; up to 10 per
+  level, no repeats). They go as `<@id>` at the start of that level's line, and they are the only
+  users the line may ping: the message's `allowed_mentions` names exactly them, never a role or
+  `@everyone`. A `back` or `can't be read` line pings nobody. Mentions come from config alone:
+  text from a reading (the `can't be read` reason) is made plain first, keeping only letters,
+  digits, spaces and `.,;:'()/-`, so it can neither mention anyone nor format the line. Every
+  reason frond-ear itself gives passes unchanged.
+- `repeatExhaustedMinutes` (a whole number from 10 to 1440): while `exhausted` is the last line
+  posted and the latest reading is still `exhausted`, the line is posted again, with the
+  exhausted mentions, every that many minutes. Reads are every 2 minutes while exhausted, so a
+  repeat lands within 2 minutes of being due; an unknown read never repeats. It reads
+  `<ear> quota still exhausted (repeat 3 of 24): …`; after 24 repeats in one episode it stops,
+  and the 24th says it is the last. A change of level starts a new episode. The count and the
+  last repeat's time are kept with the rest of the state, so a restart neither repeats early nor
+  forgets one owed. A repeat whose send was not confirmed is retried with the very same text.
+  `ear_status` adds `repeats` and `lastRepeatAt` once there has been one.
+- `webhookUrlFile` names a file holding a Discord webhook URL, for the room's agents that act on a
+  webhook's post where they don't on the ear bot's own. The URL is a secret: keep it out of the
+  config and every checkout. It is read at each post and never kept.
+  - **The file.** It must be a regular file, not a symlink, owned by the daemon's user, mode
+    `0600`, holding one `https://discord.com/api/webhooks/<id>/<token>` URL. Where it is is
+    judged by its resolved path, not the name given: the opened file must be the very file that
+    path names (device and inode), no directory from it up to `/` may hold a `.git` (a checkout,
+    or a linked worktree's `.git` file), by either name, and every directory above it must be
+    owned by the daemon's user or root and not writable by group or others unless it is sticky
+    (as `/tmp` is). A symlinked directory on the way is allowed when the place it leads to passes
+    those checks.
+  - **Where it posts, checked before every post.** Before each line the daemon reads the webhook
+    object (a GET of the same URL, 5 s timeout) and posts to the webhook only if its `channel_id`
+    is `chatId`. Nothing is cached: a webhook can be moved to another channel while its URL stays
+    the same. A webhook in another channel, a GET that fails, times out or answers non-2xx, or a
+    reply with no readable channel gets no POST at all.
+  - **The post.** One POST per line (`?wait=true`, 5 s timeout, one in flight per ear) with the
+    same text, `allowed_mentions` naming exactly the configured users, and the name
+    `frond-ear quota · <ear>`. It goes through the same room-output gate as the bot's send. The
+    gate comes first: a refusal there is final, and then no file is read, no request made and
+    the bot posts nothing.
+  - **The fallback.** Whenever the file is refused, the check fails, or the POST gets a non-2xx
+    answer or no answer in time, the bot posts the same line in `chatId` instead. The log says
+    `quota_alert.webhook_failed` with a fixed reason and at most the label
+    `webhook:<first digits of its id>`, never the URL (nor the token Discord's GET reply
+    carries); `quota_alert_webhook_failed.<ear>` counts those, and `quota_alerts_webhook.<ear>`
+    the posts it made. `ear_status` shows `delivery: "webhook"` while it is set.
+  - **Receipts.** The webhook's attempt has its own egress row, before the bot's. It is `sent`,
+    with Discord's message id, when the webhook posted. It is `error` when nothing can have
+    posted: the file was refused, the channel check failed or found another channel, or Discord
+    answered the POST with a 4xx or 5xx. It is `unconfirmed` (with no nonce, since a webhook has
+    none) once the POST was handed to fetch and no answer came: a timeout, an abort, a lost or
+    refused connection, any network rejection. That POST may have landed, so the bot's line
+    that follows can be a duplicate. A 2xx whose reply body then can't be read is taken as
+    posted (`sent`, with no message id), and the bot does not post.
+  - **What is left.** A webhook moved to another channel in the moment between its check and its
+    POST (about one round trip) still gets that one POST. Discord's reply names the channel, so
+    it is logged as `quota_alert.webhook_other_channel`, and the next line's check refuses the
+    webhook. An `unconfirmed` POST may have posted, so that one line can then appear twice.
 
 ### Account flip, dry run
 

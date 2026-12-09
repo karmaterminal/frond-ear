@@ -15,6 +15,18 @@
  *   class from `problem` (never the response body).
  * - What the room was last told survives a daemon restart (runtime_state), so the same level is
  *   not posted again.
+ * - Noise (figs, 2026-12-09: "it should be making noise at princes"). `mentions.near` and
+ *   `mentions.exhausted` are Discord user ids, from config only, put as `<@id>` in front of that
+ *   level's line; they are the only users the line may ping (Discord `allowed_mentions.users`),
+ *   never a role or @everyone. Text from a reading (`problem`) is made plain, so it can neither
+ *   mention nor format. With `repeatExhaustedMinutes` (10 to 1440), while `exhausted` stays the
+ *   last line posted the line is said again, mentions and all, every that many minutes (checked
+ *   at each 2-minute read), at most QUOTA_ALERT_MAX_REPEATS times an episode, the last saying it
+ *   is the last. Repeats and their time are kept with the rest, so a restart neither repeats
+ *   early nor forgets. Unset, every line is exactly as before.
+ * - `webhookUrlFile`: the line goes through a Discord webhook (quota-webhook.ts), so the room's
+ *   other agents see a post that isn't the ear bot's own; the bot's send is the fallback when
+ *   the webhook fails. That choice is the daemon's `post`; this module only says what to post.
  *
  * The OAuth access token is read and sent by `readQuota` alone, only to api.anthropic.com. This
  * module never sees it: it is not in a line, a log, the stored state or ear_status.
@@ -36,6 +48,23 @@ export interface QuotaAlertConfig {
   chatId: string | null;
   /** The seat's Claude config directory (its CLAUDE_CONFIG_DIR), absolute. */
   claudeConfigDir: string | null;
+  /**
+   * Discord user ids to ping, per level (figs, 2026-12-09): rendered as `<@id>` at the start
+   * of a `near` or `exhausted` line, and the only users that line may ping. Absent: no mention.
+   */
+  mentions?: QuotaAlertMentions;
+  /** While `exhausted` stays the last level posted, say it again every this many minutes. */
+  repeatExhaustedMinutes?: number;
+  /**
+   * A 0600 file of the daemon's own user, outside any checkout, holding a Discord webhook URL:
+   * the lines go through that webhook, the bot's send is the fallback (figs, 2026-12-09).
+   */
+  webhookUrlFile?: string;
+}
+
+export interface QuotaAlertMentions {
+  near: string[];
+  exhausted: string[];
 }
 
 export const QUOTA_ALERT_OFF: QuotaAlertConfig = {
@@ -44,8 +73,62 @@ export const QUOTA_ALERT_OFF: QuotaAlertConfig = {
   claudeConfigDir: null,
 };
 
-const KEYS = ["enabled", "chatId", "claudeConfigDir"];
+const KEYS = [
+  "enabled",
+  "chatId",
+  "claudeConfigDir",
+  "mentions",
+  "repeatExhaustedMinutes",
+  "webhookUrlFile",
+];
+const MENTION_KEYS = ["near", "exhausted"];
 const CHANNEL_ID = /^\d{1,25}$/u;
+/** A Discord user id: a snowflake, digits only. */
+const USER_ID = /^[1-9]\d{0,19}$/u;
+/** Ids per level: a ping list, not a roster. */
+export const QUOTA_ALERT_MAX_MENTIONS = 10;
+/** The shortest repeat while exhausted, in minutes. */
+export const QUOTA_ALERT_MIN_REPEAT_MINUTES = 10;
+/** The longest, in minutes: a day. */
+export const QUOTA_ALERT_MAX_REPEAT_MINUTES = 1_440;
+/** Repeats per exhausted episode; the last one says it is the last. */
+export const QUOTA_ALERT_MAX_REPEATS = 24;
+
+/** An absolute path: not /, no .., no control characters. */
+function absolutePath(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.startsWith("/") &&
+    !value.split("/").includes("..") &&
+    value.replace(/\/+$/u, "") !== "" &&
+    !/[\u0000-\u001f\u007f]/u.test(value)
+  );
+}
+
+function parseMentions(value: unknown, name: string): QuotaAlertMentions {
+  const where = `ears.${name}.quotaAlert.mentions`;
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error(`${where} must be an object`);
+  }
+  const fields = value as Record<string, unknown>;
+  refuseUnknownKeys(fields, where, MENTION_KEYS);
+  const out: QuotaAlertMentions = { near: [], exhausted: [] };
+  for (const level of ["near", "exhausted"] as const) {
+    const ids = fields[level] ?? [];
+    if (
+      !Array.isArray(ids) ||
+      ids.length > QUOTA_ALERT_MAX_MENTIONS ||
+      !ids.every((id) => typeof id === "string" && USER_ID.test(id)) ||
+      new Set(ids).size !== ids.length
+    ) {
+      throw new Error(
+        `${where}.${level} must be up to ${QUOTA_ALERT_MAX_MENTIONS} distinct Discord user IDs (digits, as strings)`,
+      );
+    }
+    out[level] = [...(ids as string[])];
+  }
+  return out;
+}
 
 export function parseQuotaAlert(
   value: unknown,
@@ -78,14 +161,7 @@ export function parseQuotaAlert(
     }
   }
   const dir = fields.claudeConfigDir ?? null;
-  if (
-    dir !== null &&
-    (typeof dir !== "string" ||
-      !dir.startsWith("/") ||
-      dir.split("/").includes("..") ||
-      dir.replace(/\/+$/u, "") === "" ||
-      /[\u0000-\u001f\u007f]/u.test(dir))
-  ) {
+  if (dir !== null && !absolutePath(dir)) {
     throw new Error(
       `ears.${name}.quotaAlert.claudeConfigDir must be an absolute directory (not /, no ..)`,
     );
@@ -95,11 +171,59 @@ export function parseQuotaAlert(
       `ears.${name}.quotaAlert needs chatId and claudeConfigDir when it is enabled`,
     );
   }
+  const repeat = fields.repeatExhaustedMinutes;
+  if (
+    repeat !== undefined &&
+    (typeof repeat !== "number" ||
+      !Number.isSafeInteger(repeat) ||
+      repeat < QUOTA_ALERT_MIN_REPEAT_MINUTES ||
+      repeat > QUOTA_ALERT_MAX_REPEAT_MINUTES)
+  ) {
+    throw new Error(
+      `ears.${name}.quotaAlert.repeatExhaustedMinutes must be a whole number of minutes from ${QUOTA_ALERT_MIN_REPEAT_MINUTES} to ${QUOTA_ALERT_MAX_REPEAT_MINUTES}`,
+    );
+  }
+  const webhook = fields.webhookUrlFile;
+  if (webhook !== undefined && !absolutePath(webhook)) {
+    throw new Error(
+      `ears.${name}.quotaAlert.webhookUrlFile must be an absolute file path (no ..): the file holding the webhook URL, never the URL`,
+    );
+  }
   return {
     enabled,
     chatId: chatId as string | null,
     claudeConfigDir: dir as string | null,
+    // Present only when set, so a config without them reads exactly as before.
+    ...(fields.mentions !== undefined
+      ? { mentions: parseMentions(fields.mentions, name) }
+      : {}),
+    ...(repeat !== undefined
+      ? { repeatExhaustedMinutes: repeat as number }
+      : {}),
+    ...(webhook !== undefined ? { webhookUrlFile: webhook as string } : {}),
   };
+}
+
+/** The ids a posted level pings: `near` and `exhausted` only, and only from config. */
+export function quotaAlertMentions(
+  config: QuotaAlertConfig | undefined,
+  post: PostedLevel,
+): string[] {
+  if (post !== "near" && post !== "exhausted") return [];
+  return [...(config?.mentions?.[post] ?? [])];
+}
+
+/**
+ * Text taken from a reading (its `problem`), made plain: only letters, digits, spaces and a
+ * few marks stay, so nothing in it can mention anyone or format the line (no `@`, `<`, `>`,
+ * `*`, `_`, `` ` ``, `~`, `|`, `#`, `[`). The reasons readQuota gives pass unchanged.
+ */
+export function quotaAlertPlain(text: string): string {
+  const plain = text
+    .replace(/[^A-Za-z0-9 .,;:'()/-]/gu, "")
+    .replace(/ {2,}/gu, " ")
+    .slice(0, 200);
+  return plain.trim() === "" ? "the check failed" : plain;
 }
 
 /** What the room was last told: a level, back (`ok`), or that the quota can't be read. */
@@ -117,13 +241,17 @@ export interface QuotaAlertState {
   unknownReads: number;
   lastPostedLevel: PostedLevel | null;
   lastPostedAt: number | null;
+  /** Repeats of `exhausted` posted since it was last posted as a change; capped. */
+  repeats: number;
+  /** When the latest of them was posted; null before the first. */
+  lastRepeatAt: number | null;
   /**
    * An alert written before its send and kept until the send is confirmed (🌫 on #180). A
    * send whose acknowledgement was lost may still have posted, so a retry of the same post
    * to the same chat reuses this text exactly: the send ledger then knows it by its identity
    * instead of posting a second line. It survives a daemon restart for the same reason.
    */
-  pending: { post: PostedLevel; chatId: string; text: string } | null;
+  pending: QuotaAlertPending | null;
   /**
    * The seat directory the readings above came from (🌫 on #180). When the config points the
    * ear at another directory, that is another seat's quota: the readings start again, while
@@ -134,6 +262,16 @@ export interface QuotaAlertState {
   chatId: string | null;
 }
 
+export interface QuotaAlertPending {
+  post: PostedLevel;
+  chatId: string;
+  text: string;
+  /** The repeat this is, for a repeat of `exhausted`. */
+  repeat?: number;
+  /** The ids its text names, from config when it was written. */
+  mentions?: string[];
+}
+
 const FRESH: QuotaAlertState = {
   level: null,
   lastReadAt: null,
@@ -142,6 +280,8 @@ const FRESH: QuotaAlertState = {
   unknownReads: 0,
   lastPostedLevel: null,
   lastPostedAt: null,
+  repeats: 0,
+  lastRepeatAt: null,
   pending: null,
   claudeConfigDir: null,
   chatId: null,
@@ -184,6 +324,13 @@ export function parseQuotaAlertState(raw: string | undefined): QuotaAlertState {
         : 0,
     lastPostedLevel: of<PostedLevel>(value.lastPostedLevel, POSTED),
     lastPostedAt: time(value.lastPostedAt),
+    repeats:
+      typeof value.repeats === "number" &&
+      Number.isSafeInteger(value.repeats) &&
+      value.repeats >= 0
+        ? Math.min(value.repeats, QUOTA_ALERT_MAX_REPEATS)
+        : 0,
+    lastRepeatAt: time(value.lastRepeatAt),
     pending: parsePending(value.pending),
     claudeConfigDir:
       typeof value.claudeConfigDir === "string" ? value.claudeConfigDir : null,
@@ -197,14 +344,37 @@ export function parseQuotaAlertState(raw: string | undefined): QuotaAlertState {
 function parsePending(v: unknown): QuotaAlertState["pending"] {
   if (!v || typeof v !== "object") return null;
   const p = v as Record<string, unknown>;
-  return typeof p.post === "string" &&
-    POSTED.includes(p.post) &&
-    typeof p.chatId === "string" &&
-    /^\d{1,20}$/u.test(p.chatId) &&
-    typeof p.text === "string" &&
-    p.text !== ""
-    ? { post: p.post as PostedLevel, chatId: p.chatId, text: p.text }
-    : null;
+  if (
+    !(
+      typeof p.post === "string" &&
+      POSTED.includes(p.post) &&
+      typeof p.chatId === "string" &&
+      /^\d{1,20}$/u.test(p.chatId) &&
+      typeof p.text === "string" &&
+      p.text !== ""
+    )
+  ) {
+    return null;
+  }
+  const repeat =
+    typeof p.repeat === "number" &&
+    Number.isSafeInteger(p.repeat) &&
+    p.repeat >= 1 &&
+    p.repeat <= QUOTA_ALERT_MAX_REPEATS
+      ? p.repeat
+      : undefined;
+  const mentions = Array.isArray(p.mentions)
+    ? p.mentions.filter(
+        (id): id is string => typeof id === "string" && USER_ID.test(id),
+      )
+    : [];
+  return {
+    post: p.post as PostedLevel,
+    chatId: p.chatId,
+    text: p.text,
+    ...(repeat !== undefined ? { repeat } : {}),
+    ...(mentions.length > 0 ? { mentions } : {}),
+  };
 }
 
 /**
@@ -254,19 +424,25 @@ const percent = (value: number) => `${Math.floor(value)}%`;
 /**
  * The one line posted: the ear, the level, the weekly and five-hour percent when known, the
  * weekly reset (ISO, UTC) and when the reading was taken. Plain text: no mention can be in it
- * (the ear name is config-validated, the rest is numbers and fixed words).
+ * (the ear name is config-validated, the rest is numbers and fixed words, and a reading's
+ * `problem` is made plain, `quotaAlertPlain`). Mentions are only ever put in front of it, from
+ * config (`quotaAlertText`). A repeat says which it is, and the last that it is the last.
  */
 export function quotaAlertLine(
   ear: string,
   post: PostedLevel,
   reading: QuotaReading,
   readAt: number,
-  context: { lastKnown?: QuotaLevel | null; unknownReads?: number } = {},
+  context: {
+    lastKnown?: QuotaLevel | null;
+    unknownReads?: number;
+    repeat?: number;
+  } = {},
 ): string {
   const read = `(read ${clockTime(readAt)})`;
   if (post === "unknown") {
     const since = context.lastKnown ? ` since ${context.lastKnown}` : "";
-    return `${ear} quota can't be read: ${reading.problem ?? "the check failed"}; ${context.unknownReads ?? QUOTA_ALERT_UNKNOWN_READS} reads in a row${since} ${read}`;
+    return `${ear} quota can't be read: ${quotaAlertPlain(reading.problem ?? "the check failed")}; ${context.unknownReads ?? QUOTA_ALERT_UNKNOWN_READS} reads in a row${since} ${read}`;
   }
   const windows: string[] = [];
   if (reading.weeklyPercent !== undefined) {
@@ -281,8 +457,25 @@ export function quotaAlertLine(
       : Number.NaN;
   const parts = [windows.join(", ")];
   if (Number.isFinite(resets)) parts.push(`weekly resets ${iso(resets)}`);
-  const head = post === "ok" ? `${ear} quota back` : `${ear} quota ${post}`;
+  const repeat = context.repeat;
+  const head =
+    post === "ok"
+      ? `${ear} quota back`
+      : repeat !== undefined
+        ? `${ear} quota still ${post} (repeat ${repeat} of ${QUOTA_ALERT_MAX_REPEATS}${repeat >= QUOTA_ALERT_MAX_REPEATS ? ", the last: no more until the level changes" : ""})`
+        : `${ear} quota ${post}`;
   return `${head}: ${parts.filter((part) => part !== "").join("; ")} ${read}`;
+}
+
+/** The posted text: the configured mentions, if any, then the plain line. */
+export function quotaAlertText(
+  mentions: readonly string[],
+  line: string,
+): string {
+  const named = mentions.filter((id) => USER_ID.test(id));
+  return named.length === 0
+    ? line
+    : `${named.map((id) => `<@${id}>`).join(" ")} ${line}`;
 }
 
 export interface QuotaAlertDeps {
@@ -294,8 +487,16 @@ export interface QuotaAlertDeps {
   config: (ear: string) => QuotaAlertConfig | undefined;
   /** One usage read for a Claude config directory (`readQuota`). Never throws by contract. */
   read: (claudeConfigDir: string, now: number) => Promise<QuotaReading>;
-  /** Posts one line through the daemon's own outbound path. Throws when nothing was posted. */
-  post: (ear: string, chatId: string, text: string) => Promise<void>;
+  /**
+   * Posts one line through the daemon's own outbound path. Throws when nothing was posted.
+   * `mentions` are the only users it may ping: the configured ids its text names.
+   */
+  post: (
+    ear: string,
+    chatId: string,
+    text: string,
+    mentions: readonly string[],
+  ) => Promise<void>;
   load: (ear: string) => string | undefined;
   save: (ear: string, value: string) => void;
   log: (level: "info" | "warn", event: string, fields: object) => void;
@@ -396,6 +597,12 @@ export class QuotaAlert {
       lastReadAt: state.lastReadAt,
       lastPostedLevel: state.lastPostedLevel,
       lastPostedAt: state.lastPostedAt,
+      ...(state.repeats > 0
+        ? { repeats: state.repeats, lastRepeatAt: state.lastRepeatAt }
+        : {}),
+      ...(this.deps.config(ear)?.webhookUrlFile !== undefined
+        ? { delivery: "webhook" }
+        : {}),
       ...(state.level === "unknown" && state.problem !== null
         ? { problem: state.problem }
         : {}),
@@ -550,6 +757,8 @@ export class QuotaAlert {
       Object.assign(state, {
         lastPostedLevel: null,
         lastPostedAt: null,
+        repeats: 0,
+        lastRepeatAt: null,
         pending: null,
       });
     }
@@ -577,42 +786,82 @@ export class QuotaAlert {
     state.problem = reading.problem ?? null;
     state.lastKnown = decision.lastKnown;
     state.unknownReads = decision.unknownReads;
-    if (decision.post === undefined) {
+    // No change to say, still exhausted, and the room last told exhausted: a repeat when one
+    // is due (figs, 2026-12-09). Read off this reading, so an unknown read never repeats.
+    const repeat =
+      decision.post === undefined
+        ? this.repeatDue(now, state, reading.level, at)
+        : undefined;
+    const post =
+      decision.post ?? (repeat !== undefined ? "exhausted" : undefined);
+    if (post === undefined) {
       // Nothing to say now. A known level makes a pending alert untrue, so it is dropped;
       // an unknown read says nothing about it, so it stays for the next retry (🌫 on #180).
       if (reading.level !== "unknown") state.pending = null;
     } else {
-      // The same post to the same chat as an unconfirmed one: the very same text, so the
-      // send ledger can recognise it. Anything else is a new alert, written before its send.
-      const pending =
-        state.pending?.post === decision.post && state.pending.chatId === chatId
+      // The same post (and repeat) to the same chat as an unconfirmed one: the very same
+      // text, so the send ledger can recognise it. Anything else is a new alert, written
+      // before its send, with the mentions configured for its level now.
+      const mentions = quotaAlertMentions(now, post);
+      const pending: QuotaAlertPending =
+        state.pending?.post === post &&
+        state.pending.chatId === chatId &&
+        state.pending.repeat === repeat
           ? state.pending
           : {
-              post: decision.post,
+              post,
               chatId,
-              text: quotaAlertLine(ear, decision.post, reading, at, {
-                lastKnown: decision.lastKnown,
-                unknownReads: decision.unknownReads,
-              }),
+              text: quotaAlertText(
+                mentions,
+                quotaAlertLine(ear, post, reading, at, {
+                  lastKnown: decision.lastKnown,
+                  unknownReads: decision.unknownReads,
+                  ...(repeat !== undefined ? { repeat } : {}),
+                }),
+              ),
+              ...(repeat !== undefined ? { repeat } : {}),
+              ...(mentions.length > 0 ? { mentions } : {}),
             };
       state.pending = pending;
       if (!this.save(ear, state)) return;
+      // Only ids still configured for this level may ping, even on a retry of older text.
+      const allowed = (pending.mentions ?? []).filter((id) =>
+        mentions.includes(id),
+      );
       try {
-        await this.deps.post(ear, chatId, pending.text);
+        await this.deps.post(ear, chatId, pending.text, allowed);
+        const postedAt = this.deps.clock.now();
         state.pending = null;
-        state.lastPostedLevel = decision.post;
-        state.lastPostedAt = this.deps.clock.now();
+        state.lastPostedLevel = post;
+        if (repeat === undefined) {
+          // A change of level starts a new episode: its repeats count from here.
+          state.lastPostedAt = postedAt;
+          state.repeats = 0;
+          state.lastRepeatAt = null;
+        } else {
+          state.repeats = repeat;
+          state.lastRepeatAt = postedAt;
+        }
         this.deps.log("info", "quota_alert.posted", {
           ear,
           chatId,
-          level: decision.post,
+          level: post,
+          ...(repeat !== undefined ? { repeat } : {}),
+          ...(allowed.length > 0 ? { mentions: allowed.length } : {}),
         });
+        if (repeat !== undefined && repeat >= QUOTA_ALERT_MAX_REPEATS) {
+          this.deps.log("info", "quota_alert.repeats_capped", {
+            ear,
+            repeats: repeat,
+          });
+        }
       } catch (error) {
-        // Not marked posted: the next read, still a change, tries again.
+        // Not marked posted: the next read, still a change (or a repeat still due), tries again.
         this.deps.log("warn", "quota_alert.post_failed", {
           ear,
           chatId,
-          level: decision.post,
+          level: post,
+          ...(repeat !== undefined ? { repeat } : {}),
           failure: error instanceof Error ? error.name : "unknown",
         });
       }
@@ -622,6 +871,31 @@ export class QuotaAlert {
       // The post above was awaited: a reload in that time is the hook's to see, by `origin`.
       await this.deps.afterRead(ear, reading, at, origin, provenance);
     }
+  }
+
+  /**
+   * The repeat a reading makes due, if any: only with `repeatExhaustedMinutes` set, only while
+   * this reading is `exhausted` and so was the last line posted, a full interval after that
+   * line or the latest repeat, and never past QUOTA_ALERT_MAX_REPEATS in one episode.
+   */
+  private repeatDue(
+    config: QuotaAlertConfig | undefined,
+    state: QuotaAlertState,
+    level: QuotaLevel,
+    at: number,
+  ): number | undefined {
+    const every = config?.repeatExhaustedMinutes;
+    if (
+      every === undefined ||
+      level !== "exhausted" ||
+      state.lastPostedLevel !== "exhausted" ||
+      state.repeats >= QUOTA_ALERT_MAX_REPEATS
+    ) {
+      return undefined;
+    }
+    const since = state.lastRepeatAt ?? state.lastPostedAt;
+    if (since === null || at - since < every * 60_000) return undefined;
+    return state.repeats + 1;
   }
 
   /** Writes an ear's state; false (logged) when it could not be written. */

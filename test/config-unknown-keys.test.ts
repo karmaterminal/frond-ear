@@ -414,6 +414,9 @@ test("config: the shipped example and a config with every setting at every depth
           enabled: true,
           chatId: CHANNEL,
           claudeConfigDir: "/srv/scribe/.claude",
+          mentions: { near: [PRINCIPAL], exhausted: [PRINCIPAL] },
+          repeatExhaustedMinutes: 30,
+          webhookUrlFile: "/srv/scribe/quota-webhook",
         },
         accounts: [
           {

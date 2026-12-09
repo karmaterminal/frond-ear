@@ -248,6 +248,8 @@ export function harness(
     tmux?: TmuxRunner;
     /** A fake usage endpoint for quota alerts; tests never reach the real one. */
     quotaFetch?: QuotaFetch;
+    /** A fake webhook endpoint for quota alerts; tests never reach a real one. */
+    quotaWebhookFetch?: QuotaFetch;
     /** Extra promise settle checks (#205), joining the built-ins. */
     promiseChecks?: Readonly<Record<string, SettleCheck>>;
   } = {},
@@ -301,6 +303,12 @@ export function harness(
       options.quotaFetch ??
       (async () => {
         throw new Error("no quota fetch in this test");
+      }),
+    // Nor a real webhook: one without a fake fails, and the bot posts.
+    quotaWebhookFetch:
+      options.quotaWebhookFetch ??
+      (async () => {
+        throw new Error("no quota webhook fetch in this test");
       }),
   });
   let callId = 0;
