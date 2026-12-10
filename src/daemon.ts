@@ -154,6 +154,7 @@ import {
   leaveLetter,
   listLetters,
   parseLeave,
+  pullLetters,
   faultName,
   refuseCopies,
   type LeaveRequest,
@@ -4063,7 +4064,12 @@ export class Daemon {
       parts.push(`${release.expired} expired`);
     }
     const events = release.notifications.length;
-    return `letters for ear ${ear}: ${parts.join(", ")}; sent as ${events} channel event${events === 1 ? "" : "s"}${also}`;
+    // For a session no push reaches (#212): hook output still does, so say where they are.
+    const pull =
+      release.delivered > 0
+        ? `; if no kind="letter" event reaches you, call letters with pull: true for ${release.delivered === 1 ? "it" : "them"} and the nonce that settles ${release.delivered === 1 ? "it" : "them"}`
+        : "";
+    return `letters for ear ${ear}: ${parts.join(", ")}; sent as ${events} channel event${events === 1 ? "" : "s"}${pull}${also}`;
   }
 
   // ---- schedules and wakes (#111) ---------------------------------------------------
@@ -6100,6 +6106,17 @@ export class Daemon {
         const now = this.clock.now();
         const read = args.read;
         const drop = args.drop;
+        if (args.pull === true) {
+          const text = pullLetters(
+            this.store,
+            ear,
+            client.sessionId ?? null,
+            now,
+            this.options.nonce ?? (() => randomBytes(6).toString("hex")),
+          );
+          this.logger.log("info", "letters.pulled", { ear });
+          return text;
+        }
         if (read !== undefined && read !== null) {
           const letter = this.store
             .letters(ear)
