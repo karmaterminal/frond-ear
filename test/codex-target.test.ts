@@ -70,6 +70,12 @@ test("codex: the table says pull, no gated tools, and a letter comes back by let
   assert.ok(!names.includes("request_compaction"));
   assert.ok(names.includes("inbox") && names.includes("letters"));
   assert.match(letterReturn("codex"), /letters with pull: true/u);
+  // #218: leave_letter's description says the codex way back, never Claude's hook.
+  const leave = toolsForTarget("codex", TOOLS).find(
+    (tool) => tool.name === "leave_letter",
+  );
+  assert.ok(leave?.description?.includes(`(${letterReturn("codex")})`));
+  assert.doesNotMatch(leave?.description ?? "", /SessionStart/u);
 });
 
 test("codex: a mention is never pushed or taken as a batch; inbox shows it", async () => {
