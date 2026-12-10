@@ -154,6 +154,8 @@ import {
   leaveLetter,
   listLetters,
   parseLeave,
+  pullableLetters,
+  pullLetters,
   faultName,
   refuseCopies,
   type LeaveRequest,
@@ -2921,7 +2923,7 @@ export class Daemon {
       );
       return {
         ok: true,
-        text: `no session holds ear ${ear} yet; its letters release when one attaches within ${LETTER_LIMITS.armMs / 60_000} minutes${this.owedNote(ear, sessionId)}`,
+        text: `no session holds ear ${ear} yet; its letters release when one attaches within ${LETTER_LIMITS.armMs / 60_000} minutes${this.pullNote(ear, sessionId)}${this.owedNote(ear, sessionId)}`,
       };
     }
     if (sessionId !== client.sessionId) {
@@ -2947,6 +2949,19 @@ export class Daemon {
       ok: true,
       text: `${this.deliverLetters(ear, client, source)}${this.owedNote(ear, sessionId)}`,
     };
+  }
+
+  /**
+   * For the hook's answer when no session holds the ear yet (#212, 🕯 on #215): how many
+   * letters this session left, and how to pull them, since the release at attach goes out
+   * as events this answer never carries. Counts only. Empty when there are none.
+   */
+  private pullNote(ear: string, sessionId: string): string {
+    const n = pullableLetters(this.store, ear, sessionId, this.clock.now());
+    if (n === 0) {
+      return "";
+    }
+    return `; ${n === 1 ? "1 letter" : `${n} letters`} from this session wait${n === 1 ? "s" : ""}: if no kind="letter" event reaches you after it attaches, call letters with pull: true for ${n === 1 ? "it" : "them"} and the nonce that settles ${n === 1 ? "it" : "them"}`;
   }
 
   /**
@@ -4063,7 +4078,12 @@ export class Daemon {
       parts.push(`${release.expired} expired`);
     }
     const events = release.notifications.length;
-    return `letters for ear ${ear}: ${parts.join(", ")}; sent as ${events} channel event${events === 1 ? "" : "s"}${also}`;
+    // For a session no push reaches (#212): hook output still does, so say where they are.
+    const pull =
+      release.delivered > 0
+        ? `; if no kind="letter" event reaches you, call letters with pull: true for ${release.delivered === 1 ? "it" : "them"} and the nonce that settles ${release.delivered === 1 ? "it" : "them"}`
+        : "";
+    return `letters for ear ${ear}: ${parts.join(", ")}; sent as ${events} channel event${events === 1 ? "" : "s"}${pull}${also}`;
   }
 
   // ---- schedules and wakes (#111) ---------------------------------------------------
@@ -6100,6 +6120,17 @@ export class Daemon {
         const now = this.clock.now();
         const read = args.read;
         const drop = args.drop;
+        if (args.pull === true) {
+          const text = pullLetters(
+            this.store,
+            ear,
+            client.sessionId ?? null,
+            now,
+            this.options.nonce ?? (() => randomBytes(6).toString("hex")),
+          );
+          this.logger.log("info", "letters.pulled", { ear });
+          return text;
+        }
         if (read !== undefined && read !== null) {
           const letter = this.store
             .letters(ear)

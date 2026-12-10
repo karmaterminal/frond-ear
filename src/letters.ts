@@ -786,6 +786,76 @@ export function releaseLetters(
   };
 }
 
+/**
+ * How many letters `sessionId` left that are unsettled and unexpired: what a pull would hand
+ * it. Counts only, for the SessionStart hook's answer when no session holds the ear yet
+ * (#212, 🕯 on #215): the release that follows at attach goes out as events the hook
+ * never sees.
+ */
+export function pullableLetters(
+  store: EventStore,
+  ear: string,
+  sessionId: string | null,
+  now: number,
+): number {
+  return ownUnsettled(store, ear, sessionId, now).length;
+}
+
+/** The letters a pull hands `sessionId`: its own, unsettled, unexpired; none if unknown. */
+function ownUnsettled(
+  store: EventStore,
+  ear: string,
+  sessionId: string | null,
+  now: number,
+): Letter[] {
+  if (sessionId === null) {
+    return [];
+  }
+  return store
+    .letters(ear)
+    .filter(
+      (letter) =>
+        unsettled(letter) &&
+        letter.expiresAt > now &&
+        letter.sessionId === sessionId,
+    );
+}
+
+/**
+ * The pull behind the letters tool's pull: true (#212): this session's unsettled, unexpired
+ * letters, rendered as a release renders them, under a fresh nonce recorded as a delivery,
+ * so an ack of it settles them exactly as a pushed letter's does. For a session no channel
+ * push reaches (one resumed without channels): the hook says letters went out, and this is
+ * how it gets them. Pulling is not acking. Same rule as a release: only a letter left by
+ * this very session, never another's, and nothing when the session id is unknown.
+ */
+export function pullLetters(
+  store: EventStore,
+  ear: string,
+  sessionId: string | null,
+  now: number,
+  nonce: () => string,
+): string {
+  const due = ownUnsettled(store, ear, sessionId, now);
+  if (due.length === 0) {
+    return "no unsettled letters from this session";
+  }
+  const key = nonce();
+  const releases = releaseCount(store, ear);
+  store.deliverLetters(
+    due.map((letter) => letter.id),
+    key,
+    now,
+  );
+  const settle =
+    due.length === 1
+      ? `ack nonce "${key}" settles it`
+      : `ack nonce "${key}" once settles all ${due.length}`;
+  return `${due.length === 1 ? "1 letter" : `${due.length} letters`} from you, the same text a release carries; what you thought then, not permission now. ${settle}; an earlier delivery's nonce no longer does.\n\n${due
+    .map((letter) => renderLetter(letter, now, sessionId, releases))
+    .join("\n\n")}`;
+}
+
 /** One letter: a daemon-written header, then the session's own text quoted. */
 export function renderLetter(
   letter: Letter,

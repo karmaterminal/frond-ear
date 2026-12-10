@@ -205,7 +205,7 @@ export interface Harness {
 export function harness(
   config: Config = testConfig(),
   options: {
-    nonce?: string;
+    nonce?: string | (() => string);
     path?: string;
     /** `autoTune`: the patterns the ear's canticle.autoTune rules add (binary-canticle#119). */
     canticleHear?: (ear: string, autoTune?: readonly string[]) => HearView;
@@ -278,7 +278,10 @@ export function harness(
     clock,
     timers,
     allowInject: true,
-    nonce: () => options.nonce ?? "nonce-1",
+    nonce:
+      typeof options.nonce === "function"
+        ? options.nonce
+        : () => (options.nonce as string | undefined) ?? "nonce-1",
     ...(options.canticleHear ? { canticleHear: options.canticleHear } : {}),
     ...(options.canticleGuide ? { canticleGuide: options.canticleGuide } : {}),
     ...(canticle ? canticleViews(canticle) : {}),
