@@ -21,6 +21,7 @@ import {
   writeFileSync,
   writeSync,
 } from "node:fs";
+import { open as openFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -48,9 +49,22 @@ interface Tool {
   handler: (args: Record<string, unknown>) => Promise<unknown>;
 }
 
+interface Watcher {
+  stop(): void;
+}
+type WatchCompactions = (options: {
+  file: string;
+  onCompacted: (attemptId: string) => void;
+  onReading?: (reading: { tokens: number }) => void;
+  onStop: (reason: string) => void;
+  onWatching: () => void;
+  pollMs?: number;
+}) => Watcher;
+
 async function core(): Promise<{
   start: Start;
   compactionCompleted: (line: string) => string | null;
+  watchCompactions: WatchCompactions;
 }> {
   return (await import("../copilot-extension/core.mjs")) as never;
 }
@@ -707,6 +721,109 @@ test("copilot letters: a recent compaction already in the file at start, copied 
   await quiet();
   assert.equal(daemon.releases.length, 1);
   assert.equal(ext.status().letters.lastRelease?.attemptId, "attempt-1");
+});
+
+/** watchCompactions on `file`, collecting what it passes on. */
+async function watched(t: { after(fn: () => void): void }, file: string) {
+  const { watchCompactions } = await core();
+  const compacted: string[] = [];
+  const readings: Array<{ tokens: number }> = [];
+  let ready = false;
+  const watcher = watchCompactions({
+    file,
+    pollMs: POLL_MS,
+    onCompacted: (attempt) => compacted.push(attempt),
+    onReading: (reading) => readings.push(reading),
+    onStop: () => undefined,
+    onWatching: () => {
+      ready = true;
+    },
+  });
+  t.after(() => watcher.stop());
+  await waitFor(() => (ready ? true : undefined), "watching");
+  return { compacted, readings };
+}
+
+test("copilot letters: a replaced file's old rows give no pressure reading either; rows after the catch-up are ordinary again (🕯 on #217)", async (t) => {
+  const { events } = copilotHome(t);
+  const file = events("sess-a");
+  const { compacted, readings } = await watched(t, file);
+  await new Promise((resolve) => setTimeout(resolve, POLL_MS * 4));
+
+  const hourAgo = new Date(Date.now() - 3_600_000).toISOString();
+  const old = JSON.parse(
+    complete("old", { postCompactionTokens: 1234 }),
+  ) as object;
+  const next = `${file}.next`;
+  writeFileSync(
+    next,
+    row("session.start", { sessionId: "sess-a" }) +
+      `${JSON.stringify({ ...old, timestamp: hourAgo })}\n`,
+  );
+  renameSync(next, file);
+  await quiet();
+  assert.deepEqual(compacted, [], "no release for history");
+  assert.equal(readings.length, 0, "no reading from history");
+
+  appendFileSync(file, complete("new", { postCompactionTokens: 4321 }));
+  await waitFor(() => compacted[0], "the new compaction");
+  // Caught up: the floor is gone, so an appended row is judged as before, stamp or not.
+  const { timestamp: _, ...plain } = JSON.parse(complete("plain")) as Record<
+    string,
+    unknown
+  >;
+  appendFileSync(file, `${JSON.stringify(plain)}\n`);
+  await waitFor(() => compacted[1], "the unstamped append");
+  await quiet();
+  assert.deepEqual(compacted, ["new", "plain"]);
+  assert.deepEqual(
+    readings.map((reading) => reading.tokens),
+    [4321],
+  );
+});
+
+test("copilot letters: a same-inode rewrite right after a read can't pair its new prefix with the old offset (🌻 on #217)", async (t) => {
+  const { events } = copilotHome(t);
+  const file = events("sess-a");
+  writeFileSync(file, '{"type":"a"}\n');
+  const { compacted } = await watched(t, file);
+  await new Promise((resolve) => setTimeout(resolve, POLL_MS * 4));
+
+  // Just after the poll reads the appended bytes (from offset 13), rewrite the same inode
+  // with a compaction wholly before the new offset and padding past it.
+  const probe = await openFile(file, "r");
+  const proto = Object.getPrototypeOf(probe) as {
+    read: (...args: unknown[]) => Promise<unknown>;
+  };
+  await probe.close();
+  const read = proto.read;
+  let injected = false;
+  proto.read = async function (this: unknown, ...args: unknown[]) {
+    const result = await read.apply(this, args);
+    if (!injected && args[3] === 13) {
+      injected = true;
+      const fresh =
+        complete("attempt-1") + row("session.info", { pad: "r".repeat(300) });
+      const fd = openSync(file, "r+");
+      try {
+        writeSync(fd, fresh, 0);
+      } finally {
+        closeSync(fd);
+      }
+    }
+    return result;
+  };
+  t.after(() => {
+    proto.read = read;
+  });
+  appendFileSync(
+    file,
+    `${JSON.stringify({ type: "b", pad: "p".repeat(60) })}\n`,
+  );
+  await waitFor(() => (injected ? true : undefined), "the rewrite");
+  proto.read = read;
+  await waitFor(() => compacted[0], "the rewrite's compaction");
+  assert.deepEqual(compacted, ["attempt-1"]);
 });
 
 test("copilot letters: a file cut and regrown past the offset between two polls is read from its start (#201)", async (t) => {

@@ -307,8 +307,8 @@ export function watchCompactions(options) {
   /** @type {number | bigint | undefined} */
   let inode;
   let head = Buffer.alloc(0);
-  // When the last poll that found the file unchanged began, and, once a file has been
-  // re-read, the stamp its compaction rows must reach to count (#201).
+  // When the last poll that found the file unchanged began, and, while a re-read file is
+  // being caught up, the stamp its rows must reach to count (#201).
   let lastPollAt = Date.now();
   /** @type {number | null} */
   let floor = null;
@@ -363,7 +363,9 @@ export function watchCompactions(options) {
           options.onCompacted(attempt);
         }
       }
-      if (history) continue;
+      // History, and a re-read file's rows from before the floor, carry no reading either:
+      // an old boundary would stand in for one a fresh attach left unknown (🕯 on #217).
+      if (history || (floor !== null && !stampedSince(row, floor))) continue;
       const reading = contextReading(row);
       if (reading !== null && !stopped) options.onReading?.(reading);
     }
@@ -384,8 +386,15 @@ export function watchCompactions(options) {
       const length = Math.min(READ_CHUNK_BYTES, size - offset);
       const { bytesRead } = await handle.read(bytes, 0, length, offset);
       if (bytesRead === 0) break;
+      const chunk = bytes.subarray(0, bytesRead);
+      // The saved prefix is built from the bytes consumed, never read back later: a
+      // rewrite between the read and a re-read would pair its prefix with this offset
+      // and hide what it wrote before it (🌻 on #217).
+      if (offset < HEAD_BYTES) {
+        head = Buffer.concat([head, chunk.subarray(0, HEAD_BYTES - offset)]);
+      }
       offset += bytesRead;
-      feed(decoder.write(bytes.subarray(0, bytesRead)));
+      feed(decoder.write(chunk));
     }
   };
 
@@ -414,7 +423,6 @@ export function watchCompactions(options) {
         } finally {
           history = false;
         }
-        head = await readHead(handle, Math.min(HEAD_BYTES, stat.size));
         lastPollAt = pollAt;
         if (!stopped) options.onWatching();
         return;
@@ -436,9 +444,8 @@ export function watchCompactions(options) {
         skipping = false;
       }
       await readTo(handle, stat.size);
-      if (head.length < HEAD_BYTES && offset > head.length) {
-        head = await readHead(handle, Math.min(HEAD_BYTES, offset));
-      }
+      // Caught up with a re-read file: later rows are ordinary appends again.
+      if (floor !== null && offset >= stat.size) floor = null;
       lastPollAt = pollAt;
     } catch (error) {
       const code = /** @type {{ code?: unknown }} */ (error).code;

@@ -586,8 +586,10 @@ Copilot writes about 0.1 s after the compaction ends.
   are read once for their attempt ids only, and an id seen once never releases again, in any file
   (🌻 on #217). In a re-read file, also, only a compaction row stamped since the poll before it
   counts (2 s clock slack): older rows are history the new file carried over, and releasing for
-  them would hand letters back before the compaction they were left for. A row with no readable
-  stamp isn't counted there.
+  them would hand letters back before the compaction they were left for; they give no pressure
+  reading either (🕯 on #217). A row with no readable stamp isn't counted there. Once the re-read
+  reaches the end, later rows are ordinary appends again. The saved first bytes are the bytes the
+  watcher consumed, never read back later (🌻 on #217).
 - **No arming.** `preCompact` isn't needed: the row names its own attempt and outcome, and requiring
   a hook would add a setup step that, when missing, silently loses letters.
 - **It runs only while this session holds the ear** on a live daemon connection. It stops on
