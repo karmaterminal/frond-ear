@@ -8,12 +8,18 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import {
   appendFileSync,
+  closeSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
+  renameSync,
   rmSync,
+  statSync,
+  symlinkSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -86,11 +92,19 @@ const complete = (attempt: string, data: Record<string, unknown> = {}) =>
 /**
  * A fake daemon on fake sockets: the first connection is the extension's own (the test
  * drives it); every later one is a CLI client the fake answers, recording each release.
+ * `cliFaults` breaks CLI connections in turn: "before" closes one at its hello, so its
+ * request is never written; "after" records its release and closes with no answer.
  */
 function fakeDaemon(
-  options: { releaseOk?: boolean; holdWelcome?: boolean } = {},
+  options: {
+    releaseOk?: boolean;
+    holdWelcome?: boolean;
+    cliFaults?: Array<"before" | "after">;
+  } = {},
 ) {
+  const faults = [...(options.cliFaults ?? [])];
   const releases: Array<Record<string, unknown>> = [];
+  const faulted = new Map<EventEmitter, "before" | "after">();
   // The extension's own connections (hello role "shim"): the test drives those.
   const own = new Set<EventEmitter>();
   // With holdWelcome, a CLI client's welcome waits until the test lets it go.
@@ -118,6 +132,12 @@ function fakeDaemon(
         if (own.has(socket)) return;
         if (message.type === "hello") {
           hellos.push(message);
+          const fault = faults.shift();
+          if (fault !== undefined) faulted.set(socket, fault);
+          if (fault === "before") {
+            setImmediate(() => socket.emit("close"));
+            return;
+          }
           const welcome = () =>
             socket.line({
               type: "welcome",
@@ -129,6 +149,10 @@ function fakeDaemon(
           else setImmediate(welcome);
         } else if (message.type === "release") {
           releases.push(message);
+          if (faulted.get(socket) === "after") {
+            setImmediate(() => socket.emit("close"));
+            return;
+          }
           setImmediate(() =>
             socket.line({
               type: "result",
@@ -170,6 +194,8 @@ async function attached(
     sessionId?: string;
     releaseOk?: boolean;
     holdWelcome?: boolean;
+    cliFaults?: Array<"before" | "after">;
+    releaseRetryMs?: number;
     reconnectMs?: number;
     tools?: Array<{ name: string }>;
   },
@@ -180,6 +206,7 @@ async function attached(
       ? {}
       : { releaseOk: options.releaseOk }),
     ...(options.holdWelcome ? { holdWelcome: true } : {}),
+    ...(options.cliFaults ? { cliFaults: options.cliFaults } : {}),
   });
   let tools: Tool[] = [];
   const ext = await start(
@@ -204,6 +231,9 @@ async function attached(
       reconnectMs: options.reconnectMs ?? 60_000,
       copilotHome: options.home,
       compactionPollMs: POLL_MS,
+      ...(options.releaseRetryMs === undefined
+        ? {}
+        : { releaseRetryMs: options.releaseRetryMs }),
     },
   );
   t.after(() => ext.stop());
@@ -587,6 +617,209 @@ test("copilot letters: ear_status shows a release in flight as requested before 
     "release counted",
   );
   assert.equal(ext.status().letters.lastRelease?.ok, true);
+});
+
+const outcome = (ext: Ext) =>
+  waitFor(
+    () =>
+      ext.status().letters.lastRelease?.ok === null
+        ? undefined
+        : ext.status().letters.lastRelease,
+    "release outcome recorded",
+  );
+
+// #201: each of these delayed a letter to the next compaction; none lost one.
+test("copilot letters: a replaced events.jsonl is read from its start, so a compaction already in it is released at this poll (#201)", async (t) => {
+  const { home, events } = copilotHome(t);
+  const file = events("sess-a");
+  const { ext, daemon } = await attached(t, { home });
+  await watching(ext);
+  const before = statSync(file).ino;
+
+  // Replaced by rename between two polls, with the compaction row already in it.
+  const next = `${file}.next`;
+  writeFileSync(
+    next,
+    row("session.start", { sessionId: "sess-a" }) +
+      start("attempt-1") +
+      complete("attempt-1"),
+  );
+  renameSync(next, file);
+  assert.notEqual(statSync(file).ino, before, "a new inode");
+
+  await waitFor(() => daemon.releases[0], "release from the new file");
+  await quiet();
+  assert.equal(daemon.releases.length, 1);
+  assert.equal(ext.status().letters.lastRelease?.attemptId, "attempt-1");
+});
+
+test("copilot letters: a replaced file's older compaction rows are history; only one stamped since the last poll releases (#201)", async (t) => {
+  const { home, events } = copilotHome(t);
+  const file = events("sess-a");
+  const { ext, daemon } = await attached(t, { home });
+  await watching(ext);
+  await new Promise((resolve) => setTimeout(resolve, POLL_MS * 4));
+
+  const hourAgo = new Date(Date.now() - 3_600_000).toISOString();
+  const stamped = (text: string, at: string) =>
+    `${JSON.stringify({ ...(JSON.parse(text) as object), timestamp: at })}\n`;
+  const unstamped = (text: string) => {
+    const { timestamp: _, ...rest } = JSON.parse(text) as Record<
+      string,
+      unknown
+    >;
+    return `${JSON.stringify(rest)}\n`;
+  };
+  const next = `${file}.next`;
+  writeFileSync(
+    next,
+    row("session.start", { sessionId: "sess-a" }) +
+      stamped(complete("old-1"), hourAgo) +
+      unstamped(complete("old-2")) +
+      complete("attempt-1"),
+  );
+  renameSync(next, file);
+
+  await waitFor(() => daemon.releases[0], "release for the new row");
+  await quiet();
+  assert.equal(daemon.releases.length, 1, "history rows release nothing");
+  assert.equal(ext.status().letters.lastRelease?.attemptId, "attempt-1");
+});
+
+test("copilot letters: a file cut and regrown past the offset between two polls is read from its start (#201)", async (t) => {
+  const { home, events } = copilotHome(t);
+  const file = events("sess-a");
+  appendFileSync(file, row("session.info", { pad: "h".repeat(400) }));
+  const { ext, daemon } = await attached(t, { home });
+  await watching(ext);
+  const { ino, size } = statSync(file);
+
+  // One write over the same inode, longer than before: the size only grew, the head changed.
+  const fresh =
+    start("attempt-1") +
+    complete("attempt-1") +
+    row("session.info", { pad: "r".repeat(size) });
+  const fd = openSync(file, "r+");
+  try {
+    writeSync(fd, fresh, 0);
+  } finally {
+    closeSync(fd);
+  }
+  assert.equal(statSync(file).ino, ino, "the same inode");
+  assert.ok(statSync(file).size > size, "regrown past the old offset");
+
+  await waitFor(() => daemon.releases[0], "release from the regrown file");
+  await quiet();
+  assert.equal(daemon.releases.length, 1);
+  assert.equal(ext.status().letters.lastRelease?.attemptId, "attempt-1");
+});
+
+test("copilot letters: a file that only grows is never re-read from its start (#201 control)", async (t) => {
+  const { home, events } = copilotHome(t);
+  const file = events("sess-a");
+  const { ext, daemon } = await attached(t, { home });
+  await watching(ext);
+  appendFileSync(file, complete("attempt-1"));
+  await waitFor(() => daemon.releases[0], "first release");
+  // Rows past the first 256 bytes, then another compaction: the head check reads the
+  // same bytes each time, so nothing before the offset is read again.
+  for (let i = 0; i < 5; i += 1) {
+    appendFileSync(file, row("session.info", { pad: "g".repeat(300) }));
+    await new Promise((resolve) => setTimeout(resolve, POLL_MS * 2));
+  }
+  appendFileSync(file, complete("attempt-2"));
+  await waitFor(() => daemon.releases[1], "second release");
+  await quiet();
+  assert.equal(daemon.releases.length, 2);
+  assert.equal(ext.status().letters.releases, 2);
+});
+
+test("copilot letters: a release that never reached the daemon is retried once, and lands (#201)", async (t) => {
+  const { home, events } = copilotHome(t);
+  const file = events("sess-a");
+  const { ext, daemon } = await attached(t, {
+    home,
+    cliFaults: ["before"],
+    releaseRetryMs: 20,
+  });
+  await watching(ext);
+  appendFileSync(file, complete("attempt-1"));
+  assert.equal((await outcome(ext))?.ok, true);
+  await quiet();
+  assert.equal(daemon.hellos.length, 2, "one failed connection, one retry");
+  assert.equal(daemon.releases.length, 1, "the request went out once");
+  assert.equal(ext.status().letters.releases, 1);
+});
+
+test("copilot letters: a release the daemon may have acted on is never retried (#201)", async (t) => {
+  const { home, events } = copilotHome(t);
+  const file = events("sess-a");
+  const { ext, daemon } = await attached(t, {
+    home,
+    cliFaults: ["after"],
+    releaseRetryMs: 20,
+  });
+  await watching(ext);
+  appendFileSync(file, complete("attempt-1"));
+  assert.equal((await outcome(ext))?.ok, false);
+  await quiet();
+  assert.equal(daemon.hellos.length, 1);
+  assert.equal(daemon.releases.length, 1);
+  assert.equal(ext.status().letters.releases, 0);
+});
+
+test("copilot letters: the retry is one, not a loop (#201)", async (t) => {
+  const { home, events } = copilotHome(t);
+  const file = events("sess-a");
+  const { ext, daemon } = await attached(t, {
+    home,
+    cliFaults: ["before", "before", "before"],
+    releaseRetryMs: 20,
+  });
+  await watching(ext);
+  appendFileSync(file, complete("attempt-1"));
+  assert.equal((await outcome(ext))?.ok, false);
+  await quiet();
+  assert.equal(daemon.hellos.length, 2);
+  assert.equal(daemon.releases.length, 0);
+});
+
+test("copilot letters: a retry due after this session lost the ear sends nothing (#201)", async (t) => {
+  const { home, events } = copilotHome(t);
+  const file = events("sess-a");
+  const { ext, daemon, own } = await attached(t, {
+    home,
+    cliFaults: ["before"],
+    releaseRetryMs: 300,
+  });
+  await watching(ext);
+  appendFileSync(file, complete("attempt-1"));
+  await waitFor(() => daemon.hellos[0], "first attempt");
+  own.line({ type: "detached", reason: "superseded" });
+  const last = await outcome(ext);
+  assert.equal(last?.ok, false);
+  assert.match(last?.text ?? "", /no longer holds/u);
+  await quiet();
+  assert.equal(daemon.hellos.length, 1, "no second connection");
+  assert.equal(daemon.releases.length, 0);
+});
+
+test("copilot letters: an events.jsonl that is a symlink is refused, and ear_status says why (#201)", async (t) => {
+  const { home } = copilotHome(t);
+  const dir = join(home, "session-state", "sess-a");
+  mkdirSync(dir, { recursive: true });
+  const elsewhere = join(home, "elsewhere.jsonl");
+  writeFileSync(elsewhere, row("session.start", { sessionId: "sess-a" }));
+  symlinkSync(elsewhere, join(dir, "events.jsonl"));
+  const { ext, daemon } = await attached(t, { home });
+  await waitFor(
+    () => (ext.status().letters.status === "stopped" ? true : undefined),
+    "watcher stopped",
+  );
+  assert.match(ext.status().letters.reason ?? "", /ELOOP/u);
+  appendFileSync(elsewhere, complete("attempt-1"));
+  await quiet();
+  assert.equal(daemon.releases.length, 0);
 });
 
 test("copilot letters: only a whole applied compaction_complete row names a compaction", async () => {

@@ -18,6 +18,7 @@
 // through this extension's own push.
 
 import { createHash } from "node:crypto";
+import { constants as fsConstants } from "node:fs";
 import { open as openFile } from "node:fs/promises";
 import { connect as netConnect } from "node:net";
 import { homedir } from "node:os";
@@ -29,10 +30,16 @@ export const EXTENSION_VERSION = "0.1.0";
 const MAX_LINE_CHARS = 4 * 1024 * 1024;
 const CALL_TIMEOUT_MS = 60_000;
 const RELEASE_TIMEOUT_MS = 5_000;
+/** One retry of a release that never reached the daemon, this long after it failed (#201). */
+const RELEASE_RETRY_MS = 2_000;
 const COMPACTION_POLL_MS = 250;
 /** How long a session's events.jsonl may take to appear before the watcher gives up. */
 const EVENTS_FILE_GRACE_MS = 120_000;
 const READ_CHUNK_BYTES = 1024 * 1024;
+/** The file's first bytes, kept to tell a file cut and regrown past the offset (#201). */
+const HEAD_BYTES = 256;
+/** Clock slack when a re-read file's row stamps are compared with the poll before it. */
+const STAMP_SKEW_MS = 2_000;
 /** A context reading's bounds, as the daemon keeps them (PRESSURE_LIMITS, src/daemon.ts). */
 const MAX_TOKENS = 10_000_000;
 const MAX_BANDS = 32;
@@ -255,13 +262,30 @@ function isRecord(value) {
 }
 
 /**
+ * Whether a row's own stamp is at or after `floor`, allowing `STAMP_SKEW_MS` of clock
+ * slack. A row without a readable stamp is not.
+ * @param {unknown} row
+ * @param {number} floor
+ */
+function stampedSince(row, floor) {
+  if (!isRecord(row) || typeof row.timestamp !== "string") return false;
+  const at = Date.parse(row.timestamp);
+  return Number.isFinite(at) && at >= floor - STAMP_SKEW_MS;
+}
+
+/**
  * Tail one session's events.jsonl from its end, calling `onCompacted` with the attempt
  * id of each compaction a new row proves (`compactionCompleted`). Rows already in the
  * file at the first read are history (a resumed session's old compactions), never read.
  * Fails closed: a file that can't be read stops the watcher with the reason (a missing
- * one is waited for up to `graceMs` first, since Copilot creates it at session start); a
- * file replaced or cut shorter is tailed again from its new end, so its rows are missed
- * rather than read twice.
+ * one is waited for up to `graceMs` first, since Copilot creates it at session start),
+ * and a symlink is refused (O_NOFOLLOW). A file replaced (a new inode), cut shorter, or
+ * cut and regrown past the offset (its first bytes changed) is read again from its start
+ * (#201), so a compaction written there is caught at this poll, not the next compaction.
+ * In a re-read file only a compaction row stamped since the poll before it counts: an
+ * older one is history the new file carried over, and releasing for it would hand letters
+ * back before the compaction they were left for. A row with no readable stamp is not
+ * counted there (a delay, never an early release).
  * Each whole row's context reading, if any (`contextReading`), goes to `onReading`,
  * after `onCompacted` for the same row.
  * @param {{ file: string; onCompacted: (attemptId: string) => void;
@@ -280,6 +304,27 @@ export function watchCompactions(options) {
   let offset = -1;
   /** @type {number | bigint | undefined} */
   let inode;
+  let head = Buffer.alloc(0);
+  // When the last poll that found the file unchanged began, and, once a file has been
+  // re-read, the stamp its compaction rows must reach to count (#201).
+  let lastPollAt = Date.now();
+  /** @type {number | null} */
+  let floor = null;
+
+  /**
+   * @param {import("node:fs/promises").FileHandle} handle
+   * @param {number} length
+   */
+  const readHead = async (handle, length) => {
+    const bytes = Buffer.alloc(length);
+    let got = 0;
+    while (got < length) {
+      const { bytesRead } = await handle.read(bytes, got, length - got, got);
+      if (bytesRead === 0) break;
+      got += bytesRead;
+    }
+    return bytes.subarray(0, got);
+  };
   let decoder = new StringDecoder("utf8");
   let buffer = "";
   // Inside an over-long row: drop text until its newline, then read rows again.
@@ -305,7 +350,9 @@ export function watchCompactions(options) {
       }
       const row = parseRow(line);
       const attempt = appliedCompaction(row);
-      if (attempt !== null) options.onCompacted(attempt);
+      if (attempt !== null && (floor === null || stampedSince(row, floor))) {
+        options.onCompacted(attempt);
+      }
       const reading = contextReading(row);
       if (reading !== null && !stopped) options.onReading?.(reading);
     }
@@ -316,25 +363,43 @@ export function watchCompactions(options) {
   };
 
   const poll = async () => {
+    const pollAt = Date.now();
     /** @type {import("node:fs/promises").FileHandle | undefined} */
     let handle;
     try {
-      handle = await openFile(options.file, "r");
+      handle = await openFile(
+        options.file,
+        fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0),
+      );
       const stat = await handle.stat();
       if (!stat.isFile()) {
         fail("events.jsonl is not a regular file");
         return;
       }
-      if (offset < 0 || stat.ino !== inode || stat.size < offset) {
-        // First sight, or the file was replaced or cut: start again from its end.
-        const first = offset < 0;
+      if (offset < 0) {
+        // First sight: what is there is history, never read.
         inode = stat.ino;
         offset = stat.size;
+        head = await readHead(handle, Math.min(HEAD_BYTES, stat.size));
+        lastPollAt = pollAt;
+        options.onWatching();
+        return;
+      }
+      let restart = stat.ino !== inode || stat.size < offset;
+      if (!restart && head.length > 0) {
+        const now = await readHead(handle, head.length);
+        restart = !now.equals(head);
+      }
+      if (restart) {
+        // Replaced, cut, or cut and regrown: read it all, counting only rows stamped since
+        // the last poll that saw the old file.
+        floor = lastPollAt;
+        inode = stat.ino;
+        offset = 0;
+        head = Buffer.alloc(0);
         decoder = new StringDecoder("utf8");
         buffer = "";
         skipping = false;
-        if (first) options.onWatching();
-        return;
       }
       const bytes = Buffer.alloc(READ_CHUNK_BYTES);
       while (!stopped && offset < stat.size) {
@@ -344,6 +409,10 @@ export function watchCompactions(options) {
         offset += bytesRead;
         feed(decoder.write(bytes.subarray(0, bytesRead)));
       }
+      if (head.length < HEAD_BYTES && offset > head.length) {
+        head = await readHead(handle, Math.min(HEAD_BYTES, offset));
+      }
+      lastPollAt = pollAt;
     } catch (error) {
       const code = /** @type {{ code?: unknown }} */ (error).code;
       if (code === "ENOENT" && offset < 0 && Date.now() - startedAt < graceMs) {
@@ -377,7 +446,7 @@ export function watchCompactions(options) {
  * @param {JoinSession} joinSession
  * @param {ExtensionConfig} config
  * @param {{ connect?: () => Duplex; readToken?: (path: string) => string; reconnectMs?: number;
- *   copilotHome?: string; compactionPollMs?: number }} [deps]
+ *   copilotHome?: string; compactionPollMs?: number; releaseRetryMs?: number }} [deps]
  */
 export async function start(joinSession, config, deps = {}) {
   const reconnectMs = deps.reconnectMs ?? 2_000;
@@ -512,7 +581,8 @@ export async function start(joinSession, config, deps = {}) {
    * while the connection opened sends nothing.
    * @param {Record<string, unknown>} message
    * @param {() => string | null} allowed why not, or null to go ahead
-   * @returns {Promise<{ ok: boolean; text: string }>}
+   * @returns {Promise<{ ok: boolean; text: string; unsent?: boolean }>} `unsent` when
+   *   the request itself was never written, so the daemon cannot have acted on it
    */
   const cliRequest = (message, allowed) =>
     new Promise((resolve) => {
@@ -524,12 +594,15 @@ export async function start(joinSession, config, deps = {}) {
         resolve({
           ok: false,
           text: error instanceof Error ? error.message : String(error),
+          unsent: true,
         });
         return;
       }
       let buffer = "";
       let done = false;
-      /** @param {{ ok: boolean; text: string }} result */
+      // Whether the request itself went out: a failure before it never reached the daemon.
+      let sent = false;
+      /** @param {{ ok: boolean; text: string; unsent?: boolean }} result */
       const finish = (result) => {
         if (done) return;
         done = true;
@@ -538,7 +611,12 @@ export async function start(joinSession, config, deps = {}) {
         resolve(result);
       };
       const timer = setTimeout(
-        () => finish({ ok: false, text: "the daemon did not answer" }),
+        () =>
+          finish({
+            ok: false,
+            text: "the daemon did not answer",
+            unsent: !sent,
+          }),
         RELEASE_TIMEOUT_MS,
       );
       s.setEncoding("utf8");
@@ -583,6 +661,7 @@ export async function start(joinSession, config, deps = {}) {
               finish({ ok: false, text: refused });
               return;
             }
+            sent = true;
             s.write(`${JSON.stringify({ ...message, id: 1 })}\n`);
           } else if (reply.type === "result") {
             finish({ ok: reply.ok === true, text: String(reply.text ?? "") });
@@ -591,10 +670,14 @@ export async function start(joinSession, config, deps = {}) {
         }
       });
       s.on("error", (/** @type {Error} */ error) =>
-        finish({ ok: false, text: error.message }),
+        finish({ ok: false, text: error.message, unsent: !sent }),
       );
       s.once("close", () =>
-        finish({ ok: false, text: "daemon closed the connection" }),
+        finish({
+          ok: false,
+          text: "daemon closed the connection",
+          unsent: !sent,
+        }),
       );
     });
 
@@ -624,18 +707,28 @@ export async function start(joinSession, config, deps = {}) {
         },
       };
     }
-    const result =
-      refused !== null
-        ? { ok: false, text: refused }
-        : await cliRequest(
-            {
-              type: "release",
-              ear: config.ear,
-              source: "compact",
-              sessionId: session.sessionId,
-            },
-            allowed,
-          );
+    const request = () =>
+      cliRequest(
+        {
+          type: "release",
+          ear: config.ear,
+          source: "compact",
+          sessionId: session.sessionId,
+        },
+        allowed,
+      );
+    let result =
+      refused !== null ? { ok: false, text: refused } : await request();
+    // One retry, only when the release never reached the daemon (it can't have released
+    // anything, so a retry can't release twice), and only while this session still may
+    // (#201). A refusal or an answer the daemon gave is final.
+    if (!result.ok && refused === null && result.unsent === true) {
+      await new Promise((resolve) =>
+        setTimeout(resolve, deps.releaseRetryMs ?? RELEASE_RETRY_MS),
+      );
+      const still = allowed();
+      result = still !== null ? { ok: false, text: still } : await request();
+    }
     letters = {
       ...letters,
       releases: letters.releases + (result.ok ? 1 : 0),
