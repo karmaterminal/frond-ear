@@ -8,7 +8,7 @@ import test from "node:test";
 
 import { targetAdvice } from "../src/advice.ts";
 import { channelInstructions } from "../src/render.ts";
-import { parseConfig } from "../src/config.ts";
+import { canticleDelivers, parseConfig } from "../src/config.ts";
 import { TOOLS } from "../src/shim.ts";
 import {
   letterReturn,
@@ -25,6 +25,7 @@ import {
   message,
   testConfig,
 } from "./helpers.ts";
+import { canticleConfig, pushes, setup } from "./canticle-host.ts";
 
 const SESSION = "aaaaaaaa-1111-2222-3333-444444444444";
 const HOUR = 3_600_000;
@@ -232,8 +233,62 @@ test("codex: no attach canary exists to pull, so nothing certifies a push; ear_s
   }
 });
 
+const codexEar = {
+  target: "codex",
+  dms: true,
+  attachCanary: false,
+  channels: { [CHANNEL]: { mode: "mentions" } },
+};
+
+test("codex: a configured canticle delivery is never pushed; the instructions name hear, never 'reach you unasked' (🕯 on #219)", async () => {
+  const codexCanticle = canticleConfig(
+    { mode: "immediate" },
+    {},
+    { ears: { scribe: codexEar } },
+  );
+  assert.equal(canticleDelivers(codexCanticle.canticle, "scribe"), true);
+  const text = channelInstructions(codexCanticle, "scribe");
+  assert.match(text, /not pushed to this session: hear shows them/u);
+  assert.doesNotMatch(text, /reach you unasked|omissions note/u);
+  // Control: the same delivery on claude-channel keeps the push text.
+  const claude = channelInstructions(
+    canticleConfig({ mode: "immediate" }),
+    "scribe",
+  );
+  assert.match(claude, /reach you unasked/u);
+
+  const { h, host } = setup(
+    { mode: "immediate" },
+    {},
+    { ears: { scribe: codexEar } },
+  );
+  try {
+    const shim = h.attach("scribe", { sessionId: SESSION });
+    host.sing(1);
+    host.sing(2);
+    h.timers.advance(10_000);
+    assert.equal(pushes(shim).length, 0, "no canticle push");
+    const heard = await h.call(shim, "hear", {});
+    assert.equal(heard.ok, true, heard.text);
+    assert.match(heard.text, /ops\.fleet\/2|canticle:heard/u);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("codex control: the same canticle delivery on claude-channel is pushed", () => {
+  const { h, host } = setup({ mode: "immediate" });
+  try {
+    const shim = h.attach("scribe");
+    host.sing(1);
+    h.timers.advance(10_000);
+    assert.equal(pushes(shim).length, 1);
+  } finally {
+    h.dispose();
+  }
+});
+
 test("codex: the attach instructions say read with inbox, never wait for <channel> pushes; claude-channel keeps its text (🕯 on #219)", () => {
-  const canticle = { canticle: { enabled: true } };
   const codex = channelInstructions(codexConfig(), "scribe");
   assert.match(codex, /Nothing is pushed to this session/u);
   assert.match(codex, /call inbox/u);
@@ -246,5 +301,4 @@ test("codex: the attach instructions say read with inbox, never wait for <channe
   const claude = channelInstructions(testConfig(), "scribe");
   assert.match(claude, /<channel> events are notifications/u);
   assert.match(claude, /batch_id, copied whole/u);
-  void canticle;
 });

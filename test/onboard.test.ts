@@ -1210,6 +1210,32 @@ test("doctor: a target it does not know gets an honest not-supported note, no se
   );
 });
 
+test("doctor: a codex ear reads as a pull target, never unconfirmed and never told to relaunch Claude (#177 X0, 🕯 on #219)", async () => {
+  await withDaemon(
+    CONFIG_JSON,
+    async (h, run) => {
+      const shim = h.attach("scribe");
+      // Past the grace a push ear is judged after; a codex ear is pushed nothing at all.
+      h.timers.advance(60_000);
+      assert.equal(shim.connection.events().length, 0);
+      const registered = (await run()).byName("ear scribe: registered");
+      assert.equal(registered.ok, true);
+      assert.equal(registered.required, false);
+      assert.match(
+        registered.detail,
+        /pull target: frond-ear pushes this session nothing/u,
+      );
+      assert.equal(registered.hint, undefined);
+      assert.doesNotMatch(registered.detail, CLAUDE_ADVICE);
+    },
+    (parsed) => {
+      const ear = parsed.ears.scribe;
+      assert.ok(ear);
+      (ear as { target: string }).target = "codex";
+    },
+  );
+});
+
 test("doctor: a 0644 token, a dead gateway, and a missing daemon each fail a required check", async () => {
   const directory = temp();
   const configPath = join(directory, "frond-ear.json");
