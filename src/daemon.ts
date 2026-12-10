@@ -901,6 +901,12 @@ export class Daemon {
   private lastCatchUp: CatchUpRun | undefined;
   /** When the current Gateway session became READY or RESUMED; undefined while none is (#206). */
   private hearingSince: number | undefined;
+  /**
+   * When the Gateway socket last closed, while hearing that close should have ended may
+   * still be open (closing it failed): the next session closes it there, never at its own
+   * start, so a failed close can't let a fresh READY claim the gap as heard (#209).
+   */
+  private hearingEndedAt: number | undefined;
   /** When each (ear, configured channel) became routed in this process. */
   private readonly routedSince = new Map<string, number>();
   /** (ear, chat) keys whose live hearing is open: spares ingest a store read per message. */
@@ -1656,7 +1662,9 @@ export class Daemon {
   private startHearing(): void {
     // A new session is a new hearing, whether or not a close was seen first (an invalid
     // session re-identifies on the same socket): what came between is not proven heard.
-    this.stopHearing();
+    // Hearing still open after a close that failed to end it ends at that close (#209).
+    this.stopHearing(undefined, this.hearingEndedAt);
+    this.hearingEndedAt = undefined;
     const now = this.clock.now();
     this.hearingSince = now;
     this.openHearing(now);
@@ -1711,10 +1719,9 @@ export class Daemon {
   /** Ends live hearing (all of it, or the rows `which` picks) at now less the live tail. */
   private stopHearing(
     which?: (row: { ear: string; chatId: string }) => boolean,
+    at: number = this.clock.now(),
   ): void {
-    const through = (
-      BigInt(snowflakeAt(this.clock.now() - LIVE_TAIL_MS)) - 1n
-    ).toString();
+    const through = (BigInt(snowflakeAt(at - LIVE_TAIL_MS)) - 1n).toString();
     this.store.closeHearing(through, which);
     for (const key of [...this.hearingOpen]) {
       const [ear = "", chatId = ""] = key.split("\u0000");
@@ -1729,7 +1736,11 @@ export class Daemon {
     this.hearingSince = undefined;
     // Once shutting down, shutdown has ended hearing, and the store may be closed already.
     if (!this.closing) {
-      this.stopHearing();
+      const at = this.clock.now();
+      // Kept until the next session starts: if this close fails, that start ends the
+      // hearing here (#209). The earliest unrecorded close wins.
+      this.hearingEndedAt ??= at;
+      this.stopHearing(undefined, at);
     }
   }
 

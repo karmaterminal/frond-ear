@@ -1617,6 +1617,57 @@ test("promise coverage: every hearing break leaves a hole: a socket close, a cra
   );
 });
 
+test("promise coverage: a close whose hearing write failed still ends hearing at the close, not at the next READY (#209)", async () => {
+  // The socket closes but ending its hearing fails (the store refused the write); five
+  // minutes pass with nothing delivered; a fresh READY comes up and replays nothing. That
+  // READY must close the stale row at the close, not at its own start, or the ledger
+  // claims the dead span as heard live. Today the READY's own tail still leaves a hole, so
+  // a verdict alone can't see this: read the ledger.
+  const g = generations(testConfig(), T - 10 * MINUTE);
+  try {
+    const anchor = early();
+    assert.equal(g.h.daemon.ingest(anchor), "inserted");
+    g.setHistory({ [ROOM]: [anchor] });
+    g.h.daemon.gatewayReady();
+    await settled();
+    g.h.timers.advance(10 * MINUTE);
+    const store = g.h.store as unknown as {
+      closeHearing: (...a: unknown[]) => number;
+    };
+    const real = store.closeHearing.bind(store);
+    let failOnce = true;
+    store.closeHearing = (...args: unknown[]) => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error("simulated store failure");
+      }
+      return real(...args);
+    };
+    const closedAt = g.h.clock.now();
+    assert.throws(() => gatewayClosed(g.h), /simulated store failure/);
+    g.setHistory({}); // the READY reads nothing back
+    g.h.clock.value += 5 * MINUTE;
+    g.h.daemon.gatewayReady();
+    await settled();
+    const dead = BigInt(sf(closedAt + MINUTE)); // a minute into the dead span
+    const claims = g.h.store
+      .coverage("scribe", ROOM)
+      .filter(
+        (row) =>
+          row.kind === "live" &&
+          BigInt(row.from) <= dead &&
+          (row.through === null || BigInt(row.through) >= dead),
+      );
+    assert.deepEqual(
+      claims,
+      [],
+      "no live row may claim the span after the close",
+    );
+  } finally {
+    g.dispose();
+  }
+});
+
 // ---- admission: absence is proven only for the authors each proof's trust list kept ----
 
 const PEER_ABSENT = {
