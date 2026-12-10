@@ -276,7 +276,9 @@ function stampedSince(row, floor) {
 /**
  * Tail one session's events.jsonl from its end, calling `onCompacted` with the attempt
  * id of each compaction a new row proves (`compactionCompleted`). Rows already in the
- * file at the first read are history (a resumed session's old compactions), never read.
+ * file at the first read are history (a resumed session's old compactions): read once for
+ * their attempt ids only, and an id seen once is never passed on again, whatever file it
+ * turns up in later (🌻 on #217).
  * Fails closed: a file that can't be read stops the watcher with the reason (a missing
  * one is waited for up to `graceMs` first, since Copilot creates it at session start),
  * and a symlink is refused (O_NOFOLLOW). A file replaced (a new inode), cut shorter, or
@@ -329,6 +331,11 @@ export function watchCompactions(options) {
   let buffer = "";
   // Inside an over-long row: drop text until its newline, then read rows again.
   let skipping = false;
+  // Every compaction attempt id seen in this file or any file before it, history included.
+  /** @type {Set<string>} */
+  const known = new Set();
+  // While reading the file's first-sight rows: ids are noted, nothing is passed on.
+  let history = false;
 
   /** @param {string} reason */
   const fail = (reason) => {
@@ -350,15 +357,35 @@ export function watchCompactions(options) {
       }
       const row = parseRow(line);
       const attempt = appliedCompaction(row);
-      if (attempt !== null && (floor === null || stampedSince(row, floor))) {
-        options.onCompacted(attempt);
+      if (attempt !== null && !known.has(attempt)) {
+        known.add(attempt);
+        if (!history && (floor === null || stampedSince(row, floor))) {
+          options.onCompacted(attempt);
+        }
       }
+      if (history) continue;
       const reading = contextReading(row);
       if (reading !== null && !stopped) options.onReading?.(reading);
     }
     if (buffer.length > MAX_LINE_CHARS) {
       buffer = "";
       skipping = true;
+    }
+  };
+
+  /**
+   * Feed the file from `offset` up to `size`.
+   * @param {import("node:fs/promises").FileHandle} handle
+   * @param {number} size
+   */
+  const readTo = async (handle, size) => {
+    const bytes = Buffer.alloc(READ_CHUNK_BYTES);
+    while (!stopped && offset < size) {
+      const length = Math.min(READ_CHUNK_BYTES, size - offset);
+      const { bytesRead } = await handle.read(bytes, 0, length, offset);
+      if (bytesRead === 0) break;
+      offset += bytesRead;
+      feed(decoder.write(bytes.subarray(0, bytesRead)));
     }
   };
 
@@ -377,12 +404,19 @@ export function watchCompactions(options) {
         return;
       }
       if (offset < 0) {
-        // First sight: what is there is history, never read.
+        // First sight: what is there is history, read only for its attempt ids. A row
+        // still being written at the end is finished, and read as new, at the next poll.
         inode = stat.ino;
-        offset = stat.size;
+        offset = 0;
+        history = true;
+        try {
+          await readTo(handle, stat.size);
+        } finally {
+          history = false;
+        }
         head = await readHead(handle, Math.min(HEAD_BYTES, stat.size));
         lastPollAt = pollAt;
-        options.onWatching();
+        if (!stopped) options.onWatching();
         return;
       }
       let restart = stat.ino !== inode || stat.size < offset;
@@ -401,14 +435,7 @@ export function watchCompactions(options) {
         buffer = "";
         skipping = false;
       }
-      const bytes = Buffer.alloc(READ_CHUNK_BYTES);
-      while (!stopped && offset < stat.size) {
-        const length = Math.min(READ_CHUNK_BYTES, stat.size - offset);
-        const { bytesRead } = await handle.read(bytes, 0, length, offset);
-        if (bytesRead === 0) break;
-        offset += bytesRead;
-        feed(decoder.write(bytes.subarray(0, bytesRead)));
-      }
+      await readTo(handle, stat.size);
       if (head.length < HEAD_BYTES && offset > head.length) {
         head = await readHead(handle, Math.min(HEAD_BYTES, offset));
       }

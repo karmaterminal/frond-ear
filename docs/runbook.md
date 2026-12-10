@@ -582,10 +582,12 @@ Copilot writes about 0.1 s after the compaction ends.
   session's old compactions) are history. Only this session's own directory is read, and a
   symlinked `events.jsonl` is refused (`O_NOFOLLOW`). A file that is replaced (a new inode), cut
   shorter, or cut and regrown past the offset (its first 256 bytes changed) is read again from its
-  start, so a compaction written there is caught at that poll (#201). In a re-read file only a
-  compaction row stamped since the poll before it counts (2 s clock slack): older rows are
-  history the new file carried over, and releasing for them would hand letters back before the
-  compaction they were left for. A row with no readable stamp isn't counted there.
+  start, so a compaction written there is caught at that poll (#201). Rows present at first sight
+  are read once for their attempt ids only, and an id seen once never releases again, in any file
+  (🌻 on #217). In a re-read file, also, only a compaction row stamped since the poll before it
+  counts (2 s clock slack): older rows are history the new file carried over, and releasing for
+  them would hand letters back before the compaction they were left for. A row with no readable
+  stamp isn't counted there.
 - **No arming.** `preCompact` isn't needed: the row names its own attempt and outcome, and requiring
   a hook would add a setup step that, when missing, silently loses letters.
 - **It runs only while this session holds the ear** on a live daemon connection. It stops on

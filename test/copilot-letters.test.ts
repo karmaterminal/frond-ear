@@ -686,6 +686,29 @@ test("copilot letters: a replaced file's older compaction rows are history; only
   assert.equal(ext.status().letters.lastRelease?.attemptId, "attempt-1");
 });
 
+test("copilot letters: a recent compaction already in the file at start, copied into a replacement inside the slack, releases nothing (🌻 on #217)", async (t) => {
+  const { home, events } = copilotHome(t);
+  const file = events("sess-a");
+  const recent = complete("attempt-0");
+  appendFileSync(file, recent);
+  const { ext, daemon } = await attached(t, { home });
+  await watching(ext);
+
+  // The same rows, freshly stamped history, on a new inode at once: well inside 2 s.
+  const next = `${file}.next`;
+  writeFileSync(next, readFileSync(file));
+  renameSync(next, file);
+  await quiet();
+  assert.equal(daemon.releases.length, 0, "no new compaction, no release");
+
+  // A real one after it still releases.
+  appendFileSync(file, complete("attempt-1"));
+  await waitFor(() => daemon.releases[0], "release for the new compaction");
+  await quiet();
+  assert.equal(daemon.releases.length, 1);
+  assert.equal(ext.status().letters.lastRelease?.attemptId, "attempt-1");
+});
+
 test("copilot letters: a file cut and regrown past the offset between two polls is read from its start (#201)", async (t) => {
   const { home, events } = copilotHome(t);
   const file = events("sess-a");
