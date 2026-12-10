@@ -2921,7 +2921,7 @@ export class Daemon {
       );
       return {
         ok: true,
-        text: `no session holds ear ${ear} yet; its letters release when one attaches within ${LETTER_LIMITS.armMs / 60_000} minutes`,
+        text: `no session holds ear ${ear} yet; its letters release when one attaches within ${LETTER_LIMITS.armMs / 60_000} minutes${this.owedNote(ear, sessionId)}`,
       };
     }
     if (sessionId !== client.sessionId) {
@@ -2943,7 +2943,29 @@ export class Daemon {
       this.hookNamesSession(client, ear, sessionId, message.hostPid, source);
     }
     this.store.clearRuntimeState(`letters.armed.${ear}`);
-    return { ok: true, text: this.deliverLetters(ear, client, source) };
+    return {
+      ok: true,
+      text: `${this.deliverLetters(ear, client, source)}${this.owedNote(ear, sessionId)}`,
+    };
+  }
+
+  /**
+   * For the SessionStart hook's output, which reaches a session even when no channel push
+   * can (one resumed without channels, #212): how many wakes are owed to `sessionId`, and
+   * how to pull them. Counts only, never a note: hook output is read before frond-ear knows
+   * this process holds the ear. Empty when nothing is owed.
+   */
+  private owedNote(ear: string, sessionId: string): string {
+    const schedules = new Set(
+      this.store.wakes
+        .owed(ear)
+        .filter((wake) => wake.setter === sessionId)
+        .map((wake) => wake.scheduleId),
+    );
+    if (schedules.size === 0) {
+      return "";
+    }
+    return `; ${schedules.size} schedule${schedules.size === 1 ? "" : "s"} owe${schedules.size === 1 ? "s" : ""} this session a wake: if no kind="wake" event reaches you, call schedules with owed: true for them and the nonces that settle them`;
   }
 
   /**
@@ -4525,6 +4547,41 @@ export class Daemon {
   }
 
   /**
+   * One schedule's owed wakes as one notice under a fresh nonce, with the delivery recorded
+   * so that nonce settles exactly these wakes: the same record whether the notice is pushed
+   * as a channel event or pulled through `schedules` (owed: true) by a session no push can
+   * reach (#212). Undefined when the schedule is gone.
+   */
+  private owedNotice(
+    ear: string,
+    session: string,
+    scheduleId: number,
+    wakes: Wake[],
+  ): Notification | undefined {
+    const schedule = this.store.wakes.schedule(scheduleId);
+    if (!schedule) {
+      return undefined;
+    }
+    const now = this.clock.now();
+    const nonce = randomBytes(6).toString("hex");
+    const promise = this.store.promises.bySchedule(scheduleId);
+    const notification = promise
+      ? this.promiseWake(promise, wakes, nonce, session)
+      : renderWake(schedule, wakes, nonce, now, this.targetText(schedule));
+    this.store.wakes.deliver(
+      {
+        nonce,
+        ear,
+        sessionId: session,
+        scheduleId,
+        throughWakeId: Math.max(...wakes.map((wake) => wake.id)),
+      },
+      now,
+    );
+    return notification;
+  }
+
+  /**
    * Pushes the attached session what it is owed: one event per schedule, carrying every
    * owed occurrence of it under one fresh nonce. `all` replays everything (an attach or
    * a session change); otherwise only schedules with an occurrence never pushed, or due
@@ -4557,25 +4614,13 @@ export class Daemon {
       for (const [scheduleId, wakes] of bySchedule) {
         const due =
           options.all || wakes.some((wake) => (repushAt(wake) ?? now) <= now);
-        const schedule = this.store.wakes.schedule(scheduleId);
-        if (!due || !schedule) {
+        if (!due) {
           continue;
         }
-        const nonce = randomBytes(6).toString("hex");
-        const promise = this.store.promises.bySchedule(scheduleId);
-        const notification = promise
-          ? this.promiseWake(promise, wakes, nonce, session)
-          : renderWake(schedule, wakes, nonce, now, this.targetText(schedule));
-        this.store.wakes.deliver(
-          {
-            nonce,
-            ear,
-            sessionId: session,
-            scheduleId,
-            throughWakeId: Math.max(...wakes.map((wake) => wake.id)),
-          },
-          now,
-        );
+        const notification = this.owedNotice(ear, session, scheduleId, wakes);
+        if (!notification) {
+          continue;
+        }
         // The session's own wake comes through a silence (PIERCES_SILENCE).
         this.notify(
           ear,
@@ -4904,6 +4949,38 @@ export class Daemon {
           ? "It owed nothing."
           : `${owed === 1 ? "1 wake it already owes stays" : `${owed} wakes it already owes stay`} owed until you ack ${owed === 1 ? "it" : "them"}.`
       }`;
+    }
+    if (args.owed === true) {
+      // The pull path (#212): what a push would carry, for a session no push reaches (one
+      // resumed without channels). Only the setter's own wakes, each under a fresh nonce.
+      if (viewer === null) {
+        throw new Error(
+          "frond-ear can't tell which session this is, so it can't hand over wakes owed to one; nothing changed",
+        );
+      }
+      const bySchedule = new Map<number, Wake[]>();
+      for (const wake of this.store.wakes.owed(ear)) {
+        if (wake.setter === viewer) {
+          bySchedule.set(wake.scheduleId, [
+            ...(bySchedule.get(wake.scheduleId) ?? []),
+            wake,
+          ]);
+        }
+      }
+      const notices: string[] = [];
+      for (const [scheduleId, wakes] of bySchedule) {
+        const notice = this.owedNotice(ear, viewer, scheduleId, wakes);
+        if (notice) {
+          notices.push(notice.content);
+        }
+      }
+      this.logger.log("info", "wake.pulled", {
+        ear,
+        schedules: notices.length,
+      });
+      return notices.length === 0
+        ? "nothing owed to this session"
+        : `${notices.length} owed (each ack's nonce settles exactly the wakes it shows; the same text a push would carry):\n\n${notices.join("\n\n")}`;
     }
     if (args.read !== undefined && args.read !== null) {
       const schedule = pick(args.read);
