@@ -440,7 +440,7 @@ async function runDaemon(argv: string[]): Promise<void> {
         daemon.ingest(message);
       },
       onReady: () => daemon.gatewayReady(),
-      onResumed: () => daemon.gatewayResumed(),
+      onResumed: (from) => daemon.gatewayResumed(from),
       onClosed: () => daemon.gatewayClosed(),
       onThread: (threadId, parentId) => daemon.recordThread(threadId, parentId),
       onFatal: (code) => {

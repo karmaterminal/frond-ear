@@ -1691,6 +1691,132 @@ test("promise coverage: a close whose hearing write failed ends hearing at that 
   );
 });
 
+/**
+ * Hearing opens at READY, a socket closes ten minutes in, and `then` runs a minute later
+ * with the Gateway cursor at session "s1", sequence 42 as the close left it. Returns the
+ * live rows that claim a moment thirty seconds into the gap, and every live row's source.
+ */
+async function closeThen(
+  then: (g: ReturnType<typeof generations>) => Promise<H>,
+): Promise<{ claims: unknown[]; sources: string[] }> {
+  const g = generations(testConfig(), T - 10 * MINUTE);
+  try {
+    const anchor = early();
+    assert.equal(g.h.daemon.ingest(anchor), "inserted");
+    g.setHistory({ [ROOM]: [anchor] });
+    g.h.daemon.gatewayReady();
+    await settled();
+    g.h.store.saveGatewayState({
+      sessionId: "s1",
+      sequence: 42,
+      resumeGatewayUrl: "wss://resume.example",
+    });
+    g.h.timers.advance(10 * MINUTE);
+    const closedAt = g.h.clock.now();
+    gatewayClosed(g.h);
+    g.setHistory({}); // nothing is read back from here on
+    g.h.clock.value += MINUTE;
+    const after = await then(g);
+    const gap = BigInt(sf(closedAt + 30_000));
+    const live = after.store
+      .coverage("scribe", ROOM)
+      .filter((row) => row.kind === "live");
+    return {
+      claims: live.filter(
+        (row) =>
+          BigInt(row.from) <= gap &&
+          (row.through === null || BigInt(row.through) >= gap),
+      ),
+      sources: live.map((row) => row.source),
+    };
+  } finally {
+    g.dispose();
+  }
+}
+
+test("promise coverage: a terminal RESUMED of the session and sequence a close left bridges the gap as heard (#209)", async () => {
+  const resumed = await closeThen(async (g) => {
+    g.h.daemon.gatewayResumed({ sessionId: "s1", sequence: 42 });
+    await settled();
+    return g.h;
+  });
+  assert.equal(resumed.claims.length, 1, "the replayed gap is heard");
+  assert.deepEqual(resumed.sources, ["live", "resume", "live"]);
+});
+
+test("promise coverage: nothing but that exact resume bridges; a READY, another session or sequence, or a restart leaves the hole (#209, 🕯)", async () => {
+  const ready = await closeThen(async (g) => {
+    g.h.daemon.gatewayReady();
+    await settled();
+    return g.h;
+  });
+  const otherSession = await closeThen(async (g) => {
+    g.h.daemon.gatewayResumed({ sessionId: "s2", sequence: 42 });
+    await settled();
+    return g.h;
+  });
+  const otherSequence = await closeThen(async (g) => {
+    g.h.daemon.gatewayResumed({ sessionId: "s1", sequence: 41 });
+    await settled();
+    return g.h;
+  });
+  const unnamed = await closeThen(async (g) => {
+    g.h.daemon.gatewayResumed();
+    await settled();
+    return g.h;
+  });
+  const readyThenResume = await closeThen(async (g) => {
+    g.h.daemon.gatewayReady(); // a fresh session clears what the close left
+    gatewayClosed(g.h);
+    g.h.daemon.gatewayResumed({ sessionId: "s1", sequence: 42 });
+    await settled();
+    return g.h;
+  });
+  const restarted = await closeThen(async (g) => {
+    const next = g.restart();
+    next.daemon.gatewayResumed({ sessionId: "s1", sequence: 42 });
+    await settled();
+    return next;
+  });
+  assert.deepEqual(
+    {
+      ready: ready.claims,
+      otherSession: otherSession.claims,
+      otherSequence: otherSequence.claims,
+      unnamed: unnamed.claims,
+      readyThenResume: readyThenResume.claims,
+      restarted: restarted.claims,
+    },
+    {
+      ready: [],
+      otherSession: [],
+      otherSequence: [],
+      unnamed: [],
+      readyThenResume: [],
+      restarted: [],
+    },
+  );
+});
+
+test("promise coverage: a resume whose bridge write fails throws, writes none of it, and leaves the hole (#209, 🕯)", async () => {
+  const failed = await closeThen(async (g) => {
+    const store = g.h.store as unknown as {
+      openHearing: (...a: unknown[]) => boolean;
+    };
+    store.openHearing = () => {
+      throw new Error("simulated store failure");
+    };
+    assert.throws(
+      () => g.h.daemon.gatewayResumed({ sessionId: "s1", sequence: 42 }),
+      /simulated store failure/,
+    );
+    await settled();
+    return g.h;
+  });
+  assert.deepEqual(failed.claims, [], "nothing of a failed bridge holds");
+  assert.ok(!failed.sources.includes("resume"));
+});
+
 // ---- admission: absence is proven only for the authors each proof's trust list kept ----
 
 const PEER_ABSENT = {

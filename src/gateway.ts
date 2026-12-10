@@ -20,6 +20,12 @@ const FATAL_CLOSE_CODES = new Set([4_004, 4_010, 4_011, 4_012, 4_013, 4_014]);
 /** Invalid seq / session timed out: the session is gone, identify afresh. */
 const SESSION_INVALID_CLOSE_CODES = new Set([4_007, 4_009]);
 
+/** The session and durable sequence a RESUME named (#209). */
+export interface ResumedFrom {
+  sessionId: string | null;
+  sequence: number | null;
+}
+
 export interface GatewaySocket {
   addEventListener(type: "open", listener: () => void): void;
   addEventListener(
@@ -70,8 +76,12 @@ export interface GatewayOptions {
    * stream, so the next connection identifies afresh and calls it again.
    */
   onReady?: () => void;
-  /** A session resumed (RESUMED): Discord has replayed what was missed. */
-  onResumed?: () => void;
+  /**
+   * A session resumed (RESUMED): Discord has replayed, in order, every dispatch after the
+   * sequence it resumed from. `from` is that session and sequence, as this socket sent them.
+   * A throw makes RESUMED non-durable: the stream is fenced and nothing advances (#209).
+   */
+  onResumed?: (from: ResumedFrom) => void;
   /** The socket closed: nothing is heard live until the next READY or RESUMED (#206). */
   onClosed?: () => void;
   onThread?: (threadId: string, parentId: string) => void;
@@ -97,6 +107,8 @@ export class DiscordGateway {
   private reconnectAttempt = 0;
   private awaitingHeartbeatAck = false;
   private fenced = false;
+  /** The session and sequence this socket's RESUME named; null after an IDENTIFY. */
+  private resumingFrom: ResumedFrom = { sessionId: null, sequence: null };
   private statusValue: GatewayStatus = {
     state: "stopped",
     lastSequence: null,
@@ -302,6 +314,10 @@ export class DiscordGateway {
     );
     const state = this.options.store.gatewayState();
     if (state.sessionId && state.sequence !== null) {
+      this.resumingFrom = {
+        sessionId: state.sessionId,
+        sequence: state.sequence,
+      };
       this.send({
         op: 6,
         d: {
@@ -311,6 +327,7 @@ export class DiscordGateway {
         },
       });
     } else {
+      this.resumingFrom = { sessionId: null, sequence: null };
       this.send({
         op: 2,
         d: {
@@ -388,11 +405,15 @@ export class DiscordGateway {
         this.reconnectAttempt = 0;
         this.statusValue.lastError = null;
         try {
-          this.options.onResumed?.();
+          this.options.onResumed?.(this.resumingFrom);
         } catch (error) {
+          // Not durable: fenced, the cursor stays, and whatever the callback was writing
+          // (a resume's bridge) is not claimed (🕯 on #209).
+          this.statusValue.lastError = "resumed_failed";
           this.options.logger.log("error", "gateway.resumed_failed", {
             reason: error instanceof Error ? error.name : "unknown",
           });
+          return false;
         }
         return true;
       case "GUILD_CREATE":
