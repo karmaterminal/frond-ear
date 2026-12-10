@@ -607,12 +607,17 @@ export const TOOLS = [
   {
     name: "schedules",
     description:
-      "List this ear's schedules (ids, kinds, states, next due times, owed wakes), read one (read: id: its note, target and occurrences, for the session that set it), or cancel one (cancel: id; only the session that set it). Another session's schedules show as metadata only: never their note or target. Cancel stops future wakes; a wake already owed stays owed until acked. Only the session holding the ear.",
+      "List this ear's schedules (ids, kinds, states, next due times, owed wakes), read one (read: id: its note, target and occurrences, for the session that set it), or cancel one (cancel: id; only the session that set it). Another session's schedules show as metadata only: never their note or target. Cancel stops future wakes; a wake already owed stays owed until acked. owed: true hands over every wake owed to this session, each with the nonce that settles it, as this tool's result: the same text a kind=\"wake\" push carries, for a session no push reaches (one resumed without channels, #212). Only the session holding the ear.",
     inputSchema: {
       type: "object",
       properties: {
         read: { type: "number", description: "Schedule id to show" },
         cancel: { type: "number", description: "Schedule id to cancel" },
+        owed: {
+          type: "boolean",
+          description:
+            "true: return the wakes owed to this session, with their nonces, here",
+        },
       },
     },
   },

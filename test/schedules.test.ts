@@ -994,3 +994,77 @@ test("schedule: a deadline weeks off is slept in segments Node's setTimeout can 
     h.dispose();
   }
 });
+
+test("schedules owed: a session no push reaches pulls its owed wakes with their nonces, and the pulled nonce settles them (#212)", async () => {
+  const h = harness();
+  try {
+    const shim = h.attach("scribe", { sessionId: A, hostPids: [HOST_PID] });
+    await every(h, shim);
+    h.timers.advance(HOUR);
+    // Pushed, but say it never reached the session (resumed without channels).
+    assert.equal(wakes(shim).length, 1);
+    assert.equal(earStatus(h).schedules.owed, 1);
+
+    const pulled = await h.call(shim, "schedules", { owed: true });
+    assert.equal(pulled.ok, true, pulled.text);
+    assert.match(pulled.text, /^1 owed/u);
+    assert.match(
+      pulled.text,
+      /seat-health sweep: check every prince's gateway/u,
+    );
+    const nonce = /ack nonce "([0-9a-f]+)"/u.exec(pulled.text)?.[1];
+    assert.ok(nonce, pulled.text);
+    assert.notEqual(nonce, lastWake(shim).meta.nonce, "a fresh nonce");
+    // Pulling is not acking: still owed until that nonce is acked.
+    assert.equal(earStatus(h).schedules.owed, 1);
+
+    const acked = await h.call(shim, "ack", { nonce });
+    assert.equal(acked.ok, true, acked.text);
+    assert.match(acked.text, /^1 wake settled/u);
+    assert.equal(earStatus(h).schedules.owed, 0);
+    const again = await h.call(shim, "schedules", { owed: true });
+    assert.equal(again.text, "nothing owed to this session");
+  } finally {
+    h.dispose();
+  }
+});
+
+test("schedules owed: another session holding the ear is handed none of the setter's wakes, nor their notes (#212)", async () => {
+  const h = harness();
+  try {
+    const a = h.attach("scribe", { sessionId: A, hostPids: [HOST_PID] });
+    await every(h, a);
+    h.timers.advance(HOUR);
+    const b = h.attach("scribe", { sessionId: B, hostPids: [HOST_PID + 1] });
+    const pulled = await h.call(b, "schedules", { owed: true });
+    assert.equal(pulled.ok, true, pulled.text);
+    assert.equal(pulled.text, "nothing owed to this session");
+    assert.doesNotMatch(pulled.text, /seat-health/u);
+    assert.equal(earStatus(h).schedules.owed, 1, "still owed to A");
+  } finally {
+    h.dispose();
+  }
+});
+
+test("release: the SessionStart hook's output counts the wakes owed to that session and points at the pull, never their notes (#212)", async () => {
+  const h = harness();
+  try {
+    const shim = h.attach("scribe", { sessionId: A, hostPids: [HOST_PID] });
+    await every(h, shim);
+    h.timers.advance(HOUR);
+    const mine = await release(h, { sessionId: A, source: "resume" });
+    assert.equal(mine.ok, true, mine.text);
+    assert.match(mine.text, /1 schedule owes this session a wake/u);
+    assert.match(mine.text, /schedules with owed: true/u);
+    assert.doesNotMatch(mine.text, /seat-health/u, "no note in hook output");
+
+    const acked = await h.call(shim, "ack", {
+      nonce: lastWake(shim).meta.nonce,
+    });
+    assert.equal(acked.ok, true, acked.text);
+    const after = await release(h, { sessionId: A, source: "resume" });
+    assert.doesNotMatch(after.text, /owes this session/u);
+  } finally {
+    h.dispose();
+  }
+});
