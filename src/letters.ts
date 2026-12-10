@@ -798,8 +798,18 @@ export function pullableLetters(
   sessionId: string | null,
   now: number,
 ): number {
+  return ownUnsettled(store, ear, sessionId, now).length;
+}
+
+/** The letters a pull hands `sessionId`: its own, unsettled, unexpired; none if unknown. */
+function ownUnsettled(
+  store: EventStore,
+  ear: string,
+  sessionId: string | null,
+  now: number,
+): Letter[] {
   if (sessionId === null) {
-    return 0;
+    return [];
   }
   return store
     .letters(ear)
@@ -808,7 +818,7 @@ export function pullableLetters(
         unsettled(letter) &&
         letter.expiresAt > now &&
         letter.sessionId === sessionId,
-    ).length;
+    );
 }
 
 /**
@@ -826,16 +836,7 @@ export function pullLetters(
   now: number,
   nonce: () => string,
 ): string {
-  const due = store
-    .letters(ear)
-    .filter(
-      (letter) =>
-        unsettled(letter) &&
-        letter.expiresAt > now &&
-        letter.sessionId !== null &&
-        sessionId !== null &&
-        letter.sessionId === sessionId,
-    );
+  const due = ownUnsettled(store, ear, sessionId, now);
   if (due.length === 0) {
     return "no unsettled letters from this session";
   }
