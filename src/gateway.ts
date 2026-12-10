@@ -168,7 +168,14 @@ export class DiscordGateway {
       this.socket = undefined;
       this.clearHeartbeat();
       this.awaitingHeartbeatAck = false;
-      this.options.onClosed?.();
+      // A throw here must not skip the fatal/invalid/reconnect handling below.
+      try {
+        this.options.onClosed?.();
+      } catch (error) {
+        this.options.logger.log("error", "gateway.closed_failed", {
+          reason: error instanceof Error ? error.name : "unknown",
+        });
+      }
       if (FATAL_CLOSE_CODES.has(event.code)) {
         this.stopped = true;
         this.statusValue.state = "failed";
