@@ -923,11 +923,19 @@ export class Daemon {
         through: string;
         epoch: number;
         routes: number;
+        admissions: number;
         from: Map<string, string>;
       }
     | undefined;
   /** Bumped whenever what is routed changes: a bridge never spans that (#209). */
   private routeGeneration = 0;
+  /**
+   * Bumped whenever the admission set changes, back and forth alike: an epoch id compared
+   * at the end can't see A → B → A, and replay heard under B may have refused an author
+   * A keeps (🕯 on #216).
+   */
+  private admissionGeneration = 0;
+  private lastAdmissionEpoch: number | undefined;
   /** When each (ear, configured channel) became routed in this process. */
   private readonly routedSince = new Map<string, number>();
   /** (ear, chat) keys whose live hearing is open: spares ingest a store read per message. */
@@ -1794,6 +1802,7 @@ export class Daemon {
         through: (BigInt(snowflakeAt(at - LIVE_TAIL_MS)) - 1n).toString(),
         epoch: this.admissionEpoch(),
         routes: this.routeGeneration,
+        admissions: this.admissionGeneration,
         from,
       };
     } catch (error) {
@@ -1843,6 +1852,13 @@ export class Daemon {
     // The trust list decides whose messages are kept: open hearing heard under another
     // list is split here, so each row speaks only for the authors its list kept (#206).
     const epoch = this.admissionEpoch();
+    if (
+      this.lastAdmissionEpoch !== undefined &&
+      epoch !== this.lastAdmissionEpoch
+    ) {
+      this.admissionGeneration += 1;
+    }
+    this.lastAdmissionEpoch = epoch;
     const members = new Set(this.alwaysStoredSet());
     this.store.splitHearing(
       epoch,
@@ -1912,7 +1928,8 @@ export class Daemon {
               ? "sequence"
               : this.routeGeneration !== bridge.routes
                 ? "route"
-                : this.admissionEpoch() !== bridge.epoch
+                : this.admissionGeneration !== bridge.admissions ||
+                    this.admissionEpoch() !== bridge.epoch
                   ? "epoch"
                   : undefined;
     if (bridge === undefined || refused !== undefined) {

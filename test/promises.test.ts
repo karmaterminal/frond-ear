@@ -2315,6 +2315,17 @@ test("promise coverage: a reroute or a trust-list change between the close and R
     await settled();
     return g.h;
   });
+  // 🕯's A → B → A: replay heard under B may have refused an author A keeps; the epoch id
+  // at RESUMED is A's again, so only a count of changes can see it.
+  const retrustedBack = await closeThen(async (g) => {
+    g.h.daemon.reloadConfig(trust([]));
+    g.h.daemon.reloadConfig(testConfig());
+    g.h.daemon.gatewayResumed({ sessionId: "s1", sequence: 42 });
+    await settled();
+    return g.h;
+  });
+  assert.deepEqual(retrustedBack.claims, [], "A → B → A leaves the hole");
+  assert.ok(!retrustedBack.sources.includes("resume"));
   // Control: a reload that changes neither still bridges, so each refusal above is its own.
   const reloaded = await closeThen(async (g) => {
     g.h.daemon.reloadConfig(testConfig());
