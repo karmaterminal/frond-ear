@@ -427,10 +427,11 @@ export interface WakeBudget {
   cooldownMs: number;
 }
 
-export type EarTarget = "claude-channel" | "copilot-extension";
+export type EarTarget = "claude-channel" | "copilot-extension" | "codex";
 const TARGETS: ReadonlySet<string> = new Set([
   "claude-channel",
   "copilot-extension",
+  "codex",
 ]);
 const RESERVED_TARGETS = new Set(["copilot-sdk", "claude-monitor"]);
 export const EAR_NAME = /^[A-Za-z0-9_-]{1,64}$/u;
@@ -1190,7 +1191,7 @@ export function parseConfig(candidate: unknown): Config {
     }
     if (typeof target !== "string" || !TARGETS.has(target)) {
       throw new Error(
-        `ears.${name}.target must be claude-channel or copilot-extension`,
+        `ears.${name}.target must be claude-channel, copilot-extension or codex`,
       );
     }
     const channels: Record<string, ChannelConfig> = {};

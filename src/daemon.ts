@@ -226,7 +226,12 @@ import type {
 } from "./store.ts";
 import type { ResumedFrom } from "./gateway.ts";
 import { isDateTime, timeText, type StoreReset } from "./store-recovery.ts";
-import { idleCompactForecast, letterReturn, targetCannot } from "./targets.ts";
+import {
+  idleCompactForecast,
+  letterReturn,
+  targetCannot,
+  targetHears,
+} from "./targets.ts";
 import type {
   BatchKind,
   Clock,
@@ -1178,6 +1183,10 @@ export class Daemon {
     ear: string,
     notification: { content: string; meta: Record<string, string> },
   ): boolean {
+    if (!this.hears(ear)) {
+      // A pull target (#177 X0): held for inbox, never pushed.
+      return this.notify(ear, notification, () => false);
+    }
     const event = { type: "event", batchId: null, ...notification } as const;
     const taken = this.attached.get(ear)?.connection.send(event) ?? false;
     for (const tap of this.taps.get(ear) ?? []) {
@@ -1239,7 +1248,11 @@ export class Daemon {
     refs: readonly string[] = [],
   ): boolean {
     const kind = notification.meta.kind ?? "";
-    if (PIERCES_SILENCE.has(kind) || !this.silenced(ear, chats)) {
+    // A pull target hears no push (#177 X0): every notice waits in inbox, as a held one does.
+    if (
+      this.hears(ear) &&
+      (PIERCES_SILENCE.has(kind) || !this.silenced(ear, chats))
+    ) {
       return send(notification);
     }
     this.heldNotices.hold(
@@ -1272,7 +1285,8 @@ export class Daemon {
     notification: Notification,
   ): boolean {
     const client = this.attached.get(ear);
-    if (!client) {
+    // A pull target (#177 X0) takes no push: its records stay unoffered, for hear.
+    if (!client || !this.hears(ear)) {
       return false;
     }
     const token = this.pushToken(ear, client.attachGeneration, batchId);
@@ -2317,6 +2331,10 @@ export class Daemon {
         if (this.deliveryHeld(ear)) {
           // The daemon is typing /compact into this ear's pane (#176): a push now could
           // start a turn under the keys. Its end ticks again.
+          continue;
+        }
+        if (!this.hears(ear)) {
+          // A pull target (#177 X0): nothing is taken as a batch, so it stays for inbox.
           continue;
         }
         for (const chatId of this.store.dueChats(ear, now)) {
@@ -3922,6 +3940,17 @@ export class Daemon {
     return options.accountSwap?.(deps) ?? new AccountSwap(deps);
   }
 
+  /**
+   * Whether the daemon pushes anything to `ear`'s session (#177 X0). A pull target (Codex CLI
+   * today) is pushed nothing: its host can't take an event without starting a turn, so a push
+   * would be marked offered with no one to hear it. Its messages wait for inbox, its notices
+   * are held for inbox, its letters for letters pull, its wakes for schedules owed, and canticle
+   * records for hear.
+   */
+  private hears(ear: string): boolean {
+    return targetHears(this.config.ears[ear]?.target ?? "claude-channel");
+  }
+
   /** Whether the ear's Discord batches wait: an elective's keys or a swap's stop (#176, #181). */
   private deliveryHeld(ear: string): boolean {
     return this.typing.has(ear) || this.swapTyping.has(ear);
@@ -4186,6 +4215,28 @@ export class Daemon {
   }
 
   private deliverLetters(ear: string, client: Client, source: string): string {
+    if (!this.hears(ear)) {
+      // A pull target (#177 X0): nothing is released, so nothing is marked delivered that
+      // no one heard. The letters stay for letters pull: true, which hands each with its
+      // nonce as the tool's result.
+      const n =
+        client.sessionId === undefined
+          ? 0
+          : pullableLetters(
+              this.store,
+              ear,
+              client.sessionId,
+              this.clock.now(),
+            );
+      this.logger.log("info", "letters.not_pushed", {
+        ear,
+        source,
+        waiting: n,
+      });
+      return n === 0
+        ? `no letters for ear ${ear}`
+        : `${n === 1 ? "1 letter" : `${n} letters`} from this session wait${n === 1 ? "s" : ""}: this ear's target gets no push, so call letters with pull: true for ${n === 1 ? "it" : "them"} and the nonce that settles ${n === 1 ? "it" : "them"}`;
+    }
     const release = releaseLetters(
       this.store,
       ear,
@@ -4765,7 +4816,8 @@ export class Daemon {
     options: { all: boolean; held: boolean },
   ): void {
     const client = this.attached.get(ear);
-    if (!client || this.config.paused || this.stopped) {
+    // A pull target (#177 X0): its wakes stay owed for schedules owed: true.
+    if (!client || this.config.paused || this.stopped || !this.hears(ear)) {
       return;
     }
     const now = this.clock.now();

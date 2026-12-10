@@ -24,7 +24,7 @@ export interface LetterReturn {
    * own session's events.jsonl (a `session.compaction_complete` row, #177 C1). Either way
    * the daemon's release pushes the letters as kind="letter" events.
    */
-  readonly via: "session-start-hook" | "events-jsonl-push";
+  readonly via: "session-start-hook" | "events-jsonl-push" | "pull";
   /** The clause leave_letter's result quotes: when the letter comes back. */
   readonly when: string;
 }
@@ -36,7 +36,7 @@ export interface PressureSource {
    * Copilot extension reading its session's events.jsonl compaction rows, plus the
    * in-process `session.usage_info` when the session offers it (#177 C3).
    */
-  readonly from: "transcript-hook" | "events-jsonl";
+  readonly from: "transcript-hook" | "events-jsonl" | "none";
   /**
    * Whether the session itself is warned at a band. Claude Code's hooks print the band
    * line (PostToolUse, UserPromptSubmit) and the Stop nudge into the session's own
@@ -101,7 +101,41 @@ export const TARGET_CAPABILITIES: Readonly<
       no: "Copilot CLI has /compact too, but no post-compaction hook (its sessionStart doesn't fire on a compaction, and preCompact only notifies), so nothing could prove the compaction happened (#177)",
     },
   },
+  // #177 X0: tools only. Codex CLI is an MCP client, but no way is known yet to put an
+  // event into a running session without starting a turn (X1), so the daemon pushes it
+  // nothing: messages wait for inbox, letters for letters pull, wakes for schedules owed.
+  codex: {
+    events: "pull",
+    letters: {
+      via: "pull",
+      when: "when this session calls letters with pull: true after the compaction (Codex CLI gets no push yet, #177 X1/X2)",
+    },
+    pressure: {
+      from: "none",
+      warnings: "none",
+      idleCompactForecast: false,
+    },
+    holdCompaction: {
+      no: "no Codex CLI hook is wired to block a compaction yet; X4 waits on a live run showing what a stopped compaction does (#177)",
+    },
+    requestCompaction: {
+      no: "Codex CLI's /compact takes no focus text and nothing wired yet proves a compaction ran (#177 X5)",
+    },
+  },
 };
+
+/**
+ * Whether the daemon pushes events to an ear on `target`: every target but one whose row
+ * says pull (#177 X0). A target with no row (config.ts refuses one; only a test or a
+ * mismatched build hands it in) is pushed to as before, since pushing was the daemon's
+ * only way until X0.
+ */
+export function targetHears(target: EarTarget): boolean {
+  return !(
+    Object.hasOwn(TARGET_CAPABILITIES, target) &&
+    TARGET_CAPABILITIES[target].events === "pull"
+  );
+}
 
 /**
  * When a letter left on `target` comes back, as leave_letter's result says it. A target

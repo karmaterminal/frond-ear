@@ -94,5 +94,16 @@ export function targetAdvice(
       deaf: `check the Copilot session for "frond-ear: could not deliver batch", which the extension logs when Copilot refuses a push. The extension must be installed for this ear and Copilot started with copilot --experimental; after upgrading frond-ear, re-run the install: ${install}`,
     };
   }
+  if (target === "codex") {
+    // Tools only (#177 X0): Codex CLI is an MCP client, so the shim serves it, but the daemon
+    // pushes it nothing. Codex keeps MCP servers in its own config.toml, not per project.
+    const socketEnv = env.FROND_EAR_SOCKET
+      ? ` --env FROND_EAR_SOCKET=${shellWord(env.FROND_EAR_SOCKET)}`
+      : "";
+    return {
+      attach: `add the shim to Codex CLI: codex mcp add frond-ear --env FROND_EAR_EAR=${ear.name}${socketEnv} -- ${shellWord(process.execPath)} ${shellWord(CLI)} shim; then start codex in the project`,
+      deaf: `this ear's target is codex, which frond-ear pushes nothing (#177 X0): call inbox for messages and held notices, letters with pull: true after a compaction, and schedules with owed: true for wakes. Relaunching does not change that`,
+    };
+  }
   return undefined;
 }

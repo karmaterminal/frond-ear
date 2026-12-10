@@ -993,7 +993,7 @@ function earChecks(ear: StatusEar, env: NodeJS.ProcessEnv): Check[] {
       name: `ear ${ear.name}: target`,
       ok: false,
       required: false,
-      detail: `target ${String(ear.target)} is not supported by this doctor (claude-channel and copilot-extension are; copilot-sdk and claude-monitor are reserved, not built): no attach or delivery advice`,
+      detail: `target ${String(ear.target)} is not supported by this doctor (claude-channel, copilot-extension and codex are; copilot-sdk and claude-monitor are reserved, not built): no attach or delivery advice`,
     });
   }
   // Before the attach gate: a lane stuck at Copilot's launch dialog never attaches.
