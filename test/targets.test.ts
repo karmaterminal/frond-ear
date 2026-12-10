@@ -99,6 +99,44 @@ test("targets: letters come back by the SessionStart hook on claude-channel and 
   );
 });
 
+test("targets: leave_letter's description says how a letter comes back on each target (#201)", () => {
+  const description = (target: EarTarget) =>
+    toolsForTarget(target, TOOLS).find((tool) => tool.name === "leave_letter")
+      ?.description ?? "";
+  const shared = TOOLS.find(
+    (tool) => tool.name === "leave_letter",
+  )?.description;
+  assert.ok(
+    shared?.includes(`(${letterReturn("claude-channel")})`),
+    "the shared description names claude-channel's way back, from the table",
+  );
+  assert.equal(description("claude-channel"), shared);
+  const copilot = description("copilot-extension");
+  assert.ok(copilot.includes(`(${letterReturn("copilot-extension")})`));
+  assert.doesNotMatch(copilot, /SessionStart/u);
+  // The rest of the description is unchanged.
+  assert.equal(
+    copilot.replace(
+      `(${letterReturn("copilot-extension")})`,
+      `(${letterReturn("claude-channel")})`,
+    ),
+    shared,
+  );
+  // Other tools' descriptions are never rewritten.
+  const others = (target: EarTarget) =>
+    toolsForTarget(target, TOOLS)
+      .filter((tool) => tool.name !== "leave_letter")
+      .map((tool) => tool.description);
+  assert.deepEqual(
+    others("copilot-extension"),
+    TOOLS.filter(
+      (tool) =>
+        tool.name !== "leave_letter" &&
+        toolsForTarget("copilot-extension", [tool]).length === 1,
+    ).map((tool) => tool.description),
+  );
+});
+
 test("targets: pressure comes from the transcript hook on claude-channel and from events.jsonl on copilot-extension, with Claude's idle forecast only for Claude (#177 C3)", () => {
   assert.deepEqual(TARGET_CAPABILITIES["claude-channel"].pressure, {
     from: "transcript-hook",
