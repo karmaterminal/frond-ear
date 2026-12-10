@@ -786,7 +786,6 @@ export function releaseLetters(
   };
 }
 
-/** One letter: a daemon-written header, then the session's own text quoted. */
 /**
  * The pull behind the letters tool's pull: true (#212): this session's unsettled, unexpired
  * letters, rendered as a release renders them, under a fresh nonce recorded as a delivery,
@@ -831,6 +830,7 @@ export function pullLetters(
     .join("\n\n")}`;
 }
 
+/** One letter: a daemon-written header, then the session's own text quoted. */
 export function renderLetter(
   letter: Letter,
   now: number,
