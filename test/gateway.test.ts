@@ -440,3 +440,32 @@ test("every socket close calls onClosed, so the daemon stops counting live heari
   gateway.stop();
   store.close();
 });
+
+test("an onClosed that throws on a socket close still reconnects, or stops on a fatal code (#209)", () => {
+  for (const [code, fatal] of [
+    [1_006, false],
+    [4_014, true],
+  ] as const) {
+    const store = new EventStore(":memory:", new FakeClock());
+    let fatalCalls = 0;
+    const { gateway, sockets, timers } = gatewayWith(store, {
+      onClosed: () => {
+        throw new Error("store gone");
+      },
+      onFatal: () => {
+        fatalCalls += 1;
+      },
+    });
+    gateway.start();
+    assert.doesNotThrow(() => sockets[0]?.emitClose(code));
+    if (fatal) {
+      assert.equal(fatalCalls, 1, `${code}: onFatal still called`);
+      assert.equal(gateway.status().state, "failed");
+      assert.equal(timers.length, 0);
+    } else {
+      assert.equal(timers.length, 1, `${code}: a reconnect is still scheduled`);
+    }
+    gateway.stop();
+    store.close();
+  }
+});
