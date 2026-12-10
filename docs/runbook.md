@@ -574,10 +574,23 @@ Copilot writes about 0.1 s after the compaction ends.
   `data.compactionAttemptId`. Anything else is no signal. The file's format is undocumented, so a
   changed shape fails closed (no release), never open.
 - **Once per compaction.** Each `compactionAttemptId` is released at most once, whatever replays.
-  A refused or failed release isn't retried: the letter stays waiting for the next compaction.
+  A refused release, or one the daemon may have acted on, isn't retried: the letter stays waiting
+  for the next compaction. A release that never reached the daemon (the connection failed before
+  the request was written) is tried once more after 2 s, and only if this session still holds the
+  ear then (#201).
 - **From the end, this session only.** Rows already in the file when the watcher starts (a resumed
-  session's old compactions) are history. Only this session's own directory is read. A file that
-  is replaced or cut shorter is tailed again from its new end.
+  session's old compactions) are history. Only this session's own directory is read, and a
+  symlinked `events.jsonl` is refused (`O_NOFOLLOW`). A file that is replaced (a new inode), cut
+  shorter, or cut and regrown past the offset (its first 256 bytes changed) is read again from its
+  start, so a compaction written there is caught at that poll (#201). Rows present at first sight
+  are read once for their attempt ids only, and an id seen once never releases again, in any file
+  (🌻 on #217). In a re-read file, also, only a compaction row stamped since the poll before it
+  counts (2 s clock slack): older rows are history the new file carried over, and releasing for
+  them would hand letters back before the compaction they were left for; they give no pressure
+  reading either (🕯 on #217), and neither does a compaction already seen (🌻). A row with no
+  readable stamp isn't counted there. Once the re-read reaches the end on a row boundary, later
+  rows are ordinary appends again; half a row at the end keeps the floor for its rest (🕯). The saved first bytes are the bytes the
+  watcher consumed, never read back later (🌻 on #217).
 - **No arming.** `preCompact` isn't needed: the row names its own attempt and outcome, and requiring
   a hook would add a setup step that, when missing, silently loses letters.
 - **It runs only while this session holds the ear** on a live daemon connection. It stops on
