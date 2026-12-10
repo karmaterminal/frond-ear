@@ -926,7 +926,7 @@ export class Daemon {
         from: Map<string, string>;
       }
     | undefined;
-  /** Bumped at every reroute: a bridge never spans a config change (#209). */
+  /** Bumped whenever what is routed changes: a bridge never spans that (#209). */
   private routeGeneration = 0;
   /** When each (ear, configured channel) became routed in this process. */
   private readonly routedSince = new Map<string, number>();
@@ -1815,8 +1815,8 @@ export class Daemon {
 
   /** After a config change: hearing ends for every chat no longer routed to the same ear. */
   private rerouteHearing(now: number): void {
-    this.routeGeneration += 1;
     const routed = new Set<string>();
+    let changed = false;
     for (const [ear, config] of Object.entries(this.config.ears)) {
       for (const chatId of Object.keys(config.channels)) {
         if (this.hearingEar(chatId) === ear) {
@@ -1824,6 +1824,7 @@ export class Daemon {
           routed.add(key);
           if (!this.routedSince.has(key)) {
             this.routedSince.set(key, now);
+            changed = true;
           }
         }
       }
@@ -1831,7 +1832,12 @@ export class Daemon {
     for (const key of [...this.routedSince.keys()]) {
       if (!routed.has(key)) {
         this.routedSince.delete(key);
+        changed = true;
       }
+    }
+    // A bridge never spans a change of what is routed (#209): only an actual change counts.
+    if (changed) {
+      this.routeGeneration += 1;
     }
     this.stopHearing((row) => !routed.has(`${row.ear}\u0000${row.chatId}`));
     // The trust list decides whose messages are kept: open hearing heard under another

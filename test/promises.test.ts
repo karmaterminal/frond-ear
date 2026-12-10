@@ -2300,3 +2300,41 @@ test("promise coverage property: over random connects, disconnects, unroutes, re
   assert.ok((counts.unknown ?? 0) > 0, JSON.stringify(counts));
   assert.ok((counts.changed ?? 0) > 0, JSON.stringify(counts));
 });
+
+test("promise coverage: a reroute or a trust-list change between the close and RESUMED leaves the hole, each on its own (#209, 🌿)", async () => {
+  const rerouted = await closeThen(async (g) => {
+    g.h.daemon.reloadConfig(withoutRoom()); // ROOM unrouted …
+    g.h.daemon.reloadConfig(testConfig()); // … and back: same config, routes moved
+    g.h.daemon.gatewayResumed({ sessionId: "s1", sequence: 42 });
+    await settled();
+    return g.h;
+  });
+  const retrusted = await closeThen(async (g) => {
+    g.h.daemon.reloadConfig(trust([])); // routes unchanged, the kept set is not
+    g.h.daemon.gatewayResumed({ sessionId: "s1", sequence: 42 });
+    await settled();
+    return g.h;
+  });
+  // Control: a reload that changes neither still bridges, so each refusal above is its own.
+  const reloaded = await closeThen(async (g) => {
+    g.h.daemon.reloadConfig(testConfig());
+    g.h.daemon.gatewayResumed({ sessionId: "s1", sequence: 42 });
+    await settled();
+    return g.h;
+  });
+  assert.deepEqual(
+    {
+      rerouted: rerouted.claims,
+      retrusted: retrusted.claims,
+      rerouteSources: rerouted.sources.includes("resume"),
+      retrustSources: retrusted.sources.includes("resume"),
+    },
+    {
+      rerouted: [],
+      retrusted: [],
+      rerouteSources: false,
+      retrustSources: false,
+    },
+  );
+  assert.equal(reloaded.claims.length, 1, "a no-op reload still bridges");
+});
