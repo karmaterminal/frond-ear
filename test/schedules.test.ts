@@ -1068,3 +1068,48 @@ test("release: the SessionStart hook's output counts the wakes owed to that sess
     h.dispose();
   }
 });
+
+test("schedules owed: a pulled promise wake's nonce settles it with promises settle, 🧭's exact case (#212)", async () => {
+  const h = harness();
+  try {
+    const shim = h.attach("scribe", { sessionId: A, hostPids: [HOST_PID] });
+    const scheduleId = await every(h, shim);
+    const made = await h.call(shim, "promise", {
+      idem_key: "fe212-pull",
+      reason: "look again after the host restart",
+      body: "check the sweep schedule is still active",
+      in_seconds: 120,
+      assumed: [
+        {
+          claim: "the sweep schedule is active",
+          settle: {
+            check: "schedule_state",
+            schedule_id: scheduleId,
+            expect: "active",
+          },
+        },
+      ],
+    });
+    assert.equal(made.ok, true, made.text);
+    const promiseId = Number(/^promise (\d+) made/u.exec(made.text)?.[1]);
+    assert.ok(promiseId, made.text);
+    h.timers.advance(120_000);
+    // Pushed, but say it never reached the session.
+    const pulled = await h.call(shim, "schedules", { owed: true });
+    assert.equal(pulled.ok, true, pulled.text);
+    assert.match(pulled.text, new RegExp(`promise ${promiseId}`, "u"));
+    const nonce = /nonce "([0-9a-f]+)"/u.exec(pulled.text)?.[1];
+    assert.ok(nonce, pulled.text);
+    const settled = await h.call(shim, "promises", {
+      settle: promiseId,
+      nonce,
+      wanted: "drop",
+    });
+    assert.equal(settled.ok, true, settled.text);
+    assert.match(settled.text, /still wanted\? drop/u);
+    const again = await h.call(shim, "schedules", { owed: true });
+    assert.doesNotMatch(again.text, new RegExp(`promise ${promiseId}`, "u"));
+  } finally {
+    h.dispose();
+  }
+});
