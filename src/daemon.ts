@@ -2359,7 +2359,9 @@ export class Daemon {
     }
     let next: number | undefined;
     for (const ear of this.attached.keys()) {
-      if (this.deliveryHeld(ear)) {
+      // A pull ear's chats stay due forever, since nothing takes them (#177 X0): arming for
+      // them would fire the tick again at once, a hot loop.
+      if (this.deliveryHeld(ear) || !this.hears(ear)) {
         continue;
       }
       const due = this.store.nextDue(ear);

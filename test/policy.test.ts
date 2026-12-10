@@ -391,7 +391,7 @@ test("in room mode an over-budget ambient mention loses priority but still flows
   assert.equal(plain.reason, "room", "plain room chatter is not budgeted");
 });
 
-test("config: ear targets: claude-channel (default) and copilot-extension; copilot-sdk is reserved", () => {
+test("config: ear targets: claude-channel (default), copilot-extension and codex; copilot-sdk is reserved", () => {
   const ear = (target?: unknown) => ({
     botUserId: BOT,
     ears: {
@@ -406,9 +406,10 @@ test("config: ear targets: claude-channel (default) and copilot-extension; copil
     parseConfig(ear("copilot-extension")).ears.a?.target,
     "copilot-extension",
   );
+  assert.equal(parseConfig(ear("codex")).ears.a?.target, "codex");
   assert.throws(() => parseConfig(ear("copilot-sdk")), /reserved/u);
   assert.throws(
     () => parseConfig(ear("pager")),
-    /claude-channel or copilot-extension/u,
+    /claude-channel, copilot-extension or codex/u,
   );
 });
