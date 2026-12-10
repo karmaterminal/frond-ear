@@ -1617,6 +1617,80 @@ test("promise coverage: every hearing break leaves a hole: a socket close, a cra
   );
 });
 
+/**
+ * The first close's hearing write fails; `then` runs what comes next; returns the live rows
+ * that still claim a moment one minute into the dead span after that close (#209, #210).
+ */
+async function failedCloseThen(
+  then: (g: ReturnType<typeof generations>) => Promise<H>,
+): Promise<unknown[]> {
+  const g = generations(testConfig(), T - 10 * MINUTE);
+  try {
+    const anchor = early();
+    assert.equal(g.h.daemon.ingest(anchor), "inserted");
+    g.setHistory({ [ROOM]: [anchor] });
+    g.h.daemon.gatewayReady();
+    await settled();
+    g.h.timers.advance(10 * MINUTE);
+    const store = g.h.store as unknown as {
+      closeHearing: (...a: unknown[]) => number;
+    };
+    const real = store.closeHearing.bind(store);
+    let failOnce = true;
+    store.closeHearing = (...args: unknown[]) => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error("simulated store failure");
+      }
+      return real(...args);
+    };
+    const closedAt = g.h.clock.now();
+    assert.throws(() => gatewayClosed(g.h), /simulated store failure/);
+    g.setHistory({}); // nothing is read back from here on
+    const after = await then(g);
+    const dead = BigInt(sf(closedAt + MINUTE));
+    return after.store
+      .coverage("scribe", ROOM)
+      .filter(
+        (row) =>
+          row.kind === "live" &&
+          BigInt(row.from) <= dead &&
+          (row.through === null || BigInt(row.through) >= dead),
+      );
+  } finally {
+    g.dispose();
+  }
+}
+
+test("promise coverage: a close whose hearing write failed ends hearing at that close on every retry (#209, #210)", async () => {
+  // A fresh READY five minutes later, which replays nothing.
+  const ready = await failedCloseThen(async (g) => {
+    g.h.clock.value += 5 * MINUTE;
+    g.h.daemon.gatewayReady();
+    await settled();
+    return g.h;
+  });
+  // 🕯's case: a second close two minutes later succeeds, then READY.
+  const secondClose = await failedCloseThen(async (g) => {
+    g.h.clock.value += 2 * MINUTE;
+    gatewayClosed(g.h);
+    g.h.clock.value += 3 * MINUTE;
+    g.h.daemon.gatewayReady();
+    await settled();
+    return g.h;
+  });
+  // A stop five minutes later, with no session in between.
+  const stopped = await failedCloseThen(async (g) => {
+    g.h.clock.value += 5 * MINUTE;
+    return g.restart();
+  });
+  assert.deepEqual(
+    { ready, secondClose, stopped },
+    { ready: [], secondClose: [], stopped: [] },
+    "no live row may claim the span after the failed close",
+  );
+});
+
 // ---- admission: absence is proven only for the authors each proof's trust list kept ----
 
 const PEER_ABSENT = {

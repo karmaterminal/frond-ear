@@ -438,23 +438,37 @@ export class DiscordGateway {
    * that persists (e.g. storage trouble) does not hot-loop reconnects.
    */
   private reconnectAfterFailure(): void {
-    this.clearHeartbeat();
-    this.awaitingHeartbeatAck = false;
-    const socket = this.socket;
-    this.socket = undefined;
-    this.generation += 1;
-    socket?.close(4_000);
+    this.dropSocket();
     this.scheduleReconnect();
   }
 
   private reconnectNow(delayMs = 0): void {
+    this.dropSocket();
+    this.scheduleReconnect(delayMs);
+  }
+
+  /**
+   * Closes the current connection from our side. The generation moves first, so the
+   * socket's own close event is ignored when it lands: hearing must end here instead,
+   * or a later READY (which replays nothing) would close the old live row at its own
+   * time and claim the whole disconnected span as heard (#209).
+   */
+  private dropSocket(): void {
     this.clearHeartbeat();
     this.awaitingHeartbeatAck = false;
     const socket = this.socket;
     this.socket = undefined;
     this.generation += 1;
     socket?.close(4_000);
-    this.scheduleReconnect(delayMs);
+    if (socket) {
+      try {
+        this.options.onClosed?.();
+      } catch (error) {
+        this.options.logger.log("error", "gateway.closed_failed", {
+          reason: error instanceof Error ? error.name : "unknown",
+        });
+      }
+    }
   }
 
   private scheduleReconnect(delayMs?: number): void {
