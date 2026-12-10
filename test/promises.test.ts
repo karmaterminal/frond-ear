@@ -1617,12 +1617,13 @@ test("promise coverage: every hearing break leaves a hole: a socket close, a cra
   );
 });
 
-test("promise coverage: a close whose hearing write failed still ends hearing at the close, not at the next READY (#209)", async () => {
-  // The socket closes but ending its hearing fails (the store refused the write); five
-  // minutes pass with nothing delivered; a fresh READY comes up and replays nothing. That
-  // READY must close the stale row at the close, not at its own start, or the ledger
-  // claims the dead span as heard live. Today the READY's own tail still leaves a hole, so
-  // a verdict alone can't see this: read the ledger.
+/**
+ * The first close's hearing write fails; `then` runs what comes next; returns the live rows
+ * that still claim a moment one minute into the dead span after that close (#209, #210).
+ */
+async function failedCloseThen(
+  then: (g: ReturnType<typeof generations>) => Promise<H>,
+): Promise<unknown[]> {
   const g = generations(testConfig(), T - 10 * MINUTE);
   try {
     const anchor = early();
@@ -1645,12 +1646,10 @@ test("promise coverage: a close whose hearing write failed still ends hearing at
     };
     const closedAt = g.h.clock.now();
     assert.throws(() => gatewayClosed(g.h), /simulated store failure/);
-    g.setHistory({}); // the READY reads nothing back
-    g.h.clock.value += 5 * MINUTE;
-    g.h.daemon.gatewayReady();
-    await settled();
-    const dead = BigInt(sf(closedAt + MINUTE)); // a minute into the dead span
-    const claims = g.h.store
+    g.setHistory({}); // nothing is read back from here on
+    const after = await then(g);
+    const dead = BigInt(sf(closedAt + MINUTE));
+    return after.store
       .coverage("scribe", ROOM)
       .filter(
         (row) =>
@@ -1658,14 +1657,38 @@ test("promise coverage: a close whose hearing write failed still ends hearing at
           BigInt(row.from) <= dead &&
           (row.through === null || BigInt(row.through) >= dead),
       );
-    assert.deepEqual(
-      claims,
-      [],
-      "no live row may claim the span after the close",
-    );
   } finally {
     g.dispose();
   }
+}
+
+test("promise coverage: a close whose hearing write failed ends hearing at that close on every retry (#209, #210)", async () => {
+  // A fresh READY five minutes later, which replays nothing.
+  const ready = await failedCloseThen(async (g) => {
+    g.h.clock.value += 5 * MINUTE;
+    g.h.daemon.gatewayReady();
+    await settled();
+    return g.h;
+  });
+  // 🕯's case: a second close two minutes later succeeds, then READY.
+  const secondClose = await failedCloseThen(async (g) => {
+    g.h.clock.value += 2 * MINUTE;
+    gatewayClosed(g.h);
+    g.h.clock.value += 3 * MINUTE;
+    g.h.daemon.gatewayReady();
+    await settled();
+    return g.h;
+  });
+  // A stop five minutes later, with no session in between.
+  const stopped = await failedCloseThen(async (g) => {
+    g.h.clock.value += 5 * MINUTE;
+    return g.restart();
+  });
+  assert.deepEqual(
+    { ready, secondClose, stopped },
+    { ready: [], secondClose: [], stopped: [] },
+    "no live row may claim the span after the failed close",
+  );
 });
 
 // ---- admission: absence is proven only for the authors each proof's trust list kept ----

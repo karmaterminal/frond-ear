@@ -1663,7 +1663,7 @@ export class Daemon {
     // A new session is a new hearing, whether or not a close was seen first (an invalid
     // session re-identifies on the same socket): what came between is not proven heard.
     // Hearing still open after a close that failed to end it ends at that close (#209).
-    this.stopHearing(undefined, this.hearingEndedAt);
+    this.stopHearing();
     this.hearingEndedAt = undefined;
     const now = this.clock.now();
     this.hearingSince = now;
@@ -1716,10 +1716,12 @@ export class Daemon {
     }
   }
 
-  /** Ends live hearing (all of it, or the rows `which` picks) at now less the live tail. */
+  /** Ends live hearing (all of it, or the rows `which` picks) at `at` (default: the earliest unrecorded close, else now) less the live tail. */
   private stopHearing(
     which?: (row: { ear: string; chatId: string }) => boolean,
-    at: number = this.clock.now(),
+    // While a close is unrecorded, every retry (another close, a reroute, a shutdown, the
+    // next session's start) ends hearing at the earliest close, never later (🕯, #210).
+    at: number = this.hearingEndedAt ?? this.clock.now(),
   ): void {
     const through = (BigInt(snowflakeAt(at - LIVE_TAIL_MS)) - 1n).toString();
     this.store.closeHearing(through, which);
@@ -1736,11 +1738,10 @@ export class Daemon {
     this.hearingSince = undefined;
     // Once shutting down, shutdown has ended hearing, and the store may be closed already.
     if (!this.closing) {
-      const at = this.clock.now();
-      // Kept until the next session starts: if this close fails, that start ends the
-      // hearing here (#209). The earliest unrecorded close wins.
-      this.hearingEndedAt ??= at;
-      this.stopHearing(undefined, at);
+      // Kept until the next session starts, so if this close fails, any later retry ends
+      // the hearing here, not at its own time (#209). The earliest unrecorded close wins.
+      this.hearingEndedAt ??= this.clock.now();
+      this.stopHearing();
     }
   }
 
