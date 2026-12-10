@@ -481,3 +481,41 @@ test("letters pull: a session no letter event reaches gets its own letters with 
     h.dispose();
   }
 });
+
+test("letters pull: a hook that runs before the shim attaches still points at the pull, counts only (🕯 on #215, #212)", async () => {
+  let n = 0;
+  const h = harness(testConfig(), { nonce: () => `m${++n}` });
+  try {
+    const first = h.attach("scribe", { sessionId: SESSION });
+    await h.call(first, "leave_letter", {
+      reason: "before the patch reboot",
+      body: "secret-ish body text",
+    });
+    first.close();
+    // 🧭's order: the host restarts, SessionStart runs, and only then does the shim attach.
+    const hook = await release(h, { source: "resume", sessionId: SESSION });
+    assert.equal(hook.ok, true, hook.text);
+    assert.match(
+      hook.text,
+      /; 1 letter from this session waits: if no kind="letter" event reaches you after it attaches, call letters with pull: true for it and the nonce that settles it/u,
+    );
+    assert.doesNotMatch(hook.text, /secret-ish/u, "counts only, never text");
+    // Another session's hook is told nothing of it.
+    const other = await release(h, { source: "startup", sessionId: OTHER });
+    assert.doesNotMatch(other.text, /letter from this session/u);
+
+    const back = h.attach("scribe", { sessionId: SESSION });
+    // Say the armed release's event never reached it; the pull still settles.
+    const pulled = await h.call(back, "letters", { pull: true });
+    const nonce = /ack nonce "([^"]+)" settles it/u.exec(pulled.text)?.[1];
+    assert.ok(nonce, pulled.text);
+    assert.equal(
+      (await h.call(back, "ack", { nonce })).text,
+      "1 letter settled",
+    );
+    const after = await release(h, { source: "compact", sessionId: SESSION });
+    assert.doesNotMatch(after.text, /pull: true/u);
+  } finally {
+    h.dispose();
+  }
+});

@@ -787,6 +787,31 @@ export function releaseLetters(
 }
 
 /**
+ * How many letters `sessionId` left that are unsettled and unexpired: what a pull would hand
+ * it. Counts only, for the SessionStart hook's answer when no session holds the ear yet
+ * (#212, 🕯 on #215): the release that follows at attach goes out as events the hook
+ * never sees.
+ */
+export function pullableLetters(
+  store: EventStore,
+  ear: string,
+  sessionId: string | null,
+  now: number,
+): number {
+  if (sessionId === null) {
+    return 0;
+  }
+  return store
+    .letters(ear)
+    .filter(
+      (letter) =>
+        unsettled(letter) &&
+        letter.expiresAt > now &&
+        letter.sessionId === sessionId,
+    ).length;
+}
+
+/**
  * The pull behind the letters tool's pull: true (#212): this session's unsettled, unexpired
  * letters, rendered as a release renders them, under a fresh nonce recorded as a delivery,
  * so an ack of it settles them exactly as a pushed letter's does. For a session no channel
