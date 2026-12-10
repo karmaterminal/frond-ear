@@ -782,6 +782,60 @@ test("copilot letters: a replaced file's old rows give no pressure reading eithe
   );
 });
 
+test("copilot letters: a recent first-sight compaction copied to a new inode inside the slack gives neither a release nor a reading (🌻 on #217)", async (t) => {
+  const { events } = copilotHome(t);
+  const file = events("sess-a");
+  appendFileSync(file, complete("pre-attach", { postCompactionTokens: 1234 }));
+  const { compacted, readings } = await watched(t, file);
+
+  const next = `${file}.next`;
+  writeFileSync(next, readFileSync(file));
+  renameSync(next, file);
+  await quiet();
+  assert.equal(compacted.length, 0, "no release");
+  assert.equal(readings.length, 0, "no reading");
+
+  appendFileSync(file, complete("fresh", { postCompactionTokens: 4321 }));
+  await waitFor(() => compacted[0], "the fresh compaction");
+  await quiet();
+  assert.deepEqual(compacted, ["fresh"]);
+  assert.deepEqual(
+    readings.map((reading) => reading.tokens),
+    [4321],
+  );
+});
+
+test("copilot letters: a re-read that ends mid-row keeps its floor, so the old row's rest completes nothing (🕯 on #217)", async (t) => {
+  const { events } = copilotHome(t);
+  const file = events("sess-a");
+  const { compacted, readings } = await watched(t, file);
+  await new Promise((resolve) => setTimeout(resolve, POLL_MS * 4));
+
+  const hourAgo = new Date(Date.now() - 3_600_000).toISOString();
+  const old = `${JSON.stringify({
+    ...(JSON.parse(
+      complete("old-partial", { postCompactionTokens: 1234 }),
+    ) as object),
+    timestamp: hourAgo,
+  })}\n`;
+  const half = Math.floor(old.length / 2);
+  const next = `${file}.next`;
+  writeFileSync(
+    next,
+    row("session.start", { sessionId: "sess-a" }) + old.slice(0, half),
+  );
+  renameSync(next, file);
+  await quiet();
+  appendFileSync(file, old.slice(half));
+  await quiet();
+  assert.equal(compacted.length, 0, "the old row completes no release");
+  assert.equal(readings.length, 0, "nor a reading");
+
+  appendFileSync(file, complete("fresh"));
+  await waitFor(() => compacted[0], "a fresh compaction after it");
+  assert.deepEqual(compacted, ["fresh"]);
+});
+
 test("copilot letters: a same-inode rewrite right after a read can't pair its new prefix with the old offset (🌻 on #217)", async (t) => {
   const { events } = copilotHome(t);
   const file = events("sess-a");

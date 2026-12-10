@@ -357,15 +357,24 @@ export function watchCompactions(options) {
       }
       const row = parseRow(line);
       const attempt = appliedCompaction(row);
-      if (attempt !== null && !known.has(attempt)) {
+      // A compaction seen before, in this file or an earlier one, is a replay.
+      const replayed = attempt !== null && known.has(attempt);
+      if (attempt !== null && !replayed) {
         known.add(attempt);
         if (!history && (floor === null || stampedSince(row, floor))) {
           options.onCompacted(attempt);
         }
       }
-      // History, and a re-read file's rows from before the floor, carry no reading either:
-      // an old boundary would stand in for one a fresh attach left unknown (🕯 on #217).
-      if (history || (floor !== null && !stampedSince(row, floor))) continue;
+      // History, a replayed compaction, and a re-read file's rows from before the floor
+      // carry no reading either: an old boundary would stand in for one a fresh attach
+      // left unknown (🕯 and 🌻 on #217).
+      if (
+        history ||
+        replayed ||
+        (floor !== null && !stampedSince(row, floor))
+      ) {
+        continue;
+      }
       const reading = contextReading(row);
       if (reading !== null && !stopped) options.onReading?.(reading);
     }
@@ -444,8 +453,12 @@ export function watchCompactions(options) {
         skipping = false;
       }
       await readTo(handle, stat.size);
-      // Caught up with a re-read file: later rows are ordinary appends again.
-      if (floor !== null && offset >= stat.size) floor = null;
+      // Caught up with a re-read file, on a row boundary: later rows are ordinary appends
+      // again. Half a row still buffered (or an over-long one being skipped) keeps the
+      // floor, or its rest would complete an old row with nothing to judge it (🕯 on #217).
+      if (floor !== null && offset >= stat.size && buffer === "" && !skipping) {
+        floor = null;
+      }
       lastPollAt = pollAt;
     } catch (error) {
       const code = /** @type {{ code?: unknown }} */ (error).code;
