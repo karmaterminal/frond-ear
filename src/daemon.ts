@@ -2845,12 +2845,20 @@ export class Daemon {
     // attention now, before anything flushes, so a silence or mentions chosen after its push
     // holds it as it holds what comes in (#193).
     this.narrowWaiting(ear);
-    const nonce = this.config.ears[ear]?.attachCanary
-      ? (this.options.nonce ?? (() => randomBytes(6).toString("hex")))()
-      : null;
+    // No canary for a pull target (#177 X0): acking one pulled from inbox would certify a push
+    // that never happened.
+    const nonce =
+      this.config.ears[ear]?.attachCanary && this.hears(ear)
+        ? (this.options.nonce ?? (() => randomBytes(6).toString("hex")))()
+        : null;
     // A turn or doubt kept for this shim's spawn-time id still holds (#111).
     this.restoreTurn(client, ear);
-    const record = this.store.attachEar(ear, client.sessionId ?? null, nonce);
+    const record = this.store.attachEar(
+      ear,
+      client.sessionId ?? null,
+      nonce,
+      this.hears(ear),
+    );
     // Another holder's grants went in the attach's own transaction (#176).
     this.canticle?.grantsDiscarded(ear, record.discardedWakeGrants);
     // A reading belongs to the session that reported it; a new session starts with none.
@@ -8017,12 +8025,16 @@ export class Daemon {
   private delivery(
     name: string,
   ):
-    | { delivery: "confirmed" | "pending" | "detached" }
+    | { delivery: "confirmed" | "pending" | "detached" | "pull" }
     | { delivery: "unconfirmed"; hint: string } {
     const client = this.attached.get(name);
     const record = this.store.ear(name);
     if (!client || !record) {
       return { delivery: "detached" };
+    }
+    if (!this.hears(name)) {
+      // Nothing is pushed, so there is nothing to confirm (#177 X0).
+      return { delivery: "pull" };
     }
     if (record.registered) {
       return { delivery: "confirmed" };

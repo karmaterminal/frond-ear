@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { targetAdvice } from "../src/advice.ts";
+import { channelInstructions } from "../src/render.ts";
 import { parseConfig } from "../src/config.ts";
 import { TOOLS } from "../src/shim.ts";
 import {
@@ -194,4 +195,56 @@ test("codex: an attach pushes no notice (canary, digest); they wait for inbox", 
   } finally {
     h.dispose();
   }
+});
+
+test("codex: no attach canary exists to pull, so nothing certifies a push; ear_status says pull (🕯 on #219)", async () => {
+  const config = testConfig({
+    ears: {
+      scribe: {
+        target: "codex",
+        dms: true,
+        attachCanary: true,
+        channels: { [CHANNEL]: { mode: "mentions" } },
+      },
+    },
+  });
+  const h = harness(config, { nonce: "canary000001" });
+  try {
+    const shim = h.attach("scribe", { sessionId: SESSION });
+    h.timers.advance(120_000);
+    const inbox = await h.call(shim, "inbox", {});
+    assert.doesNotMatch(
+      inbox.text,
+      /canary000001|canary/iu,
+      "no canary to pull",
+    );
+    const acked = await h.call(shim, "ack", { nonce: "canary000001" });
+    assert.doesNotMatch(acked.text, /delivery confirmed/u);
+    const { ears } = h.daemon.status("scribe") as {
+      ears: Array<{ delivery: string; registered: boolean }>;
+    };
+    const status = ears[0]!;
+    assert.equal(status.delivery, "pull");
+    assert.equal(status.registered, false);
+    assert.doesNotMatch(inbox.text, /⚠️ frond-ear/u, "no unconfirmed warning");
+  } finally {
+    h.dispose();
+  }
+});
+
+test("codex: the attach instructions say read with inbox, never wait for <channel> pushes; claude-channel keeps its text (🕯 on #219)", () => {
+  const canticle = { canticle: { enabled: true } };
+  const codex = channelInstructions(codexConfig(), "scribe");
+  assert.match(codex, /Nothing is pushed to this session/u);
+  assert.match(codex, /call inbox/u);
+  assert.match(codex, /letters with pull: true/u);
+  assert.match(codex, /schedules with owed: true/u);
+  assert.doesNotMatch(
+    codex,
+    /<channel> events|batch_id, copied whole|reach you unasked/u,
+  );
+  const claude = channelInstructions(testConfig(), "scribe");
+  assert.match(claude, /<channel> events are notifications/u);
+  assert.match(claude, /batch_id, copied whole/u);
+  void canticle;
 });
