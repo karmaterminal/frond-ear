@@ -441,6 +441,94 @@ test("every socket close calls onClosed, so the daemon stops counting live heari
   store.close();
 });
 
+test("a connection the gateway drops itself also calls onClosed, so a later READY can't cover the gap (#209)", () => {
+  // reconnectNow/reconnectAfterFailure bump the generation before closing, so the
+  // socket's own close event is ignored: they must end hearing themselves. Otherwise
+  // a fresh READY (nothing replayed) would close the old live row at READY - tail and
+  // claim the whole disconnected span as heard (🕯 on #209).
+  const triggers: Array<{
+    name: string;
+    drop: (
+      gateway: DiscordGateway,
+      sockets: FakeSocket[],
+      timers: Array<{ callback: () => void; delay: number }>,
+    ) => void;
+    onMessage?: GatewayOptions["onMessage"];
+  }> = [
+    {
+      name: "op 7 reconnect",
+      drop: (g) => g.handlePayload({ op: 7, d: null }),
+    },
+    {
+      name: "op 9 resumable",
+      drop: (g) => g.handlePayload({ op: 9, d: true }),
+    },
+    {
+      name: "op 9 not resumable",
+      drop: (g) => g.handlePayload({ op: 9, d: false }),
+    },
+    {
+      name: "invalid hello",
+      drop: (g) => g.handlePayload({ op: 10, d: {} }),
+    },
+    {
+      name: "heartbeat ack timeout",
+      drop: (g, _sockets, timers) => {
+        g.handlePayload({ op: 10, d: { heartbeat_interval: 100 } });
+        timers.shift()?.callback();
+        timers.shift()?.callback();
+      },
+    },
+    {
+      name: "failed ingest",
+      drop: (_g, sockets) =>
+        sockets[0]?.emitMessage({
+          op: 0,
+          t: "MESSAGE_CREATE",
+          s: 21,
+          d: message(),
+        }),
+      onMessage: () => {
+        throw new Error("simulated persistence failure");
+      },
+    },
+  ];
+  for (const trigger of triggers) {
+    const store = new EventStore(":memory:", new FakeClock());
+    let closed = 0;
+    const { gateway, sockets, timers } = gatewayWith(store, {
+      onClosed: () => {
+        closed += 1;
+      },
+      ...(trigger.onMessage ? { onMessage: trigger.onMessage } : {}),
+    });
+    gateway.start();
+    trigger.drop(gateway, sockets, timers);
+    assert.equal(sockets[0]?.closed, true, `${trigger.name}: socket dropped`);
+    assert.equal(closed, 1, `${trigger.name}: onClosed once`);
+    // The dropped socket's own late close event must not count it twice.
+    sockets[0]?.emitClose(4_000);
+    assert.equal(closed, 1, `${trigger.name}: still once after the late close`);
+    gateway.stop();
+    store.close();
+  }
+});
+
+test("an onClosed that throws on a self-dropped connection still reconnects", () => {
+  const store = new EventStore(":memory:", new FakeClock());
+  const { gateway, sockets, timers } = gatewayWith(store, {
+    onClosed: () => {
+      throw new Error("store gone");
+    },
+  });
+  gateway.start();
+  assert.doesNotThrow(() => gateway.handlePayload({ op: 7, d: null }));
+  assert.equal(sockets[0]?.closed, true);
+  assert.equal(timers.length, 1, "a reconnect is still scheduled");
+  gateway.stop();
+  store.close();
+});
+
 test("an onClosed that throws on a socket close still reconnects, or stops on a fatal code (#209)", () => {
   for (const [code, fatal] of [
     [1_006, false],
