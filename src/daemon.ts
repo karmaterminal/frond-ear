@@ -224,6 +224,7 @@ import type {
   HeardRef,
   ReplyPart,
 } from "./store.ts";
+import type { ResumedFrom } from "./gateway.ts";
 import { isDateTime, timeText, type StoreReset } from "./store-recovery.ts";
 import { idleCompactForecast, letterReturn, targetCannot } from "./targets.ts";
 import type {
@@ -909,6 +910,32 @@ export class Daemon {
    * start, so a failed close can't let a fresh READY claim the gap as heard (#209).
    */
   private hearingEndedAt: number | undefined;
+  /**
+   * What a socket close left for a RESUME to bridge (#209): the Gateway session and durable
+   * sequence a resume will name, the close's end of hearing, the admission epoch and route
+   * generation then, and each open row's start. In memory only: a restart never bridges.
+   * Set at the first close while hearing was open; cleared by any READY or by the resume.
+   */
+  private resumeBridge:
+    | {
+        session: string;
+        sequence: number;
+        through: string;
+        epoch: number;
+        routes: number;
+        admissions: number;
+        from: Map<string, string>;
+      }
+    | undefined;
+  /** Bumped whenever what is routed changes: a bridge never spans that (#209). */
+  private routeGeneration = 0;
+  /**
+   * Bumped whenever the admission set changes, back and forth alike: an epoch id compared
+   * at the end can't see A → B → A, and replay heard under B may have refused an author
+   * A keeps (🕯 on #216).
+   */
+  private admissionGeneration = 0;
+  private lastAdmissionEpoch: number | undefined;
   /** When each (ear, configured channel) became routed in this process. */
   private readonly routedSince = new Map<string, number>();
   /** (ear, chat) keys whose live hearing is open: spares ingest a store read per message. */
@@ -1667,6 +1694,7 @@ export class Daemon {
     // Hearing still open after a close that failed to end it ends at that close (#209).
     this.stopHearing();
     this.hearingEndedAt = undefined;
+    this.resumeBridge = undefined;
     const now = this.clock.now();
     this.hearingSince = now;
     this.openHearing(now);
@@ -1737,13 +1765,51 @@ export class Daemon {
 
   /** The Gateway socket closed: nothing is heard live until the next READY or RESUMED. */
   public gatewayClosed(): void {
+    const wasHearing = this.hearingSince !== undefined;
     this.hearingSince = undefined;
     // Once shutting down, shutdown has ended hearing, and the store may be closed already.
     if (!this.closing) {
       // Kept until the next session starts, so if this close fails, any later retry ends
       // the hearing here, not at its own time (#209). The earliest unrecorded close wins.
       this.hearingEndedAt ??= this.clock.now();
+      if (wasHearing && this.resumeBridge === undefined) {
+        this.captureResumeBridge(this.hearingEndedAt);
+      }
       this.stopHearing();
+    }
+  }
+
+  /**
+   * Notes what a RESUME of this Gateway session could bridge (#209). Fails closed: if
+   * anything can't be read, nothing is captured and the hole stays.
+   */
+  private captureResumeBridge(at: number): void {
+    try {
+      const gateway = this.store.gatewayState();
+      if (gateway.sessionId === null || gateway.sequence === null) {
+        return;
+      }
+      const from = new Map<string, string>();
+      for (const row of this.store.openHearings()) {
+        const key = `${row.ear}\u0000${row.chatId}`;
+        if (this.hearingOpen.has(key)) {
+          from.set(key, row.from);
+        }
+      }
+      this.resumeBridge = {
+        session: gateway.sessionId,
+        sequence: gateway.sequence,
+        through: (BigInt(snowflakeAt(at - LIVE_TAIL_MS)) - 1n).toString(),
+        epoch: this.admissionEpoch(),
+        routes: this.routeGeneration,
+        admissions: this.admissionGeneration,
+        from,
+      };
+    } catch (error) {
+      this.resumeBridge = undefined;
+      this.logger.log("error", "hearing.resume_capture_failed", {
+        reason: error instanceof Error ? error.name : "unknown",
+      });
     }
   }
 
@@ -1759,6 +1825,7 @@ export class Daemon {
   /** After a config change: hearing ends for every chat no longer routed to the same ear. */
   private rerouteHearing(now: number): void {
     const routed = new Set<string>();
+    let changed = false;
     for (const [ear, config] of Object.entries(this.config.ears)) {
       for (const chatId of Object.keys(config.channels)) {
         if (this.hearingEar(chatId) === ear) {
@@ -1766,6 +1833,7 @@ export class Daemon {
           routed.add(key);
           if (!this.routedSince.has(key)) {
             this.routedSince.set(key, now);
+            changed = true;
           }
         }
       }
@@ -1773,12 +1841,24 @@ export class Daemon {
     for (const key of [...this.routedSince.keys()]) {
       if (!routed.has(key)) {
         this.routedSince.delete(key);
+        changed = true;
       }
+    }
+    // A bridge never spans a change of what is routed (#209): only an actual change counts.
+    if (changed) {
+      this.routeGeneration += 1;
     }
     this.stopHearing((row) => !routed.has(`${row.ear}\u0000${row.chatId}`));
     // The trust list decides whose messages are kept: open hearing heard under another
     // list is split here, so each row speaks only for the authors its list kept (#206).
     const epoch = this.admissionEpoch();
+    if (
+      this.lastAdmissionEpoch !== undefined &&
+      epoch !== this.lastAdmissionEpoch
+    ) {
+      this.admissionGeneration += 1;
+    }
+    this.lastAdmissionEpoch = epoch;
     const members = new Set(this.alwaysStoredSet());
     this.store.splitHearing(
       epoch,
@@ -1832,9 +1912,81 @@ export class Daemon {
    * The Gateway resumed its session, and Discord replayed what was missed. Only a read-back
    * left unfinished (the daemon stopped part-way through one) is still owed.
    */
-  public gatewayResumed(): void {
-    this.startHearing();
+  public gatewayResumed(
+    from: ResumedFrom = { sessionId: null, sequence: null },
+  ): void {
+    const bridge = this.resumeBridge;
+    this.resumeBridge = undefined;
+    const refused =
+      bridge === undefined
+        ? undefined
+        : this.closing
+          ? "closing"
+          : from.sessionId !== bridge.session
+            ? "session"
+            : from.sequence !== bridge.sequence
+              ? "sequence"
+              : this.routeGeneration !== bridge.routes
+                ? "route"
+                : this.admissionGeneration !== bridge.admissions ||
+                    this.admissionEpoch() !== bridge.epoch
+                  ? "epoch"
+                  : undefined;
+    if (bridge === undefined || refused !== undefined) {
+      if (refused !== undefined) {
+        this.logger.log("info", "hearing.resume_not_bridged", {
+          reason: refused,
+        });
+      }
+      this.startHearing();
+    } else {
+      this.bridgeResume(bridge);
+    }
     this.startCatchUp();
+  }
+
+  /**
+   * A terminal RESUMED of the very session and sequence a close left (#209): Discord has
+   * replayed, in order, every dispatch after that sequence, and each was admitted before the
+   * cursor moved, so what was created from the close until now was heard. Writes that span
+   * as live hearing named "resume", and opens hearing from now, in one transaction. A
+   * chat's span never starts before its own row did. If any of it fails, none of it is
+   * written: the throw makes RESUMED non-durable (the gateway fences) and the hole stays.
+   */
+  private bridgeResume(bridge: NonNullable<typeof this.resumeBridge>): void {
+    const now = this.clock.now();
+    const until = (BigInt(snowflakeAt(now)) - 1n).toString();
+    const after = BigInt(bridge.through) + 1n;
+    try {
+      this.store.atomically(() => {
+        this.stopHearing();
+        for (const [key, from] of bridge.from) {
+          const [ear = "", chatId = ""] = key.split("\u0000");
+          if (this.hearingEar(chatId) !== ear) {
+            continue;
+          }
+          const start = BigInt(from) > after ? BigInt(from) : after;
+          this.store.addCoverage(ear, chatId, {
+            from: start.toString(),
+            through: until,
+            source: "resume",
+            epochId: bridge.epoch,
+            kind: "live",
+          });
+        }
+        this.hearingSince = now;
+        this.openHearing(now);
+      });
+    } catch (error) {
+      // Rolled back: nothing of it holds, so nothing is open.
+      this.hearingSince = undefined;
+      this.hearingOpen.clear();
+      throw error;
+    }
+    this.hearingEndedAt = undefined;
+    this.logger.log("info", "hearing.resume_bridged", {
+      chats: bridge.from.size,
+    });
   }
 
   private startCatchUp(): void {

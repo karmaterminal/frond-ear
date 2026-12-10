@@ -1944,7 +1944,7 @@ export class EventStore {
       return;
     }
     const now = this.clock.now();
-    this.transaction(() => {
+    this.whole(() => {
       this.insertCoverage(ear, chatId, range, now);
       this.capCoverage(ear, chatId);
     });
@@ -2112,7 +2112,7 @@ export class EventStore {
     from: string,
     epochId: number,
   ): boolean {
-    return this.transaction(() => {
+    return this.whole(() => {
       const open = this.database
         .prepare(
           `SELECT 1 AS open FROM chat_coverage
@@ -2153,7 +2153,7 @@ export class EventStore {
     which?: (row: { ear: string; chatId: string }) => boolean,
   ): number {
     const now = this.clock.now();
-    return this.transaction(() => {
+    return this.whole(() => {
       let closed = 0;
       const rows = this.database
         .prepare(

@@ -557,3 +557,40 @@ test("an onClosed that throws on a socket close still reconnects, or stops on a 
     store.close();
   }
 });
+
+test("RESUMED hands onResumed the session and sequence its RESUME named; a failing onResumed fences and the cursor stays (#209, 🕯)", () => {
+  const store = new EventStore(":memory:", new FakeClock());
+  store.saveGatewayState({
+    sessionId: "kept",
+    sequence: 9,
+    resumeGatewayUrl: "wss://resume.example",
+  });
+  const seen: unknown[] = [];
+  let fail = true;
+  const { gateway, sockets, timers } = gatewayWith(store, {
+    onResumed: (from) => {
+      seen.push(from);
+      if (fail) {
+        fail = false;
+        throw new Error("simulated bridge failure");
+      }
+    },
+  });
+  gateway.start();
+  sockets[0]?.emitMessage({ op: 10, d: { heartbeat_interval: 60_000 } });
+  assert.ok(sockets[0]?.sent.some((payload) => payload.op === 6));
+  sockets[0]?.emitMessage({ op: 0, t: "RESUMED", s: 10, d: {} });
+  assert.deepEqual(seen, [{ sessionId: "kept", sequence: 9 }]);
+  assert.equal(gateway.status().lastError, "resumed_failed");
+  assert.equal(store.gatewayState().sequence, 9, "the cursor stays");
+  assert.equal(sockets[0]?.closeCode, 4_000, "the connection is dropped");
+  // The next connection resumes from the same place, and this time it holds.
+  timers.pop()?.callback(); // the reconnect (a heartbeat timer may sit before it)
+  sockets[1]?.emitMessage({ op: 10, d: { heartbeat_interval: 60_000 } });
+  assert.ok(sockets[1]?.sent.some((payload) => payload.op === 6));
+  sockets[1]?.emitMessage({ op: 0, t: "RESUMED", s: 10, d: {} });
+  assert.deepEqual(seen[1], { sessionId: "kept", sequence: 9 });
+  assert.equal(store.gatewayState().sequence, 10);
+  gateway.stop();
+  store.close();
+});
