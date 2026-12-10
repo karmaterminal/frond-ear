@@ -152,15 +152,29 @@ export function targetCan(target: EarTarget, capability: Capability): boolean {
   return targetCannot(target, capability) === null;
 }
 
-/** The tools a session on `target` is offered: `tools` without those it can't serve. */
-export function toolsForTarget<T extends { readonly name: string }>(
-  target: EarTarget,
-  tools: readonly T[],
-): T[] {
-  return tools.filter((tool) => {
-    const capability = TOOL_CAPABILITY[tool.name];
-    return capability === undefined || targetCan(target, capability);
-  });
+/**
+ * The tools a session on `target` is offered: `tools` without those it can't serve, and
+ * leave_letter's description saying how a letter comes back on this target, not on
+ * Claude Code (#201). The shared description names claude-channel's way back.
+ */
+export function toolsForTarget<
+  T extends { readonly name: string; readonly description?: string },
+>(target: EarTarget, tools: readonly T[]): T[] {
+  const claude = `(${letterReturn("claude-channel")})`;
+  const own = `(${letterReturn(target)})`;
+  return tools
+    .filter((tool) => {
+      const capability = TOOL_CAPABILITY[tool.name];
+      return capability === undefined || targetCan(target, capability);
+    })
+    .map((tool) =>
+      tool.name === "leave_letter" &&
+      own !== claude &&
+      typeof tool.description === "string" &&
+      tool.description.includes(claude)
+        ? { ...tool, description: tool.description.replace(claude, own) }
+        : tool,
+    );
 }
 
 /** Gated tools only claude-channel can serve; derived, kept for older readers. */
