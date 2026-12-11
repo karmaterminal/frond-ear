@@ -1,6 +1,7 @@
 // Claude Code channel shim: a deliberately small, dependency-free MCP stdio
 // server. Claude Code launches it; it relays daemon events as
 // `notifications/claude/channel` and proxies tool calls to the daemon.
+import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { Socket } from "node:net";
 import type { Readable, Writable } from "node:stream";
@@ -20,6 +21,24 @@ export const SUPPORTED_PROTOCOL_VERSIONS = [
 ] as const;
 
 export const SHIM_VERSION = "0.1.0";
+
+/**
+ * The session id a shim reports (#177 X0, 🕯 on #219). Claude Code sets
+ * CLAUDE_CODE_SESSION_ID. A host that sets none (Codex CLI) can ask with
+ * FROND_EAR_SESSION_ID=auto for one minted per shim process: a random UUID, so two
+ * sessions never share one. It lasts as long as the process, so a host that keeps its MCP
+ * server across a compaction keeps it there, and a restart is a new session. Any other
+ * value is ignored: a fixed id written into a config would be shared by every session
+ * that config starts.
+ */
+export function shimSessionId(env: NodeJS.ProcessEnv): string | undefined {
+  if (env.CLAUDE_CODE_SESSION_ID) {
+    return env.CLAUDE_CODE_SESSION_ID;
+  }
+  return env.FROND_EAR_SESSION_ID === "auto"
+    ? `auto-${randomUUID()}`
+    : undefined;
+}
 
 /**
  * This process's ancestor pids, nearest first, at most `limit` (#111). Claude Code spawns

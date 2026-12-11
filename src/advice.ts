@@ -101,7 +101,7 @@ export function targetAdvice(
       ? ` --env FROND_EAR_SOCKET=${shellWord(env.FROND_EAR_SOCKET)}`
       : "";
     return {
-      attach: `add the shim to Codex CLI: codex mcp add frond-ear --env FROND_EAR_EAR=${ear.name}${socketEnv} -- ${shellWord(process.execPath)} ${shellWord(CLI)} shim; then start codex in the project`,
+      attach: `add the shim to Codex CLI: codex mcp add frond-ear --env FROND_EAR_EAR=${ear.name} --env FROND_EAR_SESSION_ID=auto${socketEnv} -- ${shellWord(process.execPath)} ${shellWord(CLI)} shim; then start codex in the project`,
       deaf: `this ear's target is codex, which frond-ear pushes nothing (#177 X0): call inbox for messages and held notices, letters with pull: true after a compaction, and schedules with owed: true for wakes. Relaunching does not change that`,
     };
   }
