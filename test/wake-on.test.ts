@@ -105,11 +105,16 @@ async function call(
   tool: string,
   args: Record<string, unknown> = {},
 ) {
+  // Only answers that arrived after this call count, so an id equal to an earlier call's (the
+  // random part can collide, #125) never returns that call's answer.
   const before = shim.connection.results().length;
   const id = 50_000 + before + Math.floor(Math.random() * 10_000);
   await shim.send({ type: "call", id, tool, args });
   await drain();
-  const result = shim.connection.results().find((item) => item.id === id);
+  const result = shim.connection
+    .results()
+    .slice(before)
+    .find((item) => item.id === id);
   assert.ok(result, `no result for ${tool}`);
   return result;
 }
