@@ -225,6 +225,39 @@ test("wake_on: off unless the config turns it on, only the ear's allowed repos, 
   }
 });
 
+test("wake_on test helper (#125): two calls whose random ids collide still each get their own answer", async () => {
+  const fake = new FakeGithub();
+  const h = harness(config(), { githubFetch: fake.fetch });
+  const random = Math.random;
+  // The CI failure (#124's run 45392413271): the second call drew one less than the first, so
+  // `before + 1` and `random - 1` gave the same id, and `.find()` returned the first answer.
+  const draws = [0.5, 0.4999];
+  Math.random = () => draws.shift() ?? random();
+  try {
+    const shim = h.attach("scribe", { sessionId: A });
+    const first = await call(h, shim, "wake_on", {
+      source: "github",
+      repo: "karmaterminal/private-thing",
+      target: "pr",
+      number: 7,
+      on: "review",
+      note: "x",
+    });
+    assert.match(first.text, /not in this ear's github\.repos/u);
+    const second = await call(h, shim, "wake_on", {
+      source: "github",
+      repo: REPO,
+      number: 7,
+      on: "review",
+      note: "x",
+    });
+    assert.match(second.text, /target must be "pr", "issue" or "run"/u);
+  } finally {
+    Math.random = random;
+    h.dispose();
+  }
+});
+
 test("wake_on review: an existing review is the baseline, never a trigger, even after a restart; a new one fires once, quoted as untrusted evidence, and the watch retires", async () => {
   const fake = new FakeGithub();
   fake.routes.set(`${R}/pulls/7`, {
