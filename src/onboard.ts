@@ -603,7 +603,7 @@ interface StatusEar {
   target?: string;
   attached: boolean;
   registered: boolean;
-  delivery: "confirmed" | "pending" | "unconfirmed" | "detached";
+  delivery: "confirmed" | "pending" | "unconfirmed" | "detached" | "pull";
   hint?: string;
   sessionId: string | null;
   channels: Record<string, string>;
@@ -993,7 +993,7 @@ function earChecks(ear: StatusEar, env: NodeJS.ProcessEnv): Check[] {
       name: `ear ${ear.name}: target`,
       ok: false,
       required: false,
-      detail: `target ${String(ear.target)} is not supported by this doctor (claude-channel and copilot-extension are; copilot-sdk and claude-monitor are reserved, not built): no attach or delivery advice`,
+      detail: `target ${String(ear.target)} is not supported by this doctor (claude-channel, copilot-extension and codex are; copilot-sdk and claude-monitor are reserved, not built): no attach or delivery advice`,
     });
   }
   // Before the attach gate: a lane stuck at Copilot's launch dialog never attaches.
@@ -1004,7 +1004,15 @@ function earChecks(ear: StatusEar, env: NodeJS.ProcessEnv): Check[] {
   if (!ear.attached) {
     return checks;
   }
-  if (ear.registered) {
+  if (ear.delivery === "pull") {
+    checks.push({
+      name: `ear ${ear.name}: registered`,
+      ok: true,
+      required: false,
+      detail:
+        "pull target: frond-ear pushes this session nothing (#177 X0), so there is no delivery to confirm; it reads with inbox, letters pull and schedules owed",
+    });
+  } else if (ear.registered) {
     checks.push({
       name: `ear ${ear.name}: registered`,
       ok: true,

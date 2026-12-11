@@ -226,7 +226,12 @@ import type {
 } from "./store.ts";
 import type { ResumedFrom } from "./gateway.ts";
 import { isDateTime, timeText, type StoreReset } from "./store-recovery.ts";
-import { idleCompactForecast, letterReturn, targetCannot } from "./targets.ts";
+import {
+  idleCompactForecast,
+  letterReturn,
+  targetCannot,
+  targetHears,
+} from "./targets.ts";
 import type {
   BatchKind,
   Clock,
@@ -786,6 +791,10 @@ function replyFailure(
     : new Error(text);
 }
 
+/** What a pull target's session is told about its wakes (#177 X0, 🌻 on #219). */
+const PULL_WAKE_TEXT =
+  "This ear's target gets no push: call schedules with owed: true to read an owed wake and the nonce that settles it; ack that nonce.";
+
 export class Daemon {
   private config: Config;
   /** When the config in force was loaded: the daemon's start, or the reload that took it. */
@@ -1178,6 +1187,10 @@ export class Daemon {
     ear: string,
     notification: { content: string; meta: Record<string, string> },
   ): boolean {
+    if (!this.hears(ear)) {
+      // A pull target (#177 X0): held for inbox, never pushed.
+      return this.notify(ear, notification, () => false);
+    }
     const event = { type: "event", batchId: null, ...notification } as const;
     const taken = this.attached.get(ear)?.connection.send(event) ?? false;
     for (const tap of this.taps.get(ear) ?? []) {
@@ -1239,7 +1252,11 @@ export class Daemon {
     refs: readonly string[] = [],
   ): boolean {
     const kind = notification.meta.kind ?? "";
-    if (PIERCES_SILENCE.has(kind) || !this.silenced(ear, chats)) {
+    // A pull target hears no push (#177 X0): every notice waits in inbox, as a held one does.
+    if (
+      this.hears(ear) &&
+      (PIERCES_SILENCE.has(kind) || !this.silenced(ear, chats))
+    ) {
       return send(notification);
     }
     this.heldNotices.hold(
@@ -1272,7 +1289,8 @@ export class Daemon {
     notification: Notification,
   ): boolean {
     const client = this.attached.get(ear);
-    if (!client) {
+    // A pull target (#177 X0) takes no push: its records stay unoffered, for hear.
+    if (!client || !this.hears(ear)) {
       return false;
     }
     const token = this.pushToken(ear, client.attachGeneration, batchId);
@@ -2319,6 +2337,10 @@ export class Daemon {
           // start a turn under the keys. Its end ticks again.
           continue;
         }
+        if (!this.hears(ear)) {
+          // A pull target (#177 X0): nothing is taken as a batch, so it stays for inbox.
+          continue;
+        }
         for (const chatId of this.store.dueChats(ear, now)) {
           // Defence in depth: never flush a chat this ear no longer owns.
           if (this.earForChat(chatId) !== ear) {
@@ -2341,7 +2363,9 @@ export class Daemon {
     }
     let next: number | undefined;
     for (const ear of this.attached.keys()) {
-      if (this.deliveryHeld(ear)) {
+      // A pull ear's chats stay due forever, since nothing takes them (#177 X0): arming for
+      // them would fire the tick again at once, a hot loop.
+      if (this.deliveryHeld(ear) || !this.hears(ear)) {
         continue;
       }
       const due = this.store.nextDue(ear);
@@ -2825,12 +2849,20 @@ export class Daemon {
     // attention now, before anything flushes, so a silence or mentions chosen after its push
     // holds it as it holds what comes in (#193).
     this.narrowWaiting(ear);
-    const nonce = this.config.ears[ear]?.attachCanary
-      ? (this.options.nonce ?? (() => randomBytes(6).toString("hex")))()
-      : null;
+    // No canary for a pull target (#177 X0): acking one pulled from inbox would certify a push
+    // that never happened.
+    const nonce =
+      this.config.ears[ear]?.attachCanary && this.hears(ear)
+        ? (this.options.nonce ?? (() => randomBytes(6).toString("hex")))()
+        : null;
     // A turn or doubt kept for this shim's spawn-time id still holds (#111).
     this.restoreTurn(client, ear);
-    const record = this.store.attachEar(ear, client.sessionId ?? null, nonce);
+    const record = this.store.attachEar(
+      ear,
+      client.sessionId ?? null,
+      nonce,
+      this.hears(ear),
+    );
     // Another holder's grants went in the attach's own transaction (#176).
     this.canticle?.grantsDiscarded(ear, record.discardedWakeGrants);
     // A reading belongs to the session that reported it; a new session starts with none.
@@ -2861,6 +2893,7 @@ export class Daemon {
       ear,
       generation: record.generation,
       instructions: channelInstructions(this.config, ear),
+      target: this.config.ears[ear]?.target ?? "claude-channel",
     });
     // What the attach tells, each part as the session's attention says (#191).
     const send = (notice: Notification) =>
@@ -3922,6 +3955,17 @@ export class Daemon {
     return options.accountSwap?.(deps) ?? new AccountSwap(deps);
   }
 
+  /**
+   * Whether the daemon pushes anything to `ear`'s session (#177 X0). A pull target (Codex CLI
+   * today) is pushed nothing: its host can't take an event without starting a turn, so a push
+   * would be marked offered with no one to hear it. Its messages wait for inbox, its notices
+   * are held for inbox, its letters for letters pull, its wakes for schedules owed, and canticle
+   * records for hear.
+   */
+  private hears(ear: string): boolean {
+    return targetHears(this.config.ears[ear]?.target ?? "claude-channel");
+  }
+
   /** Whether the ear's Discord batches wait: an elective's keys or a swap's stop (#176, #181). */
   private deliveryHeld(ear: string): boolean {
     return this.typing.has(ear) || this.swapTyping.has(ear);
@@ -4186,6 +4230,28 @@ export class Daemon {
   }
 
   private deliverLetters(ear: string, client: Client, source: string): string {
+    if (!this.hears(ear)) {
+      // A pull target (#177 X0): nothing is released, so nothing is marked delivered that
+      // no one heard. The letters stay for letters pull: true, which hands each with its
+      // nonce as the tool's result.
+      const n =
+        client.sessionId === undefined
+          ? 0
+          : pullableLetters(
+              this.store,
+              ear,
+              client.sessionId,
+              this.clock.now(),
+            );
+      this.logger.log("info", "letters.not_pushed", {
+        ear,
+        source,
+        waiting: n,
+      });
+      return n === 0
+        ? `no letters for ear ${ear}`
+        : `${n === 1 ? "1 letter" : `${n} letters`} from this session wait${n === 1 ? "s" : ""}: this ear's target gets no push, so call letters with pull: true for ${n === 1 ? "it" : "them"} and the nonce that settles ${n === 1 ? "it" : "them"}`;
+    }
     const release = releaseLetters(
       this.store,
       ear,
@@ -4506,7 +4572,7 @@ export class Daemon {
       );
       this.deliverWakes(ear, { all: false, held: false });
       this.armWakes();
-      return `schedule ${id} set: ${what}; it already holds, so its wake was written at once and the watch retired. Ack the kind="wake" event's nonce to settle it.`;
+      return `schedule ${id} set: ${what}; it already holds, so its wake was written at once and the watch retired. ${this.hears(ear) ? 'Ack the kind="wake" event\'s nonce to settle it.' : PULL_WAKE_TEXT}`;
     }
     this.armWakes();
     return `schedule ${id} set: ${what}, polled every ${github.pollMs / 1_000} s with conditional requests until it fires once (then it retires) or expires ${iso(expiresAt)}. ${
@@ -4517,7 +4583,7 @@ export class Daemon {
           : first.target.kind === "run"
             ? `Bound to attempt ${first.target.attempt}: a rerun is another attempt.`
             : "A PR closed without merging fires it too."
-    } Its wake is owed to this session until you ack its nonce; a poll that keeps failing ends it with one wake saying so.`;
+    } Its wake is owed to this session until you ack its nonce; a poll that keeps failing ends it with one wake saying so.${this.hears(ear) ? "" : ` ${PULL_WAKE_TEXT}`}`;
   }
 
   private backOffGithub(now: number, retryAfterMs: number | undefined): number {
@@ -4765,7 +4831,8 @@ export class Daemon {
     options: { all: boolean; held: boolean },
   ): void {
     const client = this.attached.get(ear);
-    if (!client || this.config.paused || this.stopped) {
+    // A pull target (#177 X0): its wakes stay owed for schedules owed: true.
+    if (!client || this.config.paused || this.stopped || !this.hears(ear)) {
       return;
     }
     const now = this.clock.now();
@@ -4993,6 +5060,10 @@ export class Daemon {
     }
     if (!this.config.paused) {
       for (const [ear, session] of holders) {
+        // A pull ear's wakes are never re-pushed (#177 X0), so they arm no retry (🌻 on #219).
+        if (!this.hears(ear)) {
+          continue;
+        }
         for (const wake of this.store.wakes.owed(ear)) {
           if (wake.setter === session) {
             consider(repushAt(wake) ?? now);
@@ -5073,6 +5144,9 @@ export class Daemon {
       request.kind === "at"
         ? `due ${iso(request.firstDue)}`
         : `every ${request.periodMs! / 60_000} minutes from ${iso(request.firstDue)} (a fixed cadence: delivery and ack never shift it)`;
+    if (!this.hears(ear)) {
+      return `schedule ${id} set: ${when}; expires ${iso(request.expiresAt)}. When it comes due, frond-ear writes a wake owed to this session. ${PULL_WAKE_TEXT} Another session, after a /clear say, is told it exists, never shown it. The schedules tool lists, reads or cancels it.`;
+    }
     return `schedule ${id} set: ${when}; expires ${iso(request.expiresAt)}. When it comes due, frond-ear writes a wake owed to this session and pushes it as a kind="wake" event; it comes back (on every attach, and hourly while you hold the ear) until you ack that event's nonce. Ticks missed meanwhile come as one event. Another session, after a /clear say, is told it exists, never shown it. The schedules tool lists, reads or cancels it.`;
   }
 
@@ -6265,6 +6339,7 @@ export class Daemon {
           request,
           unchecked,
           letterReturn(this.config.ears[ear]?.target ?? "claude-channel"),
+          !this.hears(ear),
         );
       }
       case "letters": {
@@ -7963,12 +8038,16 @@ export class Daemon {
   private delivery(
     name: string,
   ):
-    | { delivery: "confirmed" | "pending" | "detached" }
+    | { delivery: "confirmed" | "pending" | "detached" | "pull" }
     | { delivery: "unconfirmed"; hint: string } {
     const client = this.attached.get(name);
     const record = this.store.ear(name);
     if (!client || !record) {
       return { delivery: "detached" };
+    }
+    if (!this.hears(name)) {
+      // Nothing is pushed, so there is nothing to confirm (#177 X0).
+      return { delivery: "pull" };
     }
     if (record.registered) {
       return { delivery: "confirmed" };

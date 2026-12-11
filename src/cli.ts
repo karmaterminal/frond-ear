@@ -75,7 +75,7 @@ import { HttpDiscordRest, RecordingRest } from "./rest.ts";
 import { runSend } from "./send.ts";
 import { runStatus } from "./status-cli.ts";
 import { listenTcp, listenUnix } from "./server.ts";
-import { ancestorPids, ChannelShim, TOOLS } from "./shim.ts";
+import { ancestorPids, ChannelShim, shimSessionId, TOOLS } from "./shim.ts";
 import { toolsForTarget } from "./targets.ts";
 import { EventStore } from "./store.ts";
 import { timeText } from "./store-recovery.ts";
@@ -503,7 +503,7 @@ function runShim(): void {
     output: process.stdout,
     connect: connectToDaemon(env),
     ear: env.FROND_EAR_EAR || undefined,
-    sessionId: env.CLAUDE_CODE_SESSION_ID || undefined,
+    sessionId: shimSessionId(env),
     hostPids: ancestorPids(),
     token: tcpTarget(env) ? tcpToken(env) : undefined,
   });

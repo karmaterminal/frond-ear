@@ -632,6 +632,8 @@ export function leaveLetter(
   request: LeaveRequest,
   copyUnchecked: string | null = null,
   comesBack: string = letterReturn("claude-channel"),
+  // A pull target (#177 X0, 🌻 on #219): no kind="letter" event ever comes.
+  pull = false,
 ): string {
   pruneLetters(store, ear, now);
   const pending = store
@@ -667,6 +669,9 @@ export function leaveLetter(
       ? ""
       : `, ${request.heard.length} heard reference${request.heard.length === 1 ? "" : "s"}`;
   const check = copyUnchecked === null ? "" : `; copy check: ${copyUnchecked}`;
+  if (pull) {
+    return `letter ${id} left (${request.bytes} bytes${refs}; expires ${iso(expiresAt)}${check}). Nothing is pushed to this session: ${comesBack}. letters pull: true hands it back with the nonce that settles it; ack that nonce. An unsettled letter stays for the next pull.`;
+  }
   return `letter ${id} left (${request.bytes} bytes${refs}; expires ${iso(expiresAt)}${check}). It comes back to this session as a kind="letter" event after its next compaction, ${comesBack}. Ack that event's nonce to settle it; an unsettled letter comes back after the following compaction too.`;
 }
 

@@ -4968,6 +4968,8 @@ export class EventStore {
     name: string,
     sessionId: string | null,
     canaryNonce: string | null,
+    // False for a pull target (#177 X0): with nothing pushed, no canary is no proof either.
+    confirmable = true,
   ): EarRecord & { discardedWakeGrants: CanticleWakeGrant[] } {
     return this.transaction(() => {
       const discardedWakeGrants = this.discardOtherHoldersGrants(
@@ -4986,7 +4988,7 @@ export class EventStore {
           name,
           this.clock.now(),
           sessionId,
-          canaryNonce === null ? 1 : 0,
+          canaryNonce === null && confirmable ? 1 : 0,
           canaryNonce,
         );
       return { ...(this.ear(name) as EarRecord), discardedWakeGrants };
