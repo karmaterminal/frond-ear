@@ -84,7 +84,9 @@ test("codex: the table says pull, no gated tools, and a letter comes back by let
     (tool) => tool.name === "leave_letter",
   );
   assert.ok(leave?.description?.includes(`(${letterReturn("codex")})`));
-  assert.doesNotMatch(leave?.description ?? "", /SessionStart/u);
+  // X2: Codex's own SessionStart hook prints it; never Claude's channel event.
+  assert.match(letterReturn("codex"), /release --hook/u);
+  assert.doesNotMatch(leave?.description ?? "", /channel event/u);
 });
 
 test("codex: a mention is never pushed or taken as a batch; inbox shows it", async () => {
@@ -114,7 +116,7 @@ test("codex control: the same mention on a claude-channel ear is pushed", () => 
   }
 });
 
-test("codex: a release delivers nothing and points to letters pull; the pull hands the letter", async () => {
+test("codex: a release prints the letter inline (X2), and a later pull hands it again under a fresh nonce", async () => {
   const h = harness(codexConfig(), { nonce: "n0nce0000001" });
   try {
     const shim = h.attach("scribe", { sessionId: SESSION });
@@ -133,8 +135,8 @@ test("codex: a release delivers nothing and points to letters pull; the pull han
     });
     const result = cli.connection.results().find((item) => item.id === 9_001);
     assert.ok(result);
-    assert.match(result.text, /1 letter from this session waits/u);
-    assert.match(result.text, /letters with pull: true/u);
+    assert.match(result.text, /the thread in flight/u);
+    assert.match(result.text, /n0nce0000001/u);
     assert.equal(shim.connection.events().length, 0, "no letter pushed");
     const pulled = await h.call(shim, "letters", { pull: true });
     assert.equal(pulled.ok, true, pulled.text);
@@ -404,7 +406,8 @@ test("codex, through the real shim and daemon: initialize gives the pull instruc
     const leave = mcp.tools.find((tool) => tool.name === "leave_letter");
     assert.ok(leave);
     assert.ok(leave.description.includes(`(${letterReturn("codex")})`));
-    assert.doesNotMatch(leave.description, /SessionStart/u);
+    // X2: the way back is Codex's own SessionStart hook output, never a channel event.
+    assert.match(leave.description, /SessionStart hook's output/u);
     // No description promises a push this target never gets (🌻 on #219).
     const described = (name: string) =>
       mcp.tools.find((tool) => tool.name === name)?.description ?? "";

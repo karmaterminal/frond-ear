@@ -3067,6 +3067,7 @@ export class Daemon {
     source?: string;
     sessionId?: string;
     hostPid?: number;
+    hookPids?: number[];
   }): { ok: boolean; text: string } {
     const ear = typeof message.ear === "string" ? message.ear : "";
     if (!this.config.ears[ear]) {
@@ -3111,7 +3112,20 @@ export class Daemon {
         text: `no session holds ear ${ear} yet; its letters release when one attaches within ${LETTER_LIMITS.armMs / 60_000} minutes${this.pullNote(ear, sessionId)}${this.owedNote(ear, sessionId)}`,
       };
     }
-    if (sessionId !== client.sessionId) {
+    if (
+      sessionId !== client.sessionId &&
+      this.pullHookOfHolder(ear, client, message.hookPids)
+    ) {
+      // A pull target's hook from the holder's own host process (#177 X2): Codex names its
+      // own thread id, the shim a minted one. The holder keeps its id, so its letters and
+      // wakes stay its own; nothing turns and nothing falls into doubt.
+      this.logger.log("info", "letters.pull_hook_tied", { ear, source });
+      // A tied hook is the holder's own, so a doubt an earlier untied hook left goes, exactly
+      // as when a hook names the holder's id (🌻 on #220); the holder keeps its minted id.
+      if (client.wakeDoubt) {
+        this.resolveWakeDoubt(client, ear, source);
+      }
+    } else if (sessionId !== client.sessionId) {
       const refusal = `ear ${ear} is held by ${client.sessionId ? `session ${client.sessionId.slice(0, 8)}` : "a session whose id frond-ear does not know"}, not ${sessionId.slice(0, 8)}; nothing released`;
       const heard = this.hookNamesSession(
         client,
@@ -3181,6 +3195,33 @@ export class Daemon {
    * A turn or a doubt is kept in the store, keyed by the id the shim says hello with, so
    * a reconnect or a daemon restart can't hand the old session back (🍃 on #114).
    */
+  /**
+   * Whether a pull target's SessionStart hook comes from the holding shim's own host process
+   * (#177 X2): the shim's parent, the Codex process that spawned it, is among the hook's
+   * ancestors. Only for a pull target: a pushed ear's hook ties by CLAUDE_PID (#111).
+   */
+  private pullHookOfHolder(
+    ear: string,
+    client: Client,
+    rawPids: unknown,
+  ): boolean {
+    if (this.hears(ear)) {
+      return false;
+    }
+    const host = client.hostPids?.[0];
+    const hook = pidList(Array.isArray(rawPids) ? rawPids : []) ?? [];
+    return host !== undefined && hook.includes(host);
+  }
+
+  /** The holder's own hook ran: its doubt and the record kept for it go, and its wakes come back. */
+  private resolveWakeDoubt(client: Client, ear: string, source: string): void {
+    delete client.wakeDoubt;
+    this.store.clearRuntimeState(`session.turn.${ear}`);
+    this.logger.log("info", "ear.wake_identity_known", { ear, source });
+    this.deliverWakes(ear, { all: true, held: false });
+    this.armWakes();
+  }
+
   private hookNamesSession(
     client: Client,
     ear: string,
@@ -3192,11 +3233,7 @@ export class Daemon {
     | { kind: "doubt"; text: string } {
     if (sessionId === client.sessionId) {
       if (client.wakeDoubt) {
-        delete client.wakeDoubt;
-        this.store.clearRuntimeState(`session.turn.${ear}`);
-        this.logger.log("info", "ear.wake_identity_known", { ear, source });
-        this.deliverWakes(ear, { all: true, held: false });
-        this.armWakes();
+        this.resolveWakeDoubt(client, ear, source);
       }
       return { kind: "same" };
     }
@@ -4231,26 +4268,35 @@ export class Daemon {
 
   private deliverLetters(ear: string, client: Client, source: string): string {
     if (!this.hears(ear)) {
-      // A pull target (#177 X0): nothing is released, so nothing is marked delivered that
-      // no one heard. The letters stay for letters pull: true, which hands each with its
-      // nonce as the tool's result.
-      const n =
-        client.sessionId === undefined
-          ? 0
-          : pullableLetters(
-              this.store,
-              ear,
-              client.sessionId,
-              this.clock.now(),
-            );
-      this.logger.log("info", "letters.not_pushed", {
+      // A pull target (#177 X2): nothing is pushed, but the SessionStart hook's own output
+      // reaches the model (Codex injects it after a compaction), so the release prints the
+      // holder's letters there, under a nonce recorded as their delivery, exactly as
+      // letters pull: true would. The owner is the holder's id, never the hook's.
+      if (client.sessionId === undefined) {
+        this.logger.log("info", "letters.not_pushed", {
+          ear,
+          source,
+          waiting: 0,
+        });
+        return `no letters for ear ${ear}`;
+      }
+      const n = pullableLetters(
+        this.store,
         ear,
-        source,
-        waiting: n,
-      });
-      return n === 0
-        ? `no letters for ear ${ear}`
-        : `${n === 1 ? "1 letter" : `${n} letters`} from this session wait${n === 1 ? "s" : ""}: this ear's target gets no push, so call letters with pull: true for ${n === 1 ? "it" : "them"} and the nonce that settles ${n === 1 ? "it" : "them"}`;
+        client.sessionId,
+        this.clock.now(),
+      );
+      this.logger.log("info", "letters.inline", { ear, source, letters: n });
+      if (n === 0) {
+        return `no letters for ear ${ear}`;
+      }
+      return pullLetters(
+        this.store,
+        ear,
+        client.sessionId,
+        this.clock.now(),
+        this.options.nonce ?? (() => randomBytes(6).toString("hex")),
+      );
     }
     const release = releaseLetters(
       this.store,

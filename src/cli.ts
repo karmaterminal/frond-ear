@@ -545,12 +545,14 @@ async function runRelease(argv: string[]): Promise<void> {
   const hook = values.hook === true;
   let source = values.source;
   let sessionId = values.session;
+  let transcriptPath: string | undefined;
   if (hook && !process.stdin.isTTY) {
     try {
       // Claude Code sends session_id, Copilot CLI sessionId (#92); either names it.
       const input = hookInput(await readStdin(64 * 1024));
       sessionId ??= input.sessionId;
       source ??= input.source;
+      transcriptPath = input.transcriptPath;
     } catch {
       // Unreadable stdin names no session, and the daemon releases nothing without one.
     }
@@ -559,6 +561,15 @@ async function runRelease(argv: string[]): Promise<void> {
   const hostPid = hook
     ? Number(process.env.CLAUDE_PID) || undefined
     : undefined;
+  // No CLAUDE_PID (a Codex hook, #177 X2): the hook's own ancestors, so the daemon can find
+  // the Codex process that spawned the holding shim among them. Only for a hook with a
+  // transcript: Codex's background memory-consolidation session runs its SessionStart hook
+  // under the same Codex process with `transcript_path: null` (🕯 on #220), and it must
+  // never be taken for the holder, or the holder's letters would go to a session no one reads.
+  const hookPids =
+    hook && hostPid === undefined && transcriptPath !== undefined
+      ? ancestorPids()
+      : [];
   try {
     if (!ear) {
       throw new Error("release needs --ear <name> (or FROND_EAR_EAR)");
@@ -572,6 +583,7 @@ async function runRelease(argv: string[]): Promise<void> {
         // Claude Code gives its hooks CLAUDE_PID: the daemon ties this hook to the shim
         // that process spawned, so a /clear's new session id reaches the ear (#111).
         ...(hostPid ? { hostPid } : {}),
+        ...(hookPids.length > 0 ? { hookPids } : {}),
       },
       process.env,
       5_000,

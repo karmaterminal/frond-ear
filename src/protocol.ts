@@ -52,6 +52,12 @@ export type ClientMessage =
       sessionId?: string;
       /** The hook's CLAUDE_PID: the Claude Code process whose session it names (#111). */
       hostPid?: number;
+      /**
+       * The hook's own ancestor pids, nearest first, sent when there is no CLAUDE_PID (#177
+       * X2). A pull target's hook (Codex) names its own thread id, not the shim's minted one:
+       * the daemon ties it to the holder only when the shim's parent is among these.
+       */
+      hookPids?: number[];
     }
   /**
    * A seat's PreCompact hook: the letters to carry into the summary (#102), and

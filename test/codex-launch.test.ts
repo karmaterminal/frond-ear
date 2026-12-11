@@ -161,3 +161,91 @@ test("shimSessionId: Claude's id wins; auto mints a fresh id per call; a fixed v
   assert.equal(shimSessionId({ FROND_EAR_SESSION_ID: "shared-id" }), undefined);
   assert.equal(shimSessionId({}), undefined);
 });
+
+/** `frond-ear release --hook` as Codex runs it: no CLAUDE_PID, this test process its parent. */
+async function codexHook(
+  socketPath: string,
+  input: Record<string, unknown>,
+): Promise<{ code: number | null; out: string }> {
+  // Both the shim and this hook are children of this test process, as both are of Codex.
+  const hook = spawn(
+    process.execPath,
+    [CLI, "release", "--ear", "scribe", "--hook"],
+    {
+      env: { PATH: process.env.PATH ?? "", FROND_EAR_SOCKET: socketPath },
+      stdio: ["pipe", "pipe", "pipe"],
+    },
+  );
+  let out = "";
+  hook.stdout.setEncoding("utf8");
+  hook.stdout.on("data", (chunk: string) => {
+    out += chunk;
+  });
+  hook.stdin.end(JSON.stringify(input));
+  const code = await new Promise<number | null>((resolve) =>
+    hook.on("close", resolve),
+  );
+  return { code, out };
+}
+
+async function withLetter(
+  run: (
+    socketPath: string,
+    codex: Awaited<ReturnType<typeof launch>>,
+  ) => Promise<void>,
+) {
+  const directory = mkdtempSync(join(tmpdir(), "frond-ear-codex-launch-"));
+  const socketPath = join(directory, "daemon.sock");
+  const codex = await launch(advisedEnv(socketPath), socketPath);
+  try {
+    const left = await codex.call("leave_letter", {
+      reason: "before the compaction",
+      body: "the thread in flight: X2 end to end",
+    });
+    assert.equal(left.isError, false, left.text);
+    await run(socketPath, codex);
+  } finally {
+    await codex.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+test("codex launch, X2: the interactive thread's release --hook (no CLAUDE_PID, Codex's own thread id, a transcript) prints the shim's letter inline", async () => {
+  await withLetter(async (socketPath) => {
+    const { code, out } = await codexHook(socketPath, {
+      session_id: "019b1c2d-3e4f-7a8b-9c0d-1e2f3a4b5c6d",
+      transcript_path:
+        "/tmp/codex-home/sessions/2026/12/11/rollout-019b1c2d.jsonl",
+      cwd: "/tmp/project",
+      hook_event_name: "SessionStart",
+      source: "compact",
+    });
+    assert.equal(code, 0, out);
+    assert.match(out, /the thread in flight: X2 end to end/u);
+    assert.match(out, /ack nonce "[^"]+" settles it/u);
+  });
+});
+
+test("codex launch, X2 control (🕯 on #220): Codex's background memory session (same process, transcript_path null) gets no letter, and it stays waiting", async () => {
+  await withLetter(async (socketPath, codex) => {
+    const { code, out } = await codexHook(socketPath, {
+      session_id: "019b1c2d-0000-7000-8000-00000000bead",
+      transcript_path: null,
+      cwd: "/tmp/codex-home",
+      hook_event_name: "SessionStart",
+      source: "startup",
+    });
+    assert.equal(code, 0, out);
+    assert.doesNotMatch(out, /the thread in flight/u);
+    assert.doesNotMatch(out, /ack nonce/u);
+    const status = await codex.call("ear_status", {});
+    const ear = (
+      JSON.parse(status.text) as {
+        ears: { sessionId?: string; letters: Record<string, number> }[];
+      }
+    ).ears[0];
+    assert.equal(ear?.letters.waiting, 1, "the letter still waits");
+    assert.equal(ear?.letters.deliveredUnsettled, 0, "nothing delivered");
+    assert.match(ear?.sessionId ?? "", /^auto-/u, "the holder keeps its id");
+  });
+});

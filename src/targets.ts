@@ -108,7 +108,7 @@ export const TARGET_CAPABILITIES: Readonly<
     events: "pull",
     letters: {
       via: "pull",
-      when: "when this session calls letters with pull: true after the compaction (Codex CLI gets no push yet, #177 X1/X2)",
+      when: "in the SessionStart hook's output after the compaction (frond-ear release --hook, #177 X2), or when this session calls letters with pull: true",
     },
     pressure: {
       from: "none",
@@ -202,7 +202,7 @@ export const PULL_DESCRIPTION_REWRITES: ReadonlyArray<
   [
     "leave_letter",
     'gives back to this same session as a kind="letter" channel event after its next compaction',
-    "keeps for this same session to read with letters pull: true after its next compaction",
+    "gives back to this same session in its SessionStart hook's output after its next compaction (or letters pull: true reads it)",
   ],
   [
     "schedule",
