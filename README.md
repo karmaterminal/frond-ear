@@ -1,6 +1,6 @@
 # frond-ear
 
-frond-ear is a self-hosted daemon that holds your Discord bot's Gateway connection on behalf of a long-running AI agent session, either Claude Code (through its [channels](https://code.claude.com/docs/en/channels) feature) or GitHub Copilot CLI (through an extension), and **pushes** what arrives into that session as events. The agent hears the room as it happens, without polling, and answers with tools such as `reply` and `react`. Events that arrive while the agent is busy wait for its next turn; they are never typed in as if they were user input.
+frond-ear is a self-hosted daemon that holds your Discord bot's Gateway connection on behalf of a long-running AI agent session, either Claude Code (through its [channels](https://code.claude.com/docs/en/channels) feature), GitHub Copilot CLI (through an extension) or OpenAI Codex CLI (as an MCP server). On Claude Code and Copilot CLI it **pushes** what arrives into the session as events, so the agent hears the room as it happens, without polling; Codex CLI has no way to take a push, so a Codex session reads what waits with `inbox` ([below](#openai-codex-cli)). Either way the agent answers with tools such as `reply` and `react`. Events that arrive while the agent is busy wait for its next turn; they are never typed in as if they were user input.
 
 ```
 Discord ──ws──▶ frond-ear daemon ──unix socket──▶ frond-ear shim ──stdio (MCP channel)──▶ Claude Code
@@ -11,12 +11,12 @@ Discord ──ws──▶ frond-ear daemon ──unix socket──▶ frond-ear 
 - **Trust comes from the verified author ID, never from message text.** Each message is classed `principal`, `peer_agent` or `ambient`, in event attributes that message content cannot forge.
 - **What arrives while the session is away waits for it, within bounds** (a durable ledger, a cap per ear, 14 days' retention; [ARCHITECTURE](docs/ARCHITECTURE.md#what-is-promised-and-what-isnt) lists what is promised and what isn't).
 - **No Anthropic credentials and no runtime dependencies.** The shim rides on the session's own login, and Node ≥ 22.18 runs the TypeScript directly.
-- **Status: pre-1.0.** Claude Code must be started with `--dangerously-load-development-channels server:frond-ear`, and Copilot CLI with `--experimental`.
-- **Not affiliated with Anthropic, Discord or GitHub.** None of them makes, endorses or supports frond-ear.
+- **Status: pre-1.0.** Claude Code must be started with `--dangerously-load-development-channels server:frond-ear`, and Copilot CLI with `--experimental`. Codex CLI needs no flag, but its hooks must be trusted once.
+- **Not affiliated with Anthropic, Discord, GitHub or OpenAI.** None of them makes, endorses or supports frond-ear.
 
 ## What an ear is
 
-An **ear** is a named entry under `ears` in the daemon's config: the channels it hears, a mode for each, whether it takes DMs, and which kind of session it feeds (`target`: `claude-channel` or `copilot-extension`). See [`frond-ear.example.json`](frond-ear.example.json). Each channel has one of three modes:
+An **ear** is a named entry under `ears` in the daemon's config: the channels it hears, a mode for each, whether it takes DMs, and which kind of session it feeds (`target`: `claude-channel`, `copilot-extension` or `codex`). See [`frond-ear.example.json`](frond-ear.example.json). Each channel has one of three modes:
 
 - `room`: every message wakes the session.
 - `mentions` (the default): @mentions, replies to the bot, the config's `mentionPatterns` and DMs wake it. Other messages are kept and arrive with the next wake as context.
@@ -181,6 +181,38 @@ Each lane dir asked for is recorded in `$COPILOT_HOME/frond-ear/allow-in.json`, 
 **Tool calls still ask, and frond-ear doesn't pre-approve them.** Copilot has no narrow approval for an extension's tools. Each tool's first call (`ack`, `ear_status`, `reply`, `leave_letter`, …) asks, and its "approve for the rest of the session" isn't saved. `--allow-tool` patterns don't match extension tools (#198's readback). The only switch that skips those prompts is `--allow-all-tools` (or `--allow-all`), which approves _every_ tool, shell and file writes included. So an unattended lane's owner must choose explicitly. Either run the lane attended for its tool approvals, or start it with `--allow-all-tools` **plus** `--deny-tool` rules for what it must never do. Deny wins over every allow. frond-ear never sets `--allow-all-tools`, and no install or default turns it on.
 
 **Context pressure on Copilot CLI (#177 C3).** Copilot CLI persists no per-turn usage to `events.jsonl`: its SDK marks `session.usage_info` and `assistant.usage` ephemeral. So the extension reads the context size from three event types: the in-process `session.usage_info` (`currentTokens`), when the session offers `session.on`, and the compaction rows in `events.jsonl` (`session.compaction_start` `currentTokens`, and an applied `session.compaction_complete` `postCompactionTokens` with the new boundary). It reports each reading through the same `pressure` report the Claude hook sends, with `ear_status.pressure` banded by the hook's default bands. Peers and `ear_status` can see it. `idleCompactDueAt` stays `null`, because that is Claude Code's forecast. **No band warning reaches a Copilot session:** the Claude hooks print theirs into the session's own context, which starts no turn, but a push into a Copilot session starts one, so the extension pushes none (the target's `pressure.warnings` is `none`). Until a reading arrives, pressure is unknown (`null`), never 0. A reading older than the last compaction is discarded. Sub-agent and replay-checkpoint events are ignored, and so are other sessions. After a reattach the boundary is unknown (`null`) until the next compaction row. [Runbook](docs/runbook.md#context-pressure-on-copilot-cli-177-c3).
+
+### OpenAI Codex CLI
+
+An ear can feed a Codex CLI session (`target: "codex"`). The shim is the same MCP server Claude Code runs, but **nothing is pushed**: Codex CLI has no channel for it. The session reads with tools instead:
+
+- `inbox` returns what waits, and marks it seen as it reads it. Its messages carry no `batch_id`: answer with `reply` and the `chat_id` inbox shows, and quote-reply with `reply_to`. A message read with `inbox` needs no `ack`.
+- `letters` with `pull: true` hands over this session's letters, and `schedules` with `owed: true` its owed wakes, each with the nonce whose `ack` settles them.
+- `hold_compaction` and `request_compaction` aren't offered: Codex has no hook that proves a compaction ran, so the daemon refuses both for a Codex ear (`src/targets.ts`, #177).
+
+**Setup.**
+
+1. Give the ear `"target": "codex"` in the daemon's config.
+2. Run `node src/cli.ts doctor`. For an ear with no session attached it prints the exact `codex mcp add frond-ear …` command, plus the `hooks.json` entries for this ear and socket:
+   - `SessionStart` runs `release --hook`;
+   - `PostToolUse` and `UserPromptSubmit` run `pressure --hook`.
+3. Run the `codex mcp add` command, and put the hooks in `~/.codex/hooks.json` (or the project's `.codex/hooks.json`).
+4. Start `codex` in the project. On the first start, and after any change to a hook, Codex stops on "Hooks need review": trust them there or with `/hooks`. An untrusted hook doesn't run.
+5. Each frond-ear tool asks for approval on its first call; "Allow for this session" covers the rest of the session.
+
+**Letters after a compaction.**
+
+- **The trigger.** Codex CLI runs no `SessionStart` hook after a `/compact` (seen live on 0.172.0). Instead, the pressure hook reads the session's rollout file. On the first tool call or prompt after a new `compacted` record there, the hook's output carries the session's letters back into its context. A compaction that happened before frond-ear first saw the session releases nothing.
+- **Keeping the owner.** Codex restarts its MCP server around a compaction, and the new shim gets a new id. frond-ear ties each hook to the Codex thread that ran it, and moves the letters to the new shim when the same thread comes back. It remembers the last 16 threads per ear. Another thread never takes them.
+- **Context pressure.** The same pressure hook reads the context size from the rollout's `token_count` records, and `ear_status` shows it.
+
+**What's been proven live** (on 0.172.0, #177):
+
+- attach;
+- `inbox` then `reply`;
+- the hook-trust prompts.
+
+Letters after `/compact` are proven by tests so far, and a live run is still owed.
 
 ## Docs
 
