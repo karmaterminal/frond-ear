@@ -98,7 +98,8 @@ const REF_SCHEMA = {
  * from the target capability table in targets.ts, which says why for each target (#177).
  */
 export { CLAUDE_ONLY_TOOLS } from "./targets.ts";
-import { letterReturn } from "./targets.ts";
+import { letterReturn, targetHears, toolsForTarget } from "./targets.ts";
+import type { EarTarget } from "./config.ts";
 
 export const TOOLS = [
   {
@@ -885,6 +886,12 @@ export class ChannelShim {
         return;
       case "detached":
         this.log(`ear detached: ${message.reason}`);
+        if (!this.pushes()) {
+          // A pull target gets no notification (#177 X0, 🌻 on #219): its next tool
+          // result says so instead.
+          this.detachedNote = detachedNotice(message.reason);
+          return;
+        }
         this.deliver({
           type: "event",
           batchId: null,
@@ -946,6 +953,27 @@ export class ChannelShim {
       });
       daemon.send({ type: "call", id, tool, args });
     });
+  }
+
+  /**
+   * The tools this session's target can use (#177 X0, 🌻 on #219): the welcome names the
+   * ear's target, and the same table the daemon refuses by trims the list and rewrites
+   * leave_letter's way back. Before any welcome, or for a target the shim doesn't know,
+   * the full Claude list, as before.
+   */
+  private detachedNote: string | undefined;
+
+  /** False for a pull target (codex), whose session is pushed nothing. */
+  private pushes(): boolean {
+    const target = this.welcome?.target;
+    return target === undefined || targetHears(target as EarTarget);
+  }
+
+  private tools(): ReadonlyArray<(typeof TOOLS)[number]> {
+    const target = this.welcome?.target;
+    return target === undefined || target === "claude-channel"
+      ? TOOLS
+      : toolsForTarget(target as EarTarget, TOOLS);
   }
 
   private waitForWelcome(ms: number): Promise<void> {
@@ -1051,7 +1079,7 @@ export class ChannelShim {
         this.respond(id, {});
         return;
       case "tools/list":
-        this.respond(id, { tools: TOOLS });
+        this.respond(id, { tools: this.tools() });
         return;
       case "tools/call": {
         const name = request.params?.name;
@@ -1069,8 +1097,16 @@ export class ChannelShim {
             ? (args as Record<string, unknown>)
             : {},
         );
+        const note = this.detachedNote;
+        this.detachedNote = undefined;
         this.respond(id, {
-          content: [{ type: "text", text: result.text }],
+          content: [
+            {
+              type: "text",
+              text:
+                note === undefined ? result.text : `${note}\n\n${result.text}`,
+            },
+          ],
           ...(result.ok ? {} : { isError: true }),
         });
         return;

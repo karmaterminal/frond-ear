@@ -121,6 +121,8 @@ export type DaemonMessage =
       ear?: string;
       generation?: number;
       instructions: string;
+      // The ear's target (#177 X0): the shim lists and serves only that target's tools.
+      target?: string;
       error?: string;
     }
   | {

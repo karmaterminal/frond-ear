@@ -791,6 +791,10 @@ function replyFailure(
     : new Error(text);
 }
 
+/** What a pull target's session is told about its wakes (#177 X0, 🌻 on #219). */
+const PULL_WAKE_TEXT =
+  "This ear's target gets no push: call schedules with owed: true to read an owed wake and the nonce that settles it; ack that nonce.";
+
 export class Daemon {
   private config: Config;
   /** When the config in force was loaded: the daemon's start, or the reload that took it. */
@@ -2889,6 +2893,7 @@ export class Daemon {
       ear,
       generation: record.generation,
       instructions: channelInstructions(this.config, ear),
+      target: this.config.ears[ear]?.target ?? "claude-channel",
     });
     // What the attach tells, each part as the session's attention says (#191).
     const send = (notice: Notification) =>
@@ -4567,7 +4572,7 @@ export class Daemon {
       );
       this.deliverWakes(ear, { all: false, held: false });
       this.armWakes();
-      return `schedule ${id} set: ${what}; it already holds, so its wake was written at once and the watch retired. Ack the kind="wake" event's nonce to settle it.`;
+      return `schedule ${id} set: ${what}; it already holds, so its wake was written at once and the watch retired. ${this.hears(ear) ? 'Ack the kind="wake" event\'s nonce to settle it.' : PULL_WAKE_TEXT}`;
     }
     this.armWakes();
     return `schedule ${id} set: ${what}, polled every ${github.pollMs / 1_000} s with conditional requests until it fires once (then it retires) or expires ${iso(expiresAt)}. ${
@@ -4578,7 +4583,7 @@ export class Daemon {
           : first.target.kind === "run"
             ? `Bound to attempt ${first.target.attempt}: a rerun is another attempt.`
             : "A PR closed without merging fires it too."
-    } Its wake is owed to this session until you ack its nonce; a poll that keeps failing ends it with one wake saying so.`;
+    } Its wake is owed to this session until you ack its nonce; a poll that keeps failing ends it with one wake saying so.${this.hears(ear) ? "" : ` ${PULL_WAKE_TEXT}`}`;
   }
 
   private backOffGithub(now: number, retryAfterMs: number | undefined): number {
@@ -5055,6 +5060,10 @@ export class Daemon {
     }
     if (!this.config.paused) {
       for (const [ear, session] of holders) {
+        // A pull ear's wakes are never re-pushed (#177 X0), so they arm no retry (🌻 on #219).
+        if (!this.hears(ear)) {
+          continue;
+        }
         for (const wake of this.store.wakes.owed(ear)) {
           if (wake.setter === session) {
             consider(repushAt(wake) ?? now);
@@ -5135,6 +5144,9 @@ export class Daemon {
       request.kind === "at"
         ? `due ${iso(request.firstDue)}`
         : `every ${request.periodMs! / 60_000} minutes from ${iso(request.firstDue)} (a fixed cadence: delivery and ack never shift it)`;
+    if (!this.hears(ear)) {
+      return `schedule ${id} set: ${when}; expires ${iso(request.expiresAt)}. When it comes due, frond-ear writes a wake owed to this session. ${PULL_WAKE_TEXT} Another session, after a /clear say, is told it exists, never shown it. The schedules tool lists, reads or cancels it.`;
+    }
     return `schedule ${id} set: ${when}; expires ${iso(request.expiresAt)}. When it comes due, frond-ear writes a wake owed to this session and pushes it as a kind="wake" event; it comes back (on every attach, and hourly while you hold the ear) until you ack that event's nonce. Ticks missed meanwhile come as one event. Another session, after a /clear say, is told it exists, never shown it. The schedules tool lists, reads or cancels it.`;
   }
 
@@ -6327,6 +6339,7 @@ export class Daemon {
           request,
           unchecked,
           letterReturn(this.config.ears[ear]?.target ?? "claude-channel"),
+          !this.hears(ear),
         );
       }
       case "letters": {

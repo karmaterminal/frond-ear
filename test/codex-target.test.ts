@@ -4,12 +4,18 @@
 // delivered that no one heard: messages wait for inbox, letters for letters pull, wakes for
 // schedules owed. A claude-channel ear in the same harness is the control.
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { connect } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import test from "node:test";
 
 import { targetAdvice } from "../src/advice.ts";
 import { channelInstructions } from "../src/render.ts";
 import { canticleDelivers, parseConfig } from "../src/config.ts";
-import { TOOLS } from "../src/shim.ts";
+import { listenUnix } from "../src/server.ts";
+import { ChannelShim, TOOLS } from "../src/shim.ts";
 import {
   letterReturn,
   targetCannot,
@@ -301,4 +307,185 @@ test("codex: the attach instructions say read with inbox, never wait for <channe
   const claude = channelInstructions(testConfig(), "scribe");
   assert.match(claude, /<channel> events are notifications/u);
   assert.match(claude, /batch_id, copied whole/u);
+});
+
+/**
+ * The real channel shim on a real Unix socket to the daemon, as Codex or Claude Code
+ * runs it (🌻 on #219): the MCP initialize and tools/list a session actually sees.
+ */
+async function mcpBoundary(config: ReturnType<typeof testConfig>) {
+  const directory = mkdtempSync(join(tmpdir(), "frond-ear-codex-mcp-"));
+  const socketPath = join(directory, "daemon.sock");
+  const h = harness(config);
+  const server = await listenUnix(h.daemon, socketPath);
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const answers = new Map<number, Record<string, unknown>>();
+  const notifications: Array<{ method: string }> = [];
+  let buffer = "";
+  output.setEncoding("utf8");
+  output.on("data", (chunk: string) => {
+    buffer += chunk;
+    for (let at = buffer.indexOf("\n"); at !== -1; at = buffer.indexOf("\n")) {
+      const line = JSON.parse(buffer.slice(0, at)) as {
+        id?: number;
+        result?: Record<string, unknown>;
+      };
+      buffer = buffer.slice(at + 1);
+      if (typeof line.id === "number" && line.result) {
+        answers.set(line.id, line.result);
+      } else if ((line as { method?: string }).method !== undefined) {
+        notifications.push(line as { method: string });
+      }
+    }
+  });
+  const shim = new ChannelShim({
+    input,
+    output,
+    connect: () => connect(socketPath),
+    ear: "scribe",
+    sessionId: SESSION,
+    log: () => undefined,
+  });
+  shim.start();
+  let id = 0;
+  const request = async (method: string, params: object) => {
+    const n = ++id;
+    input.write(
+      `${JSON.stringify({ jsonrpc: "2.0", id: n, method, params })}\n`,
+    );
+    const deadline = Date.now() + 5_000;
+    while (!answers.has(n)) {
+      if (Date.now() > deadline) {
+        throw new Error(`timed out waiting for ${method}`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    return answers.get(n)!;
+  };
+  const init = await request("initialize", {
+    protocolVersion: "2025-06-18",
+    capabilities: {},
+    clientInfo: { name: "test", version: "0" },
+  });
+  input.write(
+    `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`,
+  );
+  const list = await request("tools/list", {});
+  return {
+    h,
+    notifications,
+    instructions: String(init.instructions),
+    tools: list.tools as Array<{ name: string; description: string }>,
+    call: (name: string, args: Record<string, unknown>) =>
+      request("tools/call", { name, arguments: args }) as Promise<{
+        content?: Array<{ text: string }>;
+        isError?: boolean;
+      }>,
+    close: async () => {
+      shim.stop();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      h.dispose();
+      rmSync(directory, { recursive: true, force: true });
+    },
+  };
+}
+
+test("codex, through the real shim and daemon: initialize gives the pull instructions and tools/list leaves out the compaction tools and names letters pull as the way back (🌻 on #219)", async () => {
+  const mcp = await mcpBoundary(codexConfig());
+  try {
+    assert.match(mcp.instructions, /Nothing is pushed to this session/u);
+    const names = mcp.tools.map((tool) => tool.name);
+    assert.ok(!names.includes("hold_compaction"), "no hold_compaction");
+    assert.ok(!names.includes("request_compaction"), "no request_compaction");
+    assert.ok(names.includes("inbox") && names.includes("letters"));
+    const leave = mcp.tools.find((tool) => tool.name === "leave_letter");
+    assert.ok(leave);
+    assert.ok(leave.description.includes(`(${letterReturn("codex")})`));
+    assert.doesNotMatch(leave.description, /SessionStart/u);
+    // A call the list left out is still refused by the daemon's own per-target check.
+    const held = await mcp.call("hold_compaction", { reason: "x" });
+    assert.match(held.content?.[0]?.text ?? "", /codex/u);
+    assert.match(held.content?.[0]?.text ?? "", /#177/u);
+    assert.doesNotMatch(held.content?.[0]?.text ?? "", /^held/iu);
+  } finally {
+    await mcp.close();
+  }
+});
+
+test("codex control, through the real shim and daemon: claude-channel keeps the push instructions, both compaction tools and its SessionStart way back", async () => {
+  const mcp = await mcpBoundary(testConfig());
+  try {
+    assert.match(mcp.instructions, /<channel> events are notifications/u);
+    const names = mcp.tools.map((tool) => tool.name);
+    assert.ok(names.includes("hold_compaction"));
+    assert.ok(names.includes("request_compaction"));
+    assert.equal(names.length, TOOLS.length);
+    const leave = mcp.tools.find((tool) => tool.name === "leave_letter");
+    assert.ok(
+      leave?.description.includes(`(${letterReturn("claude-channel")})`),
+    );
+  } finally {
+    await mcp.close();
+  }
+});
+
+test("codex, through the real shim and daemon: schedule and leave_letter results name the pull, and a supersede pushes no notification but the next tool result says it (🌻 on #219)", async () => {
+  const mcp = await mcpBoundary(codexConfig());
+  try {
+    const set = await mcp.call("schedule", {
+      at: new Date(mcp.h.clock.now() + 600_000).toISOString(),
+      note: "check the build",
+    });
+    const setText = set.content?.[0]?.text ?? "";
+    assert.match(setText, /schedules with owed: true/u);
+    assert.doesNotMatch(setText, /pushes it|kind="wake" event/u);
+    const left = await mcp.call("leave_letter", {
+      reason: "before the compaction",
+      body: "the thread in flight",
+    });
+    const leftText = left.content?.[0]?.text ?? "";
+    assert.match(leftText, /letters pull: true/u);
+    assert.doesNotMatch(leftText, /kind="letter" event/u);
+
+    const before = mcp.notifications.length;
+    mcp.h.attach("scribe", {
+      sessionId: "bbbbbbbb-1111-2222-3333-444444444444",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(mcp.notifications.length, before, "no pushed detached notice");
+    const after = await mcp.call("inbox", {});
+    assert.ok(
+      (after.content?.[0]?.text ?? "").startsWith(
+        "frond-ear: this session no longer receives Discord events for its ear (superseded)",
+      ),
+      after.content?.[0]?.text,
+    );
+    const next = await mcp.call("ear_status", {});
+    assert.doesNotMatch(
+      next.content?.[0]?.text ?? "",
+      /no longer receives/u,
+      "said once",
+    );
+  } finally {
+    await mcp.close();
+  }
+});
+
+test("codex control, through the real shim and daemon: a claude-channel supersede pushes one detached notification", async () => {
+  const mcp = await mcpBoundary(testConfig());
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 3_500));
+    const before = mcp.notifications.length;
+    mcp.h.attach("scribe", {
+      sessionId: "bbbbbbbb-1111-2222-3333-444444444444",
+    });
+    const deadline = Date.now() + 3_000;
+    while (mcp.notifications.length === before && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.equal(mcp.notifications.length - before, 1);
+  } finally {
+    await mcp.close();
+  }
 });
