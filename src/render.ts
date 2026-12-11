@@ -384,8 +384,8 @@ export function instructionsLayout(
   ].join("\n\n");
   const guidance = pull
     ? [
-        "Your transcript does not reach Discord: answer with reply, naming the chat_id inbox shows. ack what you read and chose not to answer.",
-        "inbox marks what it shows seen as it reads it, so its messages carry no batch_id: leave batch_id out of reply, react, edit_message and ack, and quote-reply a message by passing its msg id as reply_to.",
+        "Your transcript does not reach Discord: answer with reply, naming the chat_id inbox shows.",
+        "inbox marks what it shows seen as it reads it, so its messages need no ack and carry no batch_id: leave batch_id out of reply, react and edit_message, and quote-reply a message by passing its msg id as reply_to.",
         'Nothing reaches you unless you ask: call inbox for messages and held notices (a detached notice among them means stop replying until you know who holds the ear), letters with pull: true after a compaction, and schedules with owed: true for wakes. ear_status shows delivery "pull": there is no push to confirm.',
       ].join("\n\n")
     : [
