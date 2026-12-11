@@ -315,9 +315,12 @@ test("codex: the attach instructions say read with inbox, never wait for <channe
 test("codex: the instructions say inbox gives no batch_id and to quote-reply with reply_to (the live run, #177)", () => {
   const codex = channelInstructions(codexConfig(), "scribe");
   assert.match(codex, /inbox marks what it shows seen as it reads it/u);
-  assert.match(
+  assert.match(codex, /leave batch_id out of reply, react and edit_message/u);
+  assert.match(codex, /need no ack/u);
+  assert.doesNotMatch(
     codex,
-    /leave batch_id out of reply, react, edit_message and ack/u,
+    /ack what you read/u,
+    "no contradiction with the ack tool (🌿 on #225)",
   );
   assert.match(codex, /reply_to/u);
   const claude = channelInstructions(testConfig(), "scribe");
