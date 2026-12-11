@@ -3120,6 +3120,11 @@ export class Daemon {
       // own thread id, the shim a minted one. The holder keeps its id, so its letters and
       // wakes stay its own; nothing turns and nothing falls into doubt.
       this.logger.log("info", "letters.pull_hook_tied", { ear, source });
+      // A tied hook is the holder's own, so a doubt an earlier untied hook left goes, exactly
+      // as when a hook names the holder's id (🌻 on #220); the holder keeps its minted id.
+      if (client.wakeDoubt) {
+        this.resolveWakeDoubt(client, ear, source);
+      }
     } else if (sessionId !== client.sessionId) {
       const refusal = `ear ${ear} is held by ${client.sessionId ? `session ${client.sessionId.slice(0, 8)}` : "a session whose id frond-ear does not know"}, not ${sessionId.slice(0, 8)}; nothing released`;
       const heard = this.hookNamesSession(
@@ -3208,6 +3213,15 @@ export class Daemon {
     return host !== undefined && hook.includes(host);
   }
 
+  /** The holder's own hook ran: its doubt and the record kept for it go, and its wakes come back. */
+  private resolveWakeDoubt(client: Client, ear: string, source: string): void {
+    delete client.wakeDoubt;
+    this.store.clearRuntimeState(`session.turn.${ear}`);
+    this.logger.log("info", "ear.wake_identity_known", { ear, source });
+    this.deliverWakes(ear, { all: true, held: false });
+    this.armWakes();
+  }
+
   private hookNamesSession(
     client: Client,
     ear: string,
@@ -3219,11 +3233,7 @@ export class Daemon {
     | { kind: "doubt"; text: string } {
     if (sessionId === client.sessionId) {
       if (client.wakeDoubt) {
-        delete client.wakeDoubt;
-        this.store.clearRuntimeState(`session.turn.${ear}`);
-        this.logger.log("info", "ear.wake_identity_known", { ear, source });
-        this.deliverWakes(ear, { all: true, held: false });
-        this.armWakes();
+        this.resolveWakeDoubt(client, ear, source);
       }
       return { kind: "same" };
     }

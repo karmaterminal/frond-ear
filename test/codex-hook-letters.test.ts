@@ -82,6 +82,9 @@ test("codex: the holder's own release prints the letter inline with the nonce th
   }
 });
 
+// hookPids reach the daemon only from a hook with a transcript: the CLI withholds them for
+// Codex's background memory session (transcript_path null, 🕯 on #220; the real-process
+// control is in codex-launch.test.ts).
 test("codex: a hook naming Codex's own thread id, under the shim's Codex process, gets the holder's letter", async () => {
   const { h, shim, release } = await leftLetter("codex");
   try {
@@ -161,6 +164,34 @@ test("codex control: hookPids never tie a claude-channel ear's hook (its tie is 
       .events()
       .filter((event) => /the thread in flight: X2/u.test(event.content));
     assert.equal(pushed.length, 0);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("codex: a tied hook clears a doubt an earlier untied hook left, and the holder keeps its minted id (🌻 on #220)", async () => {
+  const { h, shim, release } = await leftLetter("codex");
+  try {
+    const untied = await release({ sessionId: CODEX_THREAD });
+    assert.equal(untied.ok, false, untied.text);
+    const refused = await h.call(shim, "schedule", {
+      every: "1h",
+      note: "the hourly sweep",
+    });
+    assert.equal(refused.ok, false, "in doubt: schedule refuses");
+    const tied = await release({
+      sessionId: CODEX_THREAD,
+      hookPids: [5150, CODEX_PID, 4000, 1200],
+    });
+    assert.equal(tied.ok, true, tied.text);
+    assert.match(tied.text, /the thread in flight: X2/u);
+    const set = await h.call(shim, "schedule", {
+      every: "1h",
+      note: "the hourly sweep",
+    });
+    assert.equal(set.ok, true, set.text);
+    const after = await status(h, shim);
+    assert.equal(after.ears[0]?.sessionId, MINTED);
   } finally {
     h.dispose();
   }
