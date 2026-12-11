@@ -1,7 +1,7 @@
 # Working in frond-ear
 
-frond-ear is a self-hosted Discord Gateway daemon plus a Claude Code channel shim
-and a Copilot CLI extension. Read [CLAUDE.md](CLAUDE.md) for the current stack,
+frond-ear is a self-hosted Discord Gateway daemon with a Claude Code channel shim,
+a pull-only Codex CLI MCP target, and a Copilot CLI extension. Read [CLAUDE.md](CLAUDE.md) for the current stack,
 commands, and protocol invariants; those rules apply to every code agent, not
 only Claude Code.
 
@@ -23,10 +23,15 @@ only Claude Code.
 - Run the narrow test for the behavior changed, then `pnpm check` before a PR.
   This includes formatting, types, tests, and the HEAD credential scan.
 - For install, attach, or delivery changes, check the actual CLI output and
-  one session-facing route (Claude channel or Copilot extension). A passing
+  the affected session-facing route (Claude channel, Codex MCP tools, or Copilot extension). A passing
   helper test alone does not prove that events reach an agent.
+- Do not generalize a target's delivery semantics to the others. Codex gets no
+  pushed messages or attach event: it reads `inbox`, pulls letters and owed wakes,
+  and an inbox read needs no `batch_id` or ack. Claude and Copilot have pushed
+  deliveries with different hook and acknowledgement behavior.
 - If the README or onboarding commands change, keep their config/token paths,
-  ear name, MCP registration, and launch flags consistent with `init` output.
+  ear name, MCP registration, hooks, and launch flags consistent with `init` or
+  `doctor` output. Document live limits as limits, not as simulated proof.
 - Separate simulated proofs from live Discord, restart, or deployment claims.
   Name the exact revision and the environment each receipt covers.
 
