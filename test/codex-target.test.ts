@@ -525,6 +525,53 @@ test("codex control, through the real shim and daemon: a claude-channel supersed
   }
 });
 
+test("codex, through the real shim and daemon: tools/list tells reply, react and ack that inbox gives no batch_id, and the batch_id property says so; claude keeps its text (🕯 on #225)", async () => {
+  type Listed = {
+    name: string;
+    description: string;
+    inputSchema?: { properties?: Record<string, { description?: string }> };
+  };
+  const batchText = (tools: Listed[], name: string) =>
+    tools.find((tool) => tool.name === name)?.inputSchema?.properties?.batch_id
+      ?.description ?? "";
+  const described = (tools: Listed[], name: string) =>
+    tools.find((tool) => tool.name === name)?.description ?? "";
+  const codex = await mcpBoundary(codexConfig());
+  try {
+    const tools = codex.tools as Listed[];
+    for (const name of ["reply", "react", "ack"]) {
+      assert.doesNotMatch(
+        described(tools, name),
+        /the event's batch_id|chat_id and batch_id/u,
+        `${name} asks for no event batch_id`,
+      );
+      assert.match(described(tools, name), /inbox/u, `${name} names inbox`);
+    }
+    assert.match(described(tools, "reply"), /reply_to/u);
+    for (const name of ["reply", "react", "ack", "fetch_messages"]) {
+      assert.match(
+        batchText(tools, name),
+        /Leave this out for a message read with inbox/u,
+      );
+      assert.doesNotMatch(batchText(tools, name), /<channel> event/u);
+    }
+  } finally {
+    await codex.close();
+  }
+  const claude = await mcpBoundary(testConfig());
+  try {
+    const tools = claude.tools as Listed[];
+    assert.match(
+      described(tools, "reply"),
+      /Pass the event's chat_id and batch_id/u,
+    );
+    assert.match(batchText(tools, "reply"), /batch_id of the <channel> event/u);
+    assert.doesNotMatch(batchText(tools, "reply"), /inbox/u);
+  } finally {
+    await claude.close();
+  }
+});
+
 test("codex: every pull rewrite matches its tool's description exactly once", () => {
   for (const [name, from] of PULL_DESCRIPTION_REWRITES) {
     const description =
