@@ -3120,6 +3120,7 @@ export class Daemon {
       // own thread id, the shim a minted one. The holder keeps its id, so its letters and
       // wakes stay its own; nothing turns and nothing falls into doubt.
       this.logger.log("info", "letters.pull_hook_tied", { ear, source });
+      this.tiePullThread(ear, client, sessionId);
       // A tied hook is the holder's own, so a doubt an earlier untied hook left goes, exactly
       // as when a hook names the holder's id (🌻 on #220); the holder keeps its minted id.
       if (client.wakeDoubt) {
@@ -3211,6 +3212,103 @@ export class Daemon {
     const host = client.hostPids?.[0];
     const hook = pidList(Array.isArray(rawPids) ? rawPids : []) ?? [];
     return host !== undefined && hook.includes(host);
+  }
+
+  /**
+   * A tied pull hook named its host's thread (#177 X2). Codex restarts its MCP server
+   * around a compaction and the new shim mints a new id, so the thread is the identity
+   * that lasts: when the same thread is tied to a new holder of this ear, the letters
+   * the earlier holder left move to the new one. Called only after pullHookOfHolder proved
+   * the hook comes from the holder's own host process; a different thread moves nothing.
+   */
+  private tiePullThread(ear: string, client: Client, threadId: string): void {
+    const holder = client.sessionId;
+    if (holder === undefined) {
+      return;
+    }
+    const key = `pull.thread.${ear}`;
+    let previous: { threadId?: unknown; holderId?: unknown } = {};
+    try {
+      previous = JSON.parse(
+        this.store.runtimeState(key) ?? "{}",
+      ) as typeof previous;
+    } catch {
+      previous = {};
+    }
+    if (
+      previous.threadId === threadId &&
+      typeof previous.holderId === "string" &&
+      previous.holderId !== holder
+    ) {
+      const moved = this.store.reownLetters(
+        ear,
+        previous.holderId,
+        holder,
+        this.clock.now(),
+      );
+      this.logger.log("info", "letters.pull_reowned", { ear, moved });
+    }
+    if (previous.threadId !== threadId || previous.holderId !== holder) {
+      this.store.setRuntimeState(
+        key,
+        JSON.stringify({ threadId, holderId: holder }),
+      );
+    }
+  }
+
+  /**
+   * A pull target's letters after a compaction (#177 X2). Codex runs no SessionStart hook
+   * after a manual /compact (live on 0.172.0), but its rollout records the compaction, and
+   * the pressure hook reports that boundary on the next tool call or prompt. The first new
+   * boundary a thread reports releases the holder's letters into that hook's output, which
+   * Codex adds to the context, as a SessionStart release would. The first boundary seen for
+   * a thread only records it: a compaction from before this daemon looked releases nothing. A thread that reported no
+   * boundary yet (null) and then reports one has compacted, so that one releases.
+   */
+  private compactionMarkRelease(
+    ear: string,
+    client: Client,
+    threadId: string,
+    boundary: string | null,
+  ): string | undefined {
+    if (client.sessionId === undefined) {
+      return undefined;
+    }
+    const key = `pull.boundary.${ear}`;
+    let previous: { threadId?: unknown; boundary?: unknown } = {};
+    try {
+      previous = JSON.parse(
+        this.store.runtimeState(key) ?? "{}",
+      ) as typeof previous;
+    } catch {
+      previous = {};
+    }
+    if (previous.threadId === threadId && previous.boundary === boundary) {
+      return undefined;
+    }
+    this.store.setRuntimeState(key, JSON.stringify({ threadId, boundary }));
+    // A thread first seen, or seen with no compaction yet (null), has nothing to release:
+    // only a boundary that replaces one this thread already reported is a new compaction.
+    if (previous.threadId !== threadId || boundary === null) {
+      return undefined;
+    }
+    const now = this.clock.now();
+    const n = pullableLetters(this.store, ear, client.sessionId, now);
+    this.logger.log("info", "letters.inline", {
+      ear,
+      source: "compaction-mark",
+      letters: n,
+    });
+    if (n === 0) {
+      return undefined;
+    }
+    return pullLetters(
+      this.store,
+      ear,
+      client.sessionId,
+      now,
+      this.options.nonce ?? (() => randomBytes(6).toString("hex")),
+    );
   }
 
   /** The holder's own hook ran: its doubt and the record kept for it go, and its wakes come back. */
@@ -3365,6 +3463,7 @@ export class Daemon {
       };
     }
     const client = this.attached.get(ear);
+    let pullThread: string | undefined;
     // A pull target's hook from the holder's own host process (#177 X3, as a release in
     // X2): Codex names its thread id, the shim holds a minted one. The reading is the
     // holder's, kept under the holder's id, and the hook is proof the holder is there.
@@ -3374,6 +3473,8 @@ export class Daemon {
       this.pullHookOfHolder(ear, client, message.hookPids)
     ) {
       this.logger.log("info", "pressure.pull_hook_tied", { ear });
+      this.tiePullThread(ear, client, sessionId);
+      pullThread = sessionId;
       sessionId = client.sessionId;
       if (client.wakeDoubt) {
         this.resolveWakeDoubt(client, ear, "pressure");
@@ -3485,16 +3586,32 @@ export class Daemon {
         this.endHold(ear, "expired");
       }
     }
+    const turn =
+      message.event === "PostToolUse" || message.event === "UserPromptSubmit";
+    const letters =
+      pullThread !== undefined && turn && client
+        ? this.compactionMarkRelease(
+            ear,
+            client,
+            pullThread,
+            boundary as string | null,
+          )
+        : undefined;
     const owed = this.holdNotices.get(ear);
-    if (
-      owed?.sessionId === sessionId &&
-      (message.event === "PostToolUse" || message.event === "UserPromptSubmit")
-    ) {
+    if (owed?.sessionId === sessionId && turn) {
       this.holdNotices.delete(ear);
       return {
         ok: true,
         text: `pressure kept for ear ${ear}`,
-        notice: owed.text,
+        notice:
+          letters === undefined ? owed.text : `${owed.text}\n\n${letters}`,
+      };
+    }
+    if (letters !== undefined) {
+      return {
+        ok: true,
+        text: `pressure kept for ear ${ear}`,
+        notice: letters,
       };
     }
     return { ok: true, text: `pressure kept for ear ${ear}` };
