@@ -154,13 +154,20 @@ Two things `doctor` deliberately does not do:
   registration by reading `.claude/settings.local.json` or `.mcp.json`, never by running those.
 - **It does not treat `registered: false` as proof of deafness.** Two things set `registered`: the canary ack,
   and acting on a pushed `batch_id`. Since [#30](https://github.com/karmaterminal/frond-ear/pull/30),
-  using the id exactly as a `<channel>` element shows it (`N-<token>`) proves delivery, while an id read from `tap` or `inbox` marks the
-  batch seen but proves nothing. A session that has only acted on such ids stays `registered: false`
-  by design. Codex has no pushed canary or batch, so its `registered: false` is expected even
-  when `attached` and usable; check `delivery: pull` and `inbox`. If events really do not arrive, the usual cause for a Claude Code ear is a launch without the
+  using the id exactly as a `<channel>` element shows it (`N-<token>`) proves delivery. A batch id from `tap` can be used by the holder to mark that batch seen, but proves no push arrived. `inbox` returns message ids, **not** batch ids: a holder's read marks the returned messages seen, while a nonholder's read is read-only. Neither read confirms pushed delivery. Codex has no pushed canary or batch, so its `registered: false` is expected even
+  when `attached` and usable; check `delivery: pull` and `inbox`. To quote-reply to an inbox message, pass its message snowflake as `reply_to` and omit `batch_id`; the read itself needs no `ack`. A letter or owed wake instead has its own nonce to acknowledge. If events really do not arrive, the usual cause for a Claude Code ear is a launch without the
   development-channel flag; for a Copilot ear, an extension not installed for that ear (or not
   reinstalled after an upgrade), Copilot started without `--experimental`, or a push Copilot
   refused, which the extension logs in the session as `frond-ear: could not deliver batch`.
+
+For a direct inbox reply, use the returned message's chat and message id, not a batch id:
+
+```text
+inbox({}) → message in chat_id C with msg id M (already seen by the holder)
+reply({ chat_id: C, text: "Thanks", reply_to: M })
+```
+
+Leave `batch_id` out. A nonholder's `inbox` read does not mark the message seen.
 
 ## 6. Agent onboarding
 

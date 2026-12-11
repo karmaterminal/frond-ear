@@ -85,7 +85,7 @@ new place each save. Like a read-back report, it is about the ear itself, so it 
 | `limits`      | Per-message and per-notification size caps, the per-ear pending cap, retention time, and how much is read back after an outage too long for Discord to resume the session: `catchUpMessages` per chat (50; 0 turns it off) in the `catchUpChats` most recently active chats (25). `maxAttachmentBytes` caps one `fetch_attachment` download (8 MiB); `maxSendFileBytes` caps the files one `reply` carries, in total (10 MiB, Discord's own limit for a bot without a boosted server). |
 | `paused`      | Kill switch. Messages are still ingested, but nothing is pushed.                                                                                                                                                                                                                                                                                                                                                                                                                       |
 
-Changes to the config take effect without a restart.
+Most config changes take effect without a restart. Canticle's source and `tune` are exceptions: restart the daemon after changing them ([§8](#8-hear-binary-canticle-optional)).
 
 **Sending files** (frond-ear#99). `reply` takes `files`, up to 10 absolute paths, and
 `frond-ear send` takes `--file` (repeatable). The daemon reads the files, so it decides what may
