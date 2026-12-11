@@ -203,3 +203,46 @@ test("codex control: another thread under the new holder takes nothing", async (
     h.dispose();
   }
 });
+
+test("codex: a thread left for another and resumed (T1 → T2 → T1) keeps its letter and boundary (🌻 on #224)", async () => {
+  const { h, report, shim } = setup();
+  try {
+    const first = shim(MINTED);
+    await report({ boundary: null });
+    await leave(h, first);
+    first.close();
+    const second = shim(MINTED_AGAIN);
+    await report({ sessionId: OTHER_THREAD, boundary: null });
+    second.close();
+    shim("auto-7c7c7c7c-1111-4222-8333-944444444444");
+    const resumed = await report({ boundary: AFTER, tokens: null, band: null });
+    assert.match(resumed.notice ?? "", /the thread in flight: kestrel/u);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("codex control: past the bound of 16 threads, the oldest thread is forgotten and moves nothing", async () => {
+  const { h, report, shim } = setup();
+  try {
+    const first = shim(MINTED);
+    await report({ boundary: null });
+    await leave(h, first);
+    for (let n = 0; n < 16; n += 1) {
+      await report({
+        sessionId: `019b1c2d-${String(n).padStart(4, "0")}-7a8b-9c0d-1e2f3a4b5c6e`,
+        boundary: null,
+      });
+    }
+    first.close();
+    shim(MINTED_AGAIN);
+    const back = await report({ boundary: AFTER, tokens: null, band: null });
+    assert.equal(
+      back.notice,
+      undefined,
+      "a forgotten thread is a first-seen one",
+    );
+  } finally {
+    h.dispose();
+  }
+});

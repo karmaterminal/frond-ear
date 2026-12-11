@@ -795,6 +795,9 @@ function replyFailure(
 const PULL_WAKE_TEXT =
   "This ear's target gets no push: call schedules with owed: true to read an owed wake and the nonce that settles it; ack that nonce.";
 
+/** Pull threads remembered per ear for continuity and compaction marks (#177 X2). */
+const PULL_THREADS_KEPT = 16;
+
 export class Daemon {
   private config: Config;
   /** When the config in force was loaded: the daemon's start, or the reload that took it. */
@@ -3215,10 +3218,53 @@ export class Daemon {
   }
 
   /**
+   * The ear's per-thread pull records (#177 X2), most recently touched last, at most
+   * PULL_THREADS_KEPT of them: a thread left and resumed later (T1 → T2 → T1) keeps its own
+   * holder and boundary (🌻 on #224). An unreadable record reads as empty.
+   */
+  private pullThreads(
+    ear: string,
+  ): Record<string, { holderId?: string; boundary?: string | null }> {
+    try {
+      const parsed = JSON.parse(
+        this.store.runtimeState(`pull.threads.${ear}`) ?? "{}",
+      ) as unknown;
+      return parsed !== null &&
+        typeof parsed === "object" &&
+        !Array.isArray(parsed)
+        ? (parsed as Record<
+            string,
+            { holderId?: string; boundary?: string | null }
+          >)
+        : {};
+    } catch {
+      return {};
+    }
+  }
+
+  private savePullThread(
+    ear: string,
+    threadId: string,
+    record: { holderId?: string; boundary?: string | null },
+  ): void {
+    const threads = this.pullThreads(ear);
+    delete threads[threadId];
+    threads[threadId] = record;
+    const ids = Object.keys(threads);
+    for (const old of ids.slice(
+      0,
+      Math.max(0, ids.length - PULL_THREADS_KEPT),
+    )) {
+      delete threads[old];
+    }
+    this.store.setRuntimeState(`pull.threads.${ear}`, JSON.stringify(threads));
+  }
+
+  /**
    * A tied pull hook named its host's thread (#177 X2). Codex restarts its MCP server
    * around a compaction and the new shim mints a new id, so the thread is the identity
-   * that lasts: when the same thread is tied to a new holder of this ear, the letters
-   * the earlier holder left move to the new one. Called only after pullHookOfHolder proved
+   * that lasts: when a thread is tied to a new holder of this ear, the letters the holder
+   * it was last tied to left move to the new one. Called only after pullHookOfHolder proved
    * the hook comes from the holder's own host process; a different thread moves nothing.
    */
   private tiePullThread(ear: string, client: Client, threadId: string): void {
@@ -3226,18 +3272,9 @@ export class Daemon {
     if (holder === undefined) {
       return;
     }
-    const key = `pull.thread.${ear}`;
-    let previous: { threadId?: unknown; holderId?: unknown } = {};
-    try {
-      previous = JSON.parse(
-        this.store.runtimeState(key) ?? "{}",
-      ) as typeof previous;
-    } catch {
-      previous = {};
-    }
+    const previous = this.pullThreads(ear)[threadId];
     if (
-      previous.threadId === threadId &&
-      typeof previous.holderId === "string" &&
+      typeof previous?.holderId === "string" &&
       previous.holderId !== holder
     ) {
       const moved = this.store.reownLetters(
@@ -3248,12 +3285,7 @@ export class Daemon {
       );
       this.logger.log("info", "letters.pull_reowned", { ear, moved });
     }
-    if (previous.threadId !== threadId || previous.holderId !== holder) {
-      this.store.setRuntimeState(
-        key,
-        JSON.stringify({ threadId, holderId: holder }),
-      );
-    }
+    this.savePullThread(ear, threadId, { ...previous, holderId: holder });
   }
 
   /**
@@ -3262,8 +3294,9 @@ export class Daemon {
    * the pressure hook reports that boundary on the next tool call or prompt. The first new
    * boundary a thread reports releases the holder's letters into that hook's output, which
    * Codex adds to the context, as a SessionStart release would. The first boundary seen for
-   * a thread only records it: a compaction from before this daemon looked releases nothing. A thread that reported no
-   * boundary yet (null) and then reports one has compacted, so that one releases.
+   * a thread only records it: a compaction from before this daemon looked releases nothing.
+   * A thread that reported no boundary yet (null) and then reports one has compacted, so
+   * that one releases.
    */
   private compactionMarkRelease(
     ear: string,
@@ -3274,22 +3307,15 @@ export class Daemon {
     if (client.sessionId === undefined) {
       return undefined;
     }
-    const key = `pull.boundary.${ear}`;
-    let previous: { threadId?: unknown; boundary?: unknown } = {};
-    try {
-      previous = JSON.parse(
-        this.store.runtimeState(key) ?? "{}",
-      ) as typeof previous;
-    } catch {
-      previous = {};
-    }
-    if (previous.threadId === threadId && previous.boundary === boundary) {
+    const previous = this.pullThreads(ear)[threadId];
+    const seen = previous !== undefined && "boundary" in previous;
+    if (seen && previous.boundary === boundary) {
       return undefined;
     }
-    this.store.setRuntimeState(key, JSON.stringify({ threadId, boundary }));
+    this.savePullThread(ear, threadId, { ...previous, boundary });
     // A thread first seen, or seen with no compaction yet (null), has nothing to release:
     // only a boundary that replaces one this thread already reported is a new compaction.
-    if (previous.threadId !== threadId || boundary === null) {
+    if (!seen || boundary === null) {
       return undefined;
     }
     const now = this.clock.now();
