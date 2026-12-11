@@ -138,9 +138,12 @@ for a record already pushed waits it out, for the hour it lives, and goes when i
 
 ## Letters
 
-A session can leave text for itself before a compaction with `leave_letter`. The `SessionStart`
-hook's `release --hook` hands it back afterwards as `kind="letter"` events under one nonce, which
-`ack` settles (`releaseLetters`, `src/letters.ts:233-327`; runbook, "Letters"). On Copilot CLI,
+A session can leave text for itself before a compaction with `leave_letter`. For Claude Code, the
+`SessionStart` hook's `release --hook` hands it back as `kind="letter"` events under one nonce, which
+`ack` settles (`releaseLetters`, `src/letters.ts:233-327`; runbook, "Letters"). Codex is pull-only:
+its trusted hook prints the letter into its own context, the compaction-mark fallback can release
+it on the next prompt/tool call, or `letters` with `pull: true` reads it explicitly. Codex gets no
+letter event, and the fallback has synthetic but not yet renewed live `/compact` proof (#224). On Copilot CLI,
 which has no post-compaction hook, the extension sends the same release when its session's
 `events.jsonl` gets a `session.compaction_complete` row (`watchCompactions`,
 `copilot-extension/core.mjs`; the target's `letters` row, `src/targets.ts`; runbook, "Letters on
@@ -203,8 +206,9 @@ A session can ask for its own compaction with `request_compaction`, and direct i
   session, until that session acks the exact delivery. The daemon outlives the session, so a wake
   survives a crash, a restart and `/clear` (`src/wakes.ts:1-8`). After a `/clear` the new session
   is told which wakes are held, never their notes (runbook, "Whose wake it is, across `/clear`").
-- While its setter holds the ear, an owed wake is pushed again after an hour, then after twice as
-  long each time, up to a day (`repushAt`, `src/wakes.ts:41-47`, `236-245`).
+- On pushed targets, while its setter holds the ear, an owed wake is pushed again after an hour,
+  then after twice as long each time, up to a day (`repushAt`, `src/wakes.ts:41-47`, `236-245`).
+  Codex gets no wake push or re-push; `schedules` with `owed: true` reads what remains owed.
 - An ear holds at most 32 active schedules, and a session 16. A schedule whose setter hasn't held
   the ear for 7 days retires, and what it already owes stays owed. An occurrence nobody settles is
   dropped after 30 days, and counted (`WAKE_LIMITS`, `src/wakes.ts:22-53`).

@@ -1,7 +1,7 @@
 {
   "name": "frond-ear",
   "version": "0.1.0",
-  "description": "Discord Gateway ear that pushes debounced, trust-classified events into a long-running Claude Code session via a channel shim.",
+  "description": "Self-hosted Discord Gateway ear for Claude Code, Codex CLI, and Copilot CLI sessions.",
   "license": "MIT",
   "type": "module",
   "engines": {

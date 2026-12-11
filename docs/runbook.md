@@ -1,6 +1,6 @@
 # frond-ear runbook
 
-This runbook takes a Claude Code session from polling Discord to having Discord events pushed to it. Work through the stages in order, and don't point frond-ear at a long-running session (such as your main agent) until stage 2 passes on a throwaway session.
+This runbook takes a Claude Code session from polling Discord to having Discord events pushed to it. Work through the stages in order, and don't point frond-ear at a long-running session (such as your main agent) until stage 2 passes on a throwaway session. For Codex CLI, use the same daemon preparation but the [pull-only Codex setup](../README.md#codex-cli-pull-only), not the Claude channel/hook instructions below. For Copilot CLI, use its [extension path](../README.md#github-copilot-cli).
 
 ## 0. Prerequisites
 
@@ -921,8 +921,9 @@ blind.
 A `CronCreate` job lives in the Claude Code process. It is gone after a crash, after `/clear`, and
 after Claude Code's 7 days for a recurring job; a Monitor that waits on a PR dies the same way. The
 daemon outlives all of that, so it holds these instead. A **wake** is a notification, never a
-command: its `kind="wake"` event carries the setter's own note, quoted, frond-ear's facts, and any
-external text quoted and labelled as untrusted evidence.
+command: on pushed targets its `kind="wake"` event carries the setter's own note, quoted,
+frond-ear's facts, and any external text quoted and labelled as untrusted evidence. Codex gets
+no wake event: use `schedules` with `owed: true` and ack the returned nonce.
 
 **`schedule`** takes `at` (ISO 8601 with its zone, or epoch ms), `every` (seconds, or `"90m"`,
 `"2h"`, `"1d"`; at least 5 minutes), or both (`at` is then the first due time); a `note` (≤ 2000
@@ -938,11 +939,12 @@ bytes); and `ttl_days` (1 to 30, default 30). Over a limit it refuses, never tri
   it is frozen, and the next tick opens a new generation. Each push sends **one event per
   schedule**, carrying every occurrence still owed under one nonce, with `ticks`, `missed`,
   `first_due`, `latest_due` and `late_ms` in its meta.
-- **Owed until acked.** `ack` with the event's `nonce` settles exactly the occurrences that event
-  showed. A later generation stays owed, and an old nonce never settles it. Only the session the
-  push went to can settle it; anyone else is refused and nothing settles. A push is not an ack. An
-  owed wake is pushed again on every attach, and while its setter holds the ear: 1 h after its
-  first push, then twice as long each time, up to a day.
+- **Owed until acked.** `ack` with the wake's `nonce` settles exactly the occurrences it showed.
+  A later generation stays owed, and an old nonce never settles it. Only the setter's session
+  can settle it; anyone else is refused. On pushed targets, a push is not an ack: an owed wake
+  is pushed again on every attach, and while its setter holds the ear, 1 h after its first push,
+  then twice as long each time, up to a day. Codex has no push or re-push; poll owed wakes with
+  `schedules`.
 - **Cancel and expiry stop future wakes only.** `schedules` with `cancel: id` (only its setter can)
   stops further ticks. A wake already owed stays owed until acked. At its ttl a schedule writes one
   last owed wake saying it expired and will not fire again; nothing goes silent, as the 11-18 sweep
