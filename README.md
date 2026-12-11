@@ -12,7 +12,7 @@ Discord ──ws──▶ frond-ear daemon ──unix socket──▶ shim / ext
 - **What arrives while the session is away waits for it, within bounds** (a durable ledger, a cap per ear, 14 days' retention; [ARCHITECTURE](docs/ARCHITECTURE.md#what-is-promised-and-what-isnt) lists what is promised and what isn't).
 - **No Anthropic credentials and no runtime dependencies.** The shim rides on the session's own login, and Node ≥ 22.18 runs the TypeScript directly.
 - **Status: pre-1.0.** Claude Code must be started with `--dangerously-load-development-channels server:frond-ear`, and Copilot CLI with `--experimental`.
-- **Codex CLI is pull-only.** It needs no development-channel flag, but its hooks must be explicitly trusted with `/hooks`. The live `/compact` letter path is not yet re-proven after the latest fix; see [Codex CLI](#codex-cli-pull-only).
+- **Codex CLI is pull-only.** It needs no development-channel flag, but its hooks must be explicitly trusted at startup or with `/hooks`. The live `/compact` letter path is not yet re-proven after the latest fix; see [Codex CLI](#codex-cli-pull-only).
 - **Not affiliated with Anthropic, Discord or GitHub.** None of them makes, endorses or supports frond-ear.
 
 ## What an ear is
@@ -23,7 +23,7 @@ An **ear** is a named entry under `ears` in the daemon's config: the channels it
 - `mentions` (the default): @mentions, replies to the bot, the config's `mentionPatterns` and DMs wake a pushed target. Other messages are kept and arrive with the next wake as context. Codex pulls them with `inbox` instead.
 - `silent`: stored, never pushed. The session reads it with `inbox`.
 
-**One session holds an ear at a time.** A session attaches through the shim, which names the ear in `FROND_EAR_EAR`. The newest attach takes the ear. A pushed target receives `kind="detached"`; a Codex target receives no event and must check `ear_status`. Never start a second session or shim for a live ear just to check on it (`claude mcp list` and `claude mcp get` each start one). Use `ear_status` or `node src/cli.ts status` instead.
+**One session holds an ear at a time.** A session attaches through the shim, which names the ear in `FROND_EAR_EAR`. The newest attach takes the ear. A pushed target receives `kind="detached"`; a Codex target gets no pushed event, but its next tool result and `inbox` carry the detached notice. Stop replying if that notice appears. Don't start a second session or shim for a live ear just to check on it (`claude mcp list` and `claude mcp get` each start one). Use `ear_status` or `node src/cli.ts status` instead.
 
 ## Letters: notes to your later self
 
@@ -179,7 +179,9 @@ If the daemon uses a nondefault Unix socket, add `--env FROND_EAR_SOCKET=/path/t
 
 **Nothing is pushed to Codex.** Call `inbox` for messages and held notices, `letters` with `pull: true` for letters, and `schedules` with `owed: true` for wakes. For an inbox-read message, `reply` uses `reply_to` for a quote-reply; omit `batch_id`. The inbox read already marks that message seen, so no `ack` is owed for it. Letters and wakes have their **own nonce acknowledgement**: ack those after reading. `hold_compaction` and `request_compaction` are not available on this target.
 
-For letters and context-pressure warnings in Codex's own context, merge the JSON printed by `doctor` into `~/.codex/hooks.json` or the project's `.codex/hooks.json`, preserving existing hooks. It installs `SessionStart` release plus `PostToolUse` and `UserPromptSubmit` pressure hooks. In Codex, open `/hooks` and trust these commands; a changed command needs fresh trust. The pressure hooks read Codex's rollout without starting another turn. The last live run proved attach, inbox/reply, hook trust, and hook execution, but **manual `/compact` did not run `SessionStart`**. The subsequently merged compaction-mark fallback is covered by synthetic tests, not yet a fresh live `/compact` proof. Until that is shown, use `letters` with `pull: true` after compacting if you need a definite readback. See [#177](https://github.com/karmaterminal/frond-ear/issues/177) and [#224](https://github.com/karmaterminal/frond-ear/pull/224).
+For letters and context-pressure warnings in Codex's own context, merge the JSON printed by `doctor` into `~/.codex/hooks.json` or the project's `.codex/hooks.json`, preserving existing hooks. It installs `SessionStart` release plus `PostToolUse` and `UserPromptSubmit` pressure hooks. On the first start, and after any hook change, Codex stops on **Hooks need review**: trust them there or later with `/hooks`; an untrusted hook does not run. The pressure hooks read Codex's rollout without starting another turn. Each frond-ear tool may ask for approval on its first call; **Allow for this session** covers later calls in that session.
+
+The last live run proved attach, inbox/reply, hook trust, and hook execution, but **manual `/compact` did not run `SessionStart`**. The subsequently merged compaction-mark fallback is covered by synthetic tests, not yet a fresh live `/compact` proof. Codex restarts its MCP server around `/compact`, minting a new shim ID; frond-ear keeps bounded per-thread continuity so letters stay with the same Codex thread rather than moving to another. Until the fallback is proven live, use `letters` with `pull: true` after compacting if you need a definite readback. See [#177](https://github.com/karmaterminal/frond-ear/issues/177) and [#224](https://github.com/karmaterminal/frond-ear/pull/224).
 
 ### GitHub Copilot CLI
 
