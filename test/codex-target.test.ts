@@ -312,6 +312,22 @@ test("codex: the attach instructions say read with inbox, never wait for <channe
   assert.match(claude, /batch_id, copied whole/u);
 });
 
+test("codex: the instructions say inbox gives no batch_id and to quote-reply with reply_to (the live run, #177)", () => {
+  const codex = channelInstructions(codexConfig(), "scribe");
+  assert.match(codex, /inbox marks what it shows seen as it reads it/u);
+  assert.match(
+    codex,
+    /leave batch_id out of reply, react, edit_message and ack/u,
+  );
+  assert.match(codex, /reply_to/u);
+  const claude = channelInstructions(testConfig(), "scribe");
+  assert.doesNotMatch(
+    claude,
+    /leave batch_id out/u,
+    "a pushed ear keeps passing it",
+  );
+});
+
 /**
  * The real channel shim on a real Unix socket to the daemon, as Codex or Claude Code
  * runs it (🌻 on #219): the MCP initialize and tools/list a session actually sees.

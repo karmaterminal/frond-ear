@@ -82,7 +82,7 @@ const CHANNEL_SETTLE_MS = 2_000;
 const batchId = {
   type: "string",
   description:
-    "batch_id of the <channel> event you are acting on, copied whole (42-1a2b3c4d, not 42). Marks that batch and earlier ones in the chat seen; a batch that arrived later stays unseen. Omitted, everything delivered so far in the chat is marked seen, read or not.",
+    "batch_id of the <channel> event you are acting on, copied whole (42-1a2b3c4d, not 42). Marks that batch and earlier ones in the chat seen; a batch that arrived later stays unseen. Omitted, everything delivered so far in the chat is marked seen, read or not. An ear you read with inbox has no batch_id: inbox already marked what it showed seen, so leave this out.",
 };
 
 const chatId = {
