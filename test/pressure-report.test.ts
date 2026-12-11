@@ -330,8 +330,13 @@ test("hook → daemon: one pressure message with the reading; stdout and exit co
     assert.equal(reports.length, 1);
     const [message] = reports as Array<Record<string, unknown>>;
     assert.equal(fake.seen[0]?.role, "cli", "hello as a CLI client");
+    // No CLAUDE_PID (as a Codex hook runs, #177 X3): the hook's ancestors, nearest
+    // first, so the daemon can find the process that spawned the holding shim.
+    const hookPids = message?.hookPids as number[] | undefined;
+    assert.ok(Array.isArray(hookPids) && hookPids.length > 0, "hookPids sent");
+    assert.equal(hookPids[0], process.pid, "the hook's parent: this test");
     assert.deepEqual(
-      { ...message, at: undefined, id: undefined },
+      { ...message, at: undefined, id: undefined, hookPids: undefined },
       {
         type: "pressure",
         id: undefined,
@@ -342,6 +347,7 @@ test("hook → daemon: one pressure message with the reading; stdout and exit co
         boundary: null,
         at: undefined,
         event: "PostToolUse",
+        hookPids: undefined,
       },
     );
     assert.ok(
@@ -358,6 +364,28 @@ test("hook → daemon: one pressure message with the reading; stdout and exit co
     });
     assert.equal(again.stdout, "", "same band: no line");
     assert.equal(fake.seen.filter((m) => m.type === "pressure").length, 2);
+  } finally {
+    fake.server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("hook → daemon control: with CLAUDE_PID the report carries hostPid and no hookPids", async () => {
+  const { dir, input } = hookFixture();
+  const socket = join(dir, "d.sock");
+  const fake = await fakeDaemon(socket, "ok");
+  try {
+    const sent = await run(["--hook", "--ear", "scribe"], input, {
+      XDG_STATE_HOME: join(dir, "state"),
+      FROND_EAR_SOCKET: socket,
+      CLAUDE_PID: "31337",
+    });
+    assert.equal(sent.code, 0);
+    const [message] = fake.seen.filter((m) => m.type === "pressure") as Array<
+      Record<string, unknown>
+    >;
+    assert.equal(message?.hostPid, 31337);
+    assert.equal(message?.hookPids, undefined);
   } finally {
     fake.server.close();
     rmSync(dir, { recursive: true, force: true });
