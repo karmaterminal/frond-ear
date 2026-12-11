@@ -18,6 +18,7 @@ import { listenUnix } from "../src/server.ts";
 import { ChannelShim, TOOLS } from "../src/shim.ts";
 import {
   letterReturn,
+  PULL_DESCRIPTION_REWRITES,
   targetCannot,
   targetHears,
   toolsForTarget,
@@ -346,6 +347,7 @@ async function mcpBoundary(config: ReturnType<typeof testConfig>) {
     ear: "scribe",
     sessionId: SESSION,
     log: () => undefined,
+    channelSettleMs: 50,
   });
   shim.start();
   let id = 0;
@@ -403,6 +405,19 @@ test("codex, through the real shim and daemon: initialize gives the pull instruc
     assert.ok(leave);
     assert.ok(leave.description.includes(`(${letterReturn("codex")})`));
     assert.doesNotMatch(leave.description, /SessionStart/u);
+    // No description promises a push this target never gets (🌻 on #219).
+    const described = (name: string) =>
+      mcp.tools.find((tool) => tool.name === name)?.description ?? "";
+    assert.doesNotMatch(
+      described("leave_letter"),
+      /kind="letter" channel event/u,
+    );
+    assert.doesNotMatch(
+      described("schedule"),
+      /pushes it as|hourly while you hold/u,
+    );
+    assert.doesNotMatch(described("promise"), /wakes you \(kind="wake"/u);
+    assert.match(described("ear_status"), /delivery "pull"/u);
     // A call the list left out is still refused by the daemon's own per-target check.
     const held = await mcp.call("hold_compaction", { reason: "x" });
     assert.match(held.content?.[0]?.text ?? "", /codex/u);
@@ -448,11 +463,12 @@ test("codex, through the real shim and daemon: schedule and leave_letter results
     assert.match(leftText, /letters pull: true/u);
     assert.doesNotMatch(leftText, /kind="letter" event/u);
 
+    await new Promise((resolve) => setTimeout(resolve, 300)); // past the settle
     const before = mcp.notifications.length;
     mcp.h.attach("scribe", {
       sessionId: "bbbbbbbb-1111-2222-3333-444444444444",
     });
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    await new Promise((resolve) => setTimeout(resolve, 300));
     assert.equal(mcp.notifications.length, before, "no pushed detached notice");
     const after = await mcp.call("inbox", {});
     assert.ok(
@@ -475,7 +491,7 @@ test("codex, through the real shim and daemon: schedule and leave_letter results
 test("codex control, through the real shim and daemon: a claude-channel supersede pushes one detached notification", async () => {
   const mcp = await mcpBoundary(testConfig());
   try {
-    await new Promise((resolve) => setTimeout(resolve, 3_500));
+    await new Promise((resolve) => setTimeout(resolve, 300)); // past the settle
     const before = mcp.notifications.length;
     mcp.h.attach("scribe", {
       sessionId: "bbbbbbbb-1111-2222-3333-444444444444",
@@ -485,6 +501,34 @@ test("codex control, through the real shim and daemon: a claude-channel supersed
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
     assert.equal(mcp.notifications.length - before, 1);
+  } finally {
+    await mcp.close();
+  }
+});
+
+test("codex: every pull rewrite matches its tool's description exactly once", () => {
+  for (const [name, from] of PULL_DESCRIPTION_REWRITES) {
+    const description =
+      TOOLS.find((tool) => tool.name === name)?.description ?? "";
+    assert.equal(description.split(from).length - 1, 1, `${name}: ${from}`);
+  }
+});
+
+test("codex, through the real shim and daemon: an ear removed on reload pushes nothing, settled; the next tool result says it once (🌻, 🕯 on #219)", async () => {
+  const mcp = await mcpBoundary(codexConfig());
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 300)); // past the settle
+    const before = mcp.notifications.length;
+    mcp.h.daemon.reloadConfig(testConfig({ ears: { other: { dms: true } } }));
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(mcp.notifications.length, before, "no pushed detached notice");
+    const after = await mcp.call("ear_status", {});
+    assert.ok(
+      (after.content?.[0]?.text ?? "").startsWith(
+        "frond-ear: this session no longer receives Discord events for its ear (ear_removed)",
+      ),
+      after.content?.[0]?.text,
+    );
   } finally {
     await mcp.close();
   }

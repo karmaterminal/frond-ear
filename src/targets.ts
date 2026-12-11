@@ -191,6 +191,41 @@ export function targetCan(target: EarTarget, capability: Capability): boolean {
  * leave_letter's description saying how a letter comes back on this target, not on
  * Claude Code (#201). The shared description names claude-channel's way back.
  */
+/**
+ * A pull target's tool descriptions (#177 X0, 🌻 on #219): each sentence that promises a
+ * push is rewritten to say how to read instead. Each `from` occurs once in its tool's
+ * description; a test fails if a description drifts from it.
+ */
+export const PULL_DESCRIPTION_REWRITES: ReadonlyArray<
+  readonly [tool: string, from: string, to: string]
+> = [
+  [
+    "leave_letter",
+    'gives back to this same session as a kind="letter" channel event after its next compaction',
+    "keeps for this same session to read with letters pull: true after its next compaction",
+  ],
+  [
+    "schedule",
+    'and pushes it as a kind="wake" event carrying your note, quoted',
+    "carrying your note, quoted (nothing is pushed to this target: schedules with owed: true reads it)",
+  ],
+  [
+    "schedule",
+    "It comes back on every attach, and hourly while you hold the ear, until you ack that event's nonce, which settles exactly what the event showed",
+    "It stays owed until you ack the nonce schedules shows, which settles exactly what it showed",
+  ],
+  [
+    "promise",
+    'wakes you (kind="wake", promise_id)',
+    "owes you a wake (read with schedules owed: true; promise_id)",
+  ],
+  [
+    "ear_status",
+    'your ear\'s delivery "confirmed" ("pending"',
+    'your ear\'s delivery "pull" (nothing is pushed to this target, so there is nothing to confirm; a push target reads "confirmed", or "pending"',
+  ],
+];
+
 export function toolsForTarget<
   T extends { readonly name: string; readonly description?: string },
 >(target: EarTarget, tools: readonly T[]): T[] {
@@ -208,7 +243,19 @@ export function toolsForTarget<
       tool.description.includes(claude)
         ? { ...tool, description: tool.description.replace(claude, own) }
         : tool,
-    );
+    )
+    .map((tool) => {
+      if (targetHears(target) || typeof tool.description !== "string") {
+        return tool;
+      }
+      let description = tool.description;
+      for (const [name, from, to] of PULL_DESCRIPTION_REWRITES) {
+        if (name === tool.name) {
+          description = description.replace(from, to);
+        }
+      }
+      return description === tool.description ? tool : { ...tool, description };
+    });
 }
 
 /** Gated tools only claude-channel can serve; derived, kept for older readers. */
