@@ -105,11 +105,16 @@ async function call(
   tool: string,
   args: Record<string, unknown> = {},
 ) {
+  // Only answers that arrived after this call count, so an id equal to an earlier call's (the
+  // random part can collide, #125) never returns that call's answer.
   const before = shim.connection.results().length;
   const id = 50_000 + before + Math.floor(Math.random() * 10_000);
   await shim.send({ type: "call", id, tool, args });
   await drain();
-  const result = shim.connection.results().find((item) => item.id === id);
+  const result = shim.connection
+    .results()
+    .slice(before)
+    .find((item) => item.id === id);
   assert.ok(result, `no result for ${tool}`);
   return result;
 }
@@ -221,6 +226,39 @@ test("wake_on: off unless the config turns it on, only the ear's allowed repos, 
       "a refused watch asks GitHub nothing",
     );
   } finally {
+    h.dispose();
+  }
+});
+
+test("wake_on test helper (#125): two calls whose random ids collide still each get their own answer", async () => {
+  const fake = new FakeGithub();
+  const h = harness(config(), { githubFetch: fake.fetch });
+  const random = Math.random;
+  // The CI failure (#124's run 45392413271): the second call drew one less than the first, so
+  // `before + 1` and `random - 1` gave the same id, and `.find()` returned the first answer.
+  const draws = [0.5, 0.4999];
+  Math.random = () => draws.shift() ?? random();
+  try {
+    const shim = h.attach("scribe", { sessionId: A });
+    const first = await call(h, shim, "wake_on", {
+      source: "github",
+      repo: "karmaterminal/private-thing",
+      target: "pr",
+      number: 7,
+      on: "review",
+      note: "x",
+    });
+    assert.match(first.text, /not in this ear's github\.repos/u);
+    const second = await call(h, shim, "wake_on", {
+      source: "github",
+      repo: REPO,
+      number: 7,
+      on: "review",
+      note: "x",
+    });
+    assert.match(second.text, /target must be "pr", "issue" or "run"/u);
+  } finally {
+    Math.random = random;
     h.dispose();
   }
 });
