@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { CLI, targetAdvice } from "../src/advice.ts";
+import { CLI, codexHooks, targetAdvice } from "../src/advice.ts";
 import { listenUnix } from "../src/server.ts";
 import { shimSessionId } from "../src/shim.ts";
 import { harness, testConfig } from "./helpers.ts";
@@ -247,5 +247,42 @@ test("codex launch, X2 control (🕯 on #220): Codex's background memory session
     assert.equal(ear?.letters.waiting, 1, "the letter still waits");
     assert.equal(ear?.letters.deliveredUnsettled, 0, "nothing delivered");
     assert.match(ear?.sessionId ?? "", /^auto-/u, "the holder keeps its id");
+  });
+});
+
+test("codex launch, X6: the advised SessionStart hook, run through a shell as Codex runs it, prints the shim's letter inline", async () => {
+  await withLetter(async (socketPath) => {
+    const hooks = codexHooks(
+      { name: "scribe", target: "codex" },
+      { FROND_EAR_SOCKET: socketPath },
+    );
+    const command = hooks.hooks.SessionStart?.[0]?.hooks[0]?.command;
+    assert.ok(command);
+    // Codex runs `<login shell> -lc <command>` (command_runner.rs); sh stands in for it.
+    const hook = spawn("/bin/sh", ["-c", command], {
+      env: { PATH: process.env.PATH ?? "" },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let out = "";
+    hook.stdout.setEncoding("utf8");
+    hook.stdout.on("data", (chunk: string) => {
+      out += chunk;
+    });
+    hook.stdin.end(
+      JSON.stringify({
+        session_id: "019b1c2d-3e4f-7a8b-9c0d-1e2f3a4b5c6d",
+        transcript_path:
+          "/tmp/codex-home/sessions/2026/12/11/rollout-019b1c2d.jsonl",
+        cwd: "/tmp/project",
+        hook_event_name: "SessionStart",
+        source: "compact",
+      }),
+    );
+    const code = await new Promise<number | null>((resolve) =>
+      hook.on("close", resolve),
+    );
+    assert.equal(code, 0, out);
+    assert.match(out, /the thread in flight: X2 end to end/u);
+    assert.match(out, /ack nonce "[^"]+" settles it/u);
   });
 });
