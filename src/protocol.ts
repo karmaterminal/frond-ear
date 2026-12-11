@@ -116,6 +116,8 @@ export type ClientMessage =
       unknown?: true;
       /** The hook's CLAUDE_PID, as on a release (#111). */
       hostPid?: number;
+      /** With no CLAUDE_PID (a Codex hook), the hook's ancestor pids, as on a release (#177 X3). */
+      hookPids?: number[];
     };
 
 /** Messages from the daemon to a client. */

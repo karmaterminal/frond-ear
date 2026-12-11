@@ -3348,12 +3348,13 @@ export class Daemon {
     boundaryAt?: unknown;
     unknown?: unknown;
     hostPid?: unknown;
+    hookPids?: unknown;
   }): { ok: boolean; text: string; notice?: string } {
     const ear = typeof message.ear === "string" ? message.ear : "";
     if (!this.config.ears[ear]) {
       return { ok: false, text: `unknown ear ${ear || "(none)"}` };
     }
-    const sessionId =
+    let sessionId =
       typeof message.sessionId === "string" && message.sessionId
         ? message.sessionId
         : undefined;
@@ -3364,6 +3365,20 @@ export class Daemon {
       };
     }
     const client = this.attached.get(ear);
+    // A pull target's hook from the holder's own host process (#177 X3, as a release in
+    // X2): Codex names its thread id, the shim holds a minted one. The reading is the
+    // holder's, kept under the holder's id, and the hook is proof the holder is there.
+    if (
+      client?.sessionId !== undefined &&
+      sessionId !== client.sessionId &&
+      this.pullHookOfHolder(ear, client, message.hookPids)
+    ) {
+      this.logger.log("info", "pressure.pull_hook_tied", { ear });
+      sessionId = client.sessionId;
+      if (client.wakeDoubt) {
+        this.resolveWakeDoubt(client, ear, "pressure");
+      }
+    }
     // A session change only the pressure hook saw (a /resume the release matcher left
     // out) turns the holder when it is proven, and fails closed when it isn't (#111).
     if (

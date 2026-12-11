@@ -13,6 +13,10 @@
  * `compact_boundary`), or as a drop to under half the last reading (also a /clear).
  * Only usage written after the latest marker counts, so the turn that compacted is
  * never read as the size after it.
+ *
+ * Codex CLI (#177 X3) hands its hooks the same fields, and the same reader takes its
+ * rollout: an `event_msg` `token_count` row is the usage (`info.last_token_usage
+ * .total_tokens`), a `compacted` row the marker.
  */
 import { createHash } from "node:crypto";
 import { closeSync, openSync, readSync, fstatSync } from "node:fs";
@@ -23,6 +27,7 @@ import { parseArgs } from "node:util";
 
 import { request } from "./client.ts";
 import { quotaNotice } from "./quota.ts";
+import { ancestorPids } from "./shim.ts";
 
 export const DEFAULT_BANDS = [150_000, 200_000, 300_000, 450_000, 650_000];
 
@@ -103,8 +108,14 @@ export function latestReading(transcript: string): PressureReading {
     if (!line) {
       continue;
     }
-    const marker = line.includes('"compact_boundary"');
-    if (!marker && (decided || !line.includes('"usage"'))) {
+    // Codex's rollout (#177 X3): a `compacted` line is its marker, a `token_count` its usage.
+    const marker =
+      line.includes('"compact_boundary"') || line.includes('"compacted"');
+    if (
+      !marker &&
+      (decided ||
+        (!line.includes('"usage"') && !line.includes('"token_count"')))
+    ) {
       continue;
     }
     let row: unknown;
@@ -123,12 +134,16 @@ export function latestReading(transcript: string): PressureReading {
       uuid?: unknown;
       timestamp?: unknown;
       message?: unknown;
+      payload?: unknown;
       isSidechain?: unknown;
     };
     if (record.isSidechain === true) {
       continue;
     }
-    if (record.type === "system" && record.subtype === "compact_boundary") {
+    if (
+      (record.type === "system" && record.subtype === "compact_boundary") ||
+      (record.type === "compacted" && record.payload !== undefined)
+    ) {
       const id =
         typeof record.uuid === "string" && record.uuid
           ? record.uuid
@@ -145,14 +160,18 @@ export function latestReading(transcript: string): PressureReading {
         ...(when !== undefined ? { at: when } : {}),
       };
     }
-    if (decided || record.type !== "assistant") {
+    if (decided) {
       continue;
     }
-    const usage = (record.message as { usage?: unknown } | undefined)?.usage;
-    if (usage === undefined) {
+    const verdict =
+      record.type === "event_msg"
+        ? codexVerdict(record.payload)
+        : record.type === "assistant"
+          ? claudeVerdict(record.message)
+          : undefined;
+    if (verdict === undefined) {
       continue;
     }
-    const verdict = usageVerdict(usage);
     if (verdict.kind === "zero") {
       continue;
     }
@@ -170,6 +189,39 @@ export function latestReading(transcript: string): PressureReading {
     boundary: null,
     ...(at !== undefined ? { at } : {}),
   };
+}
+
+type UsageVerdict = ReturnType<typeof usageVerdict>;
+
+function claudeVerdict(message: unknown): UsageVerdict | undefined {
+  const usage = (message as { usage?: unknown } | undefined)?.usage;
+  return usage === undefined ? undefined : usageVerdict(usage);
+}
+
+/**
+ * A Codex rollout `event_msg` (#177 X3): a `token_count` payload's
+ * `info.last_token_usage.total_tokens` is the context's size (openai/codex
+ * `TokenUsage::tokens_in_context_window`). A null `info` is "unknown" upstream, sent when
+ * only the rate limits changed: no reading, so an older one still counts. Any other
+ * payload is not usage.
+ */
+function codexVerdict(payload: unknown): UsageVerdict | undefined {
+  if (typeof payload !== "object" || payload === null) {
+    return undefined;
+  }
+  const { type, info } = payload as { type?: unknown; info?: unknown };
+  if (type !== "token_count" || info === null || info === undefined) {
+    return undefined;
+  }
+  const total = (
+    (info as { last_token_usage?: unknown }).last_token_usage as
+      | { total_tokens?: unknown }
+      | undefined
+  )?.total_tokens;
+  if (typeof total !== "number" || !Number.isSafeInteger(total) || total < 0) {
+    return { kind: "invalid" };
+  }
+  return total === 0 ? { kind: "zero" } : { kind: "ok", tokens: total };
 }
 
 /**
@@ -753,10 +805,19 @@ export async function runPressureCommand(
   let notice: string | undefined;
   if (report) {
     try {
-      // CLAUDE_PID ties a session change this hook sees to the shim (#111).
+      // CLAUDE_PID ties a session change this hook sees to the shim (#111). A Codex hook
+      // has none: its ancestors let the daemon find the Codex process that spawned the
+      // holding shim (#177 X3, as a release in X2). A report always has a transcript, so
+      // Codex's background session (transcript_path null) never gets this far.
       const hostPid = Number(io.env.CLAUDE_PID) || undefined;
+      const hookPids = hostPid ? [] : ancestorPids();
       const result = await request(
-        { type: "pressure", ...report, ...(hostPid ? { hostPid } : {}) },
+        {
+          type: "pressure",
+          ...report,
+          ...(hostPid ? { hostPid } : {}),
+          ...(hookPids.length > 0 ? { hookPids } : {}),
+        },
         io.env,
         REPORT_TIMEOUT_MS,
       );

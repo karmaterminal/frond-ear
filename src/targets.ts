@@ -32,7 +32,8 @@ export interface LetterReturn {
 export interface PressureSource {
   /**
    * Where the readings come from, both sent as the same `pressure` report (#98):
-   * Claude Code's hooks reading its transcript (`frond-ear pressure --hook`), or the
+   * Claude Code's or Codex CLI's hooks reading its transcript (`frond-ear pressure --hook`;
+   * Codex's rollout since #177 X3), or the
    * Copilot extension reading its session's events.jsonl compaction rows, plus the
    * in-process `session.usage_info` when the session offers it (#177 C3).
    */
@@ -110,9 +111,14 @@ export const TARGET_CAPABILITIES: Readonly<
       via: "pull",
       when: "in the SessionStart hook's output after the compaction (frond-ear release --hook, #177 X2), or when this session calls letters with pull: true",
     },
+    // #177 X3: Codex hands PostToolUse and UserPromptSubmit hooks the same session_id and
+    // transcript_path, and takes the same added context back, so `frond-ear pressure
+    // --hook` reads its rollout (token_count rows) and warns in the session's own context
+    // without starting a turn. Nothing says Codex compacts an idle session on a cache
+    // timer, so no idle forecast.
     pressure: {
-      from: "none",
-      warnings: "none",
+      from: "transcript-hook",
+      warnings: "hook-output",
       idleCompactForecast: false,
     },
     holdCompaction: {
