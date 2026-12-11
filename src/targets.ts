@@ -225,6 +225,22 @@ export const PULL_DESCRIPTION_REWRITES: ReadonlyArray<
     'wakes you (kind="wake", promise_id)',
     "owes you a wake (read with schedules owed: true; promise_id)",
   ],
+  // inbox marks what it shows seen and carries no batch_id (#177 live run, 🕯 on #225).
+  [
+    "reply",
+    "Pass the event's chat_id and batch_id.",
+    "Pass the chat_id inbox shows. A message read with inbox has no batch_id (inbox already marked it seen), so leave batch_id out; to quote-reply, pass its msg id as reply_to.",
+  ],
+  [
+    "react",
+    "Pass the event's batch_id so the batch is marked seen.",
+    "A message read with inbox has no batch_id and is already marked seen, so leave batch_id out.",
+  ],
+  [
+    "ack",
+    "Pass chat_id and the event's batch_id: without chat_id it covers every chat of this ear, and without batch_id everything delivered so far.",
+    "inbox already marks what it shows seen, so a message read with it needs no ack and has no batch_id to pass; without chat_id an ack covers every chat of this ear, and without batch_id everything delivered so far.",
+  ],
   [
     "ear_status",
     'your ear\'s delivery "confirmed" ("pending"',
@@ -261,8 +277,33 @@ export function toolsForTarget<
         }
       }
       return description === tool.description ? tool : { ...tool, description };
+    })
+    .map((tool) => {
+      // The batch_id property every Discord tool shares speaks of <channel> events: on a
+      // pull target it says instead that inbox gives none (🕯 on #225).
+      const schema = (
+        tool as { inputSchema?: { properties?: Record<string, unknown> } }
+      ).inputSchema;
+      const batch = schema?.properties?.batch_id;
+      if (targetHears(target) || batch === undefined || schema === undefined) {
+        return tool;
+      }
+      return {
+        ...tool,
+        inputSchema: {
+          ...schema,
+          properties: {
+            ...schema.properties,
+            batch_id: { ...(batch as object), description: PULL_BATCH_ID },
+          },
+        },
+      };
     });
 }
+
+/** The batch_id property's text on a pull target, where inbox marks seen and gives none. */
+export const PULL_BATCH_ID =
+  "Leave this out for a message read with inbox: inbox carries no batch_id and has already marked what it showed seen. Only an event that names a batch_id takes one, copied whole.";
 
 /** Gated tools only claude-channel can serve; derived, kept for older readers. */
 export const CLAUDE_ONLY_TOOLS: ReadonlySet<string> = new Set(

@@ -312,6 +312,22 @@ test("codex: the attach instructions say read with inbox, never wait for <channe
   assert.match(claude, /batch_id, copied whole/u);
 });
 
+test("codex: the instructions say inbox gives no batch_id and to quote-reply with reply_to (the live run, #177)", () => {
+  const codex = channelInstructions(codexConfig(), "scribe");
+  assert.match(codex, /inbox marks what it shows seen as it reads it/u);
+  assert.match(
+    codex,
+    /leave batch_id out of reply, react, edit_message and ack/u,
+  );
+  assert.match(codex, /reply_to/u);
+  const claude = channelInstructions(testConfig(), "scribe");
+  assert.doesNotMatch(
+    claude,
+    /leave batch_id out/u,
+    "a pushed ear keeps passing it",
+  );
+});
+
 /**
  * The real channel shim on a real Unix socket to the daemon, as Codex or Claude Code
  * runs it (🌻 on #219): the MCP initialize and tools/list a session actually sees.
@@ -506,6 +522,53 @@ test("codex control, through the real shim and daemon: a claude-channel supersed
     assert.equal(mcp.notifications.length - before, 1);
   } finally {
     await mcp.close();
+  }
+});
+
+test("codex, through the real shim and daemon: tools/list tells reply, react and ack that inbox gives no batch_id, and the batch_id property says so; claude keeps its text (🕯 on #225)", async () => {
+  type Listed = {
+    name: string;
+    description: string;
+    inputSchema?: { properties?: Record<string, { description?: string }> };
+  };
+  const batchText = (tools: Listed[], name: string) =>
+    tools.find((tool) => tool.name === name)?.inputSchema?.properties?.batch_id
+      ?.description ?? "";
+  const described = (tools: Listed[], name: string) =>
+    tools.find((tool) => tool.name === name)?.description ?? "";
+  const codex = await mcpBoundary(codexConfig());
+  try {
+    const tools = codex.tools as Listed[];
+    for (const name of ["reply", "react", "ack"]) {
+      assert.doesNotMatch(
+        described(tools, name),
+        /the event's batch_id|chat_id and batch_id/u,
+        `${name} asks for no event batch_id`,
+      );
+      assert.match(described(tools, name), /inbox/u, `${name} names inbox`);
+    }
+    assert.match(described(tools, "reply"), /reply_to/u);
+    for (const name of ["reply", "react", "ack", "fetch_messages"]) {
+      assert.match(
+        batchText(tools, name),
+        /Leave this out for a message read with inbox/u,
+      );
+      assert.doesNotMatch(batchText(tools, name), /<channel> event/u);
+    }
+  } finally {
+    await codex.close();
+  }
+  const claude = await mcpBoundary(testConfig());
+  try {
+    const tools = claude.tools as Listed[];
+    assert.match(
+      described(tools, "reply"),
+      /Pass the event's chat_id and batch_id/u,
+    );
+    assert.match(batchText(tools, "reply"), /batch_id of the <channel> event/u);
+    assert.doesNotMatch(batchText(tools, "reply"), /inbox/u);
+  } finally {
+    await claude.close();
   }
 });
 
