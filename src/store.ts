@@ -3909,6 +3909,28 @@ export class EventStore {
     return Number(result.changes);
   }
 
+  /**
+   * Hands the ear's unsettled, unexpired letters left by session `from` to session `to`
+   * (#177 X2). Only for a holder proven to be the same pull-target thread under a new
+   * minted id: Codex restarts its MCP server around a compaction, and the new shim mints
+   * a new id. Promise letters stay where they are. Returns how many moved.
+   */
+  public reownLetters(
+    ear: string,
+    from: string,
+    to: string,
+    now: number,
+  ): number {
+    const result = this.database
+      .prepare(
+        `UPDATE letters SET session_id = ? WHERE ear = ? AND session_id = ?
+           AND acked_at IS NULL AND expires_at > ?
+           AND id NOT IN (${PROMISE_LETTER_IDS})`,
+      )
+      .run(to, ear, from, now);
+    return Number(result.changes);
+  }
+
   /** Deletes letters by id. */
   public deleteLetters(ear: string, ids: number[]): number {
     const statement = this.database.prepare(
