@@ -559,6 +559,9 @@ async function runRelease(argv: string[]): Promise<void> {
   const hostPid = hook
     ? Number(process.env.CLAUDE_PID) || undefined
     : undefined;
+  // No CLAUDE_PID (a Codex hook, #177 X2): the hook's own ancestors, so the daemon can find
+  // the Codex process that spawned the holding shim among them.
+  const hookPids = hook && hostPid === undefined ? ancestorPids() : [];
   try {
     if (!ear) {
       throw new Error("release needs --ear <name> (or FROND_EAR_EAR)");
@@ -572,6 +575,7 @@ async function runRelease(argv: string[]): Promise<void> {
         // Claude Code gives its hooks CLAUDE_PID: the daemon ties this hook to the shim
         // that process spawned, so a /clear's new session id reaches the ear (#111).
         ...(hostPid ? { hostPid } : {}),
+        ...(hookPids.length > 0 ? { hookPids } : {}),
       },
       process.env,
       5_000,

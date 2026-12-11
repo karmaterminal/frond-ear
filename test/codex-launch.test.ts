@@ -161,3 +161,47 @@ test("shimSessionId: Claude's id wins; auto mints a fresh id per call; a fixed v
   assert.equal(shimSessionId({ FROND_EAR_SESSION_ID: "shared-id" }), undefined);
   assert.equal(shimSessionId({}), undefined);
 });
+
+test("codex launch, X2: frond-ear release --hook as Codex runs it (no CLAUDE_PID, Codex's own thread id on stdin) prints the shim's letter inline", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "frond-ear-codex-launch-"));
+  const socketPath = join(directory, "daemon.sock");
+  const env = advisedEnv(socketPath);
+  const codex = await launch(env, socketPath);
+  try {
+    const left = await codex.call("leave_letter", {
+      reason: "before the compaction",
+      body: "the thread in flight: X2 end to end",
+    });
+    assert.equal(left.isError, false, left.text);
+    // Both the shim and this hook are children of this test process, as both are of Codex.
+    const hook = spawn(
+      process.execPath,
+      [CLI, "release", "--ear", "scribe", "--hook"],
+      {
+        env: { PATH: process.env.PATH ?? "", FROND_EAR_SOCKET: socketPath },
+        stdio: ["pipe", "pipe", "pipe"],
+      },
+    );
+    let out = "";
+    hook.stdout.setEncoding("utf8");
+    hook.stdout.on("data", (chunk: string) => {
+      out += chunk;
+    });
+    hook.stdin.end(
+      JSON.stringify({
+        session_id: "019b1c2d-3e4f-7a8b-9c0d-1e2f3a4b5c6d",
+        hook_event_name: "SessionStart",
+        source: "compact",
+      }),
+    );
+    const code = await new Promise<number | null>((resolve) =>
+      hook.on("close", resolve),
+    );
+    assert.equal(code, 0, out);
+    assert.match(out, /the thread in flight: X2 end to end/u);
+    assert.match(out, /ack nonce "[^"]+" settles it/u);
+  } finally {
+    await codex.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
