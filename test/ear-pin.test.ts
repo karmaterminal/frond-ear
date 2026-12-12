@@ -36,6 +36,9 @@ type Shim = ReturnType<H["attach"]>;
 const PINNED_TO_A = (session: string) =>
   `ear scribe is pinned to aaaaaaaa; session ${session} not taken; to move the pin on purpose: frond-ear pin --ear scribe --session <id>`;
 
+const PINNED_TO_B = (session: string) =>
+  `ear scribe is pinned to bbbbbbbb; session ${session} not taken; to move the pin on purpose: frond-ear pin --ear scribe --session <id>`;
+
 let nextId = 40_000;
 
 /** One CLI request, as `frond-ear release --hook`, `pressure --hook` or `pin` send it. */
@@ -488,6 +491,102 @@ test("pin: after a re-pin to the cleared session, its compact hook alone moves n
     const read = await pressure(h, { sessionId: B, hostPid: HOST });
     assert.equal(read.ok, true, read.text);
     assert.equal(row(h).sessionId, B);
+  } finally {
+    h.dispose();
+  }
+});
+
+/**
+ * A deliberate /clear to B refused under the pin, then `pin --session B`, then the daemon
+ * restarts before B's first hook (#236 review): the same shim says hello with its spawn-time
+ * id A from the same Claude process. Returns the restarted daemon; the caller disposes it.
+ */
+async function repinThenRestart(): Promise<{ h2: H; dir: string }> {
+  const h1 = harness();
+  const path = join(h1.directory, "ear.db");
+  const shim = h1.attach("scribe", { sessionId: A, hostPids: [HOST, 1200] });
+  assert.equal((await pin(h1, A)).ok, true);
+  const refused = await release(h1, {
+    sessionId: B,
+    source: "clear",
+    hostPid: HOST,
+  });
+  assert.equal(refused.ok, false);
+  const moved = await pin(h1, B);
+  assert.equal(moved.ok, true, moved.text);
+  assert.equal(row(h1).sessionId, A, "nothing turned it yet");
+  shim.close();
+  h1.daemon.shutdown();
+  h1.store.close();
+  const h2 = harness(testConfig(), { path });
+  h2.clock.value = h1.clock.now();
+  return { h2, dir: h1.directory };
+}
+
+test("pin: a re-pin after a deliberate /clear survives a daemon restart before the new session's first hook; another process's hello with the old id is refused", async () => {
+  const { h2, dir } = await repinThenRestart();
+  try {
+    // A CLI under the same Claude (the seat's process deeper than index 0), then a new
+    // Claude process: each names the old id A, and neither is the pinned seat.
+    for (const hostPids of [
+      [9000, 9001, HOST, 1200],
+      [5151, 1200],
+    ]) {
+      const stray = h2.attach("scribe", { sessionId: A, hostPids });
+      assert.equal(welcome(stray)?.attached, false, String(hostPids));
+      assert.equal(welcome(stray)?.error, PINNED_TO_B("aaaaaaaa"));
+    }
+    const refusals = logged(h2, "ear.pin_refused").length;
+
+    const seat = h2.attach("scribe", { sessionId: A, hostPids: [HOST, 1200] });
+    assert.equal(welcome(seat)?.attached, true, welcome(seat)?.error);
+    assert.equal(
+      row(h2).sessionId,
+      B,
+      "the shim speaks for the pinned session",
+    );
+    assert.equal(logged(h2, "ear.pin_refused").length, refusals);
+    // B's own hooks are the holder's.
+    const read = await pressure(h2, { sessionId: B, hostPid: HOST });
+    assert.equal(read.ok, true, read.text);
+    const compacted = await release(h2, { sessionId: B, source: "compact" });
+    assert.equal(compacted.ok, true, compacted.text);
+  } finally {
+    h2.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("pin: the re-pin's binding to the seat's process holds only in the boot it was made in, and a pin set with no holder makes none", async () => {
+  const { h2, dir } = await repinThenRestart();
+  try {
+    // After a reboot the seat's pid may name another process: the binding is void.
+    const bound = h2.store.runtimeState("ear.pin_host.scribe");
+    assert.ok(bound, "the re-pin bound the seat's process");
+    h2.store.setRuntimeState(
+      "ear.pin_host.scribe",
+      JSON.stringify({ ...JSON.parse(bound), bootId: "another-boot" }),
+    );
+    const reused = h2.attach("scribe", { sessionId: A, hostPids: [HOST] });
+    assert.equal(welcome(reused)?.attached, false);
+    assert.equal(welcome(reused)?.error, PINNED_TO_B("aaaaaaaa"));
+  } finally {
+    h2.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  }
+  const h = harness();
+  try {
+    assert.equal((await pin(h, B)).ok, true);
+    assert.equal(h.store.runtimeState("ear.pin_host.scribe"), undefined);
+    const hello = h.attach("scribe", { sessionId: A, hostPids: [HOST] });
+    assert.equal(welcome(hello)?.attached, false, "as before: A is not B");
+    // Clearing the pin clears a binding with it.
+    const holder = h.attach("scribe", { sessionId: B, hostPids: [HOST] });
+    assert.equal(welcome(holder)?.attached, true);
+    assert.equal((await pin(h, D)).ok, true);
+    assert.ok(h.store.runtimeState("ear.pin_host.scribe"));
+    assert.equal((await pin(h, null)).ok, true);
+    assert.equal(h.store.runtimeState("ear.pin_host.scribe"), undefined);
   } finally {
     h.dispose();
   }

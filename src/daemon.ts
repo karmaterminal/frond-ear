@@ -7,6 +7,7 @@ import {
 import {
   mkdirSync,
   readdirSync,
+  readFileSync,
   statSync,
   unlinkSync,
   writeFileSync,
@@ -351,6 +352,20 @@ type KeptTurn =
 
 /** A session id `frond-ear pin` takes (#235): Claude Code's and Copilot's are UUIDs. */
 const PIN_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u;
+
+/**
+ * This boot's id (Linux), or null where there is none to read. A pid recorded in the store
+ * names the same process only within one boot: after a reboot it may be anyone's.
+ */
+function readBootId(): string | null {
+  try {
+    return (
+      readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim() || null
+    );
+  } catch {
+    return null;
+  }
+}
 
 interface Client {
   connection: Connection;
@@ -839,6 +854,8 @@ export class Daemon {
   private readonly egress: RoomEgress;
   private readonly logger: StructuredLogger;
   private readonly clock: Clock;
+  /** Read once: a daemon outlives no reboot (#236 review, the pin's process binding). */
+  private readonly bootId = readBootId();
   private readonly timers: Timers;
   /** Without `rest`: the egress gate holds Discord's writes, and nothing else here. */
   private readonly options: Omit<DaemonOptions, "rest">;
@@ -2881,7 +2898,8 @@ export class Daemon {
     }
     // Before the supersede (#235): a refused hello moves nothing, so the holder is told
     // nothing and nothing kept for a turn is read away.
-    const refused = this.helloRefusal(client, ear);
+    const pinned = this.helloRefusal(client, ear);
+    const refused = typeof pinned === "string" ? pinned : undefined;
     if (refused !== undefined) {
       client.connection.send({
         type: "welcome",
@@ -2911,6 +2929,15 @@ export class Daemon {
         : null;
     // A turn or doubt kept for this shim's spawn-time id still holds (#111).
     this.restoreTurn(client, ear);
+    // The pinned seat's own shim under its spawn-time id, after a re-pin no hook has
+    // turned it to yet (#236 review): it speaks for the pin, as a kept turn would.
+    if (typeof pinned === "object") {
+      client.sessionId = pinned.pinTo;
+      this.logger.log("info", "ear.pin_bound_restored", {
+        ear,
+        pin: pinned.pinTo.slice(0, 8),
+      });
+    }
     const record = this.store.attachEar(
       ear,
       client.sessionId ?? null,
@@ -3837,19 +3864,56 @@ export class Daemon {
   /**
    * Why a shim's hello may not take a pinned `ear` (#235), or undefined when it may: a session
    * other than the pin, after a kept turn maps the shim's spawn-time id to the session it was
-   * turned to (#111). Read before anything moves, so a refused hello supersedes no one and
-   * reads nothing kept away. An unpinned ear takes every hello, as before.
+   * turned to (#111). `{ pinTo }` when the hello is the shim the pin was bound to (#236
+   * review), which then speaks for the pin. Read before anything moves, so a refused hello
+   * supersedes no one and reads nothing kept away. An unpinned ear takes every hello, as before.
    */
-  private helloRefusal(client: Client, ear: string): string | undefined {
+  private helloRefusal(
+    client: Client,
+    ear: string,
+  ): string | { pinTo: string } | undefined {
     const pin = this.pinOf(ear);
     if (pin === undefined) {
       return undefined;
     }
     const kept = this.keptTurn(client, ear);
     const sessionId = kept.kind === "turned" ? kept.current : client.sessionId;
-    return sessionId === pin
-      ? undefined
-      : this.pinRefusal(ear, pin, sessionId, "hello", null).text;
+    if (sessionId === pin) {
+      return undefined;
+    }
+    if (this.pinBoundShim(client, ear)) {
+      return { pinTo: pin };
+    }
+    return this.pinRefusal(ear, pin, sessionId, "hello", null).text;
+  }
+
+  /**
+   * Whether this hello is the shim that held the ear when it was pinned (#236 review): a pin
+   * set after a deliberate /clear names a session no hook has turned the shim to yet, and a
+   * daemon restart (or a reconnect) before one does leaves the shim saying its spawn-time id.
+   * The pin request bound the pin to that shim: its spawn-time id and its parent, the Claude
+   * Code process, at index 0 of its ancestors. A CLI the session ran has its own process
+   * there, so it never matches. The binding holds only in the boot it was made in, since
+   * after a reboot that pid may be any process's.
+   */
+  private pinBoundShim(client: Client, ear: string): boolean {
+    let bound: { spawned?: unknown; hostPid?: unknown; bootId?: unknown };
+    try {
+      bound = JSON.parse(
+        this.store.runtimeState(`ear.pin_host.${ear}`) ?? "null",
+      ) as typeof bound;
+    } catch {
+      return false;
+    }
+    return (
+      bound !== null &&
+      typeof bound === "object" &&
+      typeof bound.spawned === "string" &&
+      bound.spawned === client.spawnSessionId &&
+      typeof bound.hostPid === "number" &&
+      client.hostPids?.[0] === bound.hostPid &&
+      (bound.bootId ?? null) === this.bootId
+    );
   }
 
   /**
@@ -3879,6 +3943,7 @@ export class Daemon {
     const before = this.store.runtimeState(key) || undefined;
     if (message.sessionId === null || message.sessionId === "") {
       this.store.clearRuntimeState(key);
+      this.store.clearRuntimeState(`ear.pin_host.${ear}`);
       this.logger.log("info", "ear.pin_cleared", {
         ear,
         was: before?.slice(0, 8) ?? null,
@@ -3896,6 +3961,27 @@ export class Daemon {
       };
     }
     this.store.setRuntimeState(key, sessionId);
+    // Bound to the holding shim when it speaks for another session than the one it was
+    // spawned with would be pinned to (#236 review): its hello after a restart is then taken
+    // for the pin. No holder, or one spawned as the pin itself: no binding, as before.
+    const shim = this.attached.get(ear);
+    const hostPid = shim?.hostPids?.[0];
+    if (
+      shim?.spawnSessionId !== undefined &&
+      shim.spawnSessionId !== sessionId &&
+      hostPid !== undefined
+    ) {
+      this.store.setRuntimeState(
+        `ear.pin_host.${ear}`,
+        JSON.stringify({
+          spawned: shim.spawnSessionId,
+          hostPid,
+          bootId: this.bootId,
+        }),
+      );
+    } else {
+      this.store.clearRuntimeState(`ear.pin_host.${ear}`);
+    }
     this.logger.log("info", "ear.pinned", {
       ear,
       pin: sessionId.slice(0, 8),

@@ -278,10 +278,20 @@ taken; …`) and exits 0, with no letter hint; without `--hook`, `release` exits
   line and the daemon's `ear.pin_refused` log give the new id's first 8 characters; the whole id is
   the session's transcript's file name (Claude Code doesn't change `CLAUDE_CODE_SESSION_ID` for its
   MCP servers across a `/clear`).
+- **A restart after a re-pin is fine.** A pin set while a shim holds the ear is bound to that shim:
+  its spawn-time id and its parent process (the Claude Code process, when it launches the shim
+  directly). If the daemon restarts, or the shim reconnects, before any hook has moved the ear,
+  that shim's hello is taken for the pinned session. A CLI the session ran has its own process as
+  its parent, so it is still refused. The binding holds only within the boot it was made in (the
+  host's boot id), since after a reboot the pid may be another process's; a seat resumed after a
+  reboot by the pinned id attaches as that id. A shim launched through a wrapper has the wrapper as
+  its parent, which a restarted shim doesn't share: there, let a hook move the ear before a
+  restart, or pin again. A pin set with no shim attached binds nothing.
 - **Moved with the seat's restart id.** A seat that a timer resumes by session id (seat-rez's
   `SEAT_SESSION_ID`, for one) should move that id and the pin together: a seat resumed under one
   id while the ear is pinned to another can't take its ear.
-- **Where it lives.** The daemon's store (runtime state `ear.pin.<ear>`), so it outlasts a daemon
+- **Where it lives.** The daemon's store (runtime state `ear.pin.<ear>`, and `ear.pin_host.<ear>`
+  for the binding above), so it outlasts a daemon
   restart; it is not in the config. Setting it moves no holder. `ear_status` and
   `frond-ear status` show `pin` (the first 8 characters, or `null`). Any CLI client of the daemon's
   socket can set it, as any can send a `release`.
