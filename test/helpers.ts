@@ -258,6 +258,8 @@ export function harness(
     promiseChecks?: Readonly<Record<string, SettleCheck>>;
     /** A fake account swap (#181), given the deps the daemon built. */
     accountSwap?: (deps: AccountSwapDeps) => AccountSwapDriver;
+    /** The host's boot id the daemon sees; null as off Linux (#238). Default: the real one. */
+    bootId?: string | null;
   } = {},
 ): Harness {
   const clock = new FakeClock(options.now);
@@ -308,6 +310,7 @@ export function harness(
     tmux: options.tmux ?? (async () => ({ code: 1, stdout: "" })),
     ...(options.promiseChecks ? { promiseChecks: options.promiseChecks } : {}),
     ...(options.accountSwap ? { accountSwap: options.accountSwap } : {}),
+    ...(options.bootId !== undefined ? { bootId: options.bootId } : {}),
     // Never the real usage endpoint in a test: a harness without a fake gets one that fails.
     quotaFetch:
       options.quotaFetch ??

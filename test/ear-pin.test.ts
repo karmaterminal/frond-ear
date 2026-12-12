@@ -503,8 +503,10 @@ test("pin: after a re-pin to the cleared session, its compact hook alone moves n
  * restarts before B's first hook (#236 review): the same shim says hello with its spawn-time
  * id A from the same Claude process. Returns the restarted daemon; the caller disposes it.
  */
-async function repinThenRestart(): Promise<{ h2: H; dir: string }> {
-  const h1 = harness();
+async function repinThenRestart(
+  options: { bootId?: string | null } = {},
+): Promise<{ h2: H; dir: string }> {
+  const h1 = harness(testConfig(), options);
   const path = join(h1.directory, "ear.db");
   const shim = h1.attach("scribe", { sessionId: A, hostPids: [HOST, 1200] });
   assert.equal((await pin(h1, A)).ok, true);
@@ -520,7 +522,7 @@ async function repinThenRestart(): Promise<{ h2: H; dir: string }> {
   shim.close();
   h1.daemon.shutdown();
   h1.store.close();
-  const h2 = harness(testConfig(), { path });
+  const h2 = harness(testConfig(), { ...options, path });
   h2.clock.value = h1.clock.now();
   return { h2, dir: h1.directory };
 }
@@ -591,6 +593,55 @@ test("pin: the re-pin's binding to the seat's process holds only in the boot it 
     assert.equal(h.store.runtimeState("ear.pin_host.scribe"), undefined);
   } finally {
     h.dispose();
+  }
+});
+
+test("pin: once the pinned session attaches as itself, the re-pin's binding is gone and the old process's shim can't take the ear back (#238)", async () => {
+  const { h2, dir } = await repinThenRestart();
+  try {
+    assert.ok(h2.store.runtimeState("ear.pin_host.scribe"), "bound at re-pin");
+    // B in a Claude process of its own: its shim's spawn-time id is the pin.
+    const seat = h2.attach("scribe", { sessionId: B, hostPids: [5151, 1200] });
+    assert.equal(welcome(seat)?.attached, true, welcome(seat)?.error);
+    assert.equal(
+      h2.store.runtimeState("ear.pin_host.scribe"),
+      undefined,
+      "the pinned session speaks for itself now",
+    );
+    // The old process, in the same boot, says hello with its spawn-time id A.
+    const old = h2.attach("scribe", { sessionId: A, hostPids: [HOST, 1200] });
+    assert.equal(welcome(old)?.attached, false);
+    assert.equal(welcome(old)?.error, PINNED_TO_B("aaaaaaaa"));
+    assert.equal(detached(seat), 0, "B is not superseded");
+    assert.equal(row(h2).sessionId, B);
+  } finally {
+    h2.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("pin: where the host has no boot id (off Linux), a re-pin binds no process, and a binding left in the store never matches (#238)", async () => {
+  const { h2, dir } = await repinThenRestart({ bootId: null });
+  try {
+    assert.equal(
+      h2.store.runtimeState("ear.pin_host.scribe"),
+      undefined,
+      "no binding without a boot id to bound it",
+    );
+    const seat = h2.attach("scribe", { sessionId: A, hostPids: [HOST, 1200] });
+    assert.equal(welcome(seat)?.attached, false);
+    assert.equal(welcome(seat)?.error, PINNED_TO_B("aaaaaaaa"));
+    // One written with no boot id (by an earlier head) is void too: null names no boot.
+    h2.store.setRuntimeState(
+      "ear.pin_host.scribe",
+      JSON.stringify({ spawned: A, hostPid: HOST, bootId: null }),
+    );
+    const again = h2.attach("scribe", { sessionId: A, hostPids: [HOST, 1200] });
+    assert.equal(welcome(again)?.attached, false);
+    assert.equal(welcome(again)?.error, PINNED_TO_B("aaaaaaaa"));
+  } finally {
+    h2.dispose();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

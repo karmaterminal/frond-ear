@@ -19,6 +19,7 @@ import { ChannelShim, TOOLS } from "../src/shim.ts";
 import {
   letterReturn,
   PULL_DESCRIPTION_REWRITES,
+  PULL_PROPERTY_REWRITES,
   targetCannot,
   targetHears,
   toolsForTarget,
@@ -580,6 +581,20 @@ test("codex: every pull rewrite matches its tool's description exactly once", ()
     const description =
       TOOLS.find((tool) => tool.name === name)?.description ?? "";
     assert.equal(description.split(from).length - 1, 1, `${name}: ${from}`);
+  }
+});
+
+test("codex: every pull property rewrite matches its property's description exactly once (#238)", () => {
+  for (const [name, property, from] of PULL_PROPERTY_REWRITES) {
+    const schema = TOOLS.find((tool) => tool.name === name)?.inputSchema as
+      | { properties?: Record<string, { description?: string }> }
+      | undefined;
+    const description = schema?.properties?.[property]?.description ?? "";
+    assert.equal(
+      description.split(from).length - 1,
+      1,
+      `${name}.${property}: ${from}`,
+    );
   }
 });
 
