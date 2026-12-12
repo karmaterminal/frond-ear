@@ -53,6 +53,8 @@ function setup(target: "codex" | "claude-channel" = "codex") {
     } as never);
     const result = cli.connection.results().find((item) => item.id === sent);
     assert.ok(result, "the report answered");
+    // A tool call comes after its turn's hook: never on the same clock tick (#232).
+    h.clock.advance(1);
     return result as { ok: boolean; text: string; notice?: string };
   };
   const shim = (sessionId: string) =>

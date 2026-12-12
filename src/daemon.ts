@@ -798,6 +798,15 @@ const PULL_WAKE_TEXT =
 /** Pull threads remembered per ear for continuity and compaction marks (#177 X2). */
 const PULL_THREADS_KEPT = 16;
 
+/** What the daemon knows of one pull holder's threads (#232); see pullHolderServed. */
+type PullHolderRecord = {
+  since: number;
+  threads: string[];
+  /** Letter and schedule ids this holder was handed with thread proof (🌫 on #232). */
+  letters?: number[];
+  schedules?: number[];
+};
+
 export class Daemon {
   private config: Config;
   /** When the config in force was loaded: the daemon's start, or the reload that took it. */
@@ -3269,6 +3278,114 @@ export class Daemon {
     this.store.setRuntimeState(`pull.threads.${ear}`, JSON.stringify(threads));
   }
 
+  /** Adds ids handed to `holder` with thread proof to its record (🌫 on #232). */
+  private inheritPullWork(
+    ear: string,
+    holder: string,
+    letters: readonly number[],
+    schedules: readonly number[],
+  ): void {
+    if (letters.length === 0 && schedules.length === 0) {
+      return;
+    }
+    const key = `pull.holders.${ear}`;
+    let served: Record<string, PullHolderRecord>;
+    try {
+      served = JSON.parse(this.store.runtimeState(key) ?? "{}") as Record<
+        string,
+        PullHolderRecord
+      >;
+    } catch {
+      return;
+    }
+    const record = served[holder];
+    if (record === undefined) {
+      return;
+    }
+    record.letters = [...new Set([...(record.letters ?? []), ...letters])];
+    record.schedules = [
+      ...new Set([...(record.schedules ?? []), ...schedules]),
+    ];
+    this.store.setRuntimeState(key, JSON.stringify(served));
+  }
+
+  private servedOnly(
+    served: Record<string, PullHolderRecord>,
+    holder: string,
+    threadId: string,
+  ): boolean {
+    const record = served[holder];
+    return (
+      record !== undefined &&
+      typeof record.since === "number" &&
+      Array.isArray(record.threads) &&
+      record.threads.length === 1 &&
+      record.threads[0] === threadId
+    );
+  }
+
+  /**
+   * Which threads each recent holder of a pull ear was tied to, and since when (#232): one
+   * shim can serve more than one Codex thread in its life, and what it leaves is keyed only
+   * to its id. Records `holder` serving `threadId` and returns the map: at most
+   * PULL_THREADS_KEPT holders, the most recently tied last, each with at most two threads
+   * (two already means ambiguous). A holder entering the record (first, or again after
+   * eviction) starts it afresh at `since`: only what it left strictly after that is covered
+   * by the record, so an evicted holder's older work never reads as proven (🌻 🌫).
+   */
+  private pullHolderServed(
+    ear: string,
+    holder: string,
+    threadId: string,
+  ): Record<string, PullHolderRecord> {
+    const key = `pull.holders.${ear}`;
+    let served: Record<string, PullHolderRecord> = {};
+    try {
+      const parsed = JSON.parse(
+        this.store.runtimeState(key) ?? "{}",
+      ) as unknown;
+      if (
+        parsed !== null &&
+        typeof parsed === "object" &&
+        !Array.isArray(parsed)
+      ) {
+        served = parsed as Record<string, PullHolderRecord>;
+      }
+    } catch {
+      served = {};
+    }
+    const current = served[holder];
+    const known =
+      current !== undefined &&
+      typeof current.since === "number" &&
+      Array.isArray(current.threads);
+    if (
+      known &&
+      current.threads.includes(threadId) &&
+      Object.keys(served).at(-1) === holder
+    ) {
+      return served;
+    }
+    delete served[holder];
+    served[holder] = known
+      ? {
+          ...current,
+          threads: current.threads.includes(threadId)
+            ? current.threads
+            : [...current.threads, threadId].slice(-2),
+        }
+      : { since: this.clock.now(), threads: [threadId] };
+    const ids = Object.keys(served);
+    for (const old of ids.slice(
+      0,
+      Math.max(0, ids.length - PULL_THREADS_KEPT),
+    )) {
+      delete served[old];
+    }
+    this.store.setRuntimeState(key, JSON.stringify(served));
+    return served;
+  }
+
   /**
    * A tied pull hook named its host's thread (#177 X2). Codex restarts its MCP server
    * around a compaction and the new shim mints a new id, so the thread is the identity
@@ -3282,17 +3399,56 @@ export class Daemon {
       return;
     }
     const previous = this.pullThreads(ear)[threadId];
+    const served = this.pullHolderServed(ear, holder, threadId);
     if (
+      typeof previous?.holderId === "string" &&
+      previous.holderId !== holder &&
+      (!this.servedOnly(served, previous.holderId, threadId) ||
+        !this.servedOnly(served, holder, threadId))
+    ) {
+      // Work moves only between two holders each known to have served this one thread. A
+      // holder that served another thread under the same id leaves nothing saying which
+      // thread each thing it holds belongs to, and one no longer in the record can't be shown
+      // to have served only this one: either way nothing moves, and it stays the earlier
+      // holder's (🪨 on #232, both ends).
+      this.logger.log("info", "pull.reown_ambiguous", { ear });
+    } else if (
       typeof previous?.holderId === "string" &&
       previous.holderId !== holder
     ) {
+      const from = served[previous.holderId] as PullHolderRecord;
       const moved = this.store.reownLetters(
         ear,
         previous.holderId,
         holder,
         this.clock.now(),
+        from.since,
+        from.letters ?? [],
       );
-      this.logger.log("info", "letters.pull_reowned", { ear, moved });
+      this.logger.log("info", "letters.pull_reowned", {
+        ear,
+        moved: moved.length,
+      });
+      // Its schedules and owed wakes follow the thread too (#229).
+      const followed = this.store.wakes.reownSetter(
+        ear,
+        previous.holderId,
+        holder,
+        this.clock.now(),
+        from.since,
+        from.schedules ?? [],
+      );
+      this.logger.log("info", "wakes.pull_reowned", {
+        ear,
+        schedules: followed.schedules.length,
+        wakes: followed.wakes,
+      });
+      // What moved keeps its proof in the new holder's record, so the next transfer of this
+      // thread carries it on, though it predates this holder's own start (🌫 on #232).
+      this.inheritPullWork(ear, holder, moved, followed.schedules);
+      if (followed.schedules.length > 0) {
+        this.armWakes();
+      }
     }
     this.savePullThread(ear, threadId, { ...previous, holderId: holder });
   }

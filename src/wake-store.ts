@@ -258,6 +258,62 @@ export class WakeStore {
       .all() as unknown as Schedule[];
   }
 
+  /**
+   * A pull target's thread, tied to a new holder of the ear (frond-ear#229): Codex restarts
+   * its MCP server around a compaction and the new shim mints a new id, so what the thread's
+   * earlier holder set moves to the new one, as its letters do: its active schedules, its
+   * unsettled wakes, and any ended schedule such a wake belongs to (a fired one-shot), so the
+   * successor can list and read what it is owed (🪨 🕯 🌫 on #232). A promise's schedule stays: a promise is never handed to a successor.
+   * Returns how many of each moved.
+   */
+  public reownSetter(
+    ear: string,
+    from: string,
+    to: string,
+    now: number,
+    after: number,
+    inherited: readonly number[],
+  ): { schedules: number[]; wakes: number } {
+    // Only schedules set strictly after `after`, and only wakes of those schedules, judged by
+    // the schedule's own creation, never the wake's: an older schedule firing later is still
+    // older work (#232, 🌻 🌫). A tie on the clock is no order.
+    return this.transaction(() => {
+      const kept =
+        "SELECT schedule_id FROM promises WHERE schedule_id IS NOT NULL";
+      const known = inherited.filter((id) => Number.isSafeInteger(id));
+      const moving = `SELECT id FROM schedules
+         WHERE ear = ? AND setter = ?
+           AND (created_at > ? OR id IN (${known.length > 0 ? known.join(",") : "NULL"}))
+           AND id NOT IN (${kept})
+           AND (state = 'active' OR id IN (
+             SELECT schedule_id FROM wakes
+              WHERE ear = ? AND setter = ? AND acked_at IS NULL))`;
+      const ids = (
+        this.database
+          .prepare(moving)
+          .all(ear, from, after, ear, from) as Array<{ id: number }>
+      ).map((row) => row.id);
+      if (ids.length === 0) {
+        return { schedules: [], wakes: 0 };
+      }
+      const list = ids.join(",");
+      this.database
+        .prepare(
+          `UPDATE schedules SET setter = ?, setter_seen_at = MAX(setter_seen_at, ?)
+            WHERE id IN (${list})`,
+        )
+        .run(to, now);
+      const wakes = this.database
+        .prepare(
+          `UPDATE wakes SET setter = ?
+            WHERE ear = ? AND setter = ? AND acked_at IS NULL
+              AND schedule_id IN (${list})`,
+        )
+        .run(to, ear, from);
+      return { schedules: ids, wakes: Number(wakes.changes) };
+    });
+  }
+
   /** The setter held the ear at `now`: its schedules aren't orphaned. */
   public touchSetter(ear: string, setter: string, now: number): void {
     this.database

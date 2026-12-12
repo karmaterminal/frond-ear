@@ -3920,15 +3920,31 @@ export class EventStore {
     from: string,
     to: string,
     now: number,
-  ): number {
-    const result = this.database
-      .prepare(
-        `UPDATE letters SET session_id = ? WHERE ear = ? AND session_id = ?
-           AND acked_at IS NULL AND expires_at > ?
-           AND id NOT IN (${PROMISE_LETTER_IDS})`,
-      )
-      .run(to, ear, from, now);
-    return Number(result.changes);
+    after: number,
+    inherited: readonly number[],
+  ): number[] {
+    // Only letters with thread proof (#232): left strictly after `after`, when the record
+    // that proves the holder's thread began (a tie on the clock is no order), or among
+    // `inherited`, the letters it was handed with that proof. Returns the ids moved.
+    const known = inherited.filter((id) => Number.isSafeInteger(id));
+    const ids = (
+      this.database
+        .prepare(
+          `SELECT id FROM letters WHERE ear = ? AND session_id = ?
+             AND acked_at IS NULL AND expires_at > ?
+             AND (left_at > ? OR id IN (${known.length > 0 ? known.join(",") : "NULL"}))
+             AND id NOT IN (${PROMISE_LETTER_IDS})`,
+        )
+        .all(ear, from, now, after) as Array<{ id: number }>
+    ).map((row) => Number(row.id));
+    if (ids.length > 0) {
+      this.database
+        .prepare(
+          `UPDATE letters SET session_id = ? WHERE id IN (${ids.join(",")})`,
+        )
+        .run(to);
+    }
+    return ids;
   }
 
   /** Deletes letters by id. */

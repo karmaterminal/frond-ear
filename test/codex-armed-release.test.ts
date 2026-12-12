@@ -40,6 +40,8 @@ function setup(target: "codex" | "claude-channel" = "codex") {
     await cli.send({ id: sent, ear: "scribe", ...message } as never);
     const result = cli.connection.results().find((item) => item.id === sent);
     assert.ok(result, "the cli message answered");
+    // A tool call comes after its turn's hook: never on the same clock tick (#232).
+    h.clock.advance(1);
     return result as { ok: boolean; text: string; notice?: string };
   };
   const report = (extra: Record<string, unknown> = {}) =>
@@ -195,12 +197,11 @@ test("codex control: the same Codex process on another thread neither takes nor 
       /merlin/u,
       "T2's compaction is not handed T1's letter",
     );
+    // This shim has now served T2, so T1's work isn't handed to it even on a later T1 turn:
+    // nothing records which thread each row was set on (🪨 on #232). The letter stays its
+    // first holder's, kept, not lost; a shim that serves only T1 can still take it.
     const resumed = await s.report();
-    assert.match(
-      resumed.notice ?? "",
-      /the thread in flight: merlin/u,
-      "a later turn on T1 still recovers it",
-    );
+    assert.doesNotMatch(resumed.notice ?? "", /merlin/u);
   } finally {
     s.h.dispose();
   }
