@@ -167,3 +167,33 @@ test("codex control: a promise's schedule stays with its first holder (a promise
     s.h.dispose();
   }
 });
+
+test("codex: a one-shot that fired and ended moves with its owed wake, so the successor can list and read it (🪨 🕯 🌫 on #232)", async () => {
+  const s = setup();
+  try {
+    const first = s.shim(MINTED);
+    await s.report();
+    const set = await s.h.call(first, "schedule", {
+      at: s.h.clock.now() + 10 * 60_000,
+      note: "the one-shot look: kingfisher",
+    });
+    assert.equal(set.ok, true, set.text);
+    const id = Number(/schedule (\d+) set/u.exec(set.text)?.[1]);
+    assert.ok(id, set.text);
+    s.h.timers.advance(HOUR);
+    first.close();
+    const next = s.shim(MINTED_AGAIN);
+    await s.report();
+    const owed = await s.h.call(next, "schedules", { owed: true });
+    assert.match(owed.text, /kingfisher/u, "the owed wake moved");
+    const listed = await s.h.call(next, "schedules", {});
+    const row =
+      listed.text.split("\n").find((line) => /kingfisher/u.test(line)) ?? "";
+    assert.match(row, /set by this session/u, "the ended schedule moved too");
+    const read = await s.h.call(next, "schedules", { read: id });
+    assert.equal(read.ok, true, read.text);
+    assert.match(read.text, /kingfisher/u);
+  } finally {
+    s.h.dispose();
+  }
+});

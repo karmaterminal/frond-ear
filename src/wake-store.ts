@@ -261,8 +261,9 @@ export class WakeStore {
   /**
    * A pull target's thread, tied to a new holder of the ear (frond-ear#229): Codex restarts
    * its MCP server around a compaction and the new shim mints a new id, so what the thread's
-   * earlier holder set (its active schedules and their unsettled wakes) moves to the new one,
-   * as its letters do. A promise's schedule stays: a promise is never handed to a successor.
+   * earlier holder set moves to the new one, as its letters do: its active schedules, its
+   * unsettled wakes, and any ended schedule such a wake belongs to (a fired one-shot), so the
+   * successor can list and read what it is owed (🪨 🕯 🌫 on #232). A promise's schedule stays: a promise is never handed to a successor.
    * Returns how many of each moved.
    */
   public reownSetter(
@@ -277,9 +278,12 @@ export class WakeStore {
       const schedules = this.database
         .prepare(
           `UPDATE schedules SET setter = ?, setter_seen_at = MAX(setter_seen_at, ?)
-            WHERE ear = ? AND setter = ? AND state = 'active' AND id NOT IN (${kept})`,
+            WHERE ear = ? AND setter = ? AND id NOT IN (${kept})
+              AND (state = 'active' OR id IN (
+                SELECT schedule_id FROM wakes
+                 WHERE ear = ? AND setter = ? AND acked_at IS NULL))`,
         )
-        .run(to, now, ear, from);
+        .run(to, now, ear, from, ear, from);
       const wakes = this.database
         .prepare(
           `UPDATE wakes SET setter = ?
