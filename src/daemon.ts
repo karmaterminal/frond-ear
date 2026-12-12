@@ -3108,7 +3108,16 @@ export class Daemon {
     if (!client) {
       this.store.setRuntimeState(
         `letters.armed.${ear}`,
-        JSON.stringify({ at: this.clock.now(), source, sessionId }),
+        JSON.stringify({
+          at: this.clock.now(),
+          source,
+          sessionId,
+          // A pull target's shim attaches under a minted id, never the thread id this hook
+          // names, so the hook's ancestors are what can tie the two (#230).
+          ...(pidList(message.hookPids)
+            ? { hookPids: pidList(message.hookPids) }
+            : {}),
+        }),
       );
       return {
         ok: true,
@@ -3616,7 +3625,7 @@ export class Daemon {
       message.event === "PostToolUse" || message.event === "UserPromptSubmit";
     const letters =
       pullThread !== undefined && turn && client
-        ? this.compactionMarkRelease(
+        ? this.pullTurnRelease(
             ear,
             client,
             pullThread,
@@ -4397,7 +4406,12 @@ export class Daemon {
     if (armed === undefined) {
       return;
     }
-    let parsed: { at?: unknown; source?: unknown; sessionId?: unknown } = {};
+    let parsed: {
+      at?: unknown;
+      source?: unknown;
+      sessionId?: unknown;
+      hookPids?: unknown;
+    } = {};
     try {
       parsed = JSON.parse(armed) as typeof parsed;
     } catch {
@@ -4413,7 +4427,14 @@ export class Daemon {
       return;
     }
     const client = this.attached.get(ear);
-    if (!client || client.sessionId !== parsed.sessionId) {
+    if (!client) {
+      return;
+    }
+    if (client.sessionId !== parsed.sessionId) {
+      // A pull target (#230) never matches here: the hook named Codex's thread and the shim
+      // holds a minted id. Its arm waits for a turn hook that names that very thread
+      // (pullArmedRelease). The shim's process alone can't say which thread it is on now,
+      // so nothing moves at attach (🌻 on #231).
       return;
     }
     this.store.clearRuntimeState(key);
@@ -4422,6 +4443,76 @@ export class Daemon {
       client,
       typeof parsed.source === "string" ? parsed.source : "start",
     );
+  }
+
+  /**
+   * A pull target's armed release (#230) fires in the first turn hook that names the armed
+   * thread from the process the arming hook ran under: the letters go into that hook's
+   * output, as a SessionStart release's would. A hook naming another thread leaves it.
+   * Spent once fired; a lapsed arm is dropped and fires nothing.
+   */
+  private pullTurnRelease(
+    ear: string,
+    client: Client,
+    threadId: string,
+    boundary: string | null,
+  ): string | undefined {
+    const marked = this.compactionMarkRelease(ear, client, threadId, boundary);
+    // One release per hook: a compaction mark that released spends a tied arm unfired.
+    const armed = this.pullArmedRelease(
+      ear,
+      client,
+      threadId,
+      marked !== undefined,
+    );
+    return marked ?? armed;
+  }
+
+  private pullArmedRelease(
+    ear: string,
+    client: Client,
+    threadId: string,
+    spendOnly: boolean,
+  ): string | undefined {
+    const key = `letters.armed.${ear}`;
+    const armed = this.store.runtimeState(key);
+    if (armed === undefined || client.sessionId === undefined) {
+      return undefined;
+    }
+    let parsed: {
+      at?: unknown;
+      source?: unknown;
+      sessionId?: unknown;
+      hookPids?: unknown;
+    } = {};
+    try {
+      parsed = JSON.parse(armed) as typeof parsed;
+    } catch {
+      return undefined;
+    }
+    // The hook running this has just proved it comes from the holder's own process and
+    // names `threadId`, and tied that thread to the holder (its letters moved). The arm is
+    // the holder's only if it is that thread's, armed by a hook of this same process.
+    if (
+      parsed.sessionId !== threadId ||
+      !this.pullHookOfHolder(ear, client, parsed.hookPids)
+    ) {
+      return undefined;
+    }
+    this.store.clearRuntimeState(key);
+    if (
+      spendOnly ||
+      typeof parsed.at !== "number" ||
+      parsed.at <= this.clock.now() - LETTER_LIMITS.armMs
+    ) {
+      return undefined;
+    }
+    const text = this.deliverLetters(
+      ear,
+      client,
+      typeof parsed.source === "string" ? parsed.source : "start",
+    );
+    return text.startsWith("no letters for ear ") ? undefined : text;
   }
 
   private deliverLetters(ear: string, client: Client, source: string): string {

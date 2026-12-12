@@ -427,7 +427,11 @@ after it. Use it for threads in flight, what it chose and why, and what to check
   (`read`), or drop one or all of them (`drop`). `ear_status` shows the counts and bytes under
   `letters`, never text.
 - If no session holds the ear when the hook runs (at a fresh start, the shim may attach after the
-  hook), the release is **armed** and fires when a session attaches within 10 minutes.
+  hook), the release is **armed** and fires when a session attaches within 10 minutes. On a pull
+  target (Codex) the hook names Codex's thread and the shim a minted id, so the arm keeps the
+  hook's ancestor pids: a shim whose host process is among them is tied to that thread, and the
+  letters come out in that thread's next `UserPromptSubmit` or `PostToolUse` hook output (#230).
+  A shim from another process leaves the arm alone.
 
 Hook, in the seat's `.claude/settings.json` (use the daemon's socket environment, as for `status`):
 
