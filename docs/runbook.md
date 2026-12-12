@@ -146,6 +146,9 @@ as its scratch and working directories; the dot rule is a backstop, not the boun
   it (`ear_status`: `canticleDelivery.withdrawn`, `held: "muted"`) and goes when it lifts, if
   within the hour such a note lives; past that it lapses (`withdrawn_lapsed`).
 - It can never widen past the configured mode.
+- On a pull target (Codex) nothing is pushed, canticle records included, so a silence holds back
+  no push: `inbox` reads every message whatever the mode, and `hear` reads what stations broadcast.
+  Its `set_attention` description says so in place of the push text (#238).
 - `mode: "configured"` clears its choice.
 - The effective mode and any active choice for each chat appear in `ear_status` and `frond-ear status`.
 
@@ -285,9 +288,13 @@ not taken; …`) and exits 0, with no letter hint; without `--hook`, `release` e
   that shim's hello is taken for the pinned session. A CLI the session ran has its own process as
   its parent, so it is still refused. The binding holds only within the boot it was made in (the
   host's boot id), since after a reboot the pid may be another process's; a seat resumed after a
-  reboot by the pinned id attaches as that id. A shim launched through a wrapper has the wrapper as
+  reboot by the pinned id attaches as that id. Where the host has no boot id to read (off Linux),
+  nothing bounds the binding, so a pin binds no shim there: let a hook move the ear before a
+  restart, or pin again after it (#238). A shim launched through a wrapper has the wrapper as
   its parent, which a restarted shim doesn't share: there, let a hook move the ear before a
-  restart, or pin again. A pin set with no shim attached binds nothing.
+  restart, or pin again. A pin set with no shim attached binds nothing, and the binding is
+  dropped once the pinned session's own shim attaches under the pinned id (#238), so the old
+  process can't take the ear back.
 - **If `pin` can't confirm.** A daemon that was never reached pinned nothing, and `pin` says so.
   A timeout or a dropped connection after the request went out is an **unknown outcome**: the
   daemon may have applied it. Read `frond-ear status --ear <ear>` before trying again, or before

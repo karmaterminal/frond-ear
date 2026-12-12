@@ -294,6 +294,27 @@ export const PULL_DESCRIPTION_REWRITES: ReadonlyArray<
     'your ear\'s delivery "confirmed" ("pending"',
     'your ear\'s delivery "pull" (nothing is pushed to this target, so there is nothing to confirm; a push target reads "confirmed", or "pending"',
   ],
+  // set_attention on a pull target: no canticle record is pushed, silence or not (#238).
+  [
+    "set_attention",
+    "Silence for everything also mutes canticle pushes, for good: a canticle record first heard during it is never pushed, even after the silence lifts (hear still reads it while it is live); a note that a record already pushed to you was withdrawn waits and goes when it lifts, if within the hour it lives.",
+    "Nothing is pushed to this target, canticle records included, so a silence holds back no push here: hear reads what stations broadcast while it is live.",
+  ],
+];
+
+/**
+ * A pull target's parameter descriptions (#238), as PULL_DESCRIPTION_REWRITES does for the
+ * tools': each `from` occurs once in that property's description.
+ */
+export const PULL_PROPERTY_REWRITES: ReadonlyArray<
+  readonly [tool: string, property: string, from: string, to: string]
+> = [
+  [
+    "set_attention",
+    "mode",
+    "room: every message wakes you; mentions: only @mentions, replies to the bot, configured mention patterns and DMs wake you, the rest arrives as context; silent: stored for inbox only",
+    "room, mentions and silent narrow what a pushed session is sent; nothing is pushed to this target, so inbox reads every message whatever the mode",
+  ],
 ];
 
 export function toolsForTarget<
@@ -328,24 +349,39 @@ export function toolsForTarget<
     })
     .map((tool) => {
       // The batch_id property every Discord tool shares speaks of <channel> events: on a
-      // pull target it says instead that inbox gives none (🕯 on #225).
+      // pull target it says instead that inbox gives none (🕯 on #225). Other properties
+      // that promise a push are rewritten as their tools' descriptions are (#238).
       const schema = (
         tool as { inputSchema?: { properties?: Record<string, unknown> } }
       ).inputSchema;
-      const batch = schema?.properties?.batch_id;
-      if (targetHears(target) || batch === undefined || schema === undefined) {
+      const properties = schema?.properties;
+      if (targetHears(target) || schema === undefined || !properties) {
         return tool;
       }
-      return {
-        ...tool,
-        inputSchema: {
-          ...schema,
-          properties: {
-            ...schema.properties,
-            batch_id: { ...(batch as object), description: PULL_BATCH_ID },
-          },
-        },
-      };
+      const rewritten: Record<string, unknown> = { ...properties };
+      if (properties.batch_id !== undefined) {
+        rewritten.batch_id = {
+          ...(properties.batch_id as object),
+          description: PULL_BATCH_ID,
+        };
+      }
+      for (const [name, property, from, to] of PULL_PROPERTY_REWRITES) {
+        const current = rewritten[property] as
+          | { description?: unknown }
+          | undefined;
+        if (name === tool.name && typeof current?.description === "string") {
+          rewritten[property] = {
+            ...current,
+            description: current.description.replace(from, to),
+          };
+        }
+      }
+      const changed = Object.keys(properties).some(
+        (key) => rewritten[key] !== properties[key],
+      );
+      return changed
+        ? { ...tool, inputSchema: { ...schema, properties: rewritten } }
+        : tool;
     });
 }
 

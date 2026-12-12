@@ -144,22 +144,55 @@ test("elective prose: on a pull ear (Codex), the promise tool's result never say
   }
 });
 
-test("elective prose: on a pull target (Codex), no elective tool in the catalog the shim serves promises a wake or a push (🕯 on #239)", () => {
+test("elective prose: on a pull target (Codex), no tool in the catalog the shim serves, description or parameter, claims a wake or a push (🕯 on #239, #238)", () => {
   // The shim answers tools/list on a non-Claude target with toolsForTarget(target, TOOLS).
   const claims =
-    /wakes? you|should wake|next push|pushes it|is pushed to you/iu;
+    /wakes? you|should wake|next push|pushes it|is pushed to you|mutes canticle pushes/iu;
+  const catalog = toolsForTarget("codex", TOOLS);
   let checked = 0;
-  for (const name of ELECTIVE) {
-    const text = described("codex", name);
-    if (text === undefined) {
-      continue;
+  for (const tool of catalog) {
+    const properties = (
+      tool as { inputSchema?: { properties?: Record<string, unknown> } }
+    ).inputSchema?.properties;
+    const texts: Array<[string, string]> = [
+      ["description", tool.description ?? ""],
+      ...Object.entries(properties ?? {}).map(
+        ([name, property]): [string, string] => [
+          name,
+          String((property as { description?: unknown }).description ?? ""),
+        ],
+      ),
+    ];
+    for (const [where, text] of texts) {
+      checked += 1;
+      assert.doesNotMatch(
+        text,
+        claims,
+        `codex ${tool.name} ${where}: ${text.match(claims)?.[0]}`,
+      );
     }
-    checked += 1;
-    assert.doesNotMatch(
-      text,
-      claims,
-      `codex ${name}: ${text.match(claims)?.[0]}`,
-    );
   }
-  assert.ok(checked >= 8, `checked ${checked} codex elective tools`);
+  // The whole catalog, set_attention (which #239 left out) included.
+  assert.ok(catalog.some((tool) => tool.name === "set_attention"));
+  assert.ok(catalog.length >= 20, `checked ${catalog.length} codex tools`);
+  assert.ok(checked > catalog.length, `checked ${checked} texts`);
+});
+
+test("elective prose: on Codex, set_attention says nothing is pushed there and hear reads canticle; Claude keeps the push text (#238)", () => {
+  const codex = described("codex", "set_attention") ?? "";
+  assert.match(codex, /nothing is pushed to this target/iu);
+  assert.match(codex, /\bhear\b/u);
+  const claude = described("claude-channel", "set_attention") ?? "";
+  assert.match(claude, /mutes canticle pushes/u);
+  const mode = (name: EarTarget) =>
+    String(
+      (
+        toolsForTarget(name, TOOLS).find(
+          (tool) => tool.name === "set_attention",
+        )?.inputSchema as { properties: { mode: { description: string } } }
+      ).properties.mode.description,
+    );
+  assert.match(mode("claude-channel"), /every message wakes you/u);
+  assert.doesNotMatch(mode("codex"), /wake/iu);
+  assert.match(mode("codex"), /\binbox\b/u);
 });

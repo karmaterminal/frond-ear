@@ -341,6 +341,11 @@ export interface DaemonOptions {
    * the built-ins and can't replace one. A promise names a check; it never carries code.
    */
   promiseChecks?: Readonly<Record<string, SettleCheck>>;
+  /**
+   * The host's boot id, for tests only: cli.ts never passes it, and the daemon reads its own
+   * (null off Linux, where none can be read: #238).
+   */
+  bootId?: string | null;
 }
 
 /** What a turn kept for an ear (#111) means for one hello (#235: read before it is used). */
@@ -854,8 +859,11 @@ export class Daemon {
   private readonly egress: RoomEgress;
   private readonly logger: StructuredLogger;
   private readonly clock: Clock;
-  /** Read once: a daemon outlives no reboot (#236 review, the pin's process binding). */
-  private readonly bootId = readBootId();
+  /**
+   * Read once: a daemon outlives no reboot (#236 review, the pin's process binding). Null
+   * where there is none (off Linux): no binding is made or honoured then (#238).
+   */
+  private readonly bootId: string | null;
   private readonly timers: Timers;
   /** Without `rest`: the egress gate holds Discord's writes, and nothing else here. */
   private readonly options: Omit<DaemonOptions, "rest">;
@@ -1005,6 +1013,7 @@ export class Daemon {
 
   public constructor(options: DaemonOptions) {
     const { rest, ...kept } = options;
+    this.bootId = options.bootId === undefined ? readBootId() : options.bootId;
     // Every read of an ear's canticle view takes in what its `canticle.autoTune` rules
     // match as the config has them now, so a reload retunes at once (binary-canticle#119).
     const { canticleHear, canticleGuide } = kept;
@@ -2937,6 +2946,13 @@ export class Daemon {
         ear,
         pin: pinned.pinTo.slice(0, 8),
       });
+    } else if (
+      client.spawnSessionId !== undefined &&
+      client.spawnSessionId === this.pinOf(ear)
+    ) {
+      // The pinned session attached as itself (#238): it needs no binding to another
+      // shim, and one left would let that shim's process take the ear back in this boot.
+      this.store.clearRuntimeState(`ear.pin_host.${ear}`);
     }
     const record = this.store.attachEar(
       ear,
@@ -3894,7 +3910,8 @@ export class Daemon {
    * The pin request bound the pin to that shim: its spawn-time id and its parent, the Claude
    * Code process, at index 0 of its ancestors. A CLI the session ran has its own process
    * there, so it never matches. The binding holds only in the boot it was made in, since
-   * after a reboot that pid may be any process's.
+   * after a reboot that pid may be any process's; where the host has no boot id (off Linux)
+   * nothing bounds it, so none holds (#238).
    */
   private pinBoundShim(client: Client, ear: string): boolean {
     let bound: { spawned?: unknown; hostPid?: unknown; bootId?: unknown };
@@ -3912,7 +3929,8 @@ export class Daemon {
       bound.spawned === client.spawnSessionId &&
       typeof bound.hostPid === "number" &&
       client.hostPids?.[0] === bound.hostPid &&
-      (bound.bootId ?? null) === this.bootId
+      this.bootId !== null &&
+      bound.bootId === this.bootId
     );
   }
 
@@ -3963,10 +3981,12 @@ export class Daemon {
     this.store.setRuntimeState(key, sessionId);
     // Bound to the holding shim when it speaks for another session than the one it was
     // spawned with would be pinned to (#236 review): its hello after a restart is then taken
-    // for the pin. No holder, or one spawned as the pin itself: no binding, as before.
+    // for the pin. No holder, or one spawned as the pin itself: no binding, as before. Nor
+    // where the host has no boot id (off Linux): a pid outlives no reboot there (#238).
     const shim = this.attached.get(ear);
     const hostPid = shim?.hostPids?.[0];
     if (
+      this.bootId !== null &&
       shim?.spawnSessionId !== undefined &&
       shim.spawnSessionId !== sessionId &&
       hostPid !== undefined
