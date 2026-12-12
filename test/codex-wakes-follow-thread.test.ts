@@ -190,9 +190,21 @@ test("codex: a one-shot that fired and ended moves with its owed wake, so the su
     const row =
       listed.text.split("\n").find((line) => /kingfisher/u.test(line)) ?? "";
     assert.match(row, /set by this session/u, "the ended schedule moved too");
+    assert.match(row, /\bdone\b/u, "and stays ended: it is not re-armed");
+    assert.doesNotMatch(row, /\bactive\b/u);
     const read = await s.h.call(next, "schedules", { read: id });
     assert.equal(read.ok, true, read.text);
     assert.match(read.text, /kingfisher/u);
+    const nonce = /ack nonce "([0-9a-f]+)"/u.exec(owed.text)?.[1];
+    assert.ok(nonce, owed.text);
+    const acked = await s.h.call(next, "ack", { nonce });
+    assert.match(acked.text, /settled/u, "the successor settles it");
+    const after = await s.h.call(next, "schedules", { owed: true });
+    assert.doesNotMatch(
+      after.text,
+      /kingfisher/u,
+      "nothing owed after the ack",
+    );
   } finally {
     s.h.dispose();
   }
