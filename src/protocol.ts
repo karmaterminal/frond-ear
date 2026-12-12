@@ -118,7 +118,12 @@ export type ClientMessage =
       hostPid?: number;
       /** With no CLAUDE_PID (a Codex hook), the hook's ancestor pids, as on a release (#177 X3). */
       hookPids?: number[];
-    };
+    }
+  /**
+   * `frond-ear pin` (#235): hold the ear for one session id, or (`null`) for any again. While
+   * pinned, a hook or a hello naming another session is refused and moves nothing.
+   */
+  | { type: "pin"; id: number; ear: string; sessionId: string | null };
 
 /** Messages from the daemon to a client. */
 export type DaemonMessage =
