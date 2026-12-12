@@ -4,8 +4,10 @@
  * id while the shim attaches under a minted id, so matching the two by id never fired it.
  * The arm keeps the hook's ancestor pids: a shim whose host process is among them is that
  * thread's holder, the thread is tied to it (its earlier holder's letters move), and the
- * letters come out in the next tied turn hook's output. Controls: a shim from another
- * process fires nothing, a lapsed arm fires nothing, and a pushed ear keeps its id match.
+ * letters come out in the next turn hook that names that thread from that process (never at
+ * attach: the process alone can't say which thread it is on now, 🌻 on #231). Controls: a
+ * shim from another process, the same process on another thread, a lapsed arm and an arm
+ * with no pids fire nothing; a pushed ear keeps its id match.
  */
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -15,20 +17,21 @@ import { harness, testConfig } from "./helpers.ts";
 const MINTED = "auto-0b0e1d2c-3a4b-4c5d-8e6f-708192a3b4c5";
 const MINTED_AGAIN = "auto-5e34b4da-1716-4d2f-a479-8675ef888b25";
 const CODEX_THREAD = "019b1c2d-3e4f-7a8b-9c0d-1e2f3a4b5c6d";
+const OTHER_THREAD = "019b1c2d-0000-7a8b-9c0d-1e2f3a4b5c6d";
 const CODEX_PID = 4242;
 const SHIM_HOST_PIDS = [CODEX_PID, 4000, 1200];
 const HOOK_PIDS = [5150, CODEX_PID, 4000, 1200];
 const NONCE = "armedpull001";
 
-const config = () =>
+const config = (target: "codex" | "claude-channel") =>
   testConfig({
     ears: {
-      scribe: { target: "codex", dms: true, attachCanary: false, channels: {} },
+      scribe: { target, dms: true, attachCanary: false, channels: {} },
     },
   });
 
-function setup() {
-  const h = harness(config(), { nonce: NONCE });
+function setup(target: "codex" | "claude-channel" = "codex") {
+  const h = harness(config(target), { nonce: NONCE });
   const cli = h.attach(undefined, { role: "cli" });
   let id = 23_000;
   const send = async (message: Record<string, unknown>) => {
@@ -170,6 +173,57 @@ test("codex: a compaction mark and a tied arm in the same hook release the lette
     );
     const spent = await s.h.call(holder, "ear_status", {});
     assert.match(spent.text, /"armed": false/u, "the mark spent the arm");
+  } finally {
+    s.h.dispose();
+  }
+});
+
+test("codex control: the same Codex process on another thread neither takes nor is handed the armed thread's letter (🌻 on #231)", async () => {
+  const s = setup();
+  try {
+    await leftAndGone(s);
+    await s.release();
+    s.shim(MINTED_AGAIN);
+    const other = await s.report({ sessionId: OTHER_THREAD });
+    assert.equal(other.notice, undefined, "a prompt on T2 releases nothing");
+    const compacted = await s.report({
+      sessionId: OTHER_THREAD,
+      boundary: "2026-12-12T03:20:00.000Z",
+    });
+    assert.doesNotMatch(
+      compacted.notice ?? "",
+      /merlin/u,
+      "T2's compaction is not handed T1's letter",
+    );
+    const resumed = await s.report();
+    assert.match(
+      resumed.notice ?? "",
+      /the thread in flight: merlin/u,
+      "a later turn on T1 still recovers it",
+    );
+  } finally {
+    s.h.dispose();
+  }
+});
+
+test("claude control: a pushed ear's arm still fires by id at attach, and only for that id", async () => {
+  const s = setup("claude-channel");
+  try {
+    const first = s.shim(MINTED);
+    const left = await s.h.call(first, "leave_letter", {
+      reason: "before the compaction",
+      body: "the thread in flight: merlin",
+    });
+    assert.equal(left.ok, true, left.text);
+    first.close();
+    await s.release({ sessionId: MINTED, hookPids: undefined });
+    const stranger = s.shim(MINTED_AGAIN);
+    const letters = (shim: typeof stranger) =>
+      shim.connection.events().filter((event) => event.meta?.kind === "letter");
+    assert.equal(letters(stranger).length, 0, "another id is not handed it");
+    stranger.close();
+    const same = s.shim(MINTED);
+    assert.equal(letters(same).length, 1, "the same id is, at attach");
   } finally {
     s.h.dispose();
   }

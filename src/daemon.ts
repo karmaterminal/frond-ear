@@ -4411,7 +4411,6 @@ export class Daemon {
       source?: unknown;
       sessionId?: unknown;
       hookPids?: unknown;
-      tiedHolder?: unknown;
     } = {};
     try {
       parsed = JSON.parse(armed) as typeof parsed;
@@ -4432,23 +4431,10 @@ export class Daemon {
       return;
     }
     if (client.sessionId !== parsed.sessionId) {
-      // A pull target (#230): the shim holds a minted id and the hook named Codex's thread.
-      // A shim whose host process the arming hook ran under is that thread's holder: tie the
-      // thread to it (its earlier holder's letters move) and leave the arm tied, for the
-      // next tied turn hook to release into its output (pullArmedRelease); nothing at
-      // attach reaches a pull target's model. Any other shim leaves the arm as it was.
-      if (
-        client.sessionId !== undefined &&
-        parsed.tiedHolder !== client.sessionId &&
-        this.pullHookOfHolder(ear, client, parsed.hookPids)
-      ) {
-        this.tiePullThread(ear, client, parsed.sessionId);
-        this.store.setRuntimeState(
-          key,
-          JSON.stringify({ ...parsed, tiedHolder: client.sessionId }),
-        );
-        this.logger.log("info", "letters.armed_pull_tied", { ear });
-      }
+      // A pull target (#230) never matches here: the hook named Codex's thread and the shim
+      // holds a minted id. Its arm waits for a turn hook that names that very thread
+      // (pullArmedRelease). The shim's process alone can't say which thread it is on now,
+      // so nothing moves at attach (🌻 on #231).
       return;
     }
     this.store.clearRuntimeState(key);
@@ -4460,9 +4446,10 @@ export class Daemon {
   }
 
   /**
-   * A pull target's armed release, tied at attach to this holder (#230), fires in the first
-   * turn hook its thread runs: the letters go into the hook's output, as a SessionStart
-   * release's would. Spent once fired; a lapsed arm is dropped and fires nothing.
+   * A pull target's armed release (#230) fires in the first turn hook that names the armed
+   * thread from the process the arming hook ran under: the letters go into that hook's
+   * output, as a SessionStart release's would. A hook naming another thread leaves it.
+   * Spent once fired; a lapsed arm is dropped and fires nothing.
    */
   private pullTurnRelease(
     ear: string,
@@ -4496,16 +4483,19 @@ export class Daemon {
       at?: unknown;
       source?: unknown;
       sessionId?: unknown;
-      tiedHolder?: unknown;
+      hookPids?: unknown;
     } = {};
     try {
       parsed = JSON.parse(armed) as typeof parsed;
     } catch {
       return undefined;
     }
+    // The hook running this has just proved it comes from the holder's own process and
+    // names `threadId`, and tied that thread to the holder (its letters moved). The arm is
+    // the holder's only if it is that thread's, armed by a hook of this same process.
     if (
-      parsed.tiedHolder !== client.sessionId ||
-      parsed.sessionId !== threadId
+      parsed.sessionId !== threadId ||
+      !this.pullHookOfHolder(ear, client, parsed.hookPids)
     ) {
       return undefined;
     }
