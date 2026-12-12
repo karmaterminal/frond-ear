@@ -73,6 +73,7 @@ import type { DaemonMessage } from "./protocol.ts";
 import { EAR_PROTOCOL_VERSION, LineConnection } from "./protocol.ts";
 import { HttpDiscordRest, RecordingRest } from "./rest.ts";
 import { runSend } from "./send.ts";
+import { runPin } from "./pin-cli.ts";
 import { runStatus } from "./status-cli.ts";
 import { listenTcp, listenUnix } from "./server.ts";
 import { ancestorPids, ChannelShim, shimSessionId, TOOLS } from "./shim.ts";
@@ -98,6 +99,12 @@ usage:
                                       ear or argument refuses with nothing on stdout. A presentation
                                       scope, not an access boundary: no caller identity, so anyone who
                                       can reach the daemon socket can ask for any ear's view
+  frond-ear pin --ear <name> (--session <id> | --clear)
+                                      pin an ear to one session id (#235), held by the daemon across restarts:
+                                      a hook or a shim naming another session is refused and moves nothing,
+                                      so a CLI the session ran (inheriting CLAUDE_PID) can't take the ear.
+                                      After a deliberate /clear, pin the new id; --clear (or --session "")
+                                      lets any session take it again. Not for pull targets (codex)
   frond-ear send --chat <id> <text…>  post text as the daemon's bot, from a script (e.g. an alert); only to
                                       chats an ear serves; marks nothing seen; exit 0 once Discord confirmed it
   frond-ear copilot-extension --ear <name> [--dir <path>] [--allow-in <dir>]… [--retire-legacy <key>]…
@@ -118,7 +125,9 @@ usage:
                                       release an ear's letters (#88) to its attached session; for a
                                       SessionStart hook (matcher startup|compact|clear|resume): --hook reads the
                                       hook's JSON on stdin (session_id, source) and CLAUDE_PID, which ties
-                                      a /clear's new session to the shim (#111), and always exits 0
+                                      a /clear's (or /resume's) new session to the shim (#111; only for
+                                      source clear or resume, and on a pinned ear only the pin, #235),
+                                      and always exits 0
   frond-ear precompact --ear <name> [--session <id>] [--hook]
                                       print the session's unsettled letters (#102) as compaction-summary
                                       instructions; for a PreCompact hook: --hook reads session_id on
@@ -1316,6 +1325,13 @@ async function main(): Promise<void> {
       return;
     case "status":
       process.exitCode = await runStatus(rest, {
+        stdout: process.stdout,
+        stderr: process.stderr,
+        env: process.env,
+      });
+      return;
+    case "pin":
+      process.exitCode = await runPin(rest, {
         stdout: process.stdout,
         stderr: process.stderr,
         env: process.env,

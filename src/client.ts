@@ -74,7 +74,9 @@ export type CliRequest =
       unknown?: true;
       /** The hook's CLAUDE_PID, as on a release (#111). */
       hostPid?: number;
-    };
+    }
+  /** `frond-ear pin` (#235): `null` clears the ear's pin. */
+  | { type: "pin"; ear: string; sessionId: string | null };
 
 /**
  * `request` stopped waiting. The daemon may have taken the request and still be

@@ -159,10 +159,18 @@ The session gets a `kind="attach"` event and acks its nonce; `ear_status` should
 }
 ```
 
-- **SessionStart (needed for letters, and for wakes across `/clear`):** `release` hands back the letters and tells frond-ear which session holds the ear. Keep `clear` and `resume` in the matcher.
+- **SessionStart (needed for letters, and for wakes across `/clear`):** `release` hands back the letters and tells frond-ear which session holds the ear. Keep `clear` and `resume` in the matcher. A hook from the holder's own Claude process moves the ear to a new session id only when its source is `clear` or `resume`: a `startup` there is a CLI the session ran, which inherits `CLAUDE_PID`.
 - **PreCompact (optional):** `precompact` prints the session's letters into the compaction summary. It blocks a compaction only for the session's own `hold_compaction`, and only when the hook's environment sets `FROND_EAR_HOLD_CEILING` (about 60% of the model's context window, in tokens).
 - **Stop, for elective compaction (optional):** `compact-seam --ear <ear> --hook` reports the end of a turn to an armed `request_compaction`. It prints nothing and always exits 0; see the [runbook](docs/runbook.md#elective-compaction-a-session-takes-its-compaction-at-a-seam-it-chooses-176).
 - **Pressure:** add the same `pressure` entry as `PostToolUse` under `UserPromptSubmit` and `Stop` (and `PostCompact`, which only reports). Prefix its command with `FROND_EAR_QUOTA=claude` for the quota line.
+
+**Pin the ear to its session.** A CLI the session runs (`copilot`, `codex`, `claude -p`, a lane script) inherits its environment, and with it `CLAUDE_PID` and the session id. Its own hooks can then pass as the seat's, so a pin is the way to keep a long-running seat's ear:
+
+```sh
+node /path/to/frond-ear/src/cli.ts pin --ear <ear> --session <the seat's session id>
+```
+
+While an ear is pinned, a hook or a shim naming any other session is refused and moves nothing: no turn, no doubt, no letters, and the holder is not detached. The refusal is one line in the stray session's hook output, and the daemon logs `ear.pin_refused`. After a deliberate `/clear`, the new session id is refused too until you pin it (`pin --ear <ear> --session <new id>`). If something restarts the seat by session id (a rez timer, say), move its id and the pin together. `ear_status` shows the pin's short id; `pin --ear <ear> --clear` removes it. An unpinned ear behaves as before. Pull targets (Codex) can't be pinned. [Runbook](docs/runbook.md#pin-the-ear-to-its-session-235).
 
 Every hook command exits 0 under `--hook`, so a daemon that is down never blocks a session; the one exception is `precompact` blocking for a hold, with exit 2. If a step fails, start with `doctor`'s `fix:` lines, then the runbook's [Troubleshooting](docs/runbook.md#troubleshooting) table. Once it works, attach the session you mean to keep, as in [runbook §5](docs/runbook.md#5-attach-the-long-running-session).
 

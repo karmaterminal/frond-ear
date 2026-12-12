@@ -243,6 +243,53 @@ claude --resume <session id> --dangerously-load-development-channels server:fron
 - **Takeover:** if another session attaches to the same ear, the newer one takes over and the older one is told it has been detached.
 - **Missed messages:** anything that arrived while the ear was detached is delivered when it reattaches. Anything that was delivered but never acted on arrives as a single digest, not a replay.
 
+### Pin the ear to its session (#235)
+
+A process the session starts (a CLI run from its shell tool: `copilot`, `codex`, `claude -p`, a
+lane script) inherits the session's environment: `CLAUDE_PID` and `CLAUDE_CODE_SESSION_ID`. If that
+CLI runs the same `.claude` hooks, its `SessionStart` hook names its own new session id with the
+seat's `CLAUDE_PID`, which is how a `/clear` looks (#111). Unpinned, frond-ear moves the ear to it
+only when the hook's source is `clear` or `resume`, never on `startup` or any other source. That
+catches a stray CLI's start, but not everything. Before the pressure hook turned it back, the
+stray session would hold the ear: the real session's live promises orphaned, other sessions' wake
+grants dropped, and an elective compaction or an account swap in flight disturbed.
+
+Pin a long-running seat's ear to its session:
+
+```sh
+node src/cli.ts pin --ear <ear> --session <session id>   # pin, or move the pin
+node src/cli.ts pin --ear <ear> --clear                  # any session may take it again
+```
+
+- **What a pin refuses.** A `SessionStart` (`release`) or pressure hook, or a shim's `hello`, that
+  names any session but the pin. The release is refused before anything else reads it: no
+  elective-compaction proof, no account-swap resume wait, no letters armed for the next attach.
+  Nothing turns and nothing falls in doubt; a refused hello gets `attached: false` and the holder
+  is not detached. A stray hook prints one line (`ear <ear> is pinned to <id>; session <id> not
+taken; …`) and exits 0, with no letter hint; without `--hook`, `release` exits 1. The daemon
+  logs `ear.pin_refused` with the ear, `via` (`release`, `pressure` or `hello`) and the hook's
+  source, short ids only.
+- **What passes.** The pinned session itself: its compactions (letters come back), a
+  `claude --resume <id>` in a new process (a new shim with the same id), and the same shim
+  reconnecting after a turn to the pinned id.
+- **After a deliberate `/clear`,** the new session id is refused like any other. Pin it on purpose,
+  `pin --ear <ear> --session <new id>`, and the session's next pressure hook (its next tool call)
+  moves the ear, as a `clear` or `resume` hook would; a `compact` hook alone does not. The refusal
+  line and the daemon's `ear.pin_refused` log give the new id's first 8 characters; the whole id is
+  the session's transcript's file name (Claude Code doesn't change `CLAUDE_CODE_SESSION_ID` for its
+  MCP servers across a `/clear`).
+- **Moved with the seat's restart id.** A seat that a timer resumes by session id (seat-rez's
+  `SEAT_SESSION_ID`, for one) should move that id and the pin together: a seat resumed under one
+  id while the ear is pinned to another can't take its ear.
+- **Where it lives.** The daemon's store (runtime state `ear.pin.<ear>`), so it outlasts a daemon
+  restart; it is not in the config. Setting it moves no holder. `ear_status` and
+  `frond-ear status` show `pin` (the first 8 characters, or `null`). Any CLI client of the daemon's
+  socket can set it, as any can send a `release`.
+- **Not caught by a pin:** a stray shim whose `hello` carries the pinned id itself (a CLI that
+  inherited `CLAUDE_CODE_SESSION_ID` and starts frond-ear's shim), and hooks of a session that
+  reports no id. Pull targets (Codex) can't be pinned: the shim's id is minted per process and the
+  hooks name the thread.
+
 ## 6. Operating
 
 | Task                         | How                                                                                                                              |
@@ -257,6 +304,7 @@ claude --resume <session id> --dangerously-load-development-channels server:fron
 | Pressure on Copilot CLI      | the extension reports it from `events.jsonl` and `session.usage_info`, below                                                     |
 | Wakes that outlive a session | `schedule`, `wake_on`, `schedules`; the same `SessionStart` hook with `clear` in its matcher, below                              |
 | Choose a compaction          | `request_compaction`, a `Stop` hook running `compact-seam --hook`, and `ears.<ear>.compaction` (off by default), below           |
+| Keep the ear on one session  | `node src/cli.ts pin --ear <ear> --session <id>`; re-pin after a deliberate `/clear` (§5)                                        |
 
 **One ear's status.** `frond-ear status --ear <name>` (#151) prints only what a reader asking
 about that ear needs, for a watcher that reads one ear: `ear` (the scope), that ear's row in
@@ -984,7 +1032,10 @@ help, frond-ear would take the new session for the old one. So:
 - The shim sends its ancestor pids in `hello`. Claude Code gives its hooks `CLAUDE_PID`, and
   `frond-ear release --hook` sends it. A `SessionStart` hook that names another session, whose
   `CLAUDE_PID` is one of the holding shim's ancestors, moves the holder to that session id. That is
-  the `/clear` (or `/resume`) inside that process. Its wakes stay its setter's.
+  the `/clear` (or `/resume`) inside that process. Its wakes stay its setter's. Only a hook whose
+  own source is `clear` or `resume` moves it: a `startup` (or any other source, or none) with that
+  `CLAUDE_PID` is a CLI the session ran, which inherited it, and changes nothing (#235). On a
+  pinned ear, only the pinned session moves it (§5, Pin the ear to its session).
 - A hook frond-ear can't tie to the shim (an older shim, a hook with no `CLAUDE_PID`, or a non-Linux
   host behind a wrapper) puts that shim's wake identity **in doubt**, and it fails closed. Nothing is
   shown, settled, set or cancelled through it until it re-attaches or its own session's hook runs
@@ -2789,4 +2840,5 @@ Start with `node src/cli.ts doctor`, with `FROND_EAR_CONFIG` and `DISCORD_BOT_TO
 | `reloadRejected` in ear_status                | The daemon refused an edit of its config file and runs on the config it had; its next restart would exit 1 on that file and systemd would loop it (a silent ear). Fix it as `hint` or doctor's `config reload` fix line says; a reload taken clears it.         |
 | `storeReset` in ear_status                    | The store was corrupt at start: kept (never deleted) as `frond-ear.db.corrupt-<stamp>`, fresh store started. Owed letters and wakes from before then are not in it. Read the old one: `docs/recovery.md` Tier 2a.                                               |
 | Ear never attaches: `FOREIGN KEY` in the log  | A build before #196: `inbox` read a push nobody confirmed (or an overflow dropped part of it), and each give-back failed on it, after a restart too. Update frond-ear: the start repairs it (`ear.repaired_unconfirmed_batches`).                               |
+| Hook says `ear <ear> is pinned to …`          | The ear is pinned (§5) and this session isn't the pin: a CLI the seat ran, or the seat after a deliberate `/clear`. For the seat, pin its new id on purpose: `node src/cli.ts pin --ear <ear> --session <id>`.                                                  |
 | Every session claims the ear                  | `FROND_EAR_EAR` was set in a user-scope MCP config. Use `local` or project scope for the one session that owns the ear.                                                                                                                                         |

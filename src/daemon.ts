@@ -342,6 +342,16 @@ export interface DaemonOptions {
   promiseChecks?: Readonly<Record<string, SettleCheck>>;
 }
 
+/** What a turn kept for an ear (#111) means for one hello (#235: read before it is used). */
+type KeptTurn =
+  | { kind: "none" }
+  | { kind: "stale" }
+  | { kind: "doubt"; doubt: { claimed: string; at: number; source: string } }
+  | { kind: "turned"; current: string };
+
+/** A session id `frond-ear pin` takes (#235): Claude Code's and Copilot's are UUIDs. */
+const PIN_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u;
+
 interface Client {
   connection: Connection;
   requireToken: boolean;
@@ -2641,6 +2651,20 @@ export class Daemon {
               }),
         });
         return;
+      case "pin":
+        // `frond-ear pin` (#235) comes as a CLI client, like a release: a shim or a tap
+        // could otherwise pin its own session over the one at the seat.
+        client.connection.send({
+          type: "result",
+          id: message.id,
+          ...(client.role === "cli"
+            ? this.pinRequest(message)
+            : {
+                ok: false,
+                text: `only a CLI client (frond-ear pin) can pin an ear, not a ${client.role ?? "client"}`,
+              }),
+        });
+        return;
       case "session":
         if (client.ear && typeof message.sessionId === "string") {
           this.turnSession(
@@ -2852,6 +2876,19 @@ export class Daemon {
         attached: false,
         instructions: channelInstructions(this.config, undefined),
         error: `unknown ear ${JSON.stringify(ear)}; configured: ${Object.keys(this.config.ears).join(", ")}`,
+      });
+      return;
+    }
+    // Before the supersede (#235): a refused hello moves nothing, so the holder is told
+    // nothing and nothing kept for a turn is read away.
+    const refused = this.helloRefusal(client, ear);
+    if (refused !== undefined) {
+      client.connection.send({
+        type: "welcome",
+        protocol: EAR_PROTOCOL_VERSION,
+        attached: false,
+        instructions: channelInstructions(this.config, undefined),
+        error: refused,
       });
       return;
     }
@@ -3104,6 +3141,12 @@ export class Daemon {
         text: "the release named no session (a SessionStart hook passes session_id on stdin); nothing released",
       };
     }
+    // A pinned ear (#235) hears only its pinned session: before the elective's proof, the
+    // swap's resume wait and the arm below, so a stray session's start disturbs none of them.
+    const pin = this.pinOf(ear);
+    if (pin !== undefined && sessionId !== pin) {
+      return this.pinRefusal(ear, pin, sessionId, "release", message.source);
+    }
     // An elective compaction's proof (#176), or what cancels or fails it: read before
     // the holder checks below, since a SessionStart naming another session fails it too.
     this.elective.sessionStart(
@@ -3160,12 +3203,23 @@ export class Daemon {
         sessionId,
         message.hostPid,
         source,
+        { via: "release", rawSource: message.source },
       );
       if (heard.kind === "other-process") {
         return { ok: false, text: refusal };
       }
-      if (heard.kind === "doubt") {
-        return { ok: false, text: `${refusal}. ${heard.text}` };
+      if (heard.kind === "not-a-turn") {
+        return {
+          ok: false,
+          text: `${refusal}: a SessionStart from the holder's own Claude process turns the holder only for a /clear or a /resume (source clear or resume), not ${typeof message.source === "string" && message.source ? `source ${message.source.slice(0, 32)}` : "a hook that named no source"}`,
+        };
+      }
+      if (heard.kind === "doubt" || heard.kind === "refused-pin") {
+        return {
+          ok: false,
+          text:
+            heard.kind === "doubt" ? `${refusal}. ${heard.text}` : heard.text,
+        };
       }
     } else if (client.wakeDoubt) {
       this.hookNamesSession(client, ear, sessionId, message.hostPid, source);
@@ -3587,19 +3641,52 @@ export class Daemon {
     sessionId: string,
     rawPid: unknown,
     source: string,
+    hook: {
+      via: "release" | "pressure";
+      /** The hook's own source, before the daemon's default (#235). */
+      rawSource?: unknown;
+    } = { via: "release" },
   ):
-    | { kind: "same" | "turned" | "other-process" }
-    | { kind: "doubt"; text: string } {
+    | { kind: "same" | "turned" | "other-process" | "not-a-turn" }
+    | { kind: "doubt" | "refused-pin"; text: string } {
     if (sessionId === client.sessionId) {
       if (client.wakeDoubt) {
         this.resolveWakeDoubt(client, ear, source);
       }
       return { kind: "same" };
     }
+    // A pinned ear (#235) turns to no session but its pin and falls in no doubt for one:
+    // the holder, its promises and its grants stay exactly as they are.
+    const pin = this.pinOf(ear);
+    if (pin !== undefined && sessionId !== pin) {
+      return {
+        kind: "refused-pin",
+        text: this.pinRefusal(ear, pin, sessionId, hook.via, hook.rawSource)
+          .text,
+      };
+    }
     const hostPid = pidList([rawPid])?.[0];
     const pids = client.hostPids ?? [];
     const spawned = client.spawnSessionId;
     if (hostPid !== undefined && pids.includes(hostPid)) {
+      // A SessionStart from the holder's own Claude process names a new session only for a
+      // /clear or a /resume. Any other source (a startup above all) is a process that
+      // inherited CLAUDE_PID, a CLI the session ran (#235). The pressure hook's backstop
+      // for a /resume the release matcher missed (#111) has no source and is kept.
+      if (
+        hook.via === "release" &&
+        hook.rawSource !== "clear" &&
+        hook.rawSource !== "resume"
+      ) {
+        this.logger.log("warn", "ear.turn_refused_source", {
+          ear,
+          source:
+            typeof hook.rawSource === "string"
+              ? hook.rawSource.slice(0, 32)
+              : null,
+        });
+        return { kind: "not-a-turn" };
+      }
       if (spawned !== undefined && spawned !== sessionId) {
         this.store.setRuntimeState(
           `session.turn.${ear}`,
@@ -3653,10 +3740,37 @@ export class Daemon {
    * session it was turned to, and a doubt stands until its own session's hook runs. A
    * new Claude process with that id is that session, and the record goes.
    */
-  private restoreTurn(client: Client, ear: string): void {
+  private restoreTurn(
+    client: Client,
+    ear: string,
+    kept: KeptTurn = this.keptTurn(client, ear),
+  ): void {
+    switch (kept.kind) {
+      case "none":
+        return;
+      case "stale":
+        this.store.clearRuntimeState(`session.turn.${ear}`);
+        return;
+      case "doubt":
+        client.wakeDoubt = kept.doubt;
+        this.logger.log("warn", "ear.wake_identity_doubt_kept", { ear });
+        return;
+      case "turned":
+        client.sessionId = kept.current;
+        this.logger.log("info", "ear.session_restored", { ear });
+        return;
+    }
+  }
+
+  /**
+   * What restoreTurn would do for this hello, read without doing it (#235): a hello the pin
+   * refuses must leave the kept turn for the shim that owns it. `stale` is a record that no
+   * longer holds (unreadable, or this id in a new Claude process) and goes.
+   */
+  private keptTurn(client: Client, ear: string): KeptTurn {
     const raw = this.store.runtimeState(`session.turn.${ear}`);
     if (raw === undefined || client.sessionId === undefined) {
-      return;
+      return { kind: "none" };
     }
     let kept: {
       spawned?: unknown;
@@ -3667,27 +3781,131 @@ export class Daemon {
     try {
       kept = JSON.parse(raw) as typeof kept;
     } catch {
-      this.store.clearRuntimeState(`session.turn.${ear}`);
-      return;
+      return { kind: "stale" };
     }
     if (kept.spawned !== client.sessionId) {
-      return;
+      return { kind: "none" };
     }
     if (kept.doubt) {
-      client.wakeDoubt = kept.doubt;
-      this.logger.log("warn", "ear.wake_identity_doubt_kept", { ear });
-      return;
+      return { kind: "doubt", doubt: kept.doubt };
     }
     if (
       typeof kept.current === "string" &&
       typeof kept.hostPid === "number" &&
       (client.hostPids ?? []).includes(kept.hostPid)
     ) {
-      client.sessionId = kept.current;
-      this.logger.log("info", "ear.session_restored", { ear });
-      return;
+      return { kind: "turned", current: kept.current };
     }
-    this.store.clearRuntimeState(`session.turn.${ear}`);
+    return { kind: "stale" };
+  }
+
+  // ---- the ear's pin (#235) -------------------------------------------------------
+
+  /**
+   * The session an ear is pinned to, or undefined: unpinned, which behaves as before #235.
+   * A pull target is never pinned: its shim's id is minted per process and its hooks name
+   * the host's thread, so no one id could name its session.
+   */
+  private pinOf(ear: string): string | undefined {
+    if (!this.hears(ear)) {
+      return undefined;
+    }
+    return this.store.runtimeState(`ear.pin.${ear}`) || undefined;
+  }
+
+  /** A session refused by the ear's pin: logged (short ids only), and the line the caller is told. */
+  private pinRefusal(
+    ear: string,
+    pin: string,
+    sessionId: string | undefined,
+    via: "release" | "pressure" | "hello",
+    source: unknown,
+  ): { ok: false; text: string } {
+    this.logger.log("warn", "ear.pin_refused", {
+      ear,
+      via,
+      source: typeof source === "string" ? source.slice(0, 32) : null,
+      pin: pin.slice(0, 8),
+      sessionId: sessionId?.slice(0, 8) ?? null,
+    });
+    return {
+      ok: false,
+      text: `ear ${ear} is pinned to ${pin.slice(0, 8)}; session ${sessionId?.slice(0, 8) ?? "(none)"} not taken; to move the pin on purpose: frond-ear pin --ear ${ear} --session <id>`,
+    };
+  }
+
+  /**
+   * Why a shim's hello may not take a pinned `ear` (#235), or undefined when it may: a session
+   * other than the pin, after a kept turn maps the shim's spawn-time id to the session it was
+   * turned to (#111). Read before anything moves, so a refused hello supersedes no one and
+   * reads nothing kept away. An unpinned ear takes every hello, as before.
+   */
+  private helloRefusal(client: Client, ear: string): string | undefined {
+    const pin = this.pinOf(ear);
+    if (pin === undefined) {
+      return undefined;
+    }
+    const kept = this.keptTurn(client, ear);
+    const sessionId = kept.kind === "turned" ? kept.current : client.sessionId;
+    return sessionId === pin
+      ? undefined
+      : this.pinRefusal(ear, pin, sessionId, "hello", null).text;
+  }
+
+  /**
+   * `frond-ear pin` (#235): pin an ear to one session id, or clear it (`sessionId` null or
+   * empty). Held in the store, so it outlasts a daemon restart, and moved only by hand: a
+   * deliberate /clear is followed by a pin to its new id. Setting or clearing it moves no
+   * holder: the holder's next hook or hello meets it.
+   */
+  private pinRequest(message: { ear?: unknown; sessionId?: unknown }): {
+    ok: boolean;
+    text: string;
+  } {
+    const ear = typeof message.ear === "string" ? message.ear : "";
+    if (!this.config.ears[ear]) {
+      return {
+        ok: false,
+        text: `unknown ear ${ear || "(none)"}; nothing pinned`,
+      };
+    }
+    if (!this.hears(ear)) {
+      return {
+        ok: false,
+        text: `ear ${ear} is a pull target: its shim's id is minted per process and its hooks name the host's thread, so no one session id names it; nothing pinned`,
+      };
+    }
+    const key = `ear.pin.${ear}`;
+    const before = this.store.runtimeState(key) || undefined;
+    if (message.sessionId === null || message.sessionId === "") {
+      this.store.clearRuntimeState(key);
+      this.logger.log("info", "ear.pin_cleared", {
+        ear,
+        was: before?.slice(0, 8) ?? null,
+      });
+      return {
+        ok: true,
+        text: `ear ${ear} is not pinned${before ? ` (was ${before.slice(0, 8)})` : ""}; any session may take it, as before #235`,
+      };
+    }
+    const sessionId = message.sessionId;
+    if (typeof sessionId !== "string" || !PIN_SESSION_ID.test(sessionId)) {
+      return {
+        ok: false,
+        text: "a pin names one session id (letters, digits, . _ : -, at most 128); nothing pinned",
+      };
+    }
+    this.store.setRuntimeState(key, sessionId);
+    this.logger.log("info", "ear.pinned", {
+      ear,
+      pin: sessionId.slice(0, 8),
+      was: before?.slice(0, 8) ?? null,
+    });
+    const holder = this.attached.get(ear)?.sessionId;
+    return {
+      ok: true,
+      text: `ear ${ear} is pinned to ${sessionId.slice(0, 8)}${before && before !== sessionId ? ` (was ${before.slice(0, 8)})` : ""}${holder !== undefined && holder !== sessionId ? `; it is held by ${holder.slice(0, 8)} now, which keeps it until the pinned session's own hook turns it or that session attaches` : ""}`,
+    };
   }
 
   /**
@@ -3743,17 +3961,21 @@ export class Daemon {
     }
     // A session change only the pressure hook saw (a /resume the release matcher left
     // out) turns the holder when it is proven, and fails closed when it isn't (#111).
-    if (
-      !client ||
-      (client.sessionId !== sessionId &&
-        this.hookNamesSession(
-          client,
-          ear,
-          sessionId,
-          message.hostPid,
-          "pressure",
-        ).kind !== "turned")
-    ) {
+    const heard =
+      client && client.sessionId !== sessionId
+        ? this.hookNamesSession(
+            client,
+            ear,
+            sessionId,
+            message.hostPid,
+            "pressure",
+            { via: "pressure", rawSource: message.event },
+          )
+        : undefined;
+    if (heard?.kind === "refused-pin") {
+      return { ok: false, text: heard.text };
+    }
+    if (!client || (heard !== undefined && heard.kind !== "turned")) {
       return {
         ok: false,
         text: `ear ${ear} is not held by session ${sessionId.slice(0, 8)}; its pressure is not kept`,
@@ -8786,6 +9008,8 @@ export class Daemon {
           generation: record?.generation ?? 0,
           sessionId: client?.sessionId ?? record?.sessionId ?? null,
           shimPid: client?.pid ?? null,
+          // The session the ear is pinned to (#235), short; null when any session may take it.
+          pin: this.pinOf(name)?.slice(0, 8) ?? null,
           channels: Object.fromEntries(
             Object.entries(ear.channels).map(([id, channel]) => [
               id,
