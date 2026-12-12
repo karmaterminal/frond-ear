@@ -258,6 +258,42 @@ export class WakeStore {
       .all() as unknown as Schedule[];
   }
 
+  /**
+   * A pull target's thread, tied to a new holder of the ear (frond-ear#229): Codex restarts
+   * its MCP server around a compaction and the new shim mints a new id, so what the thread's
+   * earlier holder set (its active schedules and their unsettled wakes) moves to the new one,
+   * as its letters do. A promise's schedule stays: a promise is never handed to a successor.
+   * Returns how many of each moved.
+   */
+  public reownSetter(
+    ear: string,
+    from: string,
+    to: string,
+    now: number,
+  ): { schedules: number; wakes: number } {
+    return this.transaction(() => {
+      const kept =
+        "SELECT schedule_id FROM promises WHERE schedule_id IS NOT NULL";
+      const schedules = this.database
+        .prepare(
+          `UPDATE schedules SET setter = ?, setter_seen_at = MAX(setter_seen_at, ?)
+            WHERE ear = ? AND setter = ? AND state = 'active' AND id NOT IN (${kept})`,
+        )
+        .run(to, now, ear, from);
+      const wakes = this.database
+        .prepare(
+          `UPDATE wakes SET setter = ?
+            WHERE ear = ? AND setter = ? AND acked_at IS NULL
+              AND schedule_id NOT IN (${kept})`,
+        )
+        .run(to, ear, from);
+      return {
+        schedules: Number(schedules.changes),
+        wakes: Number(wakes.changes),
+      };
+    });
+  }
+
   /** The setter held the ear at `now`: its schedules aren't orphaned. */
   public touchSetter(ear: string, setter: string, now: number): void {
     this.database

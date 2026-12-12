@@ -1,0 +1,169 @@
+/**
+ * frond-ear#229: Codex restarts its MCP server around a compaction, so the new shim mints
+ * a new id. #224 moves the earlier holder's letters when a tied hook names the same thread
+ * under the new holder; the schedules and owed wakes that holder set stayed keyed to the
+ * gone id, so `schedules owed: true` showed nothing. They now move with the letters, under
+ * the same proof (a hook from the holder's own host process, naming the same thread).
+ * Controls: another thread moves nothing, and a pushed ear never moves anything.
+ */
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { harness, testConfig } from "./helpers.ts";
+
+const MINTED = "auto-0b0e1d2c-3a4b-4c5d-8e6f-708192a3b4c5";
+const MINTED_AGAIN = "auto-5e34b4da-1716-4d2f-a479-8675ef888b25";
+const CODEX_THREAD = "019b1c2d-3e4f-7a8b-9c0d-1e2f3a4b5c6d";
+const OTHER_THREAD = "019b1c2d-0000-7a8b-9c0d-1e2f3a4b5c6d";
+const CODEX_PID = 4242;
+const SHIM_HOST_PIDS = [CODEX_PID, 4000, 1200];
+const HOOK_PIDS = [5150, CODEX_PID, 4000, 1200];
+const HOUR = 60 * 60_000;
+
+function setup(target: "codex" | "claude-channel" = "codex") {
+  const h = harness(
+    testConfig({
+      ears: {
+        scribe: { target, dms: true, attachCanary: false, channels: {} },
+      },
+    }),
+  );
+  const cli = h.attach(undefined, { role: "cli" });
+  let id = 29_000;
+  const report = async (extra: Record<string, unknown> = {}) => {
+    const sent = ++id;
+    h.clock.advance(1_000);
+    await cli.send({
+      type: "pressure",
+      id: sent,
+      ear: "scribe",
+      sessionId: CODEX_THREAD,
+      tokens: 40_000,
+      band: 0,
+      boundary: null,
+      at: h.clock.now(),
+      event: "UserPromptSubmit",
+      hookPids: HOOK_PIDS,
+      ...extra,
+    } as never);
+    const result = cli.connection.results().find((item) => item.id === sent);
+    assert.ok(result, "the report answered");
+    return result as { ok: boolean; text: string };
+  };
+  const shim = (sessionId: string) =>
+    h.attach("scribe", { sessionId, hostPids: SHIM_HOST_PIDS });
+  return { h, report, shim };
+}
+
+/** A holder ties the thread, sets an hourly schedule, and an occurrence comes due. */
+async function setAndDue(s: ReturnType<typeof setup>, tie = true) {
+  const first = s.shim(MINTED);
+  if (tie) {
+    await s.report();
+  }
+  const set = await s.h.call(first, "schedule", {
+    every: "1h",
+    note: "the hourly sweep: osprey",
+  });
+  assert.equal(set.ok, true, set.text);
+  s.h.timers.advance(HOUR);
+  first.close();
+}
+
+test("codex: the earlier holder's schedule and owed wake follow the thread to the new minted holder", async () => {
+  const s = setup();
+  try {
+    await setAndDue(s);
+    const next = s.shim(MINTED_AGAIN);
+    const tied = await s.report();
+    assert.equal(tied.ok, true, tied.text);
+    const owed = await s.h.call(next, "schedules", { owed: true });
+    assert.equal(owed.ok, true, owed.text);
+    assert.match(owed.text, /the hourly sweep: osprey/u);
+    const nonce = /ack nonce "([0-9a-f]+)"/u.exec(owed.text)?.[1];
+    assert.ok(nonce, `a nonce to settle it: ${owed.text}`);
+    const acked = await s.h.call(next, "ack", { nonce });
+    assert.equal(acked.ok, true, acked.text);
+    assert.match(acked.text, /settled/u);
+    const listed = await s.h.call(next, "schedules", {});
+    assert.match(listed.text, /osprey/u, "the schedule is the new holder's");
+  } finally {
+    s.h.dispose();
+  }
+});
+
+test("codex control: a hook naming another thread under the new holder moves nothing", async () => {
+  const s = setup();
+  try {
+    await setAndDue(s);
+    const next = s.shim(MINTED_AGAIN);
+    await s.report({ sessionId: OTHER_THREAD });
+    const owed = await s.h.call(next, "schedules", { owed: true });
+    assert.doesNotMatch(owed.text, /osprey/u);
+  } finally {
+    s.h.dispose();
+  }
+});
+
+test("claude control: a pushed ear's schedule never moves to another session", async () => {
+  const s = setup("claude-channel");
+  try {
+    // A pushed ear's hooks name the session itself; nothing ties a thread to a holder.
+    await setAndDue(s, false);
+    const next = s.shim(MINTED_AGAIN);
+    await s.report({ sessionId: MINTED_AGAIN });
+    const owed = await s.h.call(next, "schedules", { owed: true });
+    assert.doesNotMatch(owed.text, /osprey/u);
+  } finally {
+    s.h.dispose();
+  }
+});
+
+test("codex control: a promise's schedule stays with its first holder (a promise is never handed on)", async () => {
+  const s = setup();
+  try {
+    const first = s.shim(MINTED);
+    await s.report();
+    const set = await s.h.call(first, "schedule", {
+      every: "1h",
+      note: "the hourly sweep: osprey",
+    });
+    const scheduleId = Number(/schedule (\d+) set/u.exec(set.text)?.[1]);
+    assert.ok(scheduleId, set.text);
+    const made = await s.h.call(first, "promise", {
+      idem_key: "fe229-kept",
+      reason: "look again after the resume",
+      body: "the promised look: heron",
+      in_seconds: 600,
+      assumed: [
+        {
+          claim: "the sweep schedule is active",
+          settle: {
+            check: "schedule_state",
+            schedule_id: scheduleId,
+            expect: "active",
+          },
+        },
+      ],
+    });
+    assert.equal(made.ok, true, made.text);
+    first.close();
+    const next = s.shim(MINTED_AGAIN);
+    await s.report();
+    const listed = await s.h.call(next, "schedules", {});
+    const line = (pattern: RegExp) =>
+      listed.text.split("\n").find((row) => pattern.test(row)) ?? "";
+    assert.match(
+      line(/osprey/u),
+      /set by this session/u,
+      "the plain schedule moved",
+    );
+    assert.equal(
+      line(/note: promise: look again after the resume/u),
+      "",
+      "the promise's schedule stays its first holder's, so this session isn't shown it",
+    );
+  } finally {
+    s.h.dispose();
+  }
+});

@@ -3284,6 +3284,17 @@ export class Daemon {
         this.clock.now(),
       );
       this.logger.log("info", "letters.pull_reowned", { ear, moved });
+      // Its schedules and owed wakes follow the thread too (#229).
+      const followed = this.store.wakes.reownSetter(
+        ear,
+        previous.holderId,
+        holder,
+        this.clock.now(),
+      );
+      this.logger.log("info", "wakes.pull_reowned", { ear, ...followed });
+      if (followed.schedules > 0) {
+        this.armWakes();
+      }
     }
     this.savePullThread(ear, threadId, { ...previous, holderId: holder });
   }
