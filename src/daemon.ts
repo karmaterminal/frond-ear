@@ -3270,6 +3270,52 @@ export class Daemon {
   }
 
   /**
+   * Which threads each recent holder of a pull ear was tied to (#232): one shim can serve
+   * more than one Codex thread in its life, and what it left is keyed only to its id. Records
+   * `holder` serving `threadId` and returns the map, at most PULL_THREADS_KEPT holders, the
+   * most recently tied last, each with at most two threads (two already means ambiguous).
+   */
+  private pullHolderServed(
+    ear: string,
+    holder: string,
+    threadId: string,
+  ): Record<string, string[]> {
+    const key = `pull.holders.${ear}`;
+    let served: Record<string, string[]> = {};
+    try {
+      const parsed = JSON.parse(
+        this.store.runtimeState(key) ?? "{}",
+      ) as unknown;
+      if (
+        parsed !== null &&
+        typeof parsed === "object" &&
+        !Array.isArray(parsed)
+      ) {
+        served = parsed as Record<string, string[]>;
+      }
+    } catch {
+      served = {};
+    }
+    const threads = Array.isArray(served[holder]) ? served[holder] : [];
+    if (threads.includes(threadId) && Object.keys(served).at(-1) === holder) {
+      return served;
+    }
+    delete served[holder];
+    served[holder] = threads.includes(threadId)
+      ? threads
+      : [...threads, threadId].slice(-2);
+    const ids = Object.keys(served);
+    for (const old of ids.slice(
+      0,
+      Math.max(0, ids.length - PULL_THREADS_KEPT),
+    )) {
+      delete served[old];
+    }
+    this.store.setRuntimeState(key, JSON.stringify(served));
+    return served;
+  }
+
+  /**
    * A tied pull hook named its host's thread (#177 X2). Codex restarts its MCP server
    * around a compaction and the new shim mints a new id, so the thread is the identity
    * that lasts: when a thread is tied to a new holder of this ear, the letters the holder
@@ -3282,7 +3328,19 @@ export class Daemon {
       return;
     }
     const previous = this.pullThreads(ear)[threadId];
+    const served = this.pullHolderServed(ear, holder, threadId);
     if (
+      typeof previous?.holderId === "string" &&
+      previous.holderId !== holder &&
+      (served[previous.holderId]?.length !== 1 ||
+        served[previous.holderId]?.[0] !== threadId)
+    ) {
+      // Only a holder known to have served this one thread hands its work on. One that also
+      // served another thread under the same id left nothing saying which thread it was on
+      // then, and one no longer in the record can't be shown to have served only this one:
+      // either way nothing moves, and it stays the earlier holder's (🪨 on #232).
+      this.logger.log("info", "pull.reown_ambiguous", { ear });
+    } else if (
       typeof previous?.holderId === "string" &&
       previous.holderId !== holder
     ) {

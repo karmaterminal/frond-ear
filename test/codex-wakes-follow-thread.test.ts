@@ -209,3 +209,62 @@ test("codex: a one-shot that fired and ended moves with its owed wake, so the su
     s.h.dispose();
   }
 });
+
+test("codex control: a holder that served two threads hands neither thread's work to a successor (🪨 on #232)", async () => {
+  const s = setup();
+  try {
+    const first = s.shim(MINTED);
+    await s.report();
+    await s.h.call(first, "schedule", {
+      every: "1h",
+      note: "T1's sweep: osprey",
+    });
+    await s.report({ sessionId: OTHER_THREAD });
+    await s.h.call(first, "schedule", {
+      every: "1h",
+      note: "T2's sweep: heron",
+    });
+    const left = await s.h.call(first, "leave_letter", {
+      reason: "on T2",
+      body: "T2's thread in flight: heron",
+    });
+    assert.equal(left.ok, true, left.text);
+    first.close();
+    const next = s.shim(MINTED_AGAIN);
+    await s.report();
+    const listed = await s.h.call(next, "schedules", {});
+    assert.doesNotMatch(listed.text, /heron/u, "T2's schedule is not T1's");
+    const letters = await s.h.call(next, "letters", {});
+    assert.doesNotMatch(
+      letters.text,
+      /by this session/u,
+      "T2's letter is not handed to T1",
+    );
+  } finally {
+    s.h.dispose();
+  }
+});
+
+test("codex: a holder that served only this thread still hands its work on, after another holder served another thread", async () => {
+  const s = setup();
+  try {
+    const first = s.shim(MINTED);
+    await s.report();
+    await s.h.call(first, "schedule", {
+      every: "1h",
+      note: "T1's sweep: osprey",
+    });
+    first.close();
+    const other = s.shim("auto-7c7c7c7c-1111-4222-8333-944444444444");
+    await s.report({ sessionId: OTHER_THREAD });
+    other.close();
+    const next = s.shim(MINTED_AGAIN);
+    await s.report();
+    const listed = await s.h.call(next, "schedules", {});
+    const row =
+      listed.text.split("\n").find((line) => /osprey/u.test(line)) ?? "";
+    assert.match(row, /set by this session/u);
+  } finally {
+    s.h.dispose();
+  }
+});
