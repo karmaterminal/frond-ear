@@ -366,3 +366,61 @@ test("codex control: work left on the very tick the holder's record began does n
     s.h.dispose();
   }
 });
+
+test("codex: single-thread continuity carries on past the first transfer (A → B → C) (🌫 on #232)", async () => {
+  const s = setup();
+  try {
+    const a = s.shim(MINTED);
+    await s.report();
+    await s.h.call(a, "schedule", { every: "1h", note: "T1's sweep: osprey" });
+    const left = await s.h.call(a, "leave_letter", {
+      reason: "before the compactions",
+      body: "the thread in flight: osprey",
+    });
+    assert.equal(left.ok, true, left.text);
+    a.close();
+    const b = s.shim(MINTED_AGAIN);
+    await s.report();
+    b.close();
+    const c = s.shim("auto-c0c0c0c0-1111-4222-8333-944444444444");
+    await s.report();
+    const listed = await s.h.call(c, "schedules", {});
+    const row =
+      listed.text.split("\n").find((line) => /osprey/u.test(line)) ?? "";
+    assert.match(row, /set by this session/u, "the schedule reached C");
+    const letters = await s.h.call(c, "letters", {});
+    assert.match(letters.text, /by this session/u, "the letter reached C");
+  } finally {
+    s.h.dispose();
+  }
+});
+
+test("codex control: inherited proof covers only what was handed on, not a holder's own work before its record (🌫 on #232)", async () => {
+  const s = setup();
+  try {
+    const a = s.shim(MINTED);
+    await s.report();
+    await s.h.call(a, "schedule", { every: "1h", note: "T1's sweep: osprey" });
+    a.close();
+    const b = s.shim(MINTED_AGAIN);
+    s.h.clock.advance(1);
+    await s.h.call(b, "schedule", { every: "1h", note: "unproven: heron" });
+    await s.report();
+    b.close();
+    const c = s.shim("auto-c0c0c0c0-1111-4222-8333-944444444444");
+    await s.report();
+    const listed = await s.h.call(c, "schedules", {});
+    assert.match(
+      listed.text.split("\n").find((line) => /osprey/u.test(line)) ?? "",
+      /set by this session/u,
+      "the inherited schedule carries on",
+    );
+    assert.doesNotMatch(
+      listed.text,
+      /heron/u,
+      "B's own work from before its record stays B's",
+    );
+  } finally {
+    s.h.dispose();
+  }
+});

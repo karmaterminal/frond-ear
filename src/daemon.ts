@@ -799,7 +799,13 @@ const PULL_WAKE_TEXT =
 const PULL_THREADS_KEPT = 16;
 
 /** What the daemon knows of one pull holder's threads (#232); see pullHolderServed. */
-type PullHolderRecord = { since: number; threads: string[] };
+type PullHolderRecord = {
+  since: number;
+  threads: string[];
+  /** Letter and schedule ids this holder was handed with thread proof (🌫 on #232). */
+  letters?: number[];
+  schedules?: number[];
+};
 
 export class Daemon {
   private config: Config;
@@ -3272,6 +3278,37 @@ export class Daemon {
     this.store.setRuntimeState(`pull.threads.${ear}`, JSON.stringify(threads));
   }
 
+  /** Adds ids handed to `holder` with thread proof to its record (🌫 on #232). */
+  private inheritPullWork(
+    ear: string,
+    holder: string,
+    letters: readonly number[],
+    schedules: readonly number[],
+  ): void {
+    if (letters.length === 0 && schedules.length === 0) {
+      return;
+    }
+    const key = `pull.holders.${ear}`;
+    let served: Record<string, PullHolderRecord>;
+    try {
+      served = JSON.parse(this.store.runtimeState(key) ?? "{}") as Record<
+        string,
+        PullHolderRecord
+      >;
+    } catch {
+      return;
+    }
+    const record = served[holder];
+    if (record === undefined) {
+      return;
+    }
+    record.letters = [...new Set([...(record.letters ?? []), ...letters])];
+    record.schedules = [
+      ...new Set([...(record.schedules ?? []), ...schedules]),
+    ];
+    this.store.setRuntimeState(key, JSON.stringify(served));
+  }
+
   private servedOnly(
     served: Record<string, PullHolderRecord>,
     holder: string,
@@ -3332,7 +3369,7 @@ export class Daemon {
     delete served[holder];
     served[holder] = known
       ? {
-          since: current.since,
+          ...current,
           threads: current.threads.includes(threadId)
             ? current.threads
             : [...current.threads, threadId].slice(-2),
@@ -3379,25 +3416,37 @@ export class Daemon {
       typeof previous?.holderId === "string" &&
       previous.holderId !== holder
     ) {
-      const after = (served[previous.holderId] as PullHolderRecord).since;
+      const from = served[previous.holderId] as PullHolderRecord;
       const moved = this.store.reownLetters(
         ear,
         previous.holderId,
         holder,
         this.clock.now(),
-        after,
+        from.since,
+        from.letters ?? [],
       );
-      this.logger.log("info", "letters.pull_reowned", { ear, moved });
+      this.logger.log("info", "letters.pull_reowned", {
+        ear,
+        moved: moved.length,
+      });
       // Its schedules and owed wakes follow the thread too (#229).
       const followed = this.store.wakes.reownSetter(
         ear,
         previous.holderId,
         holder,
         this.clock.now(),
-        after,
+        from.since,
+        from.schedules ?? [],
       );
-      this.logger.log("info", "wakes.pull_reowned", { ear, ...followed });
-      if (followed.schedules > 0) {
+      this.logger.log("info", "wakes.pull_reowned", {
+        ear,
+        schedules: followed.schedules.length,
+        wakes: followed.wakes,
+      });
+      // What moved keeps its proof in the new holder's record, so the next transfer of this
+      // thread carries it on, though it predates this holder's own start (🌫 on #232).
+      this.inheritPullWork(ear, holder, moved, followed.schedules);
+      if (followed.schedules.length > 0) {
         this.armWakes();
       }
     }

@@ -272,15 +272,19 @@ export class WakeStore {
     to: string,
     now: number,
     after: number,
-  ): { schedules: number; wakes: number } {
+    inherited: readonly number[],
+  ): { schedules: number[]; wakes: number } {
     // Only schedules set strictly after `after`, and only wakes of those schedules, judged by
     // the schedule's own creation, never the wake's: an older schedule firing later is still
     // older work (#232, 🌻 🌫). A tie on the clock is no order.
     return this.transaction(() => {
       const kept =
         "SELECT schedule_id FROM promises WHERE schedule_id IS NOT NULL";
+      const known = inherited.filter((id) => Number.isSafeInteger(id));
       const moving = `SELECT id FROM schedules
-         WHERE ear = ? AND setter = ? AND created_at > ? AND id NOT IN (${kept})
+         WHERE ear = ? AND setter = ?
+           AND (created_at > ? OR id IN (${known.length > 0 ? known.join(",") : "NULL"}))
+           AND id NOT IN (${kept})
            AND (state = 'active' OR id IN (
              SELECT schedule_id FROM wakes
               WHERE ear = ? AND setter = ? AND acked_at IS NULL))`;
@@ -290,10 +294,10 @@ export class WakeStore {
           .all(ear, from, after, ear, from) as Array<{ id: number }>
       ).map((row) => row.id);
       if (ids.length === 0) {
-        return { schedules: 0, wakes: 0 };
+        return { schedules: [], wakes: 0 };
       }
       const list = ids.join(",");
-      const schedules = this.database
+      this.database
         .prepare(
           `UPDATE schedules SET setter = ?, setter_seen_at = MAX(setter_seen_at, ?)
             WHERE id IN (${list})`,
@@ -306,10 +310,7 @@ export class WakeStore {
               AND schedule_id IN (${list})`,
         )
         .run(to, ear, from);
-      return {
-        schedules: Number(schedules.changes),
-        wakes: Number(wakes.changes),
-      };
+      return { schedules: ids, wakes: Number(wakes.changes) };
     });
   }
 
