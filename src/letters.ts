@@ -728,7 +728,7 @@ export function releaseLetters(
           ? `ack nonce "${key}" settles it`
           : `ack nonce "${key}" once settles all ${due.length}`;
       notifications.push({
-        content: `frond-ear: ${which} from you, written before this ${after}. What you thought then, not permission now. ${settle}.\n\n${renderLetter(letter, now, attachedSessionId, releases)}`,
+        content: `frond-ear: ${which} from you, written before this ${after}. What you thought then, not permission now: check whether its next step still makes sense. ${settle}.\n\n${renderLetter(letter, now, attachedSessionId, releases)}`,
         meta: {
           kind: "letter",
           ear,

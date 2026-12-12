@@ -109,7 +109,7 @@ export const TARGET_CAPABILITIES: Readonly<
     events: "pull",
     letters: {
       via: "pull",
-      when: "in the SessionStart hook's output after the compaction (frond-ear release --hook, #177 X2), or when this session calls letters with pull: true",
+      when: "in the SessionStart hook's output after the compaction (frond-ear release --hook), or when this session calls letters with pull: true",
     },
     // #177 X3: Codex hands PostToolUse and UserPromptSubmit hooks the same session_id and
     // transcript_path, and takes the same added context back, so `frond-ear pressure
@@ -200,15 +200,27 @@ export function targetCan(target: EarTarget, capability: Capability): boolean {
 /**
  * A pull target's tool descriptions (#177 X0, 🌻 on #219): each sentence that promises a
  * push is rewritten to say how to read instead. Each `from` occurs once in its tool's
- * description; a test fails if a description drifts from it.
+ * description; a test fails if a description drifts from it. A first sentence that says a
+ * turn or a wake will come is rewritten whole (#237): on a pull target nothing starts a
+ * turn, so a due wake waits until the session next checks schedules.
  */
 export const PULL_DESCRIPTION_REWRITES: ReadonlyArray<
   readonly [tool: string, from: string, to: string]
 > = [
   [
     "leave_letter",
-    'gives back to this same session as a kind="letter" channel event after its next compaction',
-    "gives back to this same session in its SessionStart hook's output after its next compaction (or letters pull: true reads it)",
+    'gives it back to this same session as a kind="letter" channel event after its next compaction',
+    "gives it back to this same session after its next compaction",
+  ],
+  [
+    "schedule",
+    "Ask for a later turn of your own, and you can keep working meanwhile; when it comes, check whether the next step still makes sense.",
+    "Leave yourself a note due at a time or on a period; nothing starts a turn here, so it waits until you next check schedules. You can keep working meanwhile; when you read it, check whether the next step still makes sense.",
+  ],
+  [
+    "schedule",
+    "Each call is its own turn: come back",
+    "Each call is its own note: come back",
   ],
   [
     "schedule",
@@ -221,9 +233,45 @@ export const PULL_DESCRIPTION_REWRITES: ReadonlyArray<
     "It stays owed until you ack the nonce schedules shows, which settles exactly what it showed",
   ],
   [
+    "wake_on",
+    "Ask for one turn when something you're waiting on happens on GitHub, instead of polling; you can keep working meanwhile.",
+    "Leave yourself a note due when something you wait on happens on GitHub; nothing starts a turn here, so it waits until you check schedules. Instead of polling, you can keep working meanwhile.",
+  ],
+  [
+    "schedules",
+    "See, read or cancel the later turns you asked for with schedule or wake_on.",
+    "See, read or cancel the notes you set with schedule or wake_on; check owed: true when a turn starts to read any that came due.",
+  ],
+  [
+    "promise",
+    "A provisional later turn that also re-checks what you're counting on, and asks you then whether it's still wanted; drop or revise it freely.",
+    "A provisional later look that re-checks what you're counting on; nothing starts a turn here, so when due it waits until you check schedules. It asks you then whether it's still wanted; drop or revise it freely.",
+  ],
+  [
+    "promise",
+    "For a plain later turn, schedule is lighter.",
+    "For a plain later note, schedule is lighter.",
+  ],
+  [
     "promise",
     'wakes you (kind="wake", promise_id)',
     "owes you a wake (read with schedules owed: true; promise_id)",
+  ],
+  // wake_grant on a pull target: nothing starts a turn and nothing is pushed (🕯 on #239).
+  [
+    "wake_grant",
+    "When a station's other records on one stream should wake you for a while, not only its alarms, grant that yourself.",
+    "A grant lets a station's other records on one stream, not only its alarms, count as wakes for a while; nothing starts a turn or is pushed on this target, so read them with hear.",
+  ],
+  [
+    "wake_grant",
+    "wakes you only with a verified alarm",
+    "counts only a verified alarm as a wake",
+  ],
+  [
+    "wake_grant",
+    "and the next push names it as a local omission",
+    "and nothing is pushed to this target to name it",
   ],
   // inbox marks what it shows seen and carries no batch_id (#177 live run, 🕯 on #225).
   [

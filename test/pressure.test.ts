@@ -398,13 +398,14 @@ test("stop: a single band still nudges at it", () => {
   assert.equal(r.nudge, 0);
 });
 
-test("the stop line names the size, the idle fact, leave_letter and once per band", () => {
+test("the stop line names the size, the idle fact, its three moves (leave_letter, schedule, stop) and once per band", () => {
   const line = stopLine(212_000, 1, DEFAULT_BANDS);
   assert.match(line, /~212k tokens/u);
   assert.match(line, /past the 200k band/u);
   assert.match(line, /idle/u);
   assert.match(line, /leave_letter/u);
-  assert.match(line, /otherwise just stop/u);
+  assert.match(line, /schedule/u);
+  assert.match(line, /or just stop/u);
   assert.match(line, /once per band/u);
 });
 
