@@ -3108,7 +3108,16 @@ export class Daemon {
     if (!client) {
       this.store.setRuntimeState(
         `letters.armed.${ear}`,
-        JSON.stringify({ at: this.clock.now(), source, sessionId }),
+        JSON.stringify({
+          at: this.clock.now(),
+          source,
+          sessionId,
+          // A pull target's shim attaches under a minted id, never the thread id this hook
+          // names, so the hook's ancestors are what can tie the two (#230).
+          ...(pidList(message.hookPids)
+            ? { hookPids: pidList(message.hookPids) }
+            : {}),
+        }),
       );
       return {
         ok: true,
@@ -3616,7 +3625,7 @@ export class Daemon {
       message.event === "PostToolUse" || message.event === "UserPromptSubmit";
     const letters =
       pullThread !== undefined && turn && client
-        ? this.compactionMarkRelease(
+        ? this.pullTurnRelease(
             ear,
             client,
             pullThread,
@@ -4397,7 +4406,13 @@ export class Daemon {
     if (armed === undefined) {
       return;
     }
-    let parsed: { at?: unknown; source?: unknown; sessionId?: unknown } = {};
+    let parsed: {
+      at?: unknown;
+      source?: unknown;
+      sessionId?: unknown;
+      hookPids?: unknown;
+      tiedHolder?: unknown;
+    } = {};
     try {
       parsed = JSON.parse(armed) as typeof parsed;
     } catch {
@@ -4413,7 +4428,27 @@ export class Daemon {
       return;
     }
     const client = this.attached.get(ear);
-    if (!client || client.sessionId !== parsed.sessionId) {
+    if (!client) {
+      return;
+    }
+    if (client.sessionId !== parsed.sessionId) {
+      // A pull target (#230): the shim holds a minted id and the hook named Codex's thread.
+      // A shim whose host process the arming hook ran under is that thread's holder: tie the
+      // thread to it (its earlier holder's letters move) and leave the arm tied, for the
+      // next tied turn hook to release into its output (pullArmedRelease); nothing at
+      // attach reaches a pull target's model. Any other shim leaves the arm as it was.
+      if (
+        client.sessionId !== undefined &&
+        parsed.tiedHolder !== client.sessionId &&
+        this.pullHookOfHolder(ear, client, parsed.hookPids)
+      ) {
+        this.tiePullThread(ear, client, parsed.sessionId);
+        this.store.setRuntimeState(
+          key,
+          JSON.stringify({ ...parsed, tiedHolder: client.sessionId }),
+        );
+        this.logger.log("info", "letters.armed_pull_tied", { ear });
+      }
       return;
     }
     this.store.clearRuntimeState(key);
@@ -4422,6 +4457,72 @@ export class Daemon {
       client,
       typeof parsed.source === "string" ? parsed.source : "start",
     );
+  }
+
+  /**
+   * A pull target's armed release, tied at attach to this holder (#230), fires in the first
+   * turn hook its thread runs: the letters go into the hook's output, as a SessionStart
+   * release's would. Spent once fired; a lapsed arm is dropped and fires nothing.
+   */
+  private pullTurnRelease(
+    ear: string,
+    client: Client,
+    threadId: string,
+    boundary: string | null,
+  ): string | undefined {
+    const marked = this.compactionMarkRelease(ear, client, threadId, boundary);
+    // One release per hook: a compaction mark that released spends a tied arm unfired.
+    const armed = this.pullArmedRelease(
+      ear,
+      client,
+      threadId,
+      marked !== undefined,
+    );
+    return marked ?? armed;
+  }
+
+  private pullArmedRelease(
+    ear: string,
+    client: Client,
+    threadId: string,
+    spendOnly: boolean,
+  ): string | undefined {
+    const key = `letters.armed.${ear}`;
+    const armed = this.store.runtimeState(key);
+    if (armed === undefined || client.sessionId === undefined) {
+      return undefined;
+    }
+    let parsed: {
+      at?: unknown;
+      source?: unknown;
+      sessionId?: unknown;
+      tiedHolder?: unknown;
+    } = {};
+    try {
+      parsed = JSON.parse(armed) as typeof parsed;
+    } catch {
+      return undefined;
+    }
+    if (
+      parsed.tiedHolder !== client.sessionId ||
+      parsed.sessionId !== threadId
+    ) {
+      return undefined;
+    }
+    this.store.clearRuntimeState(key);
+    if (
+      spendOnly ||
+      typeof parsed.at !== "number" ||
+      parsed.at <= this.clock.now() - LETTER_LIMITS.armMs
+    ) {
+      return undefined;
+    }
+    const text = this.deliverLetters(
+      ear,
+      client,
+      typeof parsed.source === "string" ? parsed.source : "start",
+    );
+    return text.startsWith("no letters for ear ") ? undefined : text;
   }
 
   private deliverLetters(ear: string, client: Client, source: string): string {
