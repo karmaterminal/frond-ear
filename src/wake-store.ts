@@ -271,24 +271,39 @@ export class WakeStore {
     from: string,
     to: string,
     now: number,
+    after: number,
   ): { schedules: number; wakes: number } {
+    // Only schedules set strictly after `after`, and only wakes of those schedules, judged by
+    // the schedule's own creation, never the wake's: an older schedule firing later is still
+    // older work (#232, 🌻 🌫). A tie on the clock is no order.
     return this.transaction(() => {
       const kept =
         "SELECT schedule_id FROM promises WHERE schedule_id IS NOT NULL";
+      const moving = `SELECT id FROM schedules
+         WHERE ear = ? AND setter = ? AND created_at > ? AND id NOT IN (${kept})
+           AND (state = 'active' OR id IN (
+             SELECT schedule_id FROM wakes
+              WHERE ear = ? AND setter = ? AND acked_at IS NULL))`;
+      const ids = (
+        this.database
+          .prepare(moving)
+          .all(ear, from, after, ear, from) as Array<{ id: number }>
+      ).map((row) => row.id);
+      if (ids.length === 0) {
+        return { schedules: 0, wakes: 0 };
+      }
+      const list = ids.join(",");
       const schedules = this.database
         .prepare(
           `UPDATE schedules SET setter = ?, setter_seen_at = MAX(setter_seen_at, ?)
-            WHERE ear = ? AND setter = ? AND id NOT IN (${kept})
-              AND (state = 'active' OR id IN (
-                SELECT schedule_id FROM wakes
-                 WHERE ear = ? AND setter = ? AND acked_at IS NULL))`,
+            WHERE id IN (${list})`,
         )
-        .run(to, now, ear, from, ear, from);
+        .run(to, now);
       const wakes = this.database
         .prepare(
           `UPDATE wakes SET setter = ?
             WHERE ear = ? AND setter = ? AND acked_at IS NULL
-              AND schedule_id NOT IN (${kept})`,
+              AND schedule_id IN (${list})`,
         )
         .run(to, ear, from);
       return {

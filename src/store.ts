@@ -3920,14 +3920,17 @@ export class EventStore {
     from: string,
     to: string,
     now: number,
+    after: number,
   ): number {
+    // Only letters left strictly after `after` (#232): what a holder left before the record
+    // that proves its thread began has no thread proof, and a tie on the clock is no order.
     const result = this.database
       .prepare(
         `UPDATE letters SET session_id = ? WHERE ear = ? AND session_id = ?
-           AND acked_at IS NULL AND expires_at > ?
+           AND acked_at IS NULL AND expires_at > ? AND left_at > ?
            AND id NOT IN (${PROMISE_LETTER_IDS})`,
       )
-      .run(to, ear, from, now);
+      .run(to, ear, from, now, after);
     return Number(result.changes);
   }
 

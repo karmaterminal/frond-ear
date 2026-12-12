@@ -798,6 +798,9 @@ const PULL_WAKE_TEXT =
 /** Pull threads remembered per ear for continuity and compaction marks (#177 X2). */
 const PULL_THREADS_KEPT = 16;
 
+/** What the daemon knows of one pull holder's threads (#232); see pullHolderServed. */
+type PullHolderRecord = { since: number; threads: string[] };
+
 export class Daemon {
   private config: Config;
   /** When the config in force was loaded: the daemon's start, or the reload that took it. */
@@ -3269,19 +3272,37 @@ export class Daemon {
     this.store.setRuntimeState(`pull.threads.${ear}`, JSON.stringify(threads));
   }
 
+  private servedOnly(
+    served: Record<string, PullHolderRecord>,
+    holder: string,
+    threadId: string,
+  ): boolean {
+    const record = served[holder];
+    return (
+      record !== undefined &&
+      typeof record.since === "number" &&
+      Array.isArray(record.threads) &&
+      record.threads.length === 1 &&
+      record.threads[0] === threadId
+    );
+  }
+
   /**
-   * Which threads each recent holder of a pull ear was tied to (#232): one shim can serve
-   * more than one Codex thread in its life, and what it left is keyed only to its id. Records
-   * `holder` serving `threadId` and returns the map, at most PULL_THREADS_KEPT holders, the
-   * most recently tied last, each with at most two threads (two already means ambiguous).
+   * Which threads each recent holder of a pull ear was tied to, and since when (#232): one
+   * shim can serve more than one Codex thread in its life, and what it leaves is keyed only
+   * to its id. Records `holder` serving `threadId` and returns the map: at most
+   * PULL_THREADS_KEPT holders, the most recently tied last, each with at most two threads
+   * (two already means ambiguous). A holder entering the record (first, or again after
+   * eviction) starts it afresh at `since`: only what it left strictly after that is covered
+   * by the record, so an evicted holder's older work never reads as proven (🌻 🌫).
    */
   private pullHolderServed(
     ear: string,
     holder: string,
     threadId: string,
-  ): Record<string, string[]> {
+  ): Record<string, PullHolderRecord> {
     const key = `pull.holders.${ear}`;
-    let served: Record<string, string[]> = {};
+    let served: Record<string, PullHolderRecord> = {};
     try {
       const parsed = JSON.parse(
         this.store.runtimeState(key) ?? "{}",
@@ -3291,19 +3312,32 @@ export class Daemon {
         typeof parsed === "object" &&
         !Array.isArray(parsed)
       ) {
-        served = parsed as Record<string, string[]>;
+        served = parsed as Record<string, PullHolderRecord>;
       }
     } catch {
       served = {};
     }
-    const threads = Array.isArray(served[holder]) ? served[holder] : [];
-    if (threads.includes(threadId) && Object.keys(served).at(-1) === holder) {
+    const current = served[holder];
+    const known =
+      current !== undefined &&
+      typeof current.since === "number" &&
+      Array.isArray(current.threads);
+    if (
+      known &&
+      current.threads.includes(threadId) &&
+      Object.keys(served).at(-1) === holder
+    ) {
       return served;
     }
     delete served[holder];
-    served[holder] = threads.includes(threadId)
-      ? threads
-      : [...threads, threadId].slice(-2);
+    served[holder] = known
+      ? {
+          since: current.since,
+          threads: current.threads.includes(threadId)
+            ? current.threads
+            : [...current.threads, threadId].slice(-2),
+        }
+      : { since: this.clock.now(), threads: [threadId] };
     const ids = Object.keys(served);
     for (const old of ids.slice(
       0,
@@ -3332,23 +3366,26 @@ export class Daemon {
     if (
       typeof previous?.holderId === "string" &&
       previous.holderId !== holder &&
-      (served[previous.holderId]?.length !== 1 ||
-        served[previous.holderId]?.[0] !== threadId)
+      (!this.servedOnly(served, previous.holderId, threadId) ||
+        !this.servedOnly(served, holder, threadId))
     ) {
-      // Only a holder known to have served this one thread hands its work on. One that also
-      // served another thread under the same id left nothing saying which thread it was on
-      // then, and one no longer in the record can't be shown to have served only this one:
-      // either way nothing moves, and it stays the earlier holder's (🪨 on #232).
+      // Work moves only between two holders each known to have served this one thread. A
+      // holder that served another thread under the same id leaves nothing saying which
+      // thread each thing it holds belongs to, and one no longer in the record can't be shown
+      // to have served only this one: either way nothing moves, and it stays the earlier
+      // holder's (🪨 on #232, both ends).
       this.logger.log("info", "pull.reown_ambiguous", { ear });
     } else if (
       typeof previous?.holderId === "string" &&
       previous.holderId !== holder
     ) {
+      const after = (served[previous.holderId] as PullHolderRecord).since;
       const moved = this.store.reownLetters(
         ear,
         previous.holderId,
         holder,
         this.clock.now(),
+        after,
       );
       this.logger.log("info", "letters.pull_reowned", { ear, moved });
       // Its schedules and owed wakes follow the thread too (#229).
@@ -3357,6 +3394,7 @@ export class Daemon {
         previous.holderId,
         holder,
         this.clock.now(),
+        after,
       );
       this.logger.log("info", "wakes.pull_reowned", { ear, ...followed });
       if (followed.schedules > 0) {

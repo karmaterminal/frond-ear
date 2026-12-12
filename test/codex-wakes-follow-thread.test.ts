@@ -30,7 +30,10 @@ function setup(target: "codex" | "claude-channel" = "codex") {
   );
   const cli = h.attach(undefined, { role: "cli" });
   let id = 29_000;
-  const report = async (extra: Record<string, unknown> = {}) => {
+  const report = async (
+    extra: Record<string, unknown> = {},
+    { tick = 1 }: { tick?: number } = {},
+  ) => {
     const sent = ++id;
     h.clock.advance(1_000);
     await cli.send({
@@ -48,6 +51,8 @@ function setup(target: "codex" | "claude-channel" = "codex") {
     } as never);
     const result = cli.connection.results().find((item) => item.id === sent);
     assert.ok(result, "the report answered");
+    // A tool call comes after its turn's hook: never on the same clock tick (#232).
+    h.clock.advance(tick);
     return result as { ok: boolean; text: string };
   };
   const shim = (sessionId: string) =>
@@ -264,6 +269,99 @@ test("codex: a holder that served only this thread still hands its work on, afte
     const row =
       listed.text.split("\n").find((line) => /osprey/u.test(line)) ?? "";
     assert.match(row, /set by this session/u);
+  } finally {
+    s.h.dispose();
+  }
+});
+
+test("codex control: a successor that already served another thread is handed nothing (🪨 on #232)", async () => {
+  const s = setup();
+  try {
+    const first = s.shim(MINTED);
+    await s.report();
+    await s.h.call(first, "schedule", {
+      every: "1h",
+      note: "T1's sweep: osprey",
+    });
+    first.close();
+    const next = s.shim(MINTED_AGAIN);
+    await s.report({ sessionId: OTHER_THREAD });
+    await s.report();
+    const listed = await s.h.call(next, "schedules", {});
+    assert.doesNotMatch(
+      listed.text,
+      /osprey/u,
+      "T1's schedule is not handed to a shim that is also T2's",
+    );
+  } finally {
+    s.h.dispose();
+  }
+});
+
+test("codex control: a holder evicted from the record and back on T1 hands on only what it left since (🌻 🌫 on #232)", async () => {
+  const s = setup();
+  try {
+    const first = s.shim(MINTED);
+    await s.report();
+    await s.report({ sessionId: OTHER_THREAD });
+    await s.h.call(first, "schedule", {
+      every: "1h",
+      note: "T2's sweep: heron",
+    });
+    first.close();
+    for (let n = 0; n < 16; n += 1) {
+      const passing = s.shim(
+        `auto-${String(n).padStart(8, "0")}-1111-4222-8333-944444444444`,
+      );
+      await s.report({
+        sessionId: `019b1c2d-${String(n).padStart(4, "0")}-7a8b-9c0d-1e2f3a4b5c6e`,
+      });
+      passing.close();
+    }
+    const back = s.shim(MINTED);
+    await s.report();
+    await s.h.call(back, "schedule", {
+      every: "1h",
+      note: "T1's sweep: osprey",
+    });
+    s.h.timers.advance(HOUR);
+    back.close();
+    const next = s.shim(MINTED_AGAIN);
+    await s.report();
+    const listed = await s.h.call(next, "schedules", {});
+    assert.doesNotMatch(listed.text, /heron/u, "the older T2 schedule stays");
+    const row =
+      listed.text.split("\n").find((line) => /osprey/u.test(line)) ?? "";
+    assert.match(row, /set by this session/u, "what it left since moves");
+    const owed = await s.h.call(next, "schedules", { owed: true });
+    assert.doesNotMatch(
+      owed.text,
+      /heron/u,
+      "a fresh wake of the older schedule is still older work",
+    );
+  } finally {
+    s.h.dispose();
+  }
+});
+
+test("codex control: work left on the very tick the holder's record began does not move (🌻 🌫 on #232)", async () => {
+  const s = setup();
+  try {
+    const first = s.shim(MINTED);
+    await s.report({}, { tick: 0 });
+    await s.h.call(first, "schedule", {
+      every: "1h",
+      note: "same tick: osprey",
+    });
+    first.close();
+    const next = s.shim(MINTED_AGAIN);
+    await s.report();
+    const listed = await s.h.call(next, "schedules", {});
+    assert.doesNotMatch(
+      listed.text,
+      /osprey/u,
+      "a tie on the clock is no order",
+    );
   } finally {
     s.h.dispose();
   }
