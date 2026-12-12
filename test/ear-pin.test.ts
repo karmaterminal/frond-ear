@@ -572,6 +572,16 @@ test("unpinned: as before #235: a tied /clear turns, an untied hook falls in dou
     assert.equal(welcome(fresh)?.attached, true);
     assert.equal(row(h).sessionId, D);
     assert.equal(detached(holder), 1);
+    // A freshly started seat isn't left deaf: its own startup hook names the session its
+    // new shim attached with, so the clear/resume rule never comes into it.
+    const started = await release(h, {
+      sessionId: D,
+      source: "startup",
+      hostPid: 5151,
+    });
+    assert.equal(started.ok, true, started.text);
+    assert.equal(row(h).sessionId, D);
+    assert.equal(logged(h, "ear.turn_refused_source").length, 0);
     assert.equal(logged(h, "ear.pin_refused").length, 0);
   } finally {
     h.dispose();
