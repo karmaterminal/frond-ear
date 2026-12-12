@@ -257,6 +257,22 @@ export const PULL_DESCRIPTION_REWRITES: ReadonlyArray<
     'wakes you (kind="wake", promise_id)',
     "owes you a wake (read with schedules owed: true; promise_id)",
   ],
+  // wake_grant on a pull target: nothing starts a turn and nothing is pushed (🕯 on #239).
+  [
+    "wake_grant",
+    "When a station's other records on one stream should wake you for a while, not only its alarms, grant that yourself.",
+    "A grant lets a station's other records on one stream, not only its alarms, count as wakes for a while; nothing starts a turn or is pushed on this target, so read them with hear.",
+  ],
+  [
+    "wake_grant",
+    "wakes you only with a verified alarm",
+    "counts only a verified alarm as a wake",
+  ],
+  [
+    "wake_grant",
+    "and the next push names it as a local omission",
+    "and nothing is pushed to this target to name it",
+  ],
   // inbox marks what it shows seen and carries no batch_id (#177 live run, 🕯 on #225).
   [
     "reply",

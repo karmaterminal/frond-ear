@@ -143,3 +143,23 @@ test("elective prose: on a pull ear (Codex), the promise tool's result never say
     h.dispose();
   }
 });
+
+test("elective prose: on a pull target (Codex), no elective tool in the catalog the shim serves promises a wake or a push (🕯 on #239)", () => {
+  // The shim answers tools/list on a non-Claude target with toolsForTarget(target, TOOLS).
+  const claims =
+    /wakes? you|should wake|next push|pushes it|is pushed to you/iu;
+  let checked = 0;
+  for (const name of ELECTIVE) {
+    const text = described("codex", name);
+    if (text === undefined) {
+      continue;
+    }
+    checked += 1;
+    assert.doesNotMatch(
+      text,
+      claims,
+      `codex ${name}: ${text.match(claims)?.[0]}`,
+    );
+  }
+  assert.ok(checked >= 8, `checked ${checked} codex elective tools`);
+});
