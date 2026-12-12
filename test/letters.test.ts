@@ -61,7 +61,7 @@ test("letters: left, released after a compaction, settled by ack(nonce), and not
     assert.equal(event.meta.source, "compact");
     assert.match(
       event.content,
-      /^frond-ear: a letter from you, written before this compact\. What you thought then, not permission now\. ack nonce "feed01" settles it\./u,
+      /^frond-ear: a letter from you, written before this compact\. What you thought then, not permission now: check whether its next step still makes sense\. ack nonce "feed01" settles it\./u,
     );
     assert.match(event.content, /by this session/u);
     assert.match(event.content, /0m ago, 1 compaction or start ago\)/u);

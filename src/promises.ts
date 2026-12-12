@@ -843,7 +843,13 @@ export function renderPromiseWake(
   for (const receipt of receipts) {
     lines.push(`[frond-ear: ${cleanText(receipt).replace(/\n/gu, " ")}]`);
   }
-  const content = `frond-ear: ${what}. ${PROMISE_LINE[0]!.toUpperCase()}${PROMISE_LINE.slice(1)}: the letter is what you thought then, the observations are frond-ear's, and nothing here is done for you. ack nonce "${nonce}" marks this wake seen and nothing more; promises settle (id ${promise.id}, nonce "${nonce}", wanted) records your answer. Until one of them, it comes back.\n\n${lines.join("\n")}`;
+  // A promise that came due was asked for: say so, provisional (#237). One that ended
+  // otherwise (orphaned, cancelled, expired) is a receipt, not a turn to weigh.
+  const asked =
+    promise.state === "fired" || receipts.length === 0
+      ? " You asked for this: check whether the next step still makes sense; changing course, revising or dropping it is fine."
+      : "";
+  const content = `frond-ear: ${what}. ${PROMISE_LINE[0]!.toUpperCase()}${PROMISE_LINE.slice(1)}: the letter is what you thought then, the observations are frond-ear's, and nothing here is done for you.${asked} ack nonce "${nonce}" marks this wake seen and nothing more; promises settle (id ${promise.id}, nonce "${nonce}", wanted) records your answer. Until one of them, it comes back.\n\n${lines.join("\n")}`;
   return {
     content,
     meta: {

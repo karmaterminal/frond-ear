@@ -459,7 +459,10 @@ export function pressureLine(
   );
 }
 
-/** The Stop hook's reason: why this turn goes on for one more step. */
+/**
+ * The Stop hook's reason: why this turn goes on for one more step. It offers three moves
+ * as equals (a letter, a later turn, or a quiet stop), never an order to continue (#237).
+ */
 export function stopLine(
   tokens: number,
   band: number,
@@ -468,8 +471,9 @@ export function stopLine(
   return (
     `frond-ear pressure: this turn is ending at ~${formatTokens(tokens)} tokens (past the ${formatTokens(bands[band] ?? 0)} band). ` +
     "Compactions at this size mostly land idle, about 55 minutes after the last request, with no warning. " +
-    "If your threads changed since your last letter, leave one now (leave_letter: reason, body, assumed); otherwise just stop. " +
-    "This nudge comes once per band."
+    "Any of these is fine: leave a letter if your threads changed since your last one (leave_letter: reason, body, assumed); " +
+    "ask for a later turn if something is left you want to do (schedule: at, note; on Codex it waits until you next check schedules); " +
+    "or just stop. This nudge comes once per band."
   );
 }
 

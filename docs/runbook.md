@@ -1228,7 +1228,9 @@ other three hooks so a compaction shows at once; it only reports and prints noth
 minutes after the last request once the context is large. So the turn that ends a stretch is the
 last chance to leave a letter, and no prompt or tool call follows it to carry a line. On Stop,
 from the second band up (200k by default), it prints Claude Code's `{"decision":"block","reason":…}`
-once per band, so the turn takes one more step: leave a letter if threads changed, otherwise stop.
+once per band, so the turn takes one more step, offered three ways as equals: leave a letter if
+threads changed, ask for a later turn with `schedule` if something is left it wants to do (on
+Codex a due one waits until the session checks `schedules`), or just stop.
 It is silent when `stop_hook_active` is set (the turn is already continuing because of a Stop
 hook), so a turn is never held open. It keeps its own Stop band, which resets with the others on a
 compaction, and never takes the line a prompt or tool call still owes. It still exits 0, never 2.
