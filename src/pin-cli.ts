@@ -22,7 +22,8 @@ const USAGE =
 /**
  * Exit 0 with the daemon's answer on stdout once it pinned or cleared. Exit 1, with the reason
  * on stderr, for bad arguments (the daemon is not asked), a refusal, or a daemon that can't be
- * reached. Never 2: frond-ear runs inside Claude Code hooks, where 2 blocks.
+ * reached (or that may have applied it before its reply was lost: the outcome is then
+ * unknown, and stderr says to read status). Never 2: frond-ear runs inside Claude Code hooks, where 2 blocks.
  */
 export async function runPin(argv: string[], io: PinIo): Promise<number> {
   let values: { ear?: string; session?: string; clear?: boolean };
@@ -65,8 +66,13 @@ export async function runPin(argv: string[], io: PinIo): Promise<number> {
       sessionId: clear || values.session === "" ? null : values.session!,
     });
   } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    // Only a daemon that was never reached certainly pinned nothing. A timeout or a closed
+    // connection can follow the daemon's write, so the outcome is unknown (#236 review).
     io.stderr.write(
-      `frond-ear pin: nothing pinned (${error instanceof Error ? error.message : String(error)})\n`,
+      unreached(error)
+        ? `frond-ear pin: nothing pinned; the daemon was not reached (${reason})\n`
+        : `frond-ear pin: outcome unknown, the pin may or may not have changed (${reason}). Read \`frond-ear status --ear ${values.ear}\` before trying again or moving the seat's resume id\n`,
     );
     return 1;
   }
@@ -76,4 +82,17 @@ export async function runPin(argv: string[], io: PinIo): Promise<number> {
   }
   io.stdout.write(`frond-ear: ${result.text}\n`);
   return 0;
+}
+
+/** Errors raised before any request reached the daemon: nothing can have been written. */
+const UNREACHED_CODES = new Set([
+  "ENOENT",
+  "ECONNREFUSED",
+  "EACCES",
+  "ENOTDIR",
+]);
+
+function unreached(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === "string" && UNREACHED_CODES.has(code);
 }

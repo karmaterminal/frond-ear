@@ -265,8 +265,9 @@ node src/cli.ts pin --ear <ear> --clear                  # any session may take 
   names any session but the pin. The release is refused before anything else reads it: no
   elective-compaction proof, no account-swap resume wait, no letters armed for the next attach.
   Nothing turns and nothing falls in doubt; a refused hello gets `attached: false` and the holder
-  is not detached. A stray hook prints one line (`ear <ear> is pinned to <id>; session <id> not
-taken; …`) and exits 0, with no letter hint; without `--hook`, `release` exits 1. The daemon
+  is not detached. A stray `release` hook prints one line (`ear <ear> is pinned to <id>; session <id>
+not taken; …`) and exits 0, with no letter hint; without `--hook`, `release` exits 1. A refused
+  pressure hook prints nothing: the refusal shows only in the daemon's log. The daemon
   logs `ear.pin_refused` with the ear, `via` (`release`, `pressure` or `hello`) and the hook's
   source, short ids only.
 - **What passes.** The pinned session itself: its compactions (letters come back), a
@@ -287,6 +288,10 @@ taken; …`) and exits 0, with no letter hint; without `--hook`, `release` exits
   reboot by the pinned id attaches as that id. A shim launched through a wrapper has the wrapper as
   its parent, which a restarted shim doesn't share: there, let a hook move the ear before a
   restart, or pin again. A pin set with no shim attached binds nothing.
+- **If `pin` can't confirm.** A daemon that was never reached pinned nothing, and `pin` says so.
+  A timeout or a dropped connection after the request went out is an **unknown outcome**: the
+  daemon may have applied it. Read `frond-ear status --ear <ear>` before trying again, or before
+  moving the seat's restart id.
 - **Moved with the seat's restart id.** A seat that a timer resumes by session id (seat-rez's
   `SEAT_SESSION_ID`, for one) should move that id and the pin together: a seat resumed under one
   id while the ear is pinned to another can't take its ear.

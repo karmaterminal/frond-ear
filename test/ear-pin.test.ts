@@ -15,10 +15,12 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
 import type { AccountSwapDriver } from "../src/account-swap.ts";
+import { DaemonTimeoutError } from "../src/client.ts";
 import { parseConfig } from "../src/config.ts";
 import { ELECTIVE_LIMITS, type TmuxRunner } from "../src/elective.ts";
 import { LETTER_HINT } from "../src/letters.ts";
 import type { DaemonMessage } from "../src/protocol.ts";
+import { runPin } from "../src/pin-cli.ts";
 import { listenUnix } from "../src/server.ts";
 import { CHANNEL, PRINCIPAL, ROOM, harness, testConfig } from "./helpers.ts";
 
@@ -837,5 +839,51 @@ test("pin CLI: frond-ear pin sets and clears; a refused release --hook exits 0 w
     await new Promise((resolve) => server.close(resolve));
     h.dispose();
     rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('pin CLI: a lost reply is an unknown outcome, never "nothing pinned"; only an unreached daemon pinned nothing (#236 review)', async () => {
+  const pinIo = (fail: () => never) => {
+    let stderr = "";
+    let applied = 0;
+    return {
+      io: {
+        stdout: { write: () => true },
+        stderr: { write: (text: string) => (stderr += text) },
+        env: {},
+        request: async () => {
+          applied += 1; // the daemon took the pin; its reply never arrived
+          return fail();
+        },
+      },
+      stderr: () => stderr,
+      applied: () => applied,
+    };
+  };
+  for (const lost of [
+    () => {
+      throw new DaemonTimeoutError("the daemon did not answer within 5000ms");
+    },
+    () => {
+      throw new Error("daemon closed the connection");
+    },
+    () => {
+      throw Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
+    },
+  ]) {
+    const run = pinIo(lost);
+    const code = await runPin(["--ear", "scribe", "--session", A], run.io);
+    assert.equal(code, 1);
+    assert.equal(run.applied(), 1);
+    assert.doesNotMatch(run.stderr(), /nothing pinned/u);
+    assert.match(run.stderr(), /outcome unknown/u);
+    assert.match(run.stderr(), /frond-ear status --ear scribe/u);
+  }
+  for (const code of ["ENOENT", "ECONNREFUSED"]) {
+    const run = pinIo(() => {
+      throw Object.assign(new Error(`connect ${code}`), { code });
+    });
+    assert.equal(await runPin(["--ear", "scribe", "--clear"], run.io), 1);
+    assert.match(run.stderr(), /nothing pinned; the daemon was not reached/u);
   }
 });
