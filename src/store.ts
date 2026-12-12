@@ -3984,6 +3984,8 @@ export class EventStore {
         )
         .all(ear, thread, to, now) as Array<{ id: number }>
     ).map((row) => Number(row.id));
+    // Select, then update, with no transaction, as reownLetters does: both statements run
+    // synchronously in one tick (DatabaseSync), so no other daemon work can run between them.
     if (ids.length > 0) {
       this.database
         .prepare(
