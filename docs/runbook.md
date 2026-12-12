@@ -432,6 +432,17 @@ after it. Use it for threads in flight, what it chose and why, and what to check
   hook's ancestor pids: a shim whose host process is among them is tied to that thread, and the
   letters come out in that thread's next `UserPromptSubmit` or `PostToolUse` hook output (#230).
   A shim from another process leaves the arm alone.
+- On a pull target, letters and schedules follow the Codex thread, not the shim: Codex restarts
+  its MCP server around a compaction, and the new shim mints a new id. Each letter left and each
+  schedule set (a `wake_on` watch too) is stamped with the thread of the shim's most recent tied
+  hook. When a hook ties a thread to the holding shim, everything stamped with that thread that
+  another shim of this ear holds moves to it, with the owed wakes of those schedules (#233). The
+  earlier shim may have served other threads, or have dropped out of the bounded record of
+  holders: the stamp alone decides. Work left before a shim's first tied hook, or before the
+  store had the column, is unstamped, and keeps #232's rule: it moves only between two shims each
+  known to have served that one thread, and only what was left after the earlier one's record
+  began. A promise's letter and schedule are stamped too, but never move. A pushed ear stamps
+  nothing and moves nothing.
 
 Hook, in the seat's `.claude/settings.json` (use the daemon's socket environment, as for `status`):
 

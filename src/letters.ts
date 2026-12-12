@@ -634,6 +634,8 @@ export function leaveLetter(
   comesBack: string = letterReturn("claude-channel"),
   // A pull target (#177 X0, 🌻 on #219): no kind="letter" event ever comes.
   pull = false,
+  // A pull target's thread the leaving holder is on (#233); null for none.
+  thread: string | null = null,
 ): string {
   pruneLetters(store, ear, now);
   const pending = store
@@ -663,6 +665,7 @@ export function leaveLetter(
     expiresAt,
     releasesAtLeave: releaseCount(store, ear),
     copyUnchecked,
+    thread,
   });
   const refs =
     request.heard.length === 0

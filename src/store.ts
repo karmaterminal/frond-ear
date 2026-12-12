@@ -541,6 +541,12 @@ export interface Letter {
    * header; null when it did.
    */
   copyUnchecked: string | null;
+  /**
+   * A pull target's Codex thread the letter was left on (#233): the leaving holder's most
+   * recently tied thread. Null on a pushed ear, for a holder not yet tied, and for a letter
+   * left before the column existed.
+   */
+  thread: string | null;
 }
 
 /**
@@ -1286,7 +1292,8 @@ export class EventStore {
         nonce TEXT,
         acked_at INTEGER,
         releases_at_leave INTEGER NOT NULL DEFAULT 0,
-        copy_unchecked TEXT
+        copy_unchecked TEXT,
+        thread TEXT
       );
       CREATE INDEX IF NOT EXISTS letters_ear ON letters (ear, id);
       CREATE TABLE IF NOT EXISTS held_items (
@@ -1543,6 +1550,11 @@ export class EventStore {
           .prepare("UPDATE letters SET copy_unchecked = ?")
           .run(LEGACY_COPY_CHECK);
       });
+    }
+    // A pull target's letter records the Codex thread it was left on (#233). One already
+    // stored can't say, so it stays null: unstamped, under #232's rule.
+    if (!letterColumns.has("thread")) {
+      this.database.exec("ALTER TABLE letters ADD COLUMN thread TEXT");
     }
     // An earlier build of the egress gate had no `unconfirmed` outcome, nonce or resent:
     // rebuild its table into this shape, keeping every row and id. A row its process left
@@ -3842,12 +3854,14 @@ export class EventStore {
     expiresAt: number;
     releasesAtLeave: number;
     copyUnchecked: string | null;
+    /** A pull target's thread it was left on (#233); omitted or null for none. */
+    thread?: string | null;
   }): number {
     const result = this.database
       .prepare(
         `INSERT INTO letters (ear, session_id, reason, body, bytes, assumed, heard, left_at,
-           expires_at, releases_at_leave, copy_unchecked)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           expires_at, releases_at_leave, copy_unchecked, thread)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         letter.ear,
@@ -3861,6 +3875,7 @@ export class EventStore {
         letter.expiresAt,
         letter.releasesAtLeave,
         letter.copyUnchecked,
+        letter.thread ?? null,
       );
     return Number(result.lastInsertRowid);
   }
@@ -3874,7 +3889,7 @@ export class EventStore {
                   left_at AS leftAt,
                   expires_at AS expiresAt, delivered_at AS deliveredAt, deliveries, nonce,
                   acked_at AS ackedAt, releases_at_leave AS releasesAtLeave,
-                  copy_unchecked AS copyUnchecked
+                  copy_unchecked AS copyUnchecked, thread
              FROM letters WHERE ear = ? AND id NOT IN (${PROMISE_LETTER_IDS})
             ORDER BY id`,
         )
@@ -3923,20 +3938,54 @@ export class EventStore {
     after: number,
     inherited: readonly number[],
   ): number[] {
-    // Only letters with thread proof (#232): left strictly after `after`, when the record
-    // that proves the holder's thread began (a tie on the clock is no order), or among
-    // `inherited`, the letters it was handed with that proof. Returns the ids moved.
+    // Only unstamped letters with thread proof (#232): left strictly after `after`, when the
+    // record that proves the holder's thread began (a tie on the clock is no order), or among
+    // `inherited`, the letters it was handed with that proof. A letter stamped with its
+    // thread moves by that stamp alone (reownThreadLetters, #233). Returns the ids moved.
     const known = inherited.filter((id) => Number.isSafeInteger(id));
     const ids = (
       this.database
         .prepare(
-          `SELECT id FROM letters WHERE ear = ? AND session_id = ?
+          `SELECT id FROM letters WHERE ear = ? AND session_id = ? AND thread IS NULL
              AND acked_at IS NULL AND expires_at > ?
              AND (left_at > ? OR id IN (${known.length > 0 ? known.join(",") : "NULL"}))
              AND id NOT IN (${PROMISE_LETTER_IDS})`,
         )
         .all(ear, from, now, after) as Array<{ id: number }>
     ).map((row) => Number(row.id));
+    if (ids.length > 0) {
+      this.database
+        .prepare(
+          `UPDATE letters SET session_id = ? WHERE id IN (${ids.join(",")})`,
+        )
+        .run(to);
+    }
+    return ids;
+  }
+
+  /**
+   * Hands the ear's unsettled, unexpired letters stamped with pull thread `thread` (#233) to
+   * session `to`, whichever other session left them: the stamp says which thread each
+   * belongs to, whether or not its holder served other threads or is still in the record.
+   * Promise letters stay where they are. Returns the ids moved.
+   */
+  public reownThreadLetters(
+    ear: string,
+    thread: string,
+    to: string,
+    now: number,
+  ): number[] {
+    const ids = (
+      this.database
+        .prepare(
+          `SELECT id FROM letters WHERE ear = ? AND thread = ? AND session_id <> ?
+             AND acked_at IS NULL AND expires_at > ?
+             AND id NOT IN (${PROMISE_LETTER_IDS})`,
+        )
+        .all(ear, thread, to, now) as Array<{ id: number }>
+    ).map((row) => Number(row.id));
+    // Select, then update, with no transaction, as reownLetters does: both statements run
+    // synchronously in one tick (DatabaseSync), so no other daemon work can run between them.
     if (ids.length > 0) {
       this.database
         .prepare(

@@ -802,6 +802,11 @@ const PULL_THREADS_KEPT = 16;
 type PullHolderRecord = {
   since: number;
   threads: string[];
+  /**
+   * The thread of this holder's most recent tied hook (#233): what it sets now is stamped
+   * with it. `threads` can't say: after T1 → T2 → T1 it reads [T1, T2].
+   */
+  current?: string;
   /** Letter and schedule ids this holder was handed with thread proof (🌫 on #232). */
   letters?: number[];
   schedules?: number[];
@@ -3309,6 +3314,35 @@ export class Daemon {
     this.store.setRuntimeState(key, JSON.stringify(served));
   }
 
+  /**
+   * The thread what `holder` sets now on `ear` is stamped with (#233): on a pull target, the
+   * thread of its most recent tied hook; null on a pushed ear, for a holder not yet tied, or
+   * with no readable record.
+   */
+  private pullStamp(ear: string, holder: string): string | null {
+    if (this.hears(ear)) {
+      return null;
+    }
+    try {
+      const parsed = JSON.parse(
+        this.store.runtimeState(`pull.holders.${ear}`) ?? "{}",
+      ) as unknown;
+      if (
+        parsed === null ||
+        typeof parsed !== "object" ||
+        Array.isArray(parsed)
+      ) {
+        return null;
+      }
+      const record = (parsed as Record<string, PullHolderRecord | undefined>)[
+        holder
+      ];
+      return typeof record?.current === "string" ? record.current : null;
+    } catch {
+      return null;
+    }
+  }
+
   private servedOnly(
     served: Record<string, PullHolderRecord>,
     holder: string,
@@ -3331,7 +3365,8 @@ export class Daemon {
    * PULL_THREADS_KEPT holders, the most recently tied last, each with at most two threads
    * (two already means ambiguous). A holder entering the record (first, or again after
    * eviction) starts it afresh at `since`: only what it left strictly after that is covered
-   * by the record, so an evicted holder's older work never reads as proven (🌻 🌫).
+   * by the record, so an evicted holder's older work never reads as proven (🌻 🌫). Every tie
+   * also sets the holder's `current` thread, the one what it sets next is stamped with (#233).
    */
   private pullHolderServed(
     ear: string,
@@ -3354,14 +3389,15 @@ export class Daemon {
     } catch {
       served = {};
     }
-    const current = served[holder];
+    const record = served[holder];
     const known =
-      current !== undefined &&
-      typeof current.since === "number" &&
-      Array.isArray(current.threads);
+      record !== undefined &&
+      typeof record.since === "number" &&
+      Array.isArray(record.threads);
     if (
       known &&
-      current.threads.includes(threadId) &&
+      record.threads.includes(threadId) &&
+      record.current === threadId &&
       Object.keys(served).at(-1) === holder
     ) {
       return served;
@@ -3369,12 +3405,13 @@ export class Daemon {
     delete served[holder];
     served[holder] = known
       ? {
-          ...current,
-          threads: current.threads.includes(threadId)
-            ? current.threads
-            : [...current.threads, threadId].slice(-2),
+          ...record,
+          threads: record.threads.includes(threadId)
+            ? record.threads
+            : [...record.threads, threadId].slice(-2),
+          current: threadId,
         }
-      : { since: this.clock.now(), threads: [threadId] };
+      : { since: this.clock.now(), threads: [threadId], current: threadId };
     const ids = Object.keys(served);
     for (const old of ids.slice(
       0,
@@ -3389,9 +3426,11 @@ export class Daemon {
   /**
    * A tied pull hook named its host's thread (#177 X2). Codex restarts its MCP server
    * around a compaction and the new shim mints a new id, so the thread is the identity
-   * that lasts: when a thread is tied to a new holder of this ear, the letters the holder
-   * it was last tied to left move to the new one. Called only after pullHookOfHolder proved
-   * the hook comes from the holder's own host process; a different thread moves nothing.
+   * that lasts: when a thread is tied to a holder of this ear, what was set on it moves to
+   * that holder: work any other holder stamped with this thread (#233), and unstamped work
+   * the holder it was last tied to left, under #232's rule. Called only after
+   * pullHookOfHolder proved the hook comes from the holder's own host process; a different
+   * thread moves nothing of this one's.
    */
   private tiePullThread(ear: string, client: Client, threadId: string): void {
     const holder = client.sessionId;
@@ -3400,17 +3439,48 @@ export class Daemon {
     }
     const previous = this.pullThreads(ear)[threadId];
     const served = this.pullHolderServed(ear, holder, threadId);
+    // What any other holder of this ear left stamped with this thread is the thread's (#233):
+    // it moves here whatever else that holder served, and whether or not it is still in the
+    // record. Only unstamped work falls to #232's rule below.
+    const stamped = this.store.reownThreadLetters(
+      ear,
+      threadId,
+      holder,
+      this.clock.now(),
+    );
+    const stampedSchedules = this.store.wakes.reownThread(
+      ear,
+      threadId,
+      holder,
+      this.clock.now(),
+    );
+    if (stamped.length > 0) {
+      this.logger.log("info", "letters.pull_reowned", {
+        ear,
+        moved: stamped.length,
+        by: "stamp",
+      });
+    }
+    if (stampedSchedules.schedules.length > 0) {
+      this.logger.log("info", "wakes.pull_reowned", {
+        ear,
+        schedules: stampedSchedules.schedules.length,
+        wakes: stampedSchedules.wakes,
+        by: "stamp",
+      });
+      this.armWakes();
+    }
     if (
       typeof previous?.holderId === "string" &&
       previous.holderId !== holder &&
       (!this.servedOnly(served, previous.holderId, threadId) ||
         !this.servedOnly(served, holder, threadId))
     ) {
-      // Work moves only between two holders each known to have served this one thread. A
-      // holder that served another thread under the same id leaves nothing saying which
-      // thread each thing it holds belongs to, and one no longer in the record can't be shown
-      // to have served only this one: either way nothing moves, and it stays the earlier
-      // holder's (🪨 on #232, both ends).
+      // Unstamped work moves only between two holders each known to have served this one
+      // thread. Such work says nothing of which thread it belongs to when its holder served
+      // another thread under the same id, and a holder no longer in the record can't be shown
+      // to have served only this one: either way it doesn't move, and stays the earlier
+      // holder's (🪨 on #232, both ends). Stamped work moved above (#233).
       this.logger.log("info", "pull.reown_ambiguous", { ear });
     } else if (
       typeof previous?.holderId === "string" &&
@@ -5008,6 +5078,7 @@ export class Daemon {
       cursor: JSON.stringify(first.cursor),
       createdAt: at,
       expiresAt,
+      thread: this.pullStamp(ear, setter),
     });
     this.logger.log("info", "wake.watch_set", { ear, scheduleId: id });
     const what = describeTarget(first.target);
@@ -5584,6 +5655,7 @@ export class Daemon {
       cursor: null,
       createdAt: now,
       expiresAt: request.expiresAt,
+      thread: this.pullStamp(ear, setter),
     });
     this.logger.log("info", "wake.schedule_set", {
       ear,
@@ -5880,6 +5952,8 @@ export class Daemon {
         expiresAt: request.expiresAt,
         releasesAtLeave: releaseCount(this.store, ear),
         copyUnchecked: unchecked,
+        // Stamped like any letter and schedule; a promise's halves still never move (#233).
+        thread: this.pullStamp(ear, owner),
       },
       {
         ear,
@@ -5893,6 +5967,7 @@ export class Daemon {
         cursor: null,
         createdAt: now,
         expiresAt: request.expiresAt,
+        thread: this.pullStamp(ear, owner),
       },
       {
         ear,
@@ -6791,6 +6866,7 @@ export class Daemon {
           unchecked,
           letterReturn(this.config.ears[ear]?.target ?? "claude-channel"),
           !this.hears(ear),
+          this.pullStamp(ear, client.sessionId),
         );
       }
       case "letters": {
