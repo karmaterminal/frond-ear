@@ -180,7 +180,7 @@ test("codex: a compaction mark and a tied arm in the same hook release the lette
   }
 });
 
-test("codex control: the same Codex process on another thread neither takes nor is handed the armed thread's letter (🌻 on #231)", async () => {
+test("codex control: the same Codex process on another thread neither takes nor is handed the armed thread's letter, and back on that thread it is (🌻 on #231, #233)", async () => {
   const s = setup();
   try {
     await leftAndGone(s);
@@ -197,11 +197,12 @@ test("codex control: the same Codex process on another thread neither takes nor 
       /merlin/u,
       "T2's compaction is not handed T1's letter",
     );
-    // This shim has now served T2, so T1's work isn't handed to it even on a later T1 turn:
-    // nothing records which thread each row was set on (🪨 on #232). The letter stays its
-    // first holder's, kept, not lost; a shim that serves only T1 can still take it.
+    // Back on T1 the letter, stamped T1 when it was left, is handed to this shim though it
+    // served T2 in between, and the armed release puts it out in this turn (#233). Before
+    // the stamp, nothing recorded which thread it was left on, so it stayed its first
+    // holder's (🪨 on #232).
     const resumed = await s.report();
-    assert.doesNotMatch(resumed.notice ?? "", /merlin/u);
+    assert.match(resumed.notice ?? "", /the thread in flight: merlin/u);
   } finally {
     s.h.dispose();
   }

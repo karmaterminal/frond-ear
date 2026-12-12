@@ -48,9 +48,19 @@ export interface Schedule {
   state: ScheduleState;
   endedAt: number | null;
   endReason: string | null;
+  /**
+   * A pull target's Codex thread it was set on (#233): the setter's most recently tied
+   * thread. Null on a pushed ear, for a setter not yet tied, and for a schedule set before
+   * the column existed.
+   */
+  thread: string | null;
 }
 
 export type WakeKind = "tick" | "github" | "ended";
+
+/** A promise's schedule: never handed to a successor (#232, #233). */
+const PROMISE_SCHEDULE_IDS =
+  "SELECT schedule_id FROM promises WHERE schedule_id IS NOT NULL";
 
 export interface Wake {
   id: number;
@@ -89,7 +99,7 @@ export interface WakeDelivery {
 const SCHEDULE_COLUMNS = `id, ear, setter, kind, note, period_ms AS periodMs, first_due AS firstDue,
   next_due AS nextDue, target, cursor, failures, failing_since AS failingSince,
   created_at AS createdAt, expires_at AS expiresAt, setter_seen_at AS setterSeenAt,
-  generation, state, ended_at AS endedAt, end_reason AS endReason`;
+  generation, state, ended_at AS endedAt, end_reason AS endReason, thread`;
 
 const WAKE_COLUMNS = `id, schedule_id AS scheduleId, ear, setter, generation, kind,
   first_due AS firstDue, latest_due AS latestDue, ticks, facts, created_at AS createdAt,
@@ -117,7 +127,8 @@ export const WAKE_SCHEMA = `
     state TEXT NOT NULL DEFAULT 'active'
       CHECK (state IN ('active', 'done', 'cancelled', 'expired', 'orphaned', 'failed')),
     ended_at INTEGER,
-    end_reason TEXT
+    end_reason TEXT,
+    thread TEXT
   );
   CREATE INDEX IF NOT EXISTS schedules_ear ON schedules (ear, state);
   CREATE TABLE IF NOT EXISTS wakes (
@@ -179,6 +190,18 @@ export class WakeStore {
         "ALTER TABLE wake_deliveries ADD COLUMN through_wake_id INTEGER NOT NULL DEFAULT 0",
       );
     }
+    // A pull target's schedule records the Codex thread it was set on (#233). One already
+    // stored can't say, so it stays null: unstamped, under #232's rule.
+    const scheduleColumns = new Set(
+      (
+        database.prepare("PRAGMA table_info(schedules)").all() as Array<{
+          name: string;
+        }>
+      ).map((column) => column.name),
+    );
+    if (!scheduleColumns.has("thread")) {
+      database.exec("ALTER TABLE schedules ADD COLUMN thread TEXT");
+    }
     const items = database
       .prepare(
         "SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = 'wake_delivery_items'",
@@ -209,12 +232,14 @@ export class WakeStore {
     cursor: string | null;
     createdAt: number;
     expiresAt: number;
+    /** A pull target's thread it was set on (#233); omitted or null for none. */
+    thread?: string | null;
   }): number {
     const result = this.database
       .prepare(
         `INSERT INTO schedules (ear, setter, kind, note, period_ms, first_due, next_due, target,
-           cursor, created_at, expires_at, setter_seen_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           cursor, created_at, expires_at, setter_seen_at, thread)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         schedule.ear,
@@ -229,6 +254,7 @@ export class WakeStore {
         schedule.createdAt,
         schedule.expiresAt,
         schedule.createdAt,
+        schedule.thread ?? null,
       );
     return Number(result.lastInsertRowid);
   }
@@ -274,17 +300,16 @@ export class WakeStore {
     after: number,
     inherited: readonly number[],
   ): { schedules: number[]; wakes: number } {
-    // Only schedules set strictly after `after`, and only wakes of those schedules, judged by
-    // the schedule's own creation, never the wake's: an older schedule firing later is still
-    // older work (#232, 🌻 🌫). A tie on the clock is no order.
+    // Only unstamped schedules set strictly after `after`, and only wakes of those schedules,
+    // judged by the schedule's own creation, never the wake's: an older schedule firing later
+    // is still older work (#232, 🌻 🌫). A tie on the clock is no order. A schedule stamped
+    // with its thread moves by that stamp alone (reownThread, #233).
     return this.transaction(() => {
-      const kept =
-        "SELECT schedule_id FROM promises WHERE schedule_id IS NOT NULL";
       const known = inherited.filter((id) => Number.isSafeInteger(id));
       const moving = `SELECT id FROM schedules
-         WHERE ear = ? AND setter = ?
+         WHERE ear = ? AND setter = ? AND thread IS NULL
            AND (created_at > ? OR id IN (${known.length > 0 ? known.join(",") : "NULL"}))
-           AND id NOT IN (${kept})
+           AND id NOT IN (${PROMISE_SCHEDULE_IDS})
            AND (state = 'active' OR id IN (
              SELECT schedule_id FROM wakes
               WHERE ear = ? AND setter = ? AND acked_at IS NULL))`;
@@ -310,6 +335,55 @@ export class WakeStore {
               AND schedule_id IN (${list})`,
         )
         .run(to, ear, from);
+      return { schedules: ids, wakes: Number(wakes.changes) };
+    });
+  }
+
+  /**
+   * A pull target's thread, tied to holder `to` (#233): every schedule stamped with that
+   * thread that another session set moves to `to`, whether or not that session served other
+   * threads or is still in the record, as reownSetter moves them: its active schedules, its
+   * unsettled wakes, and any ended schedule such a wake belongs to. A promise's schedule
+   * stays. Returns the schedule ids moved and how many wakes moved with them.
+   */
+  public reownThread(
+    ear: string,
+    thread: string,
+    to: string,
+    now: number,
+  ): { schedules: number[]; wakes: number } {
+    return this.transaction(() => {
+      const ids = (
+        this.database
+          .prepare(
+            `SELECT id FROM schedules
+              WHERE ear = ? AND thread = ? AND setter <> ?
+                AND id NOT IN (${PROMISE_SCHEDULE_IDS})
+                AND (state = 'active' OR id IN (
+                  SELECT schedule_id FROM wakes
+                   WHERE ear = ? AND setter <> ? AND acked_at IS NULL))`,
+          )
+          .all(ear, thread, to, ear, to) as Array<{ id: number }>
+      ).map((row) => row.id);
+      if (ids.length === 0) {
+        return { schedules: [], wakes: 0 };
+      }
+      const list = ids.join(",");
+      // Each wake still belongs to its schedule's setter; the moved schedules' setters are
+      // all other than `to`, so their unsettled wakes are exactly these.
+      const wakes = this.database
+        .prepare(
+          `UPDATE wakes SET setter = ?
+            WHERE ear = ? AND setter <> ? AND acked_at IS NULL
+              AND schedule_id IN (${list})`,
+        )
+        .run(to, ear, to);
+      this.database
+        .prepare(
+          `UPDATE schedules SET setter = ?, setter_seen_at = MAX(setter_seen_at, ?)
+            WHERE id IN (${list})`,
+        )
+        .run(to, now);
       return { schedules: ids, wakes: Number(wakes.changes) };
     });
   }

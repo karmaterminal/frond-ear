@@ -215,7 +215,7 @@ test("codex: a one-shot that fired and ended moves with its owed wake, so the su
   }
 });
 
-test("codex control: a holder that served two threads hands neither thread's work to a successor (🪨 on #232)", async () => {
+test("codex control: a holder that served two threads hands a successor on T1 only what it set on T1 (🪨 on #232, #233)", async () => {
   const s = setup();
   try {
     const first = s.shim(MINTED);
@@ -239,6 +239,11 @@ test("codex control: a holder that served two threads hands neither thread's wor
     await s.report();
     const listed = await s.h.call(next, "schedules", {});
     assert.doesNotMatch(listed.text, /heron/u, "T2's schedule is not T1's");
+    assert.match(
+      listed.text.split("\n").find((line) => /osprey/u.test(line)) ?? "",
+      /set by this session/u,
+      "T1's schedule, stamped T1, is (#233)",
+    );
     const letters = await s.h.call(next, "letters", {});
     assert.doesNotMatch(
       letters.text,
@@ -274,7 +279,7 @@ test("codex: a holder that served only this thread still hands its work on, afte
   }
 });
 
-test("codex control: a successor that already served another thread is handed nothing (🪨 on #232)", async () => {
+test("codex: a successor that already served another thread is still handed what was stamped with this one (#233; before it, 🪨 on #232, nothing)", async () => {
   const s = setup();
   try {
     const first = s.shim(MINTED);
@@ -288,10 +293,10 @@ test("codex control: a successor that already served another thread is handed no
     await s.report({ sessionId: OTHER_THREAD });
     await s.report();
     const listed = await s.h.call(next, "schedules", {});
-    assert.doesNotMatch(
-      listed.text,
-      /osprey/u,
-      "T1's schedule is not handed to a shim that is also T2's",
+    assert.match(
+      listed.text.split("\n").find((line) => /osprey/u.test(line)) ?? "",
+      /set by this session/u,
+      "T1's schedule, stamped T1, is handed to a shim that was T2's too",
     );
   } finally {
     s.h.dispose();
@@ -344,7 +349,7 @@ test("codex control: a holder evicted from the record and back on T1 hands on on
   }
 });
 
-test("codex control: work left on the very tick the holder's record began does not move (🌻 🌫 on #232)", async () => {
+test("codex: work set on the very tick the holder's record began moves by its stamp, not by the clock (#233; before it, 🌻 🌫 on #232, it stayed)", async () => {
   const s = setup();
   try {
     const first = s.shim(MINTED);
@@ -357,10 +362,10 @@ test("codex control: work left on the very tick the holder's record began does n
     const next = s.shim(MINTED_AGAIN);
     await s.report();
     const listed = await s.h.call(next, "schedules", {});
-    assert.doesNotMatch(
-      listed.text,
-      /osprey/u,
-      "a tie on the clock is no order",
+    assert.match(
+      listed.text.split("\n").find((line) => /osprey/u.test(line)) ?? "",
+      /set by this session/u,
+      "stamped with the thread its tie named on that tick",
     );
   } finally {
     s.h.dispose();
