@@ -224,6 +224,7 @@ import type {
   EventStore,
   HeardRef,
   ReplyPart,
+  BoardSet,
 } from "./store.ts";
 import type { ResumedFrom } from "./gateway.ts";
 import { isDateTime, timeText, type StoreReset } from "./store-recovery.ts";
@@ -1595,6 +1596,11 @@ export class Daemon {
 
   public recordThread(threadId: string, parentId: string): void {
     this.store.setThreadParent(threadId, parentId);
+  }
+
+  /** A channel's or thread's name from the Gateway, for the board (#249). */
+  public recordChatName(chatId: string, name: string): void {
+    this.store.setChatName(chatId, name, this.clock.now());
   }
 
   public ingest(message: unknown): IngestOutcome {
@@ -7163,7 +7169,7 @@ export class Daemon {
           .join("\n\n");
       }
       case "inbox": {
-        const ear = this.readableEar(client, args);
+        const ear = this.ownEar(client, args, "inbox");
         const chatId = snowflakeArg(args, "chat_id");
         const limit = numberArg(args, "limit", 30, 200);
         // Notices the session's silence held (#191), with chat_id those about that chat: read
@@ -7430,7 +7436,7 @@ export class Daemon {
       case "board":
         return this.withDeliveryWarning(
           client,
-          this.boardText(client, this.boardEar(client, args)),
+          this.boardText(client, this.ownEar(client, args, "board")),
         );
       default:
         throw new Error(`unknown tool ${tool}`);
@@ -7438,16 +7444,21 @@ export class Daemon {
   }
 
   /**
-   * The ear a board shows: the one this session holds, as ear_status has it. `ear` names
-   * one only for a session that holds none; naming another ear while holding one refuses,
-   * so a session never reads who waits on someone else's ear.
+   * The ear a board or an inbox reads: the one this session holds, as ear_status has it.
+   * `ear` names one only for a session that holds none (the CLI); naming another ear while
+   * holding one refuses, so a session never reads who waits, or what they said, on someone
+   * else's ear.
    */
-  private boardEar(client: Client, args: Record<string, unknown>): string {
+  private ownEar(
+    client: Client,
+    args: Record<string, unknown>,
+    tool: "board" | "inbox",
+  ): string {
     const requested = stringArg(args, "ear");
     if (client.ear !== undefined) {
       if (requested !== undefined && requested !== client.ear) {
         throw new Error(
-          "board shows the ear this session holds; ear names one only when it holds none",
+          `${tool} reads the ear this session holds; ear names one only when it holds none`,
         );
       }
       return client.ear;
@@ -7464,28 +7475,69 @@ export class Daemon {
   private boardText(client: Client, ear: string): string {
     const now = this.clock.now();
     const attention = this.attentionView(ear);
-    const waiting = new Map(
-      this.store.unseenByChat(ear).map((chat) => [chat.chatId, chat]),
+    const board = new Map(
+      this.store.boardByChat(ear).map((chat) => [chat.chatId, chat]),
     );
     const configured = Object.keys(attention.chats).filter(
       (id) => id !== "dms",
     );
-    const others = [...waiting.keys()].filter((id) => !configured.includes(id));
+    const others = [...board.keys()].filter((id) => !configured.includes(id));
     const lines = [
       `board · ear ${ear} · ${new Date(now).toISOString().slice(0, 16)}Z · a read: nothing is marked seen (inbox reads and marks)`,
+      "waiting = not yet read by this session; retained = context the ear keeps for the next answer (up to each chat's history limit; expired rows are not counted), not owed",
     ];
-    const row = (id: string, mode: string): string => {
-      const chat = waiting.get(id);
-      if (!chat) {
-        return `  ${id}  ${mode}  nothing waiting`;
+    const set = (what: string, of?: BoardSet): string => {
+      if (!of || of.count === 0) {
+        return `nothing ${what}`;
       }
-      const shown = chat.authors
+      // Each author once by id; two that clean to the same name are told apart by the end
+      // of their ids, so a name can't hide a second person (T03).
+      const named = of.authors.map((author) => ({
+        ...author,
+        shown: cleanName(this.config.labels[author.id] ?? author.name),
+      }));
+      const clash = new Set(
+        named
+          .map((author) => author.shown)
+          .filter((name, index, all) => all.indexOf(name) !== index),
+      );
+      const sorted = named
+        .map((author) => ({
+          ...author,
+          shown: clash.has(author.shown)
+            ? `${author.shown} …${author.id.slice(-4)}`
+            : author.shown,
+        }))
+        .sort(
+          (a, b) =>
+            b.count - a.count ||
+            (a.shown < b.shown ? -1 : a.shown > b.shown ? 1 : 0),
+        );
+      // Each name through the header's own boundary, then bracketed: a cleaned name holds no
+      // bracket or line break, so it can't pose as a field of the board's own.
+      const shown = sorted
         .slice(0, 4)
-        // Each name through the header's own boundary, then bracketed: a cleaned name holds no
-        // bracket or line break, so it can't pose as a field of the board's own.
-        .map((author) => `[${cleanName(author.name)}] ${author.count}`);
-      const more = chat.authors.length - shown.length;
-      return `  ${id}  ${mode}  ${chat.count} waiting · oldest ${boardAge(now - chat.oldestAt)} · ${shown.join(", ")}${more > 0 ? ` +${more} more` : ""}`;
+        .map((author) => `[${author.shown}] ${author.count}`);
+      const more = sorted.length - shown.length;
+      return `${of.count} ${what} (oldest ${boardAge(now - of.oldestAt)}: ${shown.join(", ")}${more > 0 ? ` +${more} more` : ""})`;
+    };
+    // A chat's name as Discord last sent it, cleaned the same way; a DM by who it is with.
+    const label = (id: string): string => {
+      if (this.store.isDmChannel(id)) {
+        const user = this.store.dmUser(id);
+        const name =
+          user === undefined
+            ? undefined
+            : (this.config.labels[user] ??
+              this.store.latestAuthorName(id, user));
+        return name === undefined ? "" : ` dm with ${cleanName(name)}`;
+      }
+      const name = this.store.chatName(id);
+      return name === undefined ? "" : ` #${cleanName(name)}`;
+    };
+    const row = (id: string, mode: string): string => {
+      const chat = board.get(id);
+      return `  ${id}${label(id)}  ${mode}  ${set("waiting", chat?.waiting)} · ${set("retained", chat?.retained)}`;
     };
     lines.push("chats (attention · what waits):");
     for (const id of configured) {
@@ -7500,7 +7552,7 @@ export class Daemon {
       const kind = this.store.isDmChannel(id)
         ? "dm"
         : parent !== undefined
-          ? `thread of ${parent}`
+          ? `thread of ${label(parent).trim() || parent}`
           : "chat";
       lines.push(
         row(id, `${this.effectiveMode(ear, id) ?? "unrouted"} (${kind})`),
@@ -7532,7 +7584,7 @@ export class Daemon {
       `wakes: ${schedules.nextDueAt === null ? "none scheduled" : `next ${new Date(schedules.nextDueAt).toISOString().slice(0, 16)}Z (in ${boardAge(schedules.nextDueAt - now)})`} · owed ${schedules.owed}`,
     );
     lines.push(
-      "canticle: not on the board yet (#249 slice 2); hear and canticle_guide read it",
+      "canticle: not on the board yet (#249); hear and canticle_guide read it",
     );
     return lines.join("\n");
   }

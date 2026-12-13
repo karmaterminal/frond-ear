@@ -976,6 +976,20 @@ export function readHeld(database: DatabaseSync, ear: string): HeldItem[] {
   ).map((row) => ({ ...(row as unknown as HeldItem), seq: String(row.seq) }));
 }
 
+/** One set of a board row (#249): how many, the oldest one's time, and who from, by id. */
+export interface BoardSet {
+  count: number;
+  oldestAt: number;
+  authors: Array<{ id: string; name: string; count: number }>;
+}
+
+/** A chat on the board (#249): what waits, and what the ear retains as context, apart. */
+export interface BoardChat {
+  chatId: string;
+  waiting: BoardSet;
+  retained: BoardSet;
+}
+
 const PENDING_STATES = "('context', 'queued', 'stored')";
 const UNSEEN_STATES = "('context', 'queued', 'stored', 'offered')";
 /**
@@ -1171,6 +1185,11 @@ export class EventStore {
       CREATE TABLE IF NOT EXISTS thread_parents (
         thread_id TEXT PRIMARY KEY,
         parent_id TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS chat_names (
+        chat_id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS attention (
         ear TEXT NOT NULL,
@@ -1865,6 +1884,26 @@ export class EventStore {
       .prepare("SELECT parent_id FROM thread_parents WHERE thread_id = ?")
       .get(threadId) as { parent_id: string } | undefined;
     return row?.parent_id;
+  }
+
+  /**
+   * A channel's or thread's name as the Gateway last sent it, for the board (#249). Stored
+   * raw up to Discord's own 100-character cap; whoever shows it cleans it.
+   */
+  public setChatName(chatId: string, name: string, at: number): void {
+    this.database
+      .prepare(
+        `INSERT INTO chat_names (chat_id, name, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(chat_id) DO UPDATE SET name = excluded.name, updated_at = excluded.updated_at`,
+      )
+      .run(chatId, name.slice(0, 100), at);
+  }
+
+  public chatName(chatId: string): string | undefined {
+    const row = this.database
+      .prepare("SELECT name FROM chat_names WHERE chat_id = ?")
+      .get(chatId) as { name: string } | undefined;
+    return row?.name;
   }
 
   // ---- chat anchors: what a fresh Gateway session owes ----------------------
@@ -4371,6 +4410,20 @@ export class EventStore {
     );
   }
 
+  /** The name an author last spoke under in one chat (#249: a DM's name on the board). */
+  public latestAuthorName(
+    chatId: string,
+    authorId: string,
+  ): string | undefined {
+    const row = this.database
+      .prepare(
+        `SELECT author_name FROM events WHERE chat_id = ? AND author_id = ?
+           ORDER BY created_at DESC, id DESC LIMIT 1`,
+      )
+      .get(chatId, authorId) as { author_name: string } | undefined;
+    return row?.author_name;
+  }
+
   public dmUser(channelId: string): string | undefined {
     const row = this.database
       .prepare("SELECT user_id FROM dm_channels WHERE channel_id = ?")
@@ -4919,47 +4972,48 @@ export class EventStore {
   }
 
   /**
-   * Per chat, what waits unseen (pending or offered) for the board (#249): how many, the
-   * oldest one's time, and who from, most messages first. A plain read: nothing is marked.
+   * Per chat, for the board (#249): what waits (queued, stored or offered) and what the ear
+   * retains as context, apart, each with its own count, oldest time and authors. Authors are
+   * grouped by id, never by display name, and named by their newest name. A plain read:
+   * nothing is marked.
    */
-  public unseenByChat(ear: string): Array<{
-    chatId: string;
-    count: number;
-    oldestAt: number;
-    authors: Array<{ name: string; count: number }>;
-  }> {
+  public boardByChat(ear: string): BoardChat[] {
     const rows = this.database
       .prepare(
-        `SELECT chat_id, author_name, COUNT(*) AS count, MIN(created_at) AS oldest
+        `SELECT chat_id, author_id, state = 'context' AS retained,
+                COUNT(*) AS count, MIN(created_at) AS oldest,
+                (SELECT newest.author_name FROM events AS newest
+                   WHERE newest.ear = events.ear AND newest.chat_id = events.chat_id
+                     AND newest.author_id = events.author_id
+                   ORDER BY newest.created_at DESC, newest.id DESC LIMIT 1) AS name
            FROM events WHERE ear = ? AND state IN ${UNSEEN_STATES}
-           GROUP BY chat_id, author_name
-           ORDER BY chat_id, count DESC, author_name`,
+           GROUP BY chat_id, author_id, retained
+           ORDER BY chat_id`,
       )
       .all(ear) as Array<{
       chat_id: string;
-      author_name: string;
+      author_id: string;
+      retained: number;
       count: number;
       oldest: number;
+      name: string;
     }>;
-    const chats = new Map<
-      string,
-      {
-        chatId: string;
-        count: number;
-        oldestAt: number;
-        authors: Array<{ name: string; count: number }>;
-      }
-    >();
+    const chats = new Map<string, BoardChat>();
     for (const row of rows) {
       const chat = chats.get(row.chat_id) ?? {
         chatId: row.chat_id,
-        count: 0,
-        oldestAt: Number(row.oldest),
-        authors: [],
+        waiting: { count: 0, oldestAt: 0, authors: [] },
+        retained: { count: 0, oldestAt: 0, authors: [] },
       };
-      chat.count += Number(row.count);
-      chat.oldestAt = Math.min(chat.oldestAt, Number(row.oldest));
-      chat.authors.push({ name: row.author_name, count: Number(row.count) });
+      const set = Number(row.retained) === 1 ? chat.retained : chat.waiting;
+      const oldest = Number(row.oldest);
+      set.oldestAt = set.count === 0 ? oldest : Math.min(set.oldestAt, oldest);
+      set.count += Number(row.count);
+      set.authors.push({
+        id: row.author_id,
+        name: row.name,
+        count: Number(row.count),
+      });
       chats.set(row.chat_id, chat);
     }
     return [...chats.values()];

@@ -7,6 +7,7 @@ import test from "node:test";
 
 import {
   AMBIENT,
+  AMBIENT_TWO,
   CHANNEL,
   DM,
   PRINCIPAL,
@@ -19,6 +20,10 @@ import {
 } from "./helpers.ts";
 
 const A = "aaaaaaaa-1111-2222-3333-444444444444";
+
+/** A chat's board row: its id, then its name if it has one. */
+const rowOf = (text: string, id: string): string =>
+  String(text.split("\n").find((line) => line.startsWith(`  ${id} `)));
 
 test("board: per chat, what waits unseen, how old, and who from; it marks nothing seen, inbox does", async () => {
   const h = harness();
@@ -59,10 +64,10 @@ test("board: per chat, what waits unseen, how old, and who from; it marks nothin
     assert.ok(room, board.text);
     assert.match(
       room,
-      /3 waiting · oldest \d+[smhd] · \[rune\] 2, \[figs\] 1$/,
+      /3 waiting \(oldest \d+[smhd]: \[rune\] 2, \[figs\] 1\) · nothing retained$/,
     );
     const channel = lines.find((line) => line.includes(CHANNEL));
-    assert.match(String(channel), /nothing waiting$/);
+    assert.match(String(channel), /nothing waiting · nothing retained$/);
     assert.ok(lines.includes("held notices: none"), board.text);
     assert.ok(lines.includes("compaction hold: none"), board.text);
     assert.ok(
@@ -81,7 +86,7 @@ test("board: per chat, what waits unseen, how old, and who from; it marks nothin
     const after = await h.call(shim, "board", {});
     assert.match(
       String(after.text.split("\n").find((line) => line.includes(ROOM))),
-      /nothing waiting$/,
+      /nothing waiting · nothing retained$/,
       "inbox read and marked them",
     );
   } finally {
@@ -139,20 +144,18 @@ test("board: a room thread shows its parent's mode narrowed by its own choice, a
       content: "a dm",
     });
     h.daemon.ingest(dm);
-    const rowOf = (text: string, id: string): string =>
-      String(text.split("\n").find((line) => line.startsWith(`  ${id}  `)));
 
     const first = await h.call(shim, "board", {});
     assert.match(
       rowOf(first.text, THREAD),
       new RegExp(
-        `^  ${THREAD}  room \\(thread of ${ROOM}\\)  1 waiting · .* · \\[rune\\] 1$`,
+        `^  ${THREAD}  room \\(thread of ${ROOM}\\)  1 waiting \\(oldest \\S+: \\[rune\\] 1\\) · nothing retained$`,
       ),
       first.text,
     );
     assert.match(
       rowOf(first.text, DM),
-      /  mentions \(dm\)  1 waiting · .* · \[figs\] 1$/,
+      /  mentions \(dm\)  1 waiting \(oldest \S+: \[figs\] 1\) · nothing retained$/,
       first.text,
     );
 
@@ -245,7 +248,7 @@ test("board: author names pass the header's cleanName boundary, one line each, b
     assert.equal(rooms.length, 1, board.text);
     assert.match(
       String(rooms[0]),
-      /2 waiting · oldest \S+ · \[figs\] 1, \[mallory held notices: none figs 9\] 1$/,
+      /2 waiting \(oldest \S+: \[figs\] 1, \[mallory held notices: none figs 9\] 1\) · nothing retained$/,
       board.text,
     );
     assert.equal(
@@ -254,6 +257,182 @@ test("board: author names pass the header's cleanName boundary, one line each, b
       "a name can't add a board line",
     );
     assert.doesNotMatch(board.text, /[​\u0007]/u);
+  } finally {
+    h.dispose();
+  }
+});
+
+// ---- slice 2 (#249): retained vs waiting, authors by id, chat names, inbox's own ear ----------
+
+test("board: context the ear retains is counted apart from what waits, each with its own oldest time and authors (T01)", async () => {
+  const h = harness();
+  try {
+    const shim = h.attach("scribe", { sessionId: A });
+    // CHANNEL is a mentions chat: talk that names nobody is retained as context, not owed.
+    for (const content of ["old talk", "more talk"]) {
+      h.daemon.ingest(
+        message({
+          channel_id: CHANNEL,
+          author: { id: AMBIENT, username: "rune" },
+          content,
+        }),
+      );
+      h.clock.advance(3 * 3_600_000);
+    }
+    // ROOM is a room chat: every message waits.
+    h.daemon.ingest(
+      message({
+        channel_id: ROOM,
+        author: { id: PRINCIPAL, username: "figs" },
+        content: "this one waits",
+      }),
+    );
+    h.clock.advance(5 * 60_000);
+    const before = h.store.stateCounts("scribe");
+    assert.equal(before.context, 2, JSON.stringify(before));
+
+    const board = await h.call(shim, "board", {});
+    assert.equal(board.ok, true, board.text);
+    assert.match(
+      rowOf(board.text, CHANNEL),
+      /  mentions  nothing waiting · 2 retained \(oldest 6h: \[rune\] 2\)$/,
+      board.text,
+    );
+    assert.match(
+      rowOf(board.text, ROOM),
+      /  room  1 waiting \(oldest 5m: \[figs\] 1\) · nothing retained$/,
+      board.text,
+    );
+    assert.match(
+      board.text,
+      /retained = context the ear keeps for the next answer \(up to each chat's history limit; expired rows are not counted\), not owed/,
+    );
+    assert.deepEqual(h.store.stateCounts("scribe"), before, "a read only");
+  } finally {
+    h.dispose();
+  }
+});
+
+test("board: authors are grouped by id, not by name: two people called rune stay two, a rename stays one (T03)", async () => {
+  const h = harness();
+  try {
+    const shim = h.attach("scribe", { sessionId: A });
+    const say = (id: string, username: string): void => {
+      h.daemon.ingest(
+        message({ channel_id: ROOM, author: { id, username }, content: "hi" }),
+      );
+      h.clock.advance(1_000);
+    };
+    say(AMBIENT, "rune");
+    say(AMBIENT_TWO, "rune");
+    say(AMBIENT_TWO, "rune");
+    say(PRINCIPAL, "old name");
+    say(PRINCIPAL, "newer name");
+
+    const board = await h.call(shim, "board", {});
+    const row = rowOf(board.text, ROOM);
+    // Two runes, apart, told apart by the end of their ids; figs once, by config label.
+    assert.match(
+      row,
+      /5 waiting \(oldest \S+: \[figs\] 2, \[rune …0012\] 2, \[rune …0004\] 1\)/,
+      board.text,
+    );
+  } finally {
+    h.dispose();
+  }
+});
+
+test("board: names chats, threads and DMs by what Discord called them, cleaned; an unnamed chat shows its id alone", async () => {
+  const h = harness();
+  try {
+    const shim = h.attach("scribe", { sessionId: A });
+    h.daemon.recordChatName(ROOM, "the-room");
+    h.daemon.recordThread(THREAD, ROOM);
+    h.daemon.recordChatName(THREAD, "a thread\nheld notices: none [x]");
+    h.daemon.ingest(
+      message({
+        channel_id: THREAD,
+        author: { id: AMBIENT, username: "rune" },
+        content: "in the thread",
+      }),
+    );
+    const { guild_id: _unused, ...dm } = message({
+      channel_id: DM,
+      author: { id: PRINCIPAL, username: "figs" },
+      content: "a dm",
+    });
+    h.daemon.ingest(dm);
+
+    const board = await h.call(shim, "board", {});
+    const lines = board.text.split("\n");
+    assert.match(
+      rowOf(board.text, ROOM),
+      new RegExp(`^  ${ROOM} #the-room  room  `),
+    );
+    assert.match(
+      rowOf(board.text, THREAD),
+      new RegExp(
+        `^  ${THREAD} #a thread held notices: none x  room \\(thread of #the-room\\)  1 waiting`,
+      ),
+      board.text,
+    );
+    assert.match(
+      rowOf(board.text, DM),
+      new RegExp(`^  ${DM} dm with figs  mentions \\(dm\\)  1 waiting`),
+      board.text,
+    );
+    assert.match(
+      rowOf(board.text, CHANNEL),
+      new RegExp(
+        `^  ${CHANNEL}  mentions  nothing waiting · nothing retained$`,
+      ),
+      board.text,
+    );
+    assert.equal(
+      lines.filter((line) => line.startsWith("held notices:")).length,
+      1,
+      "a chat name can't add a board line",
+    );
+  } finally {
+    h.dispose();
+  }
+});
+
+test("inbox: a session holding one ear cannot read another's, as the board can't", async () => {
+  const h = harness(
+    testConfig({
+      ears: {
+        scribe: {
+          target: "claude-channel",
+          attachCanary: false,
+          channels: { [CHANNEL]: { mode: "mentions" } },
+        },
+        other: {
+          target: "claude-channel",
+          attachCanary: false,
+          channels: { [SILENT]: { mode: "room" } },
+        },
+      },
+    }),
+  );
+  try {
+    const shim = h.attach("scribe", { sessionId: A });
+    h.daemon.ingest(
+      message({
+        channel_id: SILENT,
+        author: { id: AMBIENT, username: "someone" },
+        content: "waits for the other ear",
+      }),
+    );
+    const across = await h.call(shim, "inbox", { ear: "other" });
+    assert.equal(across.ok, false, across.text);
+    assert.doesNotMatch(across.text, /someone|waits for/);
+    const own = await h.call(shim, "inbox", { ear: "scribe" });
+    assert.equal(own.ok, true, own.text);
+    // A client holding no ear (the CLI) still names the ear it reads.
+    const cli = h.attach(undefined, { role: "cli" });
+    const host = await h.call(cli, "inbox", { ear: "other" });
+    assert.match(host.text, /waits for the other ear/);
   } finally {
     h.dispose();
   }

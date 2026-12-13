@@ -382,6 +382,54 @@ test("thread parents are learned from GUILD_CREATE, THREAD_CREATE and THREAD_LIS
   store.close();
 });
 
+test("chat names are learned from GUILD_CREATE's channels and threads, CHANNEL_* and THREAD_*; a DM's nameless channel is skipped (#249)", () => {
+  const store = new EventStore(":memory:", new FakeClock());
+  const names: Array<[string, string]> = [];
+  const parents: Array<[string, string]> = [];
+  const { gateway } = gatewayWith(store, {
+    onChatName: (chat, name) => names.push([chat, name]),
+    onThread: (thread, parent) => parents.push([thread, parent]),
+  });
+  gateway.handlePayload({
+    op: 0,
+    t: "GUILD_CREATE",
+    s: 1,
+    d: {
+      channels: [{ id: "c1", name: "general" }, { id: "c2" }],
+      threads: [{ id: "t1", parent_id: "c1", name: "a thread" }],
+    },
+  });
+  gateway.handlePayload({
+    op: 0,
+    t: "CHANNEL_UPDATE",
+    s: 2,
+    d: { id: "c1", name: "renamed" },
+  });
+  gateway.handlePayload({
+    op: 0,
+    t: "CHANNEL_CREATE",
+    s: 3,
+    d: { id: "d1", type: 1, recipients: [] },
+  });
+  gateway.handlePayload({
+    op: 0,
+    t: "THREAD_UPDATE",
+    s: 4,
+    d: { id: "t1", parent_id: "c1", name: "thread, renamed" },
+  });
+  assert.deepEqual(names, [
+    ["c1", "general"],
+    ["t1", "a thread"],
+    ["c1", "renamed"],
+    ["t1", "thread, renamed"],
+  ]);
+  assert.deepEqual(parents, [
+    ["t1", "c1"],
+    ["t1", "c1"],
+  ]);
+  store.close();
+});
+
 test("Gateway replay flows through the daemon and remains idempotent", () => {
   const h = harness();
   try {
