@@ -1758,6 +1758,119 @@ test("2.1.316 calibration: what must still read not idle", () => {
   }
 });
 
+// ---- calibrated on 🍃's seat: Claude Code 2.1.337 (#251) ------------------------------------
+// The mode line gained a PR segment (a pull request this session opened) and the subagents
+// hint; a session with background agents lists them on lines under the mode line.
+
+const FOOTER_337 = `  ⏵⏵ bypass permissions on · PR #252 · 1 shell · /tasks to see subagents · ↓ to manage`;
+const AGENT_MAIN = "  ● main";
+const AGENT_ROW =
+  "  ◯ general-purpose  waiting on 1 shell · read the board code · since 11:04 AM";
+const idle337 = (...under: string[]) =>
+  [
+    `✻ Cogitated for 36s`,
+    "",
+    BOTTOM_316,
+    `${ESC}[39m❯\u00a0`,
+    BOTTOM_316,
+    ...under,
+  ].join("\n");
+
+test("2.1.337 calibration (#251): the PR and subagents segments, and the agent list under the mode line, read idle", () => {
+  assert.deepEqual(paneIdle(idle337(FOOTER_337)), { idle: true });
+  assert.deepEqual(paneIdle(idle337(FOOTER_337, AGENT_MAIN, AGENT_ROW)), {
+    idle: true,
+  });
+  // A row's description in colour (SGR only) and with ordinary punctuation is still a row.
+  assert.deepEqual(
+    paneIdle(
+      idle337(
+        FOOTER_337,
+        AGENT_MAIN,
+        AGENT_ROW.replace(
+          "read the board code",
+          `${ESC}[38;5;246mread "the board" (code), #249 — 2/3${ESC}[39m`,
+        ),
+      ),
+    ),
+    { idle: true },
+  );
+  // Several agents, more than MAX_FOOTER lines in all: the list has its own bound.
+  assert.deepEqual(
+    paneIdle(
+      idle337(
+        FOOTER_337,
+        AGENT_MAIN,
+        AGENT_ROW,
+        AGENT_ROW.replace("general-purpose", "Explore"),
+        AGENT_ROW.replace("waiting on 1 shell", "done"),
+        AGENT_ROW.replace("11:04 AM", "9:58 PM"),
+      ),
+    ),
+    { idle: true },
+  );
+});
+
+test("2.1.337 calibration (#251): what must still read not idle", () => {
+  for (const [pane, why] of [
+    // Mid-turn: the busy marker in the mode line, agents listed or not.
+    [
+      idle337(
+        FOOTER_337.replace("· ↓ to manage", "· esc to interrupt · ↓ to manage"),
+        AGENT_MAIN,
+        AGENT_ROW,
+      ),
+      /busy/u,
+    ],
+    // An agent line with no mode line above it: output, not the footer.
+    [idle337(AGENT_MAIN, AGENT_ROW), /footer/u],
+    [idle337(AGENT_ROW, FOOTER_337), /footer/u],
+    // The mode line after the agent list (out of order) or output after the list.
+    [idle337(FOOTER_337, AGENT_MAIN, AGENT_ROW, FOOTER_337), /footer/u],
+    [idle337(FOOTER_337, AGENT_MAIN, AGENT_ROW, "npm test passed"), /footer/u],
+    // An agent row without its time, or a PR segment with text after the number.
+    [idle337(FOOTER_337, AGENT_MAIN, "  ◯ general-purpose  done"), /footer/u],
+    [idle337(FOOTER_337.replace("PR #252", "PR #252 merged")), /footer/u],
+    // A control byte or a non-SGR escape in a row's free text stays a refusal, as it is
+    // everywhere else under the box (🌫 on #253).
+    ...[
+      `${ESC}]8;;x${ESC}\\`,
+      `${ESC}[2K`,
+      `${ESC}(B`,
+      "\u0007",
+      "\u0000",
+      "\u0008",
+      "\u009b",
+    ].map(
+      (junk) =>
+        [
+          idle337(
+            FOOTER_337,
+            AGENT_MAIN,
+            AGENT_ROW.replace("read the board", `read${junk} the board`),
+          ),
+          /footer/u,
+        ] as const,
+    ),
+    // Too long a list: more agent lines than any seat runs is output.
+    [
+      idle337(FOOTER_337, AGENT_MAIN, ...Array(13).fill(AGENT_ROW)),
+      /not the last thing|footer/u,
+    ],
+    // An agent list above an old box, with output under the new one's place.
+    [
+      [BOTTOM_316, "❯", BOTTOM_316, FOOTER_337, AGENT_MAIN, "some output"].join(
+        "\n",
+      ),
+      /footer/u,
+    ],
+  ] as const) {
+    const verdict = paneIdle(pane);
+    assert.equal(verdict.idle, false, JSON.stringify(pane));
+    assert.match((verdict as { why: string }).why, why, JSON.stringify(pane));
+  }
+});
+
 // 🌫 on #179: capture-pane -e writes attribute changes against the previous cell across
 // lines, so dim set on one line is still on at the start of the next.
 test("2.1.316 calibration: dim carries across capture lines (🌫's witnesses), and the placeholder positives hold", () => {
