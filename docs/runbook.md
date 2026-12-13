@@ -443,10 +443,10 @@ including one it has since replaced.
 
 `board` is a departures board of what you have not let wake you. It is one read across every chat the ear serves:
 
-- **per chat:** its attention (the effective `set_attention` mode), how many messages wait unseen, how old the oldest is, and who they're from (most messages first, four names, then `+N more`). A chat that isn't configured but has messages waiting (a thread, or a DM) gets its own line.
+- **per chat:** its attention (the effective `set_attention` mode), how many messages wait unseen, how old the oldest is, and who they're from (most messages first, four names, then `+N more`). Each name is cleaned as event headers clean it (one line, no brackets, 64 characters) and shown in brackets, `[rune] 2`, so a display name can't pose as a field of the board. Names are grouped as Discord shows them: two people with one display name count together until #249 keys authors by id. A chat that isn't configured but has messages waiting gets its own line, with the mode ingest gives it: a thread its parent channel's mode narrowed by any choice for the thread itself, shown as `room (thread of <parent>)`; a DM the DM mode, shown as `mentions (dm)`.
 - **then:** the held notices count (`inbox` shows them), the compaction hold, and the next wake with the owed count.
 
-It is a read. It marks nothing seen, takes no held notice, and writes no custody: `inbox` is what reads and marks. A session that doesn't hold the ear can name one with `ear` and read its board. There it counts held notices only for its own ear, as `inbox` does.
+It is a read. It marks nothing seen, takes no held notice, and writes no custody: `inbox` is what reads and marks. The board shows the ear the session holds, as `ear_status` does: naming another ear with `ear` while holding one is refused, so no session reads who waits on someone else's ear. A session that holds none can name one with `ear`, and its held notices are counted as `inbox` reads them.
 
 Not on the board yet: canticle stations (`hear` and `canticle_guide` read them; #249 slice 2), and the had / heard / let-go states and PROV-O receipts that #249 goes on to add. The board shows no gist of a message: a one-line summary would need an elected summary profile, not an inference run on every glance (🌫 on #249).
 

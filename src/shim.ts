@@ -233,7 +233,8 @@ export const TOOLS = [
       properties: {
         ear: {
           type: "string",
-          description: "Ear name when this session is not attached",
+          description:
+            "Ear name, only when this session holds none; naming another ear than the one it holds refuses",
         },
       },
     },

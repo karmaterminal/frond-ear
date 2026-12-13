@@ -7430,7 +7430,7 @@ export class Daemon {
       case "board":
         return this.withDeliveryWarning(
           client,
-          this.boardText(client, this.readableEar(client, args)),
+          this.boardText(client, this.boardEar(client, args)),
         );
       default:
         throw new Error(`unknown tool ${tool}`);
@@ -7438,13 +7438,23 @@ export class Daemon {
   }
 
   /**
-   * ear_status (#155): one ear's view, the one `frond-ear status --ear` prints
-   * (`earStatus`), so a session is shown its own ear's state and nothing of another ear's.
-   * The ear is the one this session holds; for a session that holds none, the ear it
-   * names, or else the ear it last held (superseded, or its ear dropped), so it can see
-   * who holds that ear now. With no ear, or a name that is no ear this daemon serves, it
-   * refuses, and the refusal names no ear. The whole daemon's status is `frond-ear status`.
+   * The ear a board shows: the one this session holds, as ear_status has it. `ear` names
+   * one only for a session that holds none; naming another ear while holding one refuses,
+   * so a session never reads who waits on someone else's ear.
    */
+  private boardEar(client: Client, args: Record<string, unknown>): string {
+    const requested = stringArg(args, "ear");
+    if (client.ear !== undefined) {
+      if (requested !== undefined && requested !== client.ear) {
+        throw new Error(
+          "board shows the ear this session holds; ear names one only when it holds none",
+        );
+      }
+      return client.ear;
+    }
+    return this.readableEar(client, args);
+  }
+
   /**
    * The board (#249): one read across every chat the ear serves, a departures board of what
    * waits unseen (how many, how old, who from) beside how each chat may wake the session, the
@@ -7471,7 +7481,9 @@ export class Daemon {
       }
       const shown = chat.authors
         .slice(0, 4)
-        .map((author) => `${author.name} ${author.count}`);
+        // Each name through the header's own boundary, then bracketed: a cleaned name holds no
+        // bracket or line break, so it can't pose as a field of the board's own.
+        .map((author) => `[${cleanName(author.name)}] ${author.count}`);
       const more = chat.authors.length - shown.length;
       return `  ${id}  ${mode}  ${chat.count} waiting · oldest ${boardAge(now - chat.oldestAt)} · ${shown.join(", ")}${more > 0 ? ` +${more} more` : ""}`;
     };
@@ -7480,14 +7492,18 @@ export class Daemon {
       lines.push(row(id, attention.chats[id]?.effective ?? "?"));
     }
     for (const id of others) {
-      // A thread of a configured channel, or a DM: no mode of its own here.
+      // A thread or a DM: its mode by the path ingest takes (the parent channel's, or the
+      // DM mode, narrowed by the session's choice for this chat), what it is beside it.
+      const parent = this.store.isDmChannel(id)
+        ? undefined
+        : this.store.threadParent(id);
+      const kind = this.store.isDmChannel(id)
+        ? "dm"
+        : parent !== undefined
+          ? `thread of ${parent}`
+          : "chat";
       lines.push(
-        row(
-          id,
-          attention.chats.dms
-            ? `thread or dm (dms ${attention.chats.dms.effective})`
-            : "thread",
-        ),
+        row(id, `${this.effectiveMode(ear, id) ?? "unrouted"} (${kind})`),
       );
     }
     const notices =
@@ -7505,7 +7521,7 @@ export class Daemon {
     } | null;
     lines.push(
       hold
-        ? `compaction hold: until ${new Date(hold.expiresAt).toISOString().slice(0, 16)}Z (${hold.reason})`
+        ? `compaction hold: until ${new Date(hold.expiresAt).toISOString().slice(0, 16)}Z (${cleanName(hold.reason)})`
         : "compaction hold: none",
     );
     const schedules = this.schedulesView(ear) as {
@@ -7521,6 +7537,14 @@ export class Daemon {
     return lines.join("\n");
   }
 
+  /**
+   * ear_status (#155): one ear's view, the one `frond-ear status --ear` prints
+   * (`earStatus`), so a session is shown its own ear's state and nothing of another ear's.
+   * The ear is the one this session holds; for a session that holds none, the ear it
+   * names, or else the ear it last held (superseded, or its ear dropped), so it can see
+   * who holds that ear now. With no ear, or a name that is no ear this daemon serves, it
+   * refuses, and the refusal names no ear. The whole daemon's status is `frond-ear status`.
+   */
   private earStatusTool(client: Client, args: Record<string, unknown>): string {
     const name = client.ear ?? stringArg(args, "ear") ?? client.attachedAs;
     if (name === undefined) {
