@@ -904,11 +904,19 @@ command into the seat's own tmux pane, only after the turn has ended.
      between the prompt and the bottom border is a draft, even one that starts with `──` or is
      made only of box glyphs. Under the box there may be at most 4 lines, and each must be blank or
      made only of known Claude Code 2.1 footer segments (`FOOTER_SEGMENTS`), separated by two or
-     more spaces:
+     more spaces or by `·`:
      - the shortcuts hint, `? for shortcuts`;
      - the permission mode, such as `⏵⏵ bypass permissions on (shift+tab to cycle)` or
        `⏸ plan mode on (shift+tab to cycle)`;
-     - the context indicator, `Context left until auto-compact: N%`.
+     - the context indicator, `Context left until auto-compact: N%`;
+     - background shells and their hint, `3 shells`, `↓ to manage` (2.1.316);
+     - a pull request the session opened, `PR #252`, and `/tasks to see subagents` (2.1.337).
+
+     After those lines, and only after at least one of them, there may be up to 12 lines of the
+     background-agent list (`AGENT_LINES`, 2.1.337): `● main`, then one row per listed subagent,
+     `◯ <type>  <status> · <description> · since <time>`. A row is matched by its ends, because the
+     description is free text. A finished subagent stays listed until it is stopped, so before
+     #251 its row blocked every idle seam.
 
      Any other line there, or an allowed one with extra text, reads as output under an old
      screen's box (🩸 on #178), so the pane is not idle. A seat with a custom status line under the

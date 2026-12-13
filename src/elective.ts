@@ -210,7 +210,29 @@ const FOOTER_SEGMENTS: readonly RegExp[] = [
   /** Background shells, and the hint to manage them (2.1.316). */
   /^\d{1,3} shells?$/u,
   /^↓ to manage$/u,
+  /** A pull request this session opened, and the subagents hint (2.1.337, #251). */
+  /^PR #\d{1,7}$/u,
+  /^\/tasks to see subagents$/u,
 ];
+
+/**
+ * The background-agent list Claude Code draws under the mode line while a subagent is
+ * listed, finished or not (2.1.337, #251): `● main`, then one row per agent, its type, two
+ * spaces, its status and description, and when it started. The description is the
+ * session's own free text, so a row is matched whole, by its ends. These lines count only
+ * after at least one footer line, and only as the last lines under the box.
+ */
+const AGENT_LINES: readonly RegExp[] = [
+  /^● main$/u,
+  /^[◯●] [A-Za-z][\w:.-]{0,63} {2,}\S.{0,200} · since \d{1,2}:\d{2}(?: [AP]M)?$/u,
+];
+/** More agent rows than this under the box is output, not a list (#251). */
+const MAX_AGENT_LINES = 12;
+
+function agentLine(line: string): boolean {
+  const trimmed = line.trim();
+  return AGENT_LINES.some((pattern) => pattern.test(trimmed));
+}
 
 /** A non-blank footer line made only of known footer segments. */
 function footerLine(line: string): boolean {
@@ -290,7 +312,8 @@ function width(line: string): number {
  * Borders shorter than MIN_BORDER don't count. An empty input is one line tall, so any
  * line between the prompt and the bottom border is a draft. Under the box, at most
  * MAX_FOOTER lines, each made only of known footer segments (FOOTER_SEGMENTS) or
- * blank: anything else under the box is output after an old screen's box. A draft, a dialog's
+ * blank, then at most MAX_AGENT_LINES of the background-agent list (AGENT_LINES), only
+ * after a footer line: anything else under the box is output after an old screen's box. A draft, a dialog's
  * `❯ 1. Yes`, a placeholder hint, or any layout it doesn't recognize is not idle: a TUI
  * change that breaks the match makes it type nothing, never type blind.
  */
@@ -353,8 +376,13 @@ export function paneIdle(capture: string): PaneVerdict {
     width(below.trim()) >= MIN_BORDER;
   if (box || ruled) {
     const footer = lines.slice(at + 2).filter((line) => line.trim() !== "");
+    // The agent list, if any, is the tail: from the first agent line to the end (#251).
+    const listAt = footer.findIndex(agentLine);
+    const modes = listAt === -1 ? footer : footer.slice(0, listAt);
+    const agents = listAt === -1 ? [] : footer.slice(listAt);
     if (
-      footer.length > MAX_FOOTER ||
+      modes.length > MAX_FOOTER ||
+      agents.length > MAX_AGENT_LINES ||
       footer.some(
         (line) =>
           PROMPT.test(line) ||
@@ -368,7 +396,10 @@ export function paneIdle(capture: string): PaneVerdict {
         why: "the empty input box is not the last thing on the screen (an old screen's box, with output under it)",
       };
     }
-    if (!footer.every(footerLine)) {
+    if (
+      !modes.every(footerLine) ||
+      (agents.length > 0 && (modes.length === 0 || !agents.every(agentLine)))
+    ) {
       return {
         idle: false,
         why: "a line under the input box is not a known footer (output after an old screen's box, or a footer shape not calibrated)",
