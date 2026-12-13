@@ -198,3 +198,129 @@ test("second shim on a pinned ear: a stray that inherited the pinned id itself i
     h.dispose();
   }
 });
+
+/** One hook report, as `frond-ear pressure --hook` or `release --hook` sends it. */
+async function hook(
+  h: H,
+  id: number,
+  fields: Record<string, unknown>,
+): Promise<{ ok: boolean; text: string } | undefined> {
+  const client = h.attach(undefined, { role: "cli" });
+  await client.send({ id, ear: "scribe", ...fields } as never);
+  return client.connection.results().find((item) => item.id === id);
+}
+
+test("second shim behind a holder's launch wrapper (🪨 on #248): once the holder's own hook names its Claude, a stray under it is refused", async () => {
+  const WRAP = 5000;
+  for (const via of ["pressure", "release"] as const) {
+    const h = harness();
+    try {
+      // The holder's shim runs behind one wrapper: hostPids[0] is the wrapper, not Claude.
+      const seat = h.attach("scribe", {
+        sessionId: A,
+        hostPids: [WRAP, HOST, TMUX, 1],
+      });
+      assert.equal(welcome(seat)?.attached, true, welcome(seat)?.error);
+
+      // The holder's own hook carries CLAUDE_PID: that is the holder's Claude.
+      const fields =
+        via === "pressure"
+          ? {
+              type: "pressure",
+              sessionId: A,
+              hostPid: HOST,
+              tokens: 1_000,
+              band: null,
+              boundary: null,
+              at: h.clock.now(),
+              event: "PostToolUse",
+            }
+          : { type: "release", sessionId: A, source: "compact", hostPid: HOST };
+      assert.equal((await hook(h, 1, fields))?.ok, true, via);
+
+      const stray = h.attach("scribe", {
+        sessionId: STRAY,
+        hostPids: [STRAY_CLAUDE, TOOL_SHELL, HOST, TMUX, 1],
+      });
+      assert.equal(welcome(stray)?.attached, false, via);
+      assert.match(String(welcome(stray)?.error), /second shim/);
+      assert.equal(detached(seat), 0);
+      assert.equal(holderSession(h), A);
+
+      // The holder's own shim through the same kind of wrapper still re-attaches.
+      const again = h.attach("scribe", {
+        sessionId: A,
+        hostPids: [WRAP + 1, HOST, TMUX, 1],
+      });
+      assert.equal(welcome(again)?.attached, true, welcome(again)?.error);
+    } finally {
+      h.dispose();
+    }
+  }
+});
+
+test("second shim: a hook's CLAUDE_PID deeper than index 1 of the holder's chain is not taken as its Claude", async () => {
+  const h = harness();
+  try {
+    const seat = holder(h);
+    // A pid two places up the holder's chain (here tmux's parent) is no Claude of the holder's.
+    await hook(h, 1, {
+      type: "pressure",
+      sessionId: A,
+      hostPid: 1,
+      tokens: 1_000,
+      band: null,
+      boundary: null,
+      at: h.clock.now(),
+      event: "PostToolUse",
+    });
+    // Another pane's Claude, run from a shell under the same init: still attaches.
+    const other = h.attach("scribe", {
+      sessionId: B,
+      hostPids: [8000, 8001, 1],
+    });
+    assert.equal(welcome(other)?.attached, true, welcome(other)?.error);
+    assert.equal(detached(seat), 1);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("second shim behind a holder's launch wrapper on a pinned ear (🌫 on #248): a stray that inherited the pinned id is refused once the holder's hook names its Claude", async () => {
+  const WRAP = 5000;
+  const h = harness();
+  try {
+    const seat = h.attach("scribe", {
+      sessionId: A,
+      hostPids: [WRAP, HOST, TMUX, 1],
+    });
+    assert.equal(welcome(seat)?.attached, true, welcome(seat)?.error);
+    assert.equal((await hook(h, 1, { type: "pin", sessionId: A }))?.ok, true);
+    assert.equal(
+      (
+        await hook(h, 2, {
+          type: "pressure",
+          sessionId: A,
+          hostPid: HOST,
+          tokens: 1_000,
+          band: null,
+          boundary: null,
+          at: h.clock.now(),
+          event: "PostToolUse",
+        })
+      )?.ok,
+      true,
+    );
+
+    const inherited = h.attach("scribe", {
+      sessionId: A,
+      hostPids: [STRAY_CLAUDE, TOOL_SHELL, HOST, TMUX],
+    });
+    assert.equal(welcome(inherited)?.attached, false);
+    assert.match(String(welcome(inherited)?.error), /second shim/);
+    assert.equal(detached(seat), 0);
+    assert.equal(holderSession(h), A);
+  } finally {
+    h.dispose();
+  }
+});
