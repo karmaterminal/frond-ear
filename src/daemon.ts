@@ -7427,9 +7427,114 @@ export class Daemon {
         return this.wakeOnTool(client, args);
       case "ear_status":
         return this.earStatusTool(client, args);
+      case "board":
+        return this.withDeliveryWarning(
+          client,
+          this.boardText(client, this.boardEar(client, args)),
+        );
       default:
         throw new Error(`unknown tool ${tool}`);
     }
+  }
+
+  /**
+   * The ear a board shows: the one this session holds, as ear_status has it. `ear` names
+   * one only for a session that holds none; naming another ear while holding one refuses,
+   * so a session never reads who waits on someone else's ear.
+   */
+  private boardEar(client: Client, args: Record<string, unknown>): string {
+    const requested = stringArg(args, "ear");
+    if (client.ear !== undefined) {
+      if (requested !== undefined && requested !== client.ear) {
+        throw new Error(
+          "board shows the ear this session holds; ear names one only when it holds none",
+        );
+      }
+      return client.ear;
+    }
+    return this.readableEar(client, args);
+  }
+
+  /**
+   * The board (#249): one read across every chat the ear serves, a departures board of what
+   * waits unseen (how many, how old, who from) beside how each chat may wake the session, the
+   * held notices, the compaction hold and the next wake. A read: it marks nothing seen, takes
+   * no held notice, writes no custody. inbox is what reads and marks.
+   */
+  private boardText(client: Client, ear: string): string {
+    const now = this.clock.now();
+    const attention = this.attentionView(ear);
+    const waiting = new Map(
+      this.store.unseenByChat(ear).map((chat) => [chat.chatId, chat]),
+    );
+    const configured = Object.keys(attention.chats).filter(
+      (id) => id !== "dms",
+    );
+    const others = [...waiting.keys()].filter((id) => !configured.includes(id));
+    const lines = [
+      `board · ear ${ear} · ${new Date(now).toISOString().slice(0, 16)}Z · a read: nothing is marked seen (inbox reads and marks)`,
+    ];
+    const row = (id: string, mode: string): string => {
+      const chat = waiting.get(id);
+      if (!chat) {
+        return `  ${id}  ${mode}  nothing waiting`;
+      }
+      const shown = chat.authors
+        .slice(0, 4)
+        // Each name through the header's own boundary, then bracketed: a cleaned name holds no
+        // bracket or line break, so it can't pose as a field of the board's own.
+        .map((author) => `[${cleanName(author.name)}] ${author.count}`);
+      const more = chat.authors.length - shown.length;
+      return `  ${id}  ${mode}  ${chat.count} waiting · oldest ${boardAge(now - chat.oldestAt)} · ${shown.join(", ")}${more > 0 ? ` +${more} more` : ""}`;
+    };
+    lines.push("chats (attention · what waits):");
+    for (const id of configured) {
+      lines.push(row(id, attention.chats[id]?.effective ?? "?"));
+    }
+    for (const id of others) {
+      // A thread or a DM: its mode by the path ingest takes (the parent channel's, or the
+      // DM mode, narrowed by the session's choice for this chat), what it is beside it.
+      const parent = this.store.isDmChannel(id)
+        ? undefined
+        : this.store.threadParent(id);
+      const kind = this.store.isDmChannel(id)
+        ? "dm"
+        : parent !== undefined
+          ? `thread of ${parent}`
+          : "chat";
+      lines.push(
+        row(id, `${this.effectiveMode(ear, id) ?? "unrouted"} (${kind})`),
+      );
+    }
+    const notices =
+      client.ear === undefined || client.ear === ear
+        ? this.heldNotices.list(ear).filter(this.heldStillTrue(ear)).length
+        : 0;
+    lines.push(
+      notices > 0
+        ? `held notices: ${notices} (inbox shows them)`
+        : "held notices: none",
+    );
+    const hold = this.holdView(ear) as {
+      reason: string;
+      expiresAt: number;
+    } | null;
+    lines.push(
+      hold
+        ? `compaction hold: until ${new Date(hold.expiresAt).toISOString().slice(0, 16)}Z (${cleanName(hold.reason)})`
+        : "compaction hold: none",
+    );
+    const schedules = this.schedulesView(ear) as {
+      nextDueAt: number | null;
+      owed: number;
+    };
+    lines.push(
+      `wakes: ${schedules.nextDueAt === null ? "none scheduled" : `next ${new Date(schedules.nextDueAt).toISOString().slice(0, 16)}Z (in ${boardAge(schedules.nextDueAt - now)})`} · owed ${schedules.owed}`,
+    );
+    lines.push(
+      "canticle: not on the board yet (#249 slice 2); hear and canticle_guide read it",
+    );
+    return lines.join("\n");
   }
 
   /**
@@ -9471,4 +9576,18 @@ export class Daemon {
     }
     return { drained };
   }
+}
+
+/** A board age (#249): 40s, 12m, 3h, 2d. */
+function boardAge(ms: number): string {
+  const seconds = Math.max(0, Math.round(ms / 1000));
+  if (seconds < 120) {
+    return `${seconds}s`;
+  }
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 120) {
+    return `${minutes}m`;
+  }
+  const hours = Math.round(minutes / 60);
+  return hours < 48 ? `${hours}h` : `${Math.round(hours / 24)}d`;
 }

@@ -225,6 +225,21 @@ export const TOOLS = [
     },
   },
   {
+    name: "board",
+    description:
+      "One glance at everything waiting for you, across every chat this ear serves: for each, its attention mode, how many messages wait unseen, how old the oldest is and who they are from; then held notices, a compaction hold and the next scheduled wake. A read: it marks nothing seen and takes no notice (inbox reads and marks). Reach for it before choosing what to read, after a quiet stretch or a narrowed set_attention, or whenever you wonder what you let pass.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ear: {
+          type: "string",
+          description:
+            "Ear name, only when this session holds none; naming another ear than the one it holds refuses",
+        },
+      },
+    },
+  },
+  {
     name: "ack",
     description:
       'Mark events seen without replying, when you read them and chose not to answer. Pass chat_id and the event\'s batch_id: without chat_id it covers every chat of this ear, and without batch_id everything delivered so far. A kind="canticle" event\'s batch_id, passed whole as the event shows it, tells frond-ear you heard that push (that one only) and marks no Discord event seen; a push you never name counts as offered, never heard. With nonce instead (from the kind="attach" event), it confirms that events reach you and marks nothing. "unknown or already-used nonce" means the ear is already confirmed, the nonce is from an earlier attach, or this session no longer holds the ear: check ear_status instead of retrying.',

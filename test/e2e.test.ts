@@ -188,6 +188,7 @@ test("dry-run daemon + channel shim + MCP client: inject → <channel> notificat
   const tools = await client.listTools();
   assert.deepEqual(tools.tools.map((tool) => tool.name).sort(), [
     "ack",
+    "board",
     "canticle_custody",
     "canticle_guide",
     "ear_status",
