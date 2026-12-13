@@ -29,6 +29,9 @@ export const BOT = "100000000000000001";
 export const PRINCIPAL = "200000000000000002";
 export const PEER_BOT = "300000000000000003";
 export const AMBIENT = "400000000000000004";
+export const AMBIENT_TWO = "400000000000000012";
+/** Another ambient author whose id ends as AMBIENT's does (🪨 on #252). */
+export const AMBIENT_TWIN = "500000000000000004";
 export const OTHER_BOT = "500000000000000005";
 export const GUILD = "600000000000000006";
 export const CHANNEL = "700000000000000007";

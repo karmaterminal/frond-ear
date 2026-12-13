@@ -85,6 +85,8 @@ export interface GatewayOptions {
   /** The socket closed: nothing is heard live until the next READY or RESUMED (#206). */
   onClosed?: () => void;
   onThread?: (threadId: string, parentId: string) => void;
+  /** A channel's or thread's name as Discord sent it (#249): the board shows it beside the id. */
+  onChatName?: (chatId: string, name: string) => void;
   onFatal?: (closeCode: number) => void;
   socketFactory?: GatewaySocketFactory;
   setTimeout?: typeof globalThis.setTimeout;
@@ -95,6 +97,7 @@ export interface GatewayOptions {
 interface ThreadLike {
   id?: unknown;
   parent_id?: unknown;
+  name?: unknown;
 }
 
 export class DiscordGateway {
@@ -417,7 +420,12 @@ export class DiscordGateway {
         }
         return true;
       case "GUILD_CREATE":
+        this.recordNames((payload.d as { channels?: unknown }).channels);
         this.recordThreads((payload.d as { threads?: unknown }).threads);
+        return true;
+      case "CHANNEL_CREATE":
+      case "CHANNEL_UPDATE":
+        this.recordNames([payload.d]);
         return true;
       case "THREAD_CREATE":
       case "THREAD_UPDATE":
@@ -444,7 +452,11 @@ export class DiscordGateway {
   }
 
   private recordThreads(threads: unknown): void {
-    if (!Array.isArray(threads) || !this.options.onThread) {
+    if (!Array.isArray(threads)) {
+      return;
+    }
+    this.recordNames(threads);
+    if (!this.options.onThread) {
       return;
     }
     for (const thread of threads as ThreadLike[]) {
@@ -453,6 +465,18 @@ export class DiscordGateway {
         typeof thread.parent_id === "string"
       ) {
         this.options.onThread(thread.id, thread.parent_id);
+      }
+    }
+  }
+
+  /** Channel and thread names, for the board (#249). A DM channel carries none and is skipped. */
+  private recordNames(chats: unknown): void {
+    if (!Array.isArray(chats) || !this.options.onChatName) {
+      return;
+    }
+    for (const chat of chats as ThreadLike[]) {
+      if (typeof chat?.id === "string" && typeof chat.name === "string") {
+        this.options.onChatName(chat.id, chat.name);
       }
     }
   }

@@ -219,7 +219,8 @@ export const TOOLS = [
         limit: { type: "number", description: "Default 30, max 200" },
         ear: {
           type: "string",
-          description: "Ear name when this session is not attached",
+          description:
+            "Ear name, only when this session holds none; naming another ear than the one it holds refuses",
         },
       },
     },
@@ -227,7 +228,7 @@ export const TOOLS = [
   {
     name: "board",
     description:
-      "One glance at everything waiting for you, across every chat this ear serves: for each, its attention mode, how many messages wait unseen, how old the oldest is and who they are from; then held notices, a compaction hold and the next scheduled wake. A read: it marks nothing seen and takes no notice (inbox reads and marks). Reach for it before choosing what to read, after a quiet stretch or a narrowed set_attention, or whenever you wonder what you let pass.",
+      "One glance at everything waiting for you, across every chat this ear serves: for each, its name, its attention mode, how many messages wait unread and how many the ear retains as context (not owed), each with how old the oldest is and who they are from, by id; then held notices, a compaction hold and the next scheduled wake. A read: it marks nothing seen and takes no notice (inbox reads and marks). Reach for it before choosing what to read, after a quiet stretch or a narrowed set_attention, or whenever you wonder what you let pass.",
     inputSchema: {
       type: "object",
       properties: {

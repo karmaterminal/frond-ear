@@ -355,7 +355,7 @@ and the first 8 characters of both session ids.
 | Status                       | `node src/cli.ts status`, or ask Claude to call `ear_status`                                                                     |
 | Pause pushes                 | Set `"paused": true` in the config; it reloads live                                                                              |
 | Read what Claude missed      | Claude calls `inbox`; everything stays in SQLite until the retention window expires                                              |
-| See what waits, at a glance  | Claude calls `board`: per chat, what waits unseen, how old, who from; marks nothing seen (below)                                 |
+| See what waits, at a glance  | Claude calls `board`: per chat, what waits and what is retained, how old, who from; marks nothing seen (below)                   |
 | Logs                         | JSON lines on the daemon's stderr. Message text and tokens are redacted.                                                         |
 | Post from a script           | `node src/cli.ts send --chat <id> "<text>"`, below                                                                               |
 | Letters across a compaction  | `leave_letter`, then a `SessionStart` hook running `release --hook` (and a `PreCompact` hook running `precompact --hook`), below |
@@ -443,12 +443,22 @@ including one it has since replaced.
 
 `board` is a departures board of what you have not let wake you. It is one read across every chat the ear serves:
 
-- **per chat:** its attention (the effective `set_attention` mode), how many messages wait unseen, how old the oldest is, and who they're from (most messages first, four names, then `+N more`). Each name is cleaned as event headers clean it (one line, no brackets, 64 characters) and shown in brackets, `[rune] 2`, so a display name can't pose as a field of the board. Names are grouped as Discord shows them: two people with one display name count together until #249 keys authors by id. A chat that isn't configured but has messages waiting gets its own line, with the mode ingest gives it: a thread its parent channel's mode narrowed by any choice for the thread itself, shown as `room (thread of <parent>)`; a DM the DM mode, shown as `mentions (dm)`.
+- **per chat:** its id and name, its attention (the effective `set_attention` mode), then two counts kept apart:
+  - **waiting:** messages queued, stored or offered that this session hasn't read yet;
+  - **retained:** context the ear keeps so the next answer has the talk around it, up to each chat's `historyLimit`. A mentions chat retains the talk that names nobody, so a quiet channel can show `15 retained` and nothing waiting. Retained isn't owed an answer, and a row that ages out of the history limit is no longer counted. Eviction isn't a reading or a dismissal.
+
+  Each count has its own oldest time (how long the ear has held that row; a read-back row counts from when it was read back) and its own authors, for example `2 waiting (oldest 13m: [rune] 2) · 15 retained (oldest 19d: [silas] 15)`.
+
+- **authors:** grouped by Discord user id, never by display name. Each shows under the config `labels` entry for that id, else the name they last spoke under, by message order, so a read-back of older messages can't undo a rename. Most messages come first, four names, then `+N more`. Two people whose names clean to the same text are told apart by the end of their ids, as long an end as that group needs and the whole id at worst (`[rune …0012] 2, [rune …0004] 1`); one person renamed stays one row. Each name is cleaned as event headers clean it (one line, no brackets, 64 characters) and shown in brackets, so a display name can't pose as a field of the board.
+- **chat names:** the name Discord last sent for a channel or thread: GUILD_CREATE's channels and threads, CHANNEL_CREATE/UPDATE and THREAD_CREATE/UPDATE. It is cleaned the same way and shown as `#name`. A DM shows as `dm with <name>`. Names cost no REST call, and none is fetched on a read. A chat whose name the Gateway hasn't sent since this build shows its id alone. A resumed Gateway session replays no GUILD_CREATE, so names fill in at the next fresh identify, or as channels and threads change.
+- **unconfigured chats:** a chat that isn't configured but has rows gets its own line, with the mode ingest gives it. A thread shows its parent channel's mode narrowed by any choice for the thread itself, as `room (thread of #parent)`. A DM shows the DM mode, as `mentions (dm)`.
 - **then:** the held notices count (`inbox` shows them), the compaction hold, and the next wake with the owed count.
 
-It is a read. It marks nothing seen, takes no held notice, and writes no custody: `inbox` is what reads and marks. The board shows the ear the session holds, as `ear_status` does: naming another ear with `ear` while holding one is refused, so no session reads who waits on someone else's ear. A session that holds none can name one with `ear`, and its held notices are counted as `inbox` reads them.
+It is a read. It marks nothing seen, takes no held notice, and writes no custody: `inbox` is what reads and marks.
 
-Not on the board yet: canticle stations (`hear` and `canticle_guide` read them; #249 slice 2), and the had / heard / let-go states and PROV-O receipts that #249 goes on to add. The board shows no gist of a message: a one-line summary would need an elected summary profile, not an inference run on every glance (🌫 on #249).
+The board and `inbox` read the ear the session holds, as `ear_status` does. A session holding one ear that names another with `ear` is refused, so no session reads who waits, or what they said, on someone else's ear. A session that holds none (the CLI) can name one with `ear`; `inbox` then only reads, and the board counts held notices as `inbox` reads them.
+
+Not on the board yet: canticle stations (`hear` and `canticle_guide` read them), and the heard / let-go states (a dismissal needs a durable intent id bound to the reader, the exact rows and the policy revision; 🌊 and 🌫 on #249) and PROV-O receipts that #249 goes on to add. The board shows no gist of a message: a one-line summary would need an elected summary profile, not an inference run on every glance (🌫 on #249).
 
 ### Letters: what a session leaves for itself across a compaction (#88)
 
