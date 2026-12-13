@@ -205,6 +205,13 @@ function fakeTmux(pane = IDLE_BOX): FakeTmux {
   return fake;
 }
 
+/** Makes `pane` the active one for name targets, on the fake behind `h`. */
+function tmuxActive(h: H, pane: string): void {
+  const entry = fakes.get(h);
+  assert.ok(entry);
+  entry.fake.active = pane;
+}
+
 function deferred(): { promise: Promise<void>; release: () => void } {
   let release = () => {};
   const promise = new Promise<void>((resolve) => (release = resolve));
@@ -306,6 +313,13 @@ interface View {
   state: string;
   request: Record<string, unknown> | null;
   last: { state: string; why: string } | null;
+  targetCheck: {
+    state: string;
+    session?: string;
+    target?: string;
+    paneId?: string | null;
+    why?: string | null;
+  } | null;
 }
 
 async function view(h: H, shim: Shim): Promise<View> {
@@ -317,6 +331,8 @@ async function view(h: H, shim: Shim): Promise<View> {
   assert.ok(ear, "scribe in ear_status");
   return ear.compaction;
 }
+
+const fakes = new WeakMap<H, { fake: FakeTmux; target: unknown }>();
 
 function setup(
   options: { compaction?: unknown; target?: string; pane?: string } = {},
@@ -331,11 +347,47 @@ function setup(
     ),
     { tmux: tmux.run },
   );
+  const compaction =
+    "compaction" in options ? options.compaction : { tmuxTarget: TARGET };
+  fakes.set(h, {
+    fake: tmux,
+    target: (compaction as { tmuxTarget?: unknown } | undefined)?.tmuxTarget,
+  });
   return { h, tmux };
 }
 
+/** The attach-time read of the target (#241): one display-message, nothing else. */
+function isTargetCheck(call: string[] | undefined, target: unknown): boolean {
+  return (
+    call !== undefined &&
+    call.includes("display-message") &&
+    call[call.indexOf("-t") + 1] === target &&
+    !call.includes("send-keys") &&
+    !call.includes("capture-pane")
+  );
+}
+
+/**
+ * Attaches, and takes the attach-time target read (#241) out of the fake's call list, so
+ * the rows below count only the seam's calls. Only that one call is taken out, and only
+ * after checking it is exactly the read; every other call stays.
+ */
 function attach(h: H, sessionId = SESSION): Shim {
-  return h.attach("scribe", { sessionId, hostPids: [PANE_PID + 1, PANE_PID] });
+  const { fake, target } = fakes.get(h) ?? {};
+  const before = fake?.calls.length ?? 0;
+  const shim = h.attach("scribe", {
+    sessionId,
+    hostPids: [PANE_PID + 1, PANE_PID],
+  });
+  if (fake && fake.calls.length > before) {
+    assert.equal(fake.calls.length, before + 1, "one call at attach");
+    assert.ok(
+      isTargetCheck(fake.calls[before], target),
+      "the attach call is the read",
+    );
+    fake.calls.splice(before, 1);
+  }
+  return shim;
 }
 
 async function armed(
@@ -1445,6 +1497,96 @@ test("ear_status shows the state and never the focus text", async () => {
     assert.equal(state.request?.focusChars, focus.length);
     assert.equal(state.request?.reason, "PR merged, a clean seam");
     assert.doesNotMatch(h.logs.join("\n"), /secret plan/u, "nor in the logs");
+  } finally {
+    h.dispose();
+  }
+});
+
+// ---- the target, read at attach (#241 item 3) ----------------------------------------
+
+test("attach reads the target once: ok when it names this session's pane; no capture, no keys", async () => {
+  const { h, tmux } = setup();
+  try {
+    const before = tmux.calls.length;
+    const shim = h.attach("scribe", {
+      sessionId: SESSION,
+      hostPids: [PANE_PID + 1, PANE_PID],
+    });
+    assert.deepEqual(tmux.calls.slice(before), [
+      ["display-message", "-p", "-t", TARGET, "#{pane_id} #{pane_pid}"],
+    ]);
+    await settle();
+    const check = (await view(h, shim)).targetCheck;
+    assert.equal(check?.state, "ok");
+    assert.equal(check?.paneId, PANE);
+    assert.equal(check?.target, TARGET);
+    assert.equal(check?.why, null);
+    assert.equal(tmux.calls.length, before + 1, "one read, nothing else");
+  } finally {
+    h.dispose();
+  }
+});
+
+test("attach with a stale %pane_id target: unreadable, names the target and the config key, and logs a warning", async () => {
+  const { h, tmux } = setup({
+    compaction: { enabled: true, tmuxTarget: "%5" },
+  });
+  try {
+    const shim = attach(h);
+    await settle();
+    const check = (await view(h, shim)).targetCheck;
+    assert.equal(check?.state, "unreadable");
+    assert.equal(check?.paneId, null);
+    assert.match(check?.why ?? "", /no pane for target %5/u);
+    assert.match(check?.why ?? "", /ears\.scribe\.compaction\.tmuxTarget/u);
+    assert.match(h.logs.join("\n"), /elective\.target_check/u);
+    assert.equal(sendKeys(tmux).length, 0);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("attach where the target names a pane that doesn't run this session: not-this-session", async () => {
+  const { h } = setup();
+  try {
+    tmuxActive(h, OTHER_PANE);
+    const shim = attach(h);
+    await settle();
+    const check = (await view(h, shim)).targetCheck;
+    assert.equal(check?.state, "not-this-session");
+    assert.equal(check?.paneId, OTHER_PANE);
+    assert.match(check?.why ?? "", /not among the shim's ancestors/u);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("attach with compaction off reads nothing, and ear_status shows no check", async () => {
+  const { h, tmux } = setup({ compaction: undefined });
+  try {
+    const shim = attach(h);
+    await settle();
+    assert.equal(tmux.calls.length, 0);
+    assert.equal((await view(h, shim)).targetCheck, null);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("a slow answer for an earlier attach is dropped; the later holder's own read stands", async () => {
+  const { h, tmux } = setup();
+  try {
+    const release = holdNext(tmux, (argv) => argv.includes("display-message"));
+    const first = attach(h);
+    assert.equal((await view(h, first)).targetCheck?.state, "pending");
+    // Another session takes the ear from a shim whose ancestors don't include the pane.
+    const second = h.attach("scribe", { sessionId: OTHER, hostPids: [999] });
+    await settle();
+    release();
+    await settle();
+    const check = (await view(h, second)).targetCheck;
+    assert.equal(check?.state, "not-this-session");
+    assert.equal(check?.session, OTHER.slice(0, 8));
   } finally {
     h.dispose();
   }
