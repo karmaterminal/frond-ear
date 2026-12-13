@@ -938,3 +938,40 @@ test('pin CLI: a lost reply is an unknown outcome, never "nothing pinned"; only 
     assert.match(run.stderr(), /nothing pinned; the daemon was not reached/u);
   }
 });
+
+// ---- fe#238 item 3: the `session` message ---------------------------------------------
+
+test("pin: a session message naming a stray session is refused via session; holder, promise and grant unchanged (#238)", async () => {
+  const h = harness();
+  try {
+    const { shim, promise } = await pinnedHolder(h);
+
+    await shim.send({ type: "session", sessionId: STRAY, source: "probe" });
+    assertUntouched(h, shim, promise);
+    // The pinned session itself still passes: nothing changes, nothing is refused.
+    await shim.send({ type: "session", sessionId: A });
+    assertUntouched(h, shim, promise);
+
+    const refusals = logged(h, "ear.pin_refused");
+    assert.deepEqual(
+      refusals.map((entry) => [entry.via, entry.source, entry.sessionId]),
+      [["session", "probe", "cccccccc"]],
+    );
+    assert.equal(logged(h, "ear.session_changed").length, 0);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("unpinned: a session message still turns the holder, as before #235 (#238)", async () => {
+  const h = harness();
+  try {
+    const shim = h.attach("scribe", { sessionId: A, hostPids: [HOST, 1200] });
+    await shim.send({ type: "session", sessionId: B });
+    assert.equal(row(h).sessionId, B);
+    assert.equal(logged(h, "ear.session_changed").length, 1);
+    assert.equal(logged(h, "ear.pin_refused").length, 0);
+  } finally {
+    h.dispose();
+  }
+});

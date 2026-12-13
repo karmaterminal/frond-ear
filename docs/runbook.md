@@ -264,15 +264,16 @@ node src/cli.ts pin --ear <ear> --session <session id>   # pin, or move the pin
 node src/cli.ts pin --ear <ear> --clear                  # any session may take it again
 ```
 
-- **What a pin refuses.** A `SessionStart` (`release`) or pressure hook, or a shim's `hello`, that
-  names any session but the pin. The release is refused before anything else reads it: no
-  elective-compaction proof, no account-swap resume wait, no letters armed for the next attach.
-  Nothing turns and nothing falls in doubt; a refused hello gets `attached: false` and the holder
+- **What a pin refuses.** A `SessionStart` (`release`) or pressure hook, a shim's `hello`, or a
+  client's `session` message (protocol only; no shim sends one) that names any session but the
+  pin. The release is refused before anything else reads it: no elective-compaction proof, no
+  account-swap resume wait, no letters armed for the next attach. Nothing turns and nothing falls
+  in doubt; a refused hello gets `attached: false` and the holder
   is not detached. A stray `release` hook prints one line (`ear <ear> is pinned to <id>; session <id>
 not taken; …`) and exits 0, with no letter hint; without `--hook`, `release` exits 1. A refused
-  pressure hook prints nothing: the refusal shows only in the daemon's log. The daemon
-  logs `ear.pin_refused` with the ear, `via` (`release`, `pressure` or `hello`) and the hook's
-  source, short ids only.
+  pressure hook prints nothing, and a refused `session` message gets no answer: both show only in
+  the daemon's log. The daemon logs `ear.pin_refused` with the ear, `via` (`release`,
+  `pressure`, `hello` or `session`) and the hook's or message's source, short ids only.
 - **What passes.** The pinned session itself: its compactions (letters come back), a
   `claude --resume <id>` in a new process (a new shim with the same id), and the same shim
   reconnecting after a turn to the pinned id.

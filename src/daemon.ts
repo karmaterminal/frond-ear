@@ -2693,6 +2693,20 @@ export class Daemon {
         return;
       case "session":
         if (client.ear && typeof message.sessionId === "string") {
+          // A pinned ear (#235) turns to no session but its pin by this message either
+          // (#238): nothing in production sends it, so a stray one is refused and logged,
+          // and the holder, its promises and its grants stay as they are.
+          const pin = this.pinOf(client.ear);
+          if (pin !== undefined && message.sessionId !== pin) {
+            this.pinRefusal(
+              client.ear,
+              pin,
+              message.sessionId,
+              "session",
+              message.source,
+            );
+            return;
+          }
           this.turnSession(
             client,
             client.ear,
@@ -3861,7 +3875,7 @@ export class Daemon {
     ear: string,
     pin: string,
     sessionId: string | undefined,
-    via: "release" | "pressure" | "hello",
+    via: "release" | "pressure" | "hello" | "session",
     source: unknown,
   ): { ok: false; text: string } {
     this.logger.log("warn", "ear.pin_refused", {
