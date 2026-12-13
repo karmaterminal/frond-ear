@@ -335,6 +335,9 @@ and the first 8 characters of both session ids.
   `claude mcp list` or `get` beside a live session. Also not caught: a seat whose MCP launch nests
   two or more wrappers. The guard would refuse that seat's own re-attach while another shim
   holds the ear, so launch the shim directly or through one wrapper.
+- **Also not caught: a `claude` the holder's Claude spawns directly**, with no shell between. Its
+  shim sees the holder at index 1, the same place one launch wrapper puts it, so it attaches as
+  before. Claude Code's own tool calls run through a shell, which is what puts a stray at index 2.
 - **Nothing to configure.** A holder whose shim sent no `hostPids` places nothing under it, and with no
   holder every hello attaches as before.
 
