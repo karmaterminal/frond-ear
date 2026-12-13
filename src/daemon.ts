@@ -394,6 +394,12 @@ interface Client {
   /** The shim's ancestor pids, nearest first (#111): Claude Code's is among them. */
   hostPids?: number[] | undefined;
   /**
+   * The Claude Code process among `hostPids`, once one of its own hooks named it by
+   * CLAUDE_PID at index 0 or 1 (#238 item 4): with one MCP launch wrapper, `hostPids[0]` is
+   * the wrapper, not Claude.
+   */
+  claudePid?: number | undefined;
+  /**
    * Set when a SessionStart hook named another session than this attach's and frond-ear
    * could not tie the hook to this shim (#111): a /clear it can't prove. While set, this
    * client is nobody's session for wakes: nothing shown, settled, set or cancelled.
@@ -2922,7 +2928,8 @@ export class Daemon {
     // Before the supersede (#235): a refused hello moves nothing, so the holder is told
     // nothing and nothing kept for a turn is read away.
     const pinned = this.helloRefusal(client, ear);
-    const refused = typeof pinned === "string" ? pinned : undefined;
+    const refused =
+      typeof pinned === "string" ? pinned : this.secondShimRefusal(client, ear);
     if (refused !== undefined) {
       client.connection.send({
         type: "welcome",
@@ -3293,6 +3300,8 @@ export class Daemon {
     } else if (client.wakeDoubt) {
       this.hookNamesSession(client, ear, sessionId, message.hostPid, source);
     }
+    // Accepted: a release of the holder's own session may name its Claude (#238 item 4).
+    this.learnClaudePid(client, sessionId, message.hostPid);
     this.store.clearRuntimeState(`letters.armed.${ear}`);
     return {
       ok: true,
@@ -3716,6 +3725,30 @@ export class Daemon {
     );
   }
 
+  /**
+   * The holder's Claude process (#238 item 4), named by a hook of the holder's own session:
+   * its CLAUDE_PID, found at index 0 or 1 of the holding shim's ancestors (its parent, or one
+   * wrapper up). Set once per attach, and only from a hook the daemon accepted for the
+   * session the holder holds: a refused hook never moves it (🪨, 🌫 on #248).
+   */
+  private learnClaudePid(
+    client: Client,
+    sessionId: string,
+    rawPid: unknown,
+  ): void {
+    if (client.claudePid !== undefined || sessionId !== client.sessionId) {
+      return;
+    }
+    const hostPid = pidList([rawPid])?.[0];
+    if (hostPid === undefined) {
+      return;
+    }
+    const at = (client.hostPids ?? []).indexOf(hostPid);
+    if (at === 0 || at === 1) {
+      client.claudePid = hostPid;
+    }
+  }
+
   private logTurnRefused(ear: string, rawSource: unknown): void {
     this.logger.log("warn", "ear.turn_refused_source", {
       ear,
@@ -3977,6 +4010,40 @@ export class Daemon {
   }
 
   /**
+   * Why a shim's hello may not take `ear` from its holder (#238 item 4), or undefined when it
+   * may: a Claude that a tool call of the holder's session started (`claude mcp list`,
+   * `claude -p`) has its own shim, whose ancestors hold the holder's Claude process two or
+   * more places up (that claude, the tool's shell, the holder's claude). The holder's own
+   * shim has it at index 0, its parent, or at index 1 behind one MCP launch wrapper. A hello
+   * with it deeper is a second shim under the holder and moves nothing. The holder's Claude
+   * is the pid its own hooks named (`claudePid`); before any has, its shim's parent, which
+   * behind a wrapper is the wrapper, so a stray then goes uncaught (🪨 on #248). With no
+   * holder, or a holder whose shim named no ancestors, nothing places a hello under it.
+   */
+  private secondShimRefusal(client: Client, ear: string): string | undefined {
+    const holder = this.attached.get(ear);
+    if (!holder || holder === client) {
+      return undefined;
+    }
+    // The holder's Claude, as its own hooks named it; until one has, its shim's parent.
+    const host = holder.claudePid ?? holder.hostPids?.[0];
+    if (host === undefined) {
+      return undefined;
+    }
+    const depth = (client.hostPids ?? []).indexOf(host);
+    if (depth <= 1) {
+      return undefined;
+    }
+    this.logger.log("warn", "ear.second_shim_refused", {
+      ear,
+      depth,
+      holder: holder.sessionId?.slice(0, 8) ?? null,
+      sessionId: client.sessionId?.slice(0, 8) ?? null,
+    });
+    return `ear ${ear} is held by session ${holder.sessionId?.slice(0, 8) ?? "(none)"}, and this is a second shim running under that session's Claude process (${depth} levels down), as from a claude a tool call started; not attached`;
+  }
+
+  /**
    * Whether this hello is the shim that held the ear when it was pinned (#236 review): a pin
    * set after a deliberate /clear names a session no hook has turned the shim to yet, and a
    * daemon restart (or a reconnect) before one does leaves the shim saying its spawn-time id.
@@ -4222,6 +4289,8 @@ export class Daemon {
       receivedAt: now,
       idleFloor: idleFloor as number | undefined,
     });
+    // Accepted, and the holder's: it may name the holder's Claude (#238 item 4).
+    this.learnClaudePid(client, sessionId, message.hostPid);
     const hold = this.holds.get(ear);
     if (hold?.sessionId === sessionId) {
       // When the latest compaction happened, by the marker's own time: a report

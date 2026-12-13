@@ -18,7 +18,9 @@ config field.
 
 An **ear** is a named delivery target in the config (`ears.<name>`): its channels and their modes,
 whether it takes DMs, and its target. One session holds an ear at a time. A new attach supersedes
-the one before (`src/daemon.ts:2318-2322`), gives back every batch the host never confirmed
+the one before, unless its hello is refused first: by the ear's pin (#235), or as a second shim
+running under the holder's own Claude more than one process down (#238 item 4). An attach that
+goes through (`src/daemon.ts:2318-2322`) gives back every batch the host never confirmed
 (`src/daemon.ts:2323`), and starts a new attach generation.
 
 ## A message in
