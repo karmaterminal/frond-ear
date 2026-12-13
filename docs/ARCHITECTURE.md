@@ -193,6 +193,10 @@ A session can ask for its own compaction with `request_compaction`, and direct i
   every later tmux command names only that id. The id and the pid are checked again right before
   the text and before `Enter` (#178). A change before the text sends nothing. A change after it
   sends no `Enter` and fails as `possible-stranded-draft`, and the session is told.
+- **Target read at attach.** Each attach reads the configured target once (one
+  `display-message`) and keeps what it names for `ear_status` (`targetCheck`), so a stale
+  `%pane_id` or a wrong pane shows before a compaction is needed (#241). An answer that comes
+  after another attach is dropped. It is a forecast: it never arms, skips or fails a request.
 - **Literal keys, argv only**: `send-keys -l`, then a separate `Enter`.
 - **Proof**: done only on a `SessionStart` with `source=compact` for the same session (the
   release hook); otherwise failed, with no retry. The outcome goes to the session as a

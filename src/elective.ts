@@ -22,6 +22,9 @@
  * 3. **fired**: done only when the seat's SessionStart hook reports `source=compact` for
  *    the same session; anything else, or the proof timeout, is failed. Never retried.
  *
+ * At each attach the configured target is also read once, read-only, and what it names is
+ * shown in ear_status (`targetCheck`, #241), so a stale target shows before it's needed.
+ *
  * Kept in memory only, like a hold: a daemon restart drops a request. The focus text
  * never leaves memory: ear_status and the logs carry its length, never its words.
  */
@@ -499,6 +502,22 @@ interface Last {
   requestedAt: number;
 }
 
+/**
+ * The configured target read once at attach (#241 item 3), so a stale or wrong target
+ * shows in ear_status before a compaction needs it. Read-only: one display-message, no
+ * capture, no keys. A seam still resolves and checks the pane afresh; this never arms,
+ * skips or fails a request.
+ */
+interface TargetCheck {
+  /** "ok": the target names a pane whose pid is among the shim's ancestors. */
+  state: "ok" | "unreadable" | "not-this-session" | "no-pids";
+  at: number;
+  sessionId: string;
+  target: string;
+  paneId: string | null;
+  why: string | null;
+}
+
 export interface ElectiveDeps {
   clock: Clock;
   timers: Timers;
@@ -538,6 +557,10 @@ export class ElectiveCompaction {
   private readonly requests = new Map<string, Request>();
   private readonly last = new Map<string, Last>();
   private readonly cooldownUntil = new Map<string, number>();
+  private readonly targetChecks = new Map<string, TargetCheck>();
+  /** Bumped per attach check, so a slow answer for an earlier attach is dropped. */
+  private targetCheckSeq = 0;
+  private readonly targetCheckPending = new Map<string, number>();
   private stopped = false;
 
   public constructor(deps: ElectiveDeps) {
@@ -1123,8 +1146,93 @@ export class ElectiveCompaction {
     }
   }
 
+  /**
+   * A shim attached for `sessionId` (#241 item 3): read the configured target once and
+   * keep what it names, for ear_status. Nothing when compaction is off or the session is
+   * unknown. The answer is kept only if that session still holds the ear when it comes.
+   */
+  public attached(ear: string, sessionId: string | undefined): void {
+    this.targetChecks.delete(ear);
+    this.targetCheckPending.delete(ear);
+    const config = this.deps.config(ear);
+    const target = config?.compaction.tmuxTarget ?? null;
+    if (
+      this.stopped ||
+      sessionId === undefined ||
+      !config ||
+      !targetCan(config.target, "requestCompaction") ||
+      !config.compaction.enabled ||
+      target === null
+    ) {
+      return;
+    }
+    const seq = (this.targetCheckSeq += 1);
+    this.targetCheckPending.set(ear, seq);
+    const socket = config.compaction.tmuxSocket;
+    const argv = (...rest: string[]) =>
+      socket === null ? rest : ["-S", socket, ...rest];
+    const hint = `an elective compaction would not fire; check ears.${ear}.compaction.tmuxTarget`;
+    void readPaneIdentity(this.deps.tmux, argv, target)
+      .then((pane) => {
+        if (this.stopped || this.targetCheckPending.get(ear) !== seq) {
+          return;
+        }
+        this.targetCheckPending.delete(ear);
+        const pids = this.deps.hostPids(ear, sessionId);
+        if (pids === undefined) {
+          // Another session holds the ear now, or none: its own attach checks again.
+          return;
+        }
+        const base = { at: this.deps.clock.now(), sessionId, target };
+        let check: TargetCheck;
+        if (pane.kind === "unreadable") {
+          check = {
+            ...base,
+            state: "unreadable",
+            paneId: null,
+            why: `${pane.why}; ${hint}`,
+          };
+        } else if (pids.length === 0) {
+          check = {
+            ...base,
+            state: "no-pids",
+            paneId: pane.paneId,
+            why: "the shim gave no host pids, so frond-ear can't prove the pane runs this session",
+          };
+        } else if (!pids.includes(pane.panePid)) {
+          check = {
+            ...base,
+            state: "not-this-session",
+            paneId: pane.paneId,
+            why: `${target} names ${pane.paneId}, whose pid is not among the shim's ancestors; ${hint}`,
+          };
+        } else {
+          check = { ...base, state: "ok", paneId: pane.paneId, why: null };
+        }
+        this.targetChecks.set(ear, check);
+        if (check.state !== "ok") {
+          this.deps.log("warn", "elective.target_check", {
+            ear,
+            session: short(sessionId),
+            state: check.state,
+            why: check.why,
+          });
+        }
+      })
+      .catch(() => {
+        if (this.targetCheckPending.get(ear) === seq) {
+          this.targetCheckPending.delete(ear);
+        }
+      });
+  }
+
   /** Another session holds the ear now: an armed request is moot. */
   public sessionChanged(ear: string, sessionId: string | undefined): void {
+    // A check read for another session (a /clear or /resume on the same shim) is not the
+    // holder's now (🌿 on #244); a pending one is dropped when it answers.
+    if (this.targetChecks.get(ear)?.sessionId !== sessionId) {
+      this.targetChecks.delete(ear);
+    }
     const request = this.requests.get(ear);
     if (
       request &&
@@ -1196,6 +1304,32 @@ export class ElectiveCompaction {
           }
         : null,
       cooldownUntil: this.cooldownUntil.get(ear) ?? null,
+      targetCheck: this.targetView(ear, enabled),
+    };
+  }
+
+  /**
+   * The attach-time read of the target (#241 item 3): null when compaction is off, or
+   * nothing was read for the session holding the ear now; "pending" while tmux answers.
+   */
+  private targetView(ear: string, enabled: boolean): object | null {
+    if (!enabled) {
+      return null;
+    }
+    if (this.targetCheckPending.has(ear)) {
+      return { state: "pending" };
+    }
+    const check = this.targetChecks.get(ear);
+    if (!check) {
+      return null;
+    }
+    return {
+      state: check.state,
+      at: check.at,
+      session: short(check.sessionId),
+      target: check.target,
+      paneId: check.paneId,
+      why: check.why,
     };
   }
 

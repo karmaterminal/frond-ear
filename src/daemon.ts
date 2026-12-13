@@ -2992,6 +2992,8 @@ export class Daemon {
     client.attachedAs = ear;
     client.attachGeneration = record.generation;
     this.attached.set(ear, client);
+    // Read the compaction target once, so a stale one shows in ear_status (#241).
+    this.elective.attached(ear, client.sessionId);
     this.logger.log("info", "ear.attached", {
       ear,
       generation: record.generation,
