@@ -700,6 +700,26 @@ test("unpinned: a startup (or source-less, or Copilot new) release with the hold
   }
 });
 
+test("unpinned residual, as the runbook names it: a stray CLI's pressure report with the holder's CLAUDE_PID turns the holder; pinning refuses it (#238 item 1)", async () => {
+  const h = harness();
+  try {
+    h.attach("scribe", { sessionId: A, hostPids: [HOST] });
+    // A pressure report carries no source: the #111 backstop takes it for a /resume.
+    await pressure(h, { sessionId: STRAY, hostPid: HOST });
+    assert.equal(row(h).sessionId, STRAY, "unpinned: the stray holds the ear");
+    // The cure the runbook gives: pin. The same report from another stray is refused.
+    assert.equal((await pin(h, STRAY)).ok, true);
+    await pressure(h, { sessionId: D, hostPid: HOST });
+    assert.equal(row(h).sessionId, STRAY, "pinned: nothing turns");
+    assert.deepEqual(
+      logged(h, "ear.pin_refused").map((entry) => entry.via),
+      ["pressure"],
+    );
+  } finally {
+    h.dispose();
+  }
+});
+
 // ---- case 9 --------------------------------------------------------------------------
 
 test("unpinned: as before #235: a tied /clear turns, an untied hook falls in doubt, a new process's hello takes the ear", async () => {

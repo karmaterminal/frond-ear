@@ -1089,6 +1089,12 @@ help, frond-ear would take the new session for the old one. So:
   report naming another session than the holder's turns the holder when the pid ties it to the
   shim, and puts its wakes in doubt when it can't. So a `/resume` the release matcher missed fails
   closed on the session's next tool call, if the seat runs the pressure hook.
+  A pressure report carries no source, so the backstop can't tell that `/resume` from a CLI the
+  session ran: one that runs the same hooks (`claude -p`, or Copilot CLI, which runs Claude-format
+  hooks too) reports its own new session with the seat's `CLAUDE_PID`, and on an **unpinned** ear
+  that turns the holder to it. The cure is to pin the ear (§5, Pin the ear to its session): a pinned
+  ear refuses a pressure report naming any other session, and logs it as `ear.pin_refused` with
+  `via: "pressure"` (#238).
 
 **`wake_on`** (GitHub; **off** unless `github.enabled`): `{source: "github", repo, target: "pr" |
 "issue" | "run", number, on, note, ttl_days}`. The target says what `number` names.
