@@ -440,6 +440,9 @@ test("codex, through the real shim and daemon: initialize gives the pull instruc
       /pushes it as|hourly while you hold/u,
     );
     assert.doesNotMatch(described("promise"), /wakes you \(kind="wake"/u);
+    // Nothing comes through a silence on a target that is pushed nothing (🌫 on #240).
+    assert.doesNotMatch(described("set_attention"), /come through/u);
+    assert.match(described("set_attention"), /letters \(pull: true\)/u);
     assert.match(described("ear_status"), /delivery "pull"/u);
     // A call the list left out is still refused by the daemon's own per-target check.
     const held = await mcp.call("hold_compaction", { reason: "x" });

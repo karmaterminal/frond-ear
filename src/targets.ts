@@ -294,6 +294,13 @@ export const PULL_DESCRIPTION_REWRITES: ReadonlyArray<
     'your ear\'s delivery "confirmed" ("pending"',
     'your ear\'s delivery "pull" (nothing is pushed to this target, so there is nothing to confirm; a push target reads "confirmed", or "pending"',
   ],
+  // set_attention on a pull target: nothing comes through a silence, because nothing is
+  // pushed at all; each kind is read by its own tool (🌫 on #240, #238 item 10).
+  [
+    "set_attention",
+    "Only attach (the delivery handshake), detached, and what you set yourself (your wakes, your letters, your request_compaction's outcome) come through.",
+    "Nothing is pushed to this target, so nothing comes through a silence either: read messages with inbox, your letters with letters (pull: true) and your wakes with schedules (owed: true).",
+  ],
   // set_attention on a pull target: no canticle record is pushed, silence or not (#238).
   [
     "set_attention",
