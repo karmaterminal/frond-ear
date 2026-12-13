@@ -7491,23 +7491,41 @@ export class Daemon {
         return `nothing ${what}`;
       }
       // Each author once by id; two that clean to the same name are told apart by the end
-      // of their ids, so a name can't hide a second person (T03).
+      // of their ids, as long an end as the group needs (the whole id at worst: ids are
+      // distinct), so a name can't hide a second person (T03; 🪨 on #252).
       const named = of.authors.map((author) => ({
         ...author,
         shown: cleanName(this.config.labels[author.id] ?? author.name),
       }));
-      const clash = new Set(
-        named
-          .map((author) => author.shown)
-          .filter((name, index, all) => all.indexOf(name) !== index),
-      );
+      const groups = new Map<string, string[]>();
+      for (const author of named) {
+        groups.set(author.shown, [
+          ...(groups.get(author.shown) ?? []),
+          author.id,
+        ]);
+      }
+      const suffix = (ids: string[]): number => {
+        const longest = Math.max(...ids.map((id) => id.length));
+        for (let length = 4; length < longest; length += 1) {
+          if (new Set(ids.map((id) => id.slice(-length))).size === ids.length) {
+            return length;
+          }
+        }
+        return longest;
+      };
       const sorted = named
-        .map((author) => ({
-          ...author,
-          shown: clash.has(author.shown)
-            ? `${author.shown} …${author.id.slice(-4)}`
-            : author.shown,
-        }))
+        .map((author) => {
+          const ids = groups.get(author.shown) ?? [];
+          if (ids.length < 2) {
+            return author;
+          }
+          const length = suffix(ids);
+          const end = author.id.slice(-length);
+          return {
+            ...author,
+            shown: `${author.shown} ${end === author.id ? author.id : `…${end}`}`,
+          };
+        })
         .sort(
           (a, b) =>
             b.count - a.count ||

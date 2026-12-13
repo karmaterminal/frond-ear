@@ -7,6 +7,7 @@ import test from "node:test";
 
 import {
   AMBIENT,
+  AMBIENT_TWIN,
   AMBIENT_TWO,
   CHANNEL,
   DM,
@@ -335,6 +336,33 @@ test("board: authors are grouped by id, not by name: two people called rune stay
     assert.match(
       row,
       /5 waiting \(oldest \S+: \[figs\] 2, \[rune …0012\] 2, \[rune …0004\] 1\)/,
+      board.text,
+    );
+  } finally {
+    h.dispose();
+  }
+});
+
+test("board: two authors with one name whose ids end alike are told apart by a longer end (🪨 on #252)", async () => {
+  const h = harness();
+  try {
+    const shim = h.attach("scribe", { sessionId: A });
+    for (const id of [AMBIENT, AMBIENT_TWIN, AMBIENT_TWIN]) {
+      h.daemon.ingest(
+        message({
+          channel_id: ROOM,
+          author: { id, username: "rune" },
+          content: "hi",
+        }),
+      );
+    }
+    const board = await h.call(shim, "board", {});
+    const row = rowOf(board.text, ROOM);
+    assert.match(
+      row,
+      new RegExp(
+        `3 waiting \\(oldest \\S+: \\[rune ${AMBIENT_TWIN}\\] 2, \\[rune ${AMBIENT}\\] 1\\)`,
+      ),
       board.text,
     );
   } finally {
