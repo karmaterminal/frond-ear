@@ -1781,6 +1781,20 @@ test("2.1.337 calibration (#251): the PR and subagents segments, and the agent l
   assert.deepEqual(paneIdle(idle337(FOOTER_337, AGENT_MAIN, AGENT_ROW)), {
     idle: true,
   });
+  // A row's description in colour (SGR only) and with ordinary punctuation is still a row.
+  assert.deepEqual(
+    paneIdle(
+      idle337(
+        FOOTER_337,
+        AGENT_MAIN,
+        AGENT_ROW.replace(
+          "read the board code",
+          `${ESC}[38;5;246mread "the board" (code), #249 — 2/3${ESC}[39m`,
+        ),
+      ),
+    ),
+    { idle: true },
+  );
   // Several agents, more than MAX_FOOTER lines in all: the list has its own bound.
   assert.deepEqual(
     paneIdle(
@@ -1817,6 +1831,27 @@ test("2.1.337 calibration (#251): what must still read not idle", () => {
     // An agent row without its time, or a PR segment with text after the number.
     [idle337(FOOTER_337, AGENT_MAIN, "  ◯ general-purpose  done"), /footer/u],
     [idle337(FOOTER_337.replace("PR #252", "PR #252 merged")), /footer/u],
+    // A control byte or a non-SGR escape in a row's free text stays a refusal, as it is
+    // everywhere else under the box (🌫 on #253).
+    ...[
+      `${ESC}]8;;x${ESC}\\`,
+      `${ESC}[2K`,
+      `${ESC}(B`,
+      "\u0007",
+      "\u0000",
+      "\u0008",
+      "\u009b",
+    ].map(
+      (junk) =>
+        [
+          idle337(
+            FOOTER_337,
+            AGENT_MAIN,
+            AGENT_ROW.replace("read the board", `read${junk} the board`),
+          ),
+          /footer/u,
+        ] as const,
+    ),
     // Too long a list: more agent lines than any seat runs is output.
     [
       idle337(FOOTER_337, AGENT_MAIN, ...Array(13).fill(AGENT_ROW)),

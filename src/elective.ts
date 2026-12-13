@@ -219,12 +219,14 @@ const FOOTER_SEGMENTS: readonly RegExp[] = [
  * The background-agent list Claude Code draws under the mode line while a subagent is
  * listed, finished or not (2.1.337, #251): `● main`, then one row per agent, its type, two
  * spaces, its status and description, and when it started. The description is the
- * session's own free text, so a row is matched whole, by its ends. These lines count only
+ * session's own free text, so a row is matched whole, by its ends, and holds no control
+ * character: an escape other than SGR stays text (readCapture) and so refuses, as it does
+ * everywhere else under the box (🌫 on #253). These lines count only
  * after at least one footer line, and only as the last lines under the box.
  */
 const AGENT_LINES: readonly RegExp[] = [
   /^● main$/u,
-  /^[◯●] [A-Za-z][\w:.-]{0,63} {2,}\S.{0,200} · since \d{1,2}:\d{2}(?: [AP]M)?$/u,
+  /^[◯●] [A-Za-z][\w:.-]{0,63} {2,}[^\s\p{Cc}][^\p{Cc}]{0,200} · since \d{1,2}:\d{2}(?: [AP]M)?$/u,
 ];
 /** More agent rows than this under the box is output, not a list (#251). */
 const MAX_AGENT_LINES = 12;
