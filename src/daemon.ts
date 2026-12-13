@@ -3240,9 +3240,6 @@ export class Daemon {
       typeof message.hostPid === "number" ? message.hostPid : 0,
     );
     const client = this.attached.get(ear);
-    if (client) {
-      this.learnClaudePid(client, message.hostPid);
-    }
     if (!client) {
       this.store.setRuntimeState(
         `letters.armed.${ear}`,
@@ -3303,6 +3300,8 @@ export class Daemon {
     } else if (client.wakeDoubt) {
       this.hookNamesSession(client, ear, sessionId, message.hostPid, source);
     }
+    // Accepted: a release of the holder's own session may name its Claude (#238 item 4).
+    this.learnClaudePid(client, sessionId, message.hostPid);
     this.store.clearRuntimeState(`letters.armed.${ear}`);
     return {
       ok: true,
@@ -3727,11 +3726,19 @@ export class Daemon {
   }
 
   /**
-   * A hook's CLAUDE_PID found at index 0 or 1 of the holding shim's ancestors names the
-   * holder's Claude process (#238 item 4). Deeper is not taken: the shim's own Claude is
-   * its parent, or one wrapper up.
+   * The holder's Claude process (#238 item 4), named by a hook of the holder's own session:
+   * its CLAUDE_PID, found at index 0 or 1 of the holding shim's ancestors (its parent, or one
+   * wrapper up). Set once per attach, and only from a hook the daemon accepted for the
+   * session the holder holds: a refused hook never moves it (🪨, 🌫 on #248).
    */
-  private learnClaudePid(client: Client, rawPid: unknown): void {
+  private learnClaudePid(
+    client: Client,
+    sessionId: string,
+    rawPid: unknown,
+  ): void {
+    if (client.claudePid !== undefined || sessionId !== client.sessionId) {
+      return;
+    }
     const hostPid = pidList([rawPid])?.[0];
     if (hostPid === undefined) {
       return;
@@ -4181,9 +4188,6 @@ export class Daemon {
       };
     }
     const client = this.attached.get(ear);
-    if (client) {
-      this.learnClaudePid(client, message.hostPid);
-    }
     let pullThread: string | undefined;
     // A pull target's hook from the holder's own host process (#177 X3, as a release in
     // X2): Codex names its thread id, the shim holds a minted one. The reading is the
@@ -4285,6 +4289,8 @@ export class Daemon {
       receivedAt: now,
       idleFloor: idleFloor as number | undefined,
     });
+    // Accepted, and the holder's: it may name the holder's Claude (#238 item 4).
+    this.learnClaudePid(client, sessionId, message.hostPid);
     const hold = this.holds.get(ear);
     if (hold?.sessionId === sessionId) {
       // When the latest compaction happened, by the marker's own time: a report

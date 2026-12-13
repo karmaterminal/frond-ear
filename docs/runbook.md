@@ -325,8 +325,10 @@ they hold the holder's Claude process **deeper than index 1**, the hello is refu
 `attached: false` with an error that names the holder, the holder is told nothing, and the daemon logs `ear.second_shim_refused` with the ear, `depth`,
 and the first 8 characters of both session ids.
 
-- **The holder's Claude.** The holder's own hooks name it: a release or pressure report whose
-  `CLAUDE_PID` sits at index 0 or 1 of the holding shim's `hostPids`. Until one has, the daemon
+- **The holder's Claude.** The holder's own hooks name it: a release or pressure report the
+  daemon **accepted** for the session the holder holds, with a `CLAUDE_PID` at index 0 or 1 of
+  the holding shim's `hostPids`. It is taken once per attach, so a refused hook (another
+  session, the pin, bad fields, stale evidence) or a later report never moves it. Until one has, the daemon
   takes the shim's parent (`hostPids[0]`). For a shim launched through a wrapper, that parent is
   the wrapper, so in that window a stray goes uncaught (🪨 on #248). The first release or
   pressure report from the holder after it attaches closes the window.

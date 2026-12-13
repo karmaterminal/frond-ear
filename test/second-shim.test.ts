@@ -262,22 +262,34 @@ test("second shim behind a holder's launch wrapper (🪨 on #248): once the hold
 test("second shim: a hook's CLAUDE_PID deeper than index 1 of the holder's chain is not taken as its Claude", async () => {
   const h = harness();
   try {
-    const seat = holder(h);
-    // A pid two places up the holder's chain (here tmux's parent) is no Claude of the holder's.
-    await hook(h, 1, {
-      type: "pressure",
+    // A valid, non-init pid two places up the holder's chain (🌫 on #248: pid 1 never
+    // reaches the depth check, since pidList drops it).
+    const UP = 7000;
+    const seat = h.attach("scribe", {
       sessionId: A,
-      hostPid: 1,
-      tokens: 1_000,
-      band: null,
-      boundary: null,
-      at: h.clock.now(),
-      event: "PostToolUse",
+      hostPids: [HOST, TMUX, UP],
     });
-    // Another pane's Claude, run from a shell under the same init: still attaches.
+    assert.equal(welcome(seat)?.attached, true, welcome(seat)?.error);
+    assert.equal(
+      (
+        await hook(h, 1, {
+          type: "pressure",
+          sessionId: A,
+          hostPid: UP,
+          tokens: 1_000,
+          band: null,
+          boundary: null,
+          at: h.clock.now(),
+          event: "PostToolUse",
+        })
+      )?.ok,
+      true,
+      "accepted, but its CLAUDE_PID is too deep to be the holder's Claude",
+    );
+    // A shim with UP two places up: had UP been taken as the holder's Claude, refused.
     const other = h.attach("scribe", {
       sessionId: B,
-      hostPids: [8000, 8001, 1],
+      hostPids: [8000, 8001, UP],
     });
     assert.equal(welcome(other)?.attached, true, welcome(other)?.error);
     assert.equal(detached(seat), 1);
@@ -320,6 +332,82 @@ test("second shim behind a holder's launch wrapper on a pinned ear (🌫 on #248
     assert.match(String(welcome(inherited)?.error), /second shim/);
     assert.equal(detached(seat), 0);
     assert.equal(holderSession(h), A);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("second shim: a refused hook from another session never moves the holder's Claude (🪨 on #248 at 26c8e75)", async () => {
+  const WRAP = 5000;
+  const h = harness();
+  try {
+    const seat = h.attach("scribe", {
+      sessionId: A,
+      hostPids: [WRAP, HOST, TMUX, 1],
+    });
+    assert.equal(welcome(seat)?.attached, true, welcome(seat)?.error);
+    assert.equal((await hook(h, 1, { type: "pin", sessionId: A }))?.ok, true);
+    const report = (id: number, sessionId: string, hostPid: number) =>
+      hook(h, id, {
+        type: "pressure",
+        sessionId,
+        hostPid,
+        tokens: 1_000,
+        band: null,
+        boundary: null,
+        at: h.clock.now(),
+        event: "PostToolUse",
+      });
+    assert.equal((await report(2, A, HOST))?.ok, true, "the holder's own");
+
+    // Refused by the pin, naming the wrapper: it must not become the holder's Claude.
+    assert.equal((await report(3, STRAY, WRAP))?.ok, false);
+    // Nor does a later hook of the holder's own session move it (set once per attach).
+    assert.equal((await report(4, A, WRAP))?.ok, true);
+
+    const inherited = h.attach("scribe", {
+      sessionId: A,
+      hostPids: [STRAY_CLAUDE, TOOL_SHELL, HOST, TMUX],
+    });
+    assert.equal(welcome(inherited)?.attached, false);
+    assert.match(String(welcome(inherited)?.error), /second shim/);
+    assert.equal(detached(seat), 0);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("second shim: a refused report of the holder's own session names no Claude (🌫 on #248 at 26c8e75)", async () => {
+  const WRAP = 5000;
+  const h = harness();
+  try {
+    const seat = h.attach("scribe", {
+      sessionId: A,
+      hostPids: [WRAP, HOST, TMUX, 1],
+    });
+    assert.equal(welcome(seat)?.attached, true, welcome(seat)?.error);
+    const report = (id: number, hostPid: number, tokens: unknown) =>
+      hook(h, id, {
+        type: "pressure",
+        sessionId: A,
+        hostPid,
+        tokens,
+        band: null,
+        boundary: null,
+        at: h.clock.now(),
+        event: "PostToolUse",
+      });
+    // Refused for its fields, naming the wrapper first: nothing is learned from it.
+    assert.equal((await report(1, WRAP, "many"))?.ok, false);
+    // The holder's accepted report names its Claude.
+    assert.equal((await report(2, HOST, 1_000))?.ok, true);
+
+    const stray = h.attach("scribe", {
+      sessionId: STRAY,
+      hostPids: [STRAY_CLAUDE, TOOL_SHELL, HOST, TMUX],
+    });
+    assert.equal(welcome(stray)?.attached, false);
+    assert.equal(detached(seat), 0);
   } finally {
     h.dispose();
   }
