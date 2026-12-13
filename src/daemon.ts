@@ -3204,6 +3204,18 @@ export class Daemon {
     if (pin !== undefined && sessionId !== pin) {
       return this.pinRefusal(ear, pin, sessionId, "release", message.source);
     }
+    // An unpinned ear hears no start from a CLI the holding session ran either (#238 item
+    // 2): a start that carries the holder's own CLAUDE_PID but isn't a /clear or a /resume
+    // is refused here, before the elective's proof and the swap's resume wait, as a pin
+    // refuses before both. A start from another process still reaches them.
+    const holder = this.attached.get(ear);
+    if (
+      holder &&
+      !this.pullHookOfHolder(ear, holder, message.hookPids) &&
+      this.strayStart(holder, sessionId, message.hostPid, message.source)
+    ) {
+      return this.notATurn(ear, holder, sessionId, message.source);
+    }
     // An elective compaction's proof (#176), or what cancels or fails it: read before
     // the holder checks below, since a SessionStart naming another session fails it too.
     this.elective.sessionStart(
@@ -3266,10 +3278,8 @@ export class Daemon {
         return { ok: false, text: refusal };
       }
       if (heard.kind === "not-a-turn") {
-        return {
-          ok: false,
-          text: `${refusal}: a SessionStart from the holder's own Claude process turns the holder only for a /clear or a /resume (source clear or resume), not ${typeof message.source === "string" && message.source ? `source ${message.source.slice(0, 32)}` : "a hook that named no source"}`,
-        };
+        // Unreachable for a release since the early check above; kept so the two stay one.
+        return this.notATurnAnswer(ear, client, sessionId, message.source);
       }
       if (heard.kind === "doubt" || heard.kind === "refused-pin") {
         return {
@@ -3683,6 +3693,60 @@ export class Daemon {
     );
   }
 
+  /**
+   * A start that carries the holder's own CLAUDE_PID, names another session and isn't a
+   * /clear or a /resume: a process that inherited CLAUDE_PID, a CLI the session ran
+   * (#235). Never a turn. Pure: it reads the holder's pids and nothing else.
+   */
+  private strayStart(
+    client: Client,
+    sessionId: string,
+    rawPid: unknown,
+    rawSource: unknown,
+  ): boolean {
+    const hostPid = pidList([rawPid])?.[0];
+    return (
+      sessionId !== client.sessionId &&
+      hostPid !== undefined &&
+      (client.hostPids ?? []).includes(hostPid) &&
+      rawSource !== "clear" &&
+      rawSource !== "resume"
+    );
+  }
+
+  private logTurnRefused(ear: string, rawSource: unknown): void {
+    this.logger.log("warn", "ear.turn_refused_source", {
+      ear,
+      source: typeof rawSource === "string" ? rawSource.slice(0, 32) : null,
+    });
+  }
+
+  /** A stray start refused before anything reads it (#238 item 2): logged, and said. */
+  private notATurn(
+    ear: string,
+    client: Client,
+    sessionId: string,
+    rawSource: unknown,
+  ): { ok: boolean; text: string } {
+    this.logTurnRefused(ear, rawSource);
+    return this.notATurnAnswer(ear, client, sessionId, rawSource);
+  }
+
+  private notATurnAnswer(
+    ear: string,
+    client: Client,
+    sessionId: string,
+    rawSource: unknown,
+  ): { ok: boolean; text: string } {
+    const held = client.sessionId
+      ? `session ${client.sessionId.slice(0, 8)}`
+      : "a session whose id frond-ear does not know";
+    return {
+      ok: false,
+      text: `ear ${ear} is held by ${held}, not ${sessionId.slice(0, 8)}; nothing released: a SessionStart from the holder's own Claude process turns the holder only for a /clear or a /resume (source clear or resume), not ${typeof rawSource === "string" && rawSource ? `source ${rawSource.slice(0, 32)}` : "a hook that named no source"}`,
+    };
+  }
+
   /** The holder's own hook ran: its doubt and the record kept for it go, and its wakes come back. */
   private resolveWakeDoubt(client: Client, ear: string, source: string): void {
     delete client.wakeDoubt;
@@ -3732,16 +3796,9 @@ export class Daemon {
       // for a /resume the release matcher missed (#111) has no source and is kept.
       if (
         hook.via === "release" &&
-        hook.rawSource !== "clear" &&
-        hook.rawSource !== "resume"
+        this.strayStart(client, sessionId, rawPid, hook.rawSource)
       ) {
-        this.logger.log("warn", "ear.turn_refused_source", {
-          ear,
-          source:
-            typeof hook.rawSource === "string"
-              ? hook.rawSource.slice(0, 32)
-              : null,
-        });
+        this.logTurnRefused(ear, hook.rawSource);
         return { kind: "not-a-turn" };
       }
       if (spawned !== undefined && spawned !== sessionId) {
