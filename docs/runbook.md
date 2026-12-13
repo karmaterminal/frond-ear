@@ -313,7 +313,30 @@ not taken; …`) and exits 0, with no letter hint; without `--hook`, `release` e
 - **Not caught by a pin:** a stray shim whose `hello` carries the pinned id itself (a CLI that
   inherited `CLAUDE_CODE_SESSION_ID` and starts frond-ear's shim), and hooks of a session that
   reports no id. Pull targets (Codex) can't be pinned: the shim's id is minted per process and the
-  hooks name the thread.
+  hooks name the thread. The second-shim guard below still refuses that stray shim when it runs
+  under the holder's own Claude process.
+
+### A second shim under the holder (#238 item 4)
+
+A `claude` that a tool call of the holding session starts (`claude mcp list`, `claude -p`) starts
+its own frond-ear shim, and before this guard the newest hello took the ear. Pinned or not, the
+daemon now reads the hello's ancestor pids (`hostPids`: the shim's parent first, at most 6). If
+they hold the holder's Claude process (the first of the holder's own `hostPids`) **deeper than
+index 1**, the hello is refused: it gets `attached: false` with an error that names the holder,
+the holder is told nothing, and the daemon logs `ear.second_shim_refused` with the ear, `depth`,
+and the first 8 characters of both session ids.
+
+- **Why index 1.** The holder's own shim has its Claude at index 0 (measured on two seats:
+  `node-MainThread` → `claude` → `tmux: server` → `systemd`), or at index 1 if the MCP config
+  launches the shim through one wrapper (`sh -c`, `npx`). A Claude a tool call started sits under
+  the tool's shell, which puts the holder at index 2 or deeper.
+- **Not caught:** a second `claude` started anywhere else (another pane or terminal, a timer), whose
+  ancestors don't hold the holder's process. There the newest attach still takes the ear: don't run
+  `claude mcp list` or `get` beside a live session. Also not caught: a seat whose MCP launch nests
+  two or more wrappers. The guard would refuse that seat's own re-attach while another shim
+  holds the ear, so launch the shim directly or through one wrapper.
+- **Nothing to configure.** A holder whose shim sent no `hostPids` places nothing under it, and with no
+  holder every hello attaches as before.
 
 ## 6. Operating
 

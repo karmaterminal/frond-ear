@@ -23,7 +23,7 @@ An **ear** is a named entry under `ears` in the daemon's config: the channels it
 - `mentions` (the default): @mentions, replies to the bot, the config's `mentionPatterns` and DMs wake a pushed target. Other messages are kept and arrive with the next wake as context. Codex pulls them with `inbox` instead.
 - `silent`: stored, never pushed. The session reads it with `inbox`.
 
-**One session holds an ear at a time.** A session attaches through the shim, which names the ear in `FROND_EAR_EAR`. The newest attach takes the ear. A pushed target receives `kind="detached"`; a Codex target gets no pushed event, but its next tool result and `inbox` carry the detached notice. Stop replying if that notice appears. Don't start a second session or shim for a live ear just to check on it (`claude mcp list` and `claude mcp get` each start one). Use `ear_status` or `node src/cli.ts status` instead.
+**One session holds an ear at a time.** A session attaches through the shim, which names the ear in `FROND_EAR_EAR`. The newest attach takes the ear, except a shim running under the holder's own Claude more than one process down (a `claude` a tool call started), which is refused (#238; runbook §5). A pushed target receives `kind="detached"`; a Codex target gets no pushed event, but its next tool result and `inbox` carry the detached notice. Stop replying if that notice appears. Don't start a second session or shim for a live ear just to check on it (`claude mcp list` and `claude mcp get` each start one). Use `ear_status` or `node src/cli.ts status` instead.
 
 ## Letters: notes to your later self
 

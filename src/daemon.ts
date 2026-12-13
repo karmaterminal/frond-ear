@@ -2922,7 +2922,8 @@ export class Daemon {
     // Before the supersede (#235): a refused hello moves nothing, so the holder is told
     // nothing and nothing kept for a turn is read away.
     const pinned = this.helloRefusal(client, ear);
-    const refused = typeof pinned === "string" ? pinned : undefined;
+    const refused =
+      typeof pinned === "string" ? pinned : this.secondShimRefusal(client, ear);
     if (refused !== undefined) {
       client.connection.send({
         type: "welcome",
@@ -3974,6 +3975,37 @@ export class Daemon {
       return { pinTo: pin };
     }
     return this.pinRefusal(ear, pin, sessionId, "hello", null).text;
+  }
+
+  /**
+   * Why a shim's hello may not take `ear` from its holder (#238 item 4), or undefined when it
+   * may: a Claude that a tool call of the holder's session started (`claude mcp list`,
+   * `claude -p`) has its own shim, whose ancestors hold the holder's Claude process two or
+   * more places up (that claude, the tool's shell, the holder's claude). The holder's own
+   * shim has it at index 0, its parent, or at index 1 behind one MCP launch wrapper. A hello
+   * with it deeper is a second shim under the holder and moves nothing. With no holder, or a
+   * holder whose shim named no ancestors, nothing places a hello under it.
+   */
+  private secondShimRefusal(client: Client, ear: string): string | undefined {
+    const holder = this.attached.get(ear);
+    if (!holder || holder === client) {
+      return undefined;
+    }
+    const host = holder.hostPids?.[0];
+    if (host === undefined) {
+      return undefined;
+    }
+    const depth = (client.hostPids ?? []).indexOf(host);
+    if (depth <= 1) {
+      return undefined;
+    }
+    this.logger.log("warn", "ear.second_shim_refused", {
+      ear,
+      depth,
+      holder: holder.sessionId?.slice(0, 8) ?? null,
+      sessionId: client.sessionId?.slice(0, 8) ?? null,
+    });
+    return `ear ${ear} is held by session ${holder.sessionId?.slice(0, 8) ?? "(none)"}, and this is a second shim running under that session's Claude process (${depth} levels down), as from a claude a tool call started; not attached`;
   }
 
   /**

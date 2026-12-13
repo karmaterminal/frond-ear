@@ -120,7 +120,9 @@ command. The systemd installer bakes both into the unit, and tightens `~/.config
 | `frond-ear send`      | posts text from a script (an alert) through the daemon's `reply`; never attaches, marks nothing seen                             | on `main`                                                                                                                                                                                                                                                                                           |
 
 One session per ear. A second shim attaching to the same ear takes it over, and the first is told
-it has been detached.
+it has been detached. The exception is a shim that runs under the holder's own Claude process,
+more than one level down (a `claude` that a tool call of the session started): it is refused and
+the holder keeps the ear (runbook, "A second shim under the holder").
 
 ## 5. `doctor`
 
