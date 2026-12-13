@@ -271,8 +271,8 @@ node src/cli.ts pin --ear <ear> --clear                  # any session may take 
   in doubt; a refused hello gets `attached: false` and the holder
   is not detached. A stray `release` hook prints one line (`ear <ear> is pinned to <id>; session <id>
 not taken; …`) and exits 0, with no letter hint; without `--hook`, `release` exits 1. A refused
-  pressure hook prints nothing, and a refused `session` message gets no answer: both show only in
-  the daemon's log. The daemon logs `ear.pin_refused` with the ear, `via` (`release`,
+  pressure hook adds nothing to its own output (its own band line and any quota line still print), and a
+  refused `session` message gets no answer: the refusal shows only in the daemon's log. The daemon logs `ear.pin_refused` with the ear, `via` (`release`,
   `pressure`, `hello` or `session`) and the hook's or message's source, short ids only.
 - **What passes.** The pinned session itself: its compactions (letters come back), a
   `claude --resume <id>` in a new process (a new shim with the same id), and the same shim
