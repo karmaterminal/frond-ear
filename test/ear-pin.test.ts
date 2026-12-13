@@ -707,16 +707,23 @@ test("unpinned residual, as the runbook names it: a stray CLI's pressure report 
     // A pressure report carries no source: the #111 backstop takes it for a /resume.
     await pressure(h, { sessionId: STRAY, hostPid: HOST });
     assert.equal(row(h).sessionId, STRAY, "unpinned: the stray holds the ear");
-    // The cure the runbook gives: pin. The same report from another stray is refused.
-    assert.equal((await pin(h, STRAY)).ok, true);
-    await pressure(h, { sessionId: D, hostPid: HOST });
-    assert.equal(row(h).sessionId, STRAY, "pinned: nothing turns");
+  } finally {
+    h.dispose();
+  }
+  // The cure the runbook gives, in the order a seat uses it: pin its own session first,
+  // before any stray comes (🌿 on #247). The same report is then refused.
+  const pinned = harness();
+  try {
+    pinned.attach("scribe", { sessionId: A, hostPids: [HOST] });
+    assert.equal((await pin(pinned, A)).ok, true);
+    await pressure(pinned, { sessionId: STRAY, hostPid: HOST });
+    assert.equal(row(pinned).sessionId, A, "pinned: nothing turns");
     assert.deepEqual(
-      logged(h, "ear.pin_refused").map((entry) => entry.via),
+      logged(pinned, "ear.pin_refused").map((entry) => entry.via),
       ["pressure"],
     );
   } finally {
-    h.dispose();
+    pinned.dispose();
   }
 });
 
