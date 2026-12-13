@@ -252,8 +252,10 @@ A process the session starts (a CLI run from its shell tool: `copilot`, `codex`,
 lane script) inherits the session's environment: `CLAUDE_PID` and `CLAUDE_CODE_SESSION_ID`. If that
 CLI runs the same `.claude` hooks, its `SessionStart` hook names its own new session id with the
 seat's `CLAUDE_PID`, which is how a `/clear` looks (#111). Unpinned, frond-ear moves the ear to it
-only when the hook's source is `clear` or `resume`, never on `startup` or any other source. That
-catches a stray CLI's start, but not everything. Before the pressure hook turned it back, the
+only when the hook's source is `clear` or `resume`, never on `startup` or any other source. Such a
+start is refused before anything reads it, so an elective compaction in flight and an account
+swap's resume wait never hear it either (#238 item 2); a start from another Claude process still
+reaches both. That catches a stray CLI's start, but not everything. Before the pressure hook turned it back, the
 stray session would hold the ear: the real session's live promises orphaned, other sessions' wake
 grants dropped, and an elective compaction or an account swap in flight disturbed.
 
@@ -1069,7 +1071,9 @@ help, frond-ear would take the new session for the old one. So:
   `CLAUDE_PID` is one of the holding shim's ancestors, moves the holder to that session id. That is
   the `/clear` (or `/resume`) inside that process. Its wakes stay its setter's. Only a hook whose
   own source is `clear` or `resume` moves it: a `startup` (or any other source, or none) with that
-  `CLAUDE_PID` is a CLI the session ran, which inherited it, and changes nothing (#235). On a
+  `CLAUDE_PID` is a CLI the session ran, which inherited it, and changes nothing (#235): it is
+  refused before the elective compaction's proof and the account swap's resume wait read it
+  (#238), and logged as `ear.turn_refused_source`. On a
   pinned ear, only the pinned session moves it (§5, Pin the ear to its session).
 - A hook frond-ear can't tie to the shim (an older shim, a hook with no `CLAUDE_PID`, or a non-Linux
   host behind a wrapper) puts that shim's wake identity **in doubt**, and it fails closed. Nothing is

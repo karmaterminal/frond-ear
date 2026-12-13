@@ -399,6 +399,117 @@ test("pin: a stray release never reaches an account swap's resume wait; the pinn
   }
 });
 
+test("unpinned: a startup release from the holder's own Claude reaches neither the elective's proof nor the swap's resume wait (#238 item 2)", async () => {
+  const tmux: TmuxRunner = async (argv) => {
+    if (argv.includes("display-message")) {
+      return { code: 0, stdout: `%7 ${HOST}\n` };
+    }
+    if (argv.includes("capture-pane")) {
+      return { code: 0, stdout: IDLE_BOX };
+    }
+    return { code: 0, stdout: "" };
+  };
+  const base = testConfig();
+  const config = parseConfig({
+    botUserId: base.botUserId,
+    principals: base.principals,
+    peerAgents: base.peerAgents,
+    labels: base.labels,
+    mentionPatterns: base.mentionPatterns,
+    ears: {
+      scribe: {
+        target: "claude-channel",
+        dms: true,
+        attachCanary: false,
+        channels: { [CHANNEL]: { mode: "mentions" } },
+        compaction: { enabled: true, tmuxTarget: "seat-scribe" },
+      },
+    },
+  });
+  const spy = new SwapSpy();
+  const h = harness(config, {
+    tmux,
+    accountSwap: () => spy as unknown as AccountSwapDriver,
+  });
+  try {
+    const shim = h.attach("scribe", { sessionId: A, hostPids: [HOST] });
+    assert.equal(row(h).pin, null, "unpinned");
+    await h.call(shim, "leave_letter", { reason: "seam", body: "threads" });
+    const asked = await h.call(shim, "request_compaction", {
+      reason: "a clean seam",
+      focus: "keep the PR thread",
+    });
+    assert.equal(asked.ok, true, asked.text);
+    const stop = await cli(h, {
+      type: "compact_seam",
+      sessionId: A,
+      event: "Stop",
+    });
+    assert.equal(stop.ok, true, stop.text);
+    h.timers.advance(ELECTIVE_LIMITS.settleMs);
+    await settle();
+    h.timers.advance(ELECTIVE_LIMITS.enterDelayMs);
+    await settle();
+    const compaction = () =>
+      row(h).compaction as {
+        state: string;
+        last: { state: string; why: string } | null;
+      };
+    assert.equal(compaction().state, "fired");
+
+    // A CLI the session ran inherits CLAUDE_PID: its startup is not a turn, and now it
+    // disturbs nothing before it is refused.
+    const stray = await release(h, {
+      sessionId: STRAY,
+      source: "startup",
+      hostPid: HOST,
+    });
+    assert.equal(stray.ok, false);
+    assert.match(stray.text, /only for a \/clear or a \/resume/u);
+    assert.equal(compaction().state, "fired", "the stray failed nothing");
+    assert.equal(compaction().last, null);
+    assert.deepEqual(spy.starts, [], "the swap heard no stray start");
+    assert.equal(row(h).sessionId, A);
+    assert.equal(logged(h, "ear.turn_refused_source").length, 1);
+
+    const own = await release(h, { sessionId: A, source: "compact" });
+    assert.equal(own.ok, true, own.text);
+    assert.equal(compaction().last?.state, "done");
+    assert.deepEqual(spy.starts, [["scribe", A, 0]]);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("unpinned control: a start from another Claude process, or the holder's own /clear, still reaches the swap's resume wait (#238 item 2)", async () => {
+  const spy = new SwapSpy();
+  const h = harness(testConfig(), {
+    accountSwap: () => spy as unknown as AccountSwapDriver,
+  });
+  try {
+    h.attach("scribe", { sessionId: A, hostPids: [HOST] });
+    // Another process's start is what abandons a resume wait (#181 §4): kept.
+    const other = await release(h, {
+      sessionId: STRAY,
+      source: "startup",
+      hostPid: HOST + 7,
+    });
+    assert.equal(other.ok, false);
+    assert.deepEqual(spy.starts, [["scribe", STRAY, HOST + 7]]);
+    // The holder's own /clear is a turn: heard, and the holder turns.
+    const cleared = await release(h, {
+      sessionId: B,
+      source: "clear",
+      hostPid: HOST,
+    });
+    assert.equal(cleared.ok, true, cleared.text);
+    assert.deepEqual(spy.starts.at(-1), ["scribe", B, HOST]);
+    assert.equal(row(h).sessionId, B);
+  } finally {
+    h.dispose();
+  }
+});
+
 // ---- case 4 --------------------------------------------------------------------------
 
 test("pin: the pinned session passes: its compact delivers letters, a --resume in a new process attaches, a shim restart through a kept turn is taken", async () => {
