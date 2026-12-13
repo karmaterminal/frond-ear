@@ -417,7 +417,8 @@ export type PaneIdentity =
 
 /**
  * One display-message answers both. Unreadable when tmux fails or answers in any other shape
- * (no pane, a dead server). `argv` adds the configured socket, if any.
+ * (a dead server), or answers nothing: a target that names no pane exits 0 with an empty
+ * answer (#241). `argv` adds the configured socket, if any.
  */
 export async function readPaneIdentity(
   tmux: TmuxRunner,
@@ -429,6 +430,14 @@ export async function readPaneIdentity(
   );
   if (answer.code !== 0) {
     return { kind: "unreadable", why: `exit ${answer.code}` };
+  }
+  // A target that names no pane gets an empty answer and exit 0 (#241): most often a
+  // %pane_id left from before the seat's tmux was recreated. Say so, and name the target.
+  if (answer.stdout.trim() === "") {
+    return {
+      kind: "unreadable",
+      why: `tmux has no pane for target ${target.slice(0, 64)} (a %pane_id goes stale when the seat's tmux is recreated)`,
+    };
   }
   const match = /^(%\d{1,9}) (\d{1,10})$/u.exec(answer.stdout.trim());
   const panePid = Number(match?.[2]);
