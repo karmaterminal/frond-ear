@@ -4410,7 +4410,7 @@ export class EventStore {
     );
   }
 
-  /** The name an author last spoke under in one chat (#249: a DM's name on the board). */
+  /** The name an author last spoke under in one chat, by message order (#249: a DM on the board). */
   public latestAuthorName(
     chatId: string,
     authorId: string,
@@ -4418,7 +4418,7 @@ export class EventStore {
     const row = this.database
       .prepare(
         `SELECT author_name FROM events WHERE chat_id = ? AND author_id = ?
-           ORDER BY created_at DESC, id DESC LIMIT 1`,
+           ORDER BY ${NEWEST_FIRST} LIMIT 1`,
       )
       .get(chatId, authorId) as { author_name: string } | undefined;
     return row?.author_name;
@@ -4974,7 +4974,8 @@ export class EventStore {
   /**
    * Per chat, for the board (#249): what waits (queued, stored or offered) and what the ear
    * retains as context, apart, each with its own count, oldest time and authors. Authors are
-   * grouped by id, never by display name, and named by their newest name. A plain read:
+   * grouped by id, never by display name, and named by their newest name in message order
+   * (snowflakes), so a read-back of older messages can't undo a rename (🌫 on #252). A plain read:
    * nothing is marked.
    */
   public boardByChat(ear: string): BoardChat[] {
@@ -4985,7 +4986,8 @@ export class EventStore {
                 (SELECT newest.author_name FROM events AS newest
                    WHERE newest.ear = events.ear AND newest.chat_id = events.chat_id
                      AND newest.author_id = events.author_id
-                   ORDER BY newest.created_at DESC, newest.id DESC LIMIT 1) AS name
+                   ORDER BY length(newest.message_id) DESC, newest.message_id DESC,
+                            newest.id DESC LIMIT 1) AS name
            FROM events WHERE ear = ? AND state IN ${UNSEEN_STATES}
            GROUP BY chat_id, author_id, retained
            ORDER BY chat_id`,

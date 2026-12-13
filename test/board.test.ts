@@ -11,6 +11,7 @@ import {
   AMBIENT_TWO,
   CHANNEL,
   DM,
+  PEER_BOT,
   PRINCIPAL,
   ROOM,
   SILENT,
@@ -363,6 +364,51 @@ test("board: two authors with one name whose ids end alike are told apart by a l
       new RegExp(
         `3 waiting \\(oldest \\S+: \\[rune ${AMBIENT_TWIN}\\] 2, \\[rune ${AMBIENT}\\] 1\\)`,
       ),
+      board.text,
+    );
+  } finally {
+    h.dispose();
+  }
+});
+
+test("board: an author's name is their newest by message order, so an older read-back can't undo a rename, in a chat or a DM (🌫 on #252)", async () => {
+  const h = harness();
+  try {
+    const shim = h.attach("scribe", { sessionId: A });
+    // Built oldest first (their ids rise), then ingested newest first, as a read-back does.
+    const olderRoom = message({
+      channel_id: ROOM,
+      author: { id: AMBIENT, username: "old name" },
+      content: "said before the rename",
+    });
+    const newerRoom = message({
+      channel_id: ROOM,
+      author: { id: AMBIENT, username: "new name" },
+      content: "said after it",
+    });
+    const { guild_id: _g1, ...olderDm } = message({
+      channel_id: DM,
+      author: { id: PEER_BOT, username: "old peer" },
+      content: "an older dm",
+    });
+    const { guild_id: _g2, ...newerDm } = message({
+      channel_id: DM,
+      author: { id: PEER_BOT, username: "new peer" },
+      content: "a newer dm",
+    });
+    for (const event of [newerRoom, newerDm]) {
+      h.daemon.ingest(event);
+    }
+    h.clock.advance(60_000);
+    for (const event of [olderRoom, olderDm]) {
+      h.daemon.ingest(event);
+    }
+
+    const board = await h.call(shim, "board", {});
+    assert.match(rowOf(board.text, ROOM), /: \[new name\] 2\)/, board.text);
+    assert.match(
+      rowOf(board.text, DM),
+      new RegExp(`^  ${DM} dm with new peer  .*: \\[new peer\\] 2\\)`),
       board.text,
     );
   } finally {
