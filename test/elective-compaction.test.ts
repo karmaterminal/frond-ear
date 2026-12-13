@@ -1561,6 +1561,28 @@ test("attach where the target names a pane that doesn't run this session: not-th
   }
 });
 
+test("a session turn (/clear) on the same shim drops the previous session's check: ear_status shows none for the new holder (🌿 on #244)", async () => {
+  const { h } = setup();
+  try {
+    const shim = attach(h);
+    await settle();
+    assert.equal(
+      (await view(h, shim)).targetCheck?.session,
+      SESSION.slice(0, 8),
+    );
+    const cleared = await cliMessage(h, {
+      type: "release",
+      sessionId: OTHER,
+      source: "clear",
+      hostPid: PANE_PID,
+    });
+    assert.equal(cleared.ok, true, cleared.text);
+    assert.equal((await view(h, shim)).targetCheck, null);
+  } finally {
+    h.dispose();
+  }
+});
+
 test("attach with compaction off reads nothing, and ear_status shows no check", async () => {
   const { h, tmux } = setup({ compaction: undefined });
   try {

@@ -1228,6 +1228,11 @@ export class ElectiveCompaction {
 
   /** Another session holds the ear now: an armed request is moot. */
   public sessionChanged(ear: string, sessionId: string | undefined): void {
+    // A check read for another session (a /clear or /resume on the same shim) is not the
+    // holder's now (🌿 on #244); a pending one is dropped when it answers.
+    if (this.targetChecks.get(ear)?.sessionId !== sessionId) {
+      this.targetChecks.delete(ear);
+    }
     const request = this.requests.get(ear);
     if (
       request &&
