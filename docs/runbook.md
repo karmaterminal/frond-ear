@@ -355,6 +355,7 @@ and the first 8 characters of both session ids.
 | Status                       | `node src/cli.ts status`, or ask Claude to call `ear_status`                                                                     |
 | Pause pushes                 | Set `"paused": true` in the config; it reloads live                                                                              |
 | Read what Claude missed      | Claude calls `inbox`; everything stays in SQLite until the retention window expires                                              |
+| See what waits, at a glance  | Claude calls `board`: per chat, what waits unseen, how old, who from; marks nothing seen (below)                                 |
 | Logs                         | JSON lines on the daemon's stderr. Message text and tokens are redacted.                                                         |
 | Post from a script           | `node src/cli.ts send --chat <id> "<text>"`, below                                                                               |
 | Letters across a compaction  | `leave_letter`, then a `SessionStart` hook running `release --hook` (and a `PreCompact` hook running `precompact --hook`), below |
@@ -437,6 +438,17 @@ for a send recorded before frond-ear tracked replies, whose nonce a retry never 
 one sends a new message). A session is never asked to check a script's send: the `send_check`
 notice at an ear's next attach lists only unconfirmed replies made by that ear's sessions,
 including one it has since replaced.
+
+### The board: what waits, at a glance (#249)
+
+`board` is a departures board of what you have not let wake you. It is one read across every chat the ear serves:
+
+- **per chat:** its attention (the effective `set_attention` mode), how many messages wait unseen, how old the oldest is, and who they're from (most messages first, four names, then `+N more`). A chat that isn't configured but has messages waiting (a thread, or a DM) gets its own line.
+- **then:** the held notices count (`inbox` shows them), the compaction hold, and the next wake with the owed count.
+
+It is a read. It marks nothing seen, takes no held notice, and writes no custody: `inbox` is what reads and marks. A session that doesn't hold the ear can name one with `ear` and read its board. There it counts held notices only for its own ear, as `inbox` does.
+
+Not on the board yet: canticle stations (`hear` and `canticle_guide` read them; #249 slice 2), and the had / heard / let-go states and PROV-O receipts that #249 goes on to add. The board shows no gist of a message: a one-line summary would need an elected summary profile, not an inference run on every glance (🌫 on #249).
 
 ### Letters: what a session leaves for itself across a compaction (#88)
 

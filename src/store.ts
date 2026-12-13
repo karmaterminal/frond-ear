@@ -4918,6 +4918,53 @@ export class EventStore {
     return rows.map(mapEvent).reverse();
   }
 
+  /**
+   * Per chat, what waits unseen (pending or offered) for the board (#249): how many, the
+   * oldest one's time, and who from, most messages first. A plain read: nothing is marked.
+   */
+  public unseenByChat(ear: string): Array<{
+    chatId: string;
+    count: number;
+    oldestAt: number;
+    authors: Array<{ name: string; count: number }>;
+  }> {
+    const rows = this.database
+      .prepare(
+        `SELECT chat_id, author_name, COUNT(*) AS count, MIN(created_at) AS oldest
+           FROM events WHERE ear = ? AND state IN ${UNSEEN_STATES}
+           GROUP BY chat_id, author_name
+           ORDER BY chat_id, count DESC, author_name`,
+      )
+      .all(ear) as Array<{
+      chat_id: string;
+      author_name: string;
+      count: number;
+      oldest: number;
+    }>;
+    const chats = new Map<
+      string,
+      {
+        chatId: string;
+        count: number;
+        oldestAt: number;
+        authors: Array<{ name: string; count: number }>;
+      }
+    >();
+    for (const row of rows) {
+      const chat = chats.get(row.chat_id) ?? {
+        chatId: row.chat_id,
+        count: 0,
+        oldestAt: Number(row.oldest),
+        authors: [],
+      };
+      chat.count += Number(row.count);
+      chat.oldestAt = Math.min(chat.oldestAt, Number(row.oldest));
+      chat.authors.push({ name: row.author_name, count: Number(row.count) });
+      chats.set(row.chat_id, chat);
+    }
+    return [...chats.values()];
+  }
+
   public recent(chatId: string, limit: number): StoredEvent[] {
     const rows = this.database
       .prepare(

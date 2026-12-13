@@ -54,6 +54,7 @@ const REFUSED = /refused by canticle\.roomPolicy strict-fresh: /u;
 /** The tools that are not room output: none of them may write to Discord. */
 const NOT_ROOM_OUTPUT = [
   "ack",
+  "board",
   "canticle_custody",
   "canticle_guide",
   "ear_status",

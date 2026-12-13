@@ -7427,6 +7427,11 @@ export class Daemon {
         return this.wakeOnTool(client, args);
       case "ear_status":
         return this.earStatusTool(client, args);
+      case "board":
+        return this.withDeliveryWarning(
+          client,
+          this.boardText(client, this.readableEar(client, args)),
+        );
       default:
         throw new Error(`unknown tool ${tool}`);
     }
@@ -7440,6 +7445,82 @@ export class Daemon {
    * who holds that ear now. With no ear, or a name that is no ear this daemon serves, it
    * refuses, and the refusal names no ear. The whole daemon's status is `frond-ear status`.
    */
+  /**
+   * The board (#249): one read across every chat the ear serves, a departures board of what
+   * waits unseen (how many, how old, who from) beside how each chat may wake the session, the
+   * held notices, the compaction hold and the next wake. A read: it marks nothing seen, takes
+   * no held notice, writes no custody. inbox is what reads and marks.
+   */
+  private boardText(client: Client, ear: string): string {
+    const now = this.clock.now();
+    const attention = this.attentionView(ear);
+    const waiting = new Map(
+      this.store.unseenByChat(ear).map((chat) => [chat.chatId, chat]),
+    );
+    const configured = Object.keys(attention.chats).filter(
+      (id) => id !== "dms",
+    );
+    const others = [...waiting.keys()].filter((id) => !configured.includes(id));
+    const lines = [
+      `board · ear ${ear} · ${new Date(now).toISOString().slice(0, 16)}Z · a read: nothing is marked seen (inbox reads and marks)`,
+    ];
+    const row = (id: string, mode: string): string => {
+      const chat = waiting.get(id);
+      if (!chat) {
+        return `  ${id}  ${mode}  nothing waiting`;
+      }
+      const shown = chat.authors
+        .slice(0, 4)
+        .map((author) => `${author.name} ${author.count}`);
+      const more = chat.authors.length - shown.length;
+      return `  ${id}  ${mode}  ${chat.count} waiting · oldest ${boardAge(now - chat.oldestAt)} · ${shown.join(", ")}${more > 0 ? ` +${more} more` : ""}`;
+    };
+    lines.push("chats (attention · what waits):");
+    for (const id of configured) {
+      lines.push(row(id, attention.chats[id]?.effective ?? "?"));
+    }
+    for (const id of others) {
+      // A thread of a configured channel, or a DM: no mode of its own here.
+      lines.push(
+        row(
+          id,
+          attention.chats.dms
+            ? `thread or dm (dms ${attention.chats.dms.effective})`
+            : "thread",
+        ),
+      );
+    }
+    const notices =
+      client.ear === undefined || client.ear === ear
+        ? this.heldNotices.list(ear).filter(this.heldStillTrue(ear)).length
+        : 0;
+    lines.push(
+      notices > 0
+        ? `held notices: ${notices} (inbox shows them)`
+        : "held notices: none",
+    );
+    const hold = this.holdView(ear) as {
+      reason: string;
+      expiresAt: number;
+    } | null;
+    lines.push(
+      hold
+        ? `compaction hold: until ${new Date(hold.expiresAt).toISOString().slice(0, 16)}Z (${hold.reason})`
+        : "compaction hold: none",
+    );
+    const schedules = this.schedulesView(ear) as {
+      nextDueAt: number | null;
+      owed: number;
+    };
+    lines.push(
+      `wakes: ${schedules.nextDueAt === null ? "none scheduled" : `next ${new Date(schedules.nextDueAt).toISOString().slice(0, 16)}Z (in ${boardAge(schedules.nextDueAt - now)})`} · owed ${schedules.owed}`,
+    );
+    lines.push(
+      "canticle: not on the board yet (#249 slice 2); hear and canticle_guide read it",
+    );
+    return lines.join("\n");
+  }
+
   private earStatusTool(client: Client, args: Record<string, unknown>): string {
     const name = client.ear ?? stringArg(args, "ear") ?? client.attachedAs;
     if (name === undefined) {
@@ -9471,4 +9552,18 @@ export class Daemon {
     }
     return { drained };
   }
+}
+
+/** A board age (#249): 40s, 12m, 3h, 2d. */
+function boardAge(ms: number): string {
+  const seconds = Math.max(0, Math.round(ms / 1000));
+  if (seconds < 120) {
+    return `${seconds}s`;
+  }
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 120) {
+    return `${minutes}m`;
+  }
+  const hours = Math.round(minutes / 60);
+  return hours < 48 ? `${hours}h` : `${Math.round(hours / 24)}d`;
 }
