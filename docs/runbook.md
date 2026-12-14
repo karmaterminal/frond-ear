@@ -920,7 +920,9 @@ command into the seat's own tmux pane, only after the turn has ended.
        `⏸ plan mode on (shift+tab to cycle)`;
      - the context indicator, `Context left until auto-compact: N%`;
      - background shells and their hint, `3 shells`, `↓ to manage` (2.1.316);
-     - a pull request the session opened, `PR #252`, and `/tasks to see subagents` (2.1.337).
+     - a pull request the session opened, `PR #252`, and `/tasks to see subagents` (2.1.337). The
+       number is a terminal hyperlink (OSC 8). A whole link to an `https` address is read as its
+       text; a lone half of a link, another scheme, or a control byte inside it is not.
 
      After those lines, and only after at least one of them, there may be up to 12 lines of the
      background-agent list (`AGENT_LINES`, 2.1.337): `● main`, then one row per listed subagent,

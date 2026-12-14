@@ -1811,6 +1811,88 @@ test("2.1.337 calibration (#251): the PR and subagents segments, and the agent l
   );
 });
 
+// ---- the PR segment as a live capture shows it: an OSC 8 hyperlink (#251 follow-up) --------
+// `capture-pane -e` on 🍃's seat (2.1.337, 12-14): the number is a link, underlined, in the
+// mode line's own colours. Shape copied byte for byte; the URI is an example.
+
+const OSC = (uri: string, end = `${ESC}\\`) =>
+  `${ESC}]8;id=1l53r9g;${uri}${end}`;
+const OSC_CLOSE = (end = `${ESC}\\`) => `${ESC}]8;;${end}`;
+const FOOTER_337_LINKED = (
+  open = OSC("https://github.com/example/repo/pull/145"),
+  close = OSC_CLOSE(),
+  number = "#145",
+) =>
+  `${ESC}[39m  ${ESC}[38;5;211m⏵⏵ bypass permissions on${ESC}[38;5;246m · PR${ESC}[39m ` +
+  `${ESC}[4m${ESC}[38;5;246m${open}${number}${ESC}[0m${ESC}[38;5;246m${close} · ` +
+  `${ESC}[38;5;44m2 shells${ESC}[38;5;246m · ↓ to manage${ESC}[39m`;
+
+test("2.1.337 live capture (#251 follow-up): a PR number linked with OSC 8 reads idle", () => {
+  assert.deepEqual(paneIdle(idle337(FOOTER_337_LINKED())), { idle: true });
+  // BEL as the terminator, as some terminals write it.
+  assert.deepEqual(
+    paneIdle(
+      idle337(
+        FOOTER_337_LINKED(
+          OSC("https://github.com/example/repo/pull/145", "\u0007"),
+          OSC_CLOSE("\u0007"),
+        ),
+      ),
+    ),
+    { idle: true },
+  );
+  // With the agent list under it.
+  assert.deepEqual(
+    paneIdle(idle337(FOOTER_337_LINKED(), AGENT_MAIN, AGENT_ROW)),
+    {
+      idle: true,
+    },
+  );
+});
+
+test("2.1.337 live capture (#251 follow-up): only a whole https link is read through", () => {
+  for (const [footer, label] of [
+    // No closer, or no opener.
+    [FOOTER_337_LINKED(undefined, ""), "no closer"],
+    [FOOTER_337_LINKED("", OSC_CLOSE()), "no opener"],
+    // Another scheme, or none.
+    [FOOTER_337_LINKED(OSC("file:///etc/passwd")), "file scheme"],
+    [FOOTER_337_LINKED(OSC("x")), "no scheme"],
+    // A control byte or a non-SGR escape inside the URI or the linked text.
+    [FOOTER_337_LINKED(OSC("https://example.org/\u0007x")), "BEL in the URI"],
+    [
+      FOOTER_337_LINKED(undefined, undefined, `#1${ESC}[2K45`),
+      "CSI in the text",
+    ],
+    [
+      FOOTER_337_LINKED(undefined, undefined, "#1\u000845"),
+      "backspace in the text",
+    ],
+    // Unterminated opener.
+    [
+      FOOTER_337_LINKED(`${ESC}]8;;https://example.org/`),
+      "unterminated opener",
+    ],
+    // Read through, the text must still be a PR segment.
+    [
+      FOOTER_337_LINKED(undefined, undefined, "#145 merged"),
+      "text after the number",
+    ],
+  ] as const) {
+    const verdict = paneIdle(idle337(footer));
+    assert.equal(verdict.idle, false, label);
+    assert.match((verdict as { why: string }).why, /footer/u, label);
+  }
+  // A link on an output line under the box is still output, not the footer.
+  const verdict = paneIdle(
+    idle337(
+      FOOTER_337,
+      `${OSC("https://example.org/")}see the PR${OSC_CLOSE()}`,
+    ),
+  );
+  assert.equal(verdict.idle, false);
+});
+
 test("2.1.337 calibration (#251): what must still read not idle", () => {
   for (const [pane, why] of [
     // Mid-turn: the busy marker in the mode line, agents listed or not.

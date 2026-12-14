@@ -254,17 +254,29 @@ const BUSY_REACH = 4;
 const SGR = /\u001b\[([0-9;]*)m/gu;
 
 /**
+ * One whole OSC 8 hyperlink: an opener with an https URI, its text (printable, or SGR), and
+ * the closer, each ended by ST (ESC \\) or BEL. Claude Code 2.1.337 links the mode line's
+ * `PR #N` this way, and `capture-pane -e` keeps it (#251 follow-up: every footer showing a PR
+ * read as unknown). Only a complete link is reduced to its text; a lone opener or closer, any
+ * other URI scheme, and every other escape stay in the line and match no shape.
+ */
+const OSC8_LINK =
+  /\u001b\]8;[^;\p{Cc}]{0,256};https:\/\/[^\s\p{Cc}]{1,2048}(?:\u001b\\|\u0007)((?:[^\p{Cc}]|\u001b\[[0-9;]*m){1,512}?)\u001b\]8;;(?:\u001b\\|\u0007)/gu;
+
+/**
  * A capture read line by line two ways: `text`, with every SGR sequence removed, and
  * `solid`, the same with each dim (SGR 2) printable code point blanked to a space, so
  * widths still compare. The dim state runs across the whole capture, not per line:
  * `capture-pane -e` writes only changes against the previous cell, kept across its line
  * loop, so a newline does not reset dim (🌫 on #179). Any other escape, and any control
- * character, stays in both as text, dim or not, and so matches no shape (fail closed). A
- * capture without escapes reads the same both ways.
+ * character, stays in both as text, dim or not, and so matches no shape (fail closed); a
+ * whole https hyperlink (OSC8_LINK) is first reduced to its text. A capture without escapes
+ * reads the same both ways.
  */
 function readCapture(capture: string): { text: string; solid: string }[] {
   let dim = false;
-  return capture.split("\n").map((raw) => {
+  return capture.split("\n").map((line) => {
+    const raw = line.replace(OSC8_LINK, "$1");
     let text = "";
     let solid = "";
     let from = 0;
