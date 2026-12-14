@@ -1543,7 +1543,7 @@ by default**, per ear, needs `quotaAlert` enabled, and is refused for an ear tha
   symlinked directory or a hard link to the live file reads `unknown` and its token is never sent.
 - Labels are 1-32 letters, digits, `_ . -`, and are all that a post, log, `ear_status` or stored
   state ever shows; a file's path stays in the config. `dryRun: false` is refused unless
-  `swap.enabled` is on, and `swap.enabled` is itself refused for now (below).
+  `swap.enabled` is on. The swap is wired but off by default, and no live trial has run (below).
 - When the account in use reads `exhausted` (or `near` too, with `"on": "near"`), the other
   accounts are read in order with their own token, under the quota alert's rules: the usage
   endpoint only, the token never stored and never refreshed, each account at most once per 10
