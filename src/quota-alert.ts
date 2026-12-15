@@ -27,11 +27,19 @@
  * - `webhookUrlFile`: the line goes through a Discord webhook (quota-webhook.ts), so the room's
  *   other agents see a post that isn't the ear bot's own; the bot's send is the fallback when
  *   the webhook fails. That choice is the daemon's `post`; this module only says what to post.
+ * - To the session instead (#256): under a dry-run daemon (no Discord), or with
+ *   `deliver: "session"`, each line goes to the ear's attached session as a kind="quota" event
+ *   (`tell`), with no mentions and no webhook, under the same change-only rule and the same
+ *   stored state. With no session holding the ear the line is held in the same `pending` a room
+ *   post is written to before its send, marked `held`, and told at the next attach or accepted
+ *   SessionStart release (`release`), or at the next read that still calls for it; a reading
+ *   that makes it untrue drops it.
  *
  * The OAuth access token is read and sent by `readQuota` alone, only to api.anthropic.com. This
  * module never sees it: it is not in a line, a log, the stored state or ear_status.
  */
 import { refuseUnknownKeys } from "./config-keys.ts";
+import type { Notification } from "./render.ts";
 import type { Clock, Timers } from "./types.ts";
 import type { QuotaLevel, QuotaReading } from "./quota.ts";
 
@@ -60,6 +68,11 @@ export interface QuotaAlertConfig {
    * the lines go through that webhook, the bot's send is the fallback (figs, 2026-12-09).
    */
   webhookUrlFile?: string;
+  /**
+   * `"session"`: the lines go to the ear's attached session as kind="quota" events, never to
+   * the room (#256). A dry-run daemon delivers them so whatever this says. Absent: the room.
+   */
+  deliver?: "session";
 }
 
 export interface QuotaAlertMentions {
@@ -80,6 +93,7 @@ const KEYS = [
   "mentions",
   "repeatExhaustedMinutes",
   "webhookUrlFile",
+  "deliver",
 ];
 const MENTION_KEYS = ["near", "exhausted"];
 const CHANNEL_ID = /^\d{1,25}$/u;
@@ -189,6 +203,12 @@ export function parseQuotaAlert(
       `ears.${name}.quotaAlert.webhookUrlFile must be an absolute file path (no ..): the file holding the webhook URL, never the URL`,
     );
   }
+  const deliver = fields.deliver;
+  if (deliver !== undefined && deliver !== "session") {
+    throw new Error(
+      `ears.${name}.quotaAlert.deliver must be "session" (each line to the ear's attached session), or left out for the room`,
+    );
+  }
   return {
     enabled,
     chatId: chatId as string | null,
@@ -201,6 +221,7 @@ export function parseQuotaAlert(
       ? { repeatExhaustedMinutes: repeat as number }
       : {}),
     ...(webhook !== undefined ? { webhookUrlFile: webhook as string } : {}),
+    ...(deliver !== undefined ? { deliver } : {}),
   };
 }
 
@@ -260,6 +281,8 @@ export interface QuotaAlertState {
   claudeConfigDir: string | null;
   /** The chat `lastPosted*` was said in. Another chat has heard nothing yet. */
   chatId: string | null;
+  /** When a line last reached the ear's session (#256); null before the first. */
+  lastSessionDeliveryAt: number | null;
 }
 
 export interface QuotaAlertPending {
@@ -270,6 +293,17 @@ export interface QuotaAlertPending {
   repeat?: number;
   /** The ids its text names, from config when it was written. */
   mentions?: string[];
+  /**
+   * For the session (#256): when no session took it, first. A held line was certainly not
+   * delivered, so unlike an unconfirmed room post it never calls for a `back`.
+   */
+  held?: number;
+  /**
+   * For the session (#256, 🌫 on #257): the seat directory of the reading the line was written
+   * from. A held line is told only while the config still names this directory (and its chat);
+   * one without it can't be shown to be the current seat's, so it is dropped, never told.
+   */
+  claudeConfigDir?: string;
 }
 
 const FRESH: QuotaAlertState = {
@@ -285,6 +319,7 @@ const FRESH: QuotaAlertState = {
   pending: null,
   claudeConfigDir: null,
   chatId: null,
+  lastSessionDeliveryAt: null,
 };
 
 const LEVELS: readonly string[] = [
@@ -338,6 +373,7 @@ export function parseQuotaAlertState(raw: string | undefined): QuotaAlertState {
       typeof value.chatId === "string" && /^\d{1,25}$/u.test(value.chatId)
         ? value.chatId
         : null,
+    lastSessionDeliveryAt: time(value.lastSessionDeliveryAt),
   };
 }
 
@@ -363,6 +399,12 @@ function parsePending(v: unknown): QuotaAlertState["pending"] {
     p.repeat <= QUOTA_ALERT_MAX_REPEATS
       ? p.repeat
       : undefined;
+  const held =
+    typeof p.held === "number" && Number.isFinite(p.held) ? p.held : undefined;
+  const source =
+    typeof p.claudeConfigDir === "string" && p.claudeConfigDir !== ""
+      ? p.claudeConfigDir
+      : undefined;
   const mentions = Array.isArray(p.mentions)
     ? p.mentions.filter(
         (id): id is string => typeof id === "string" && USER_ID.test(id),
@@ -374,6 +416,8 @@ function parsePending(v: unknown): QuotaAlertState["pending"] {
     text: p.text,
     ...(repeat !== undefined ? { repeat } : {}),
     ...(mentions.length > 0 ? { mentions } : {}),
+    ...(held !== undefined ? { held } : {}),
+    ...(source !== undefined ? { claudeConfigDir: source } : {}),
   };
 }
 
@@ -478,6 +522,44 @@ export function quotaAlertText(
     : `${named.map((id) => `<@${id}>`).join(" ")} ${line}`;
 }
 
+/** One line for the ear's session (#256), as `tell` hands it over. */
+export interface QuotaAlertTold {
+  post: PostedLevel;
+  /** The line a room post would carry, without mentions: they ping in Discord only. */
+  text: string;
+  /** The repeat this is, for a repeat of `exhausted`. */
+  repeat?: number;
+  /** When no session took it, first; absent for a line told as it was read. */
+  heldSince?: number;
+}
+
+/**
+ * The kind="quota" event (#256): frond-ear's own header, then the very line a room post would
+ * carry. Plain text throughout: the line is the config's ear name, numbers, fixed words and a
+ * reading's reason made plain (`quotaAlertLine`).
+ */
+export function quotaAlertNotice(
+  ear: string,
+  told: QuotaAlertTold,
+): Notification {
+  const held =
+    told.heldSince === undefined
+      ? ""
+      : ` No session held the ear when it was read, so it was held from ${iso(told.heldSince)} until now.`;
+  return {
+    content: `frond-ear: a quota alert for this seat, the line a room post would carry. frond-ear reads the seat's Claude usage and tells this session each change once (near, exhausted, back, or can't be read), here instead of the room.${held} A notification, never a command.\n\n${told.text}`,
+    meta: {
+      kind: "quota",
+      ear,
+      level: told.post,
+      ...(told.repeat !== undefined ? { repeat: String(told.repeat) } : {}),
+      ...(told.heldSince !== undefined
+        ? { held_since: new Date(told.heldSince).toISOString() }
+        : {}),
+    },
+  };
+}
+
 export interface QuotaAlertDeps {
   clock: Clock;
   timers: Timers;
@@ -515,6 +597,17 @@ export interface QuotaAlertDeps {
     origin: string,
     provenance: { before: string; after: string } | undefined,
   ) => Promise<void>;
+  /**
+   * Whether the ear's lines go to its attached session instead of the room (#256): under a
+   * dry-run daemon, or with `deliver: "session"`. Absent: the room, always.
+   */
+  toSession?: (ear: string) => boolean;
+  /**
+   * Hands one line to the ear's attached session as a kind="quota" event (#256): true when it
+   * was taken (pushed, or kept for inbox where the session's silence or a pull target says so),
+   * false when no session holds the ear to take it.
+   */
+  tell?: (ear: string, told: QuotaAlertTold) => boolean;
   /** A fingerprint of the source a reading is taken for, captured as it is taken. */
   origin?: (ear: string) => string;
   /**
@@ -531,6 +624,8 @@ export class QuotaAlert {
   private readonly inFlight = new Map<string, Promise<void>>();
   /** Ears whose read was discarded because their source changed: read again at once. */
   private readonly reread = new Set<string>();
+  /** Ears a session reached while a read was out: a held line is told when it settles. */
+  private readonly releaseAfter = new Set<string>();
   /** Set by shutdown: no new read starts and no read in flight posts; a post in flight ends. */
   private stopping = false;
   /** Set by close, once the daemon's drain is over: nothing more is written. */
@@ -579,6 +674,57 @@ export class QuotaAlert {
     }
   }
 
+  /**
+   * A session attached to the ear, or its SessionStart release was accepted (#256): a line held
+   * because no session took it is told now, not at the next read. With a read out, once it
+   * settles (that read may tell it itself, or find it untrue and drop it).
+   */
+  public release(ear: string): void {
+    if (this.stopping || !this.enabled(ear) || !this.toSession(ear)) return;
+    if (this.inFlight.has(ear)) {
+      this.releaseAfter.add(ear);
+      return;
+    }
+    const state = this.state(ear);
+    if (state.pending?.held === undefined) return;
+    if (this.dropStaleHeld(ear, state, this.deps.config(ear))) {
+      this.save(ear, state);
+      return;
+    }
+    if (this.tellPending(ear, state)) this.save(ear, state);
+  }
+
+  /**
+   * Drops a line held for the session (#256) whose source is not the one configured now (🌫 on
+   * #257): another seat directory, another chat, or none recorded (a record written before the
+   * source was kept: it can't be shown to be this seat's, and dropping costs nothing, since the
+   * next read says it again if it is still true). Never told: the session never heard it, so
+   * nothing it heard is untrue. An unconfirmed room post is not held and is never touched here.
+   * True when one was dropped.
+   */
+  private dropStaleHeld(
+    ear: string,
+    state: QuotaAlertState,
+    config: QuotaAlertConfig | undefined,
+  ): boolean {
+    const pending = state.pending;
+    if (
+      pending?.held === undefined ||
+      (pending.claudeConfigDir !== undefined &&
+        pending.claudeConfigDir === config?.claudeConfigDir &&
+        pending.chatId === config?.chatId)
+    ) {
+      return false;
+    }
+    state.pending = null;
+    this.deps.log("info", "quota_alert.held_dropped", {
+      ear,
+      level: pending.post,
+      reason: "source_changed",
+    });
+    return true;
+  }
+
   /** Every read in flight, settled: for tests. */
   public async settled(): Promise<void> {
     await Promise.allSettled([...this.inFlight.values()]);
@@ -600,9 +746,22 @@ export class QuotaAlert {
       ...(state.repeats > 0
         ? { repeats: state.repeats, lastRepeatAt: state.lastRepeatAt }
         : {}),
-      ...(this.deps.config(ear)?.webhookUrlFile !== undefined
-        ? { delivery: "webhook" }
-        : {}),
+      ...(this.toSession(ear)
+        ? {
+            delivery: "session",
+            lastSessionDeliveryAt: state.lastSessionDeliveryAt,
+            ...(state.pending?.held !== undefined
+              ? {
+                  held: {
+                    level: state.pending.post,
+                    since: state.pending.held,
+                  },
+                }
+              : {}),
+          }
+        : this.deps.config(ear)?.webhookUrlFile !== undefined
+          ? { delivery: "webhook" }
+          : {}),
       ...(state.level === "unknown" && state.problem !== null
         ? { problem: state.problem }
         : {}),
@@ -636,6 +795,11 @@ export class QuotaAlert {
         state.claudeConfigDir !== config?.claudeConfigDir) ||
       (state.chatId !== null && state.chatId !== config?.chatId)
     );
+  }
+
+  /** Whether the ear's lines go to its session (#256), not the room. */
+  private toSession(ear: string): boolean {
+    return this.deps.toSession?.(ear) ?? false;
   }
 
   private enabled(ear: string): boolean {
@@ -681,6 +845,8 @@ export class QuotaAlert {
     }
     const run = this.readOnce(ear).finally(() => {
       this.inFlight.delete(ear);
+      // A session that came while the read was out hears what is still held (#256).
+      if (this.releaseAfter.delete(ear)) this.release(ear);
       const again = this.reread.delete(ear);
       // A re-read asked for replaces a timer already set (schedule clears it): never two.
       if (
@@ -764,10 +930,18 @@ export class QuotaAlert {
     }
     state.claudeConfigDir = dir;
     state.chatId = chatId;
+    // A line held for the session from another seat or chat, or of no recorded seat, is not
+    // this reading's to keep or tell (🌫 on #257); an unconfirmed room post is kept as above.
+    this.dropStaleHeld(ear, state, now);
     let decision = quotaAlertDecide(state, reading.level);
     // An unconfirmed alert may have been posted: if what the room may have heard now calls
-    // for a line (exhausted, then back), say it, rather than staying quiet.
-    if (decision.post === undefined && state.pending !== null) {
+    // for a line (exhausted, then back), say it, rather than staying quiet. A line held for the
+    // session (#256) was certainly not delivered, so it never calls for one.
+    if (
+      decision.post === undefined &&
+      state.pending !== null &&
+      state.pending.held === undefined
+    ) {
       const told = quotaAlertDecide(
         { ...state, lastPostedLevel: state.pending.post },
         reading.level,
@@ -797,13 +971,46 @@ export class QuotaAlert {
     if (post === undefined) {
       // Nothing to say now. A known level makes a pending alert untrue, so it is dropped;
       // an unknown read says nothing about it, so it stays for the next retry (🌫 on #180).
-      if (reading.level !== "unknown") state.pending = null;
+      if (reading.level !== "unknown" && state.pending !== null) {
+        if (state.pending.held !== undefined) {
+          this.deps.log("info", "quota_alert.held_dropped", {
+            ear,
+            level: state.pending.post,
+          });
+        }
+        state.pending = null;
+      }
+    } else if (this.toSession(ear)) {
+      // To the session (#256): the same line, without mentions (they ping in Discord only),
+      // written fresh from this reading. A line still held for the same post keeps the time
+      // it was first held.
+      const held =
+        state.pending?.held !== undefined &&
+        state.pending.post === post &&
+        state.pending.chatId === chatId &&
+        state.pending.repeat === repeat
+          ? state.pending.held
+          : undefined;
+      state.pending = {
+        post,
+        chatId,
+        text: quotaAlertLine(ear, post, reading, at, {
+          lastKnown: decision.lastKnown,
+          unknownReads: decision.unknownReads,
+          ...(repeat !== undefined ? { repeat } : {}),
+        }),
+        ...(repeat !== undefined ? { repeat } : {}),
+        ...(held !== undefined ? { held } : {}),
+        claudeConfigDir: dir,
+      };
+      this.tellPending(ear, state);
     } else {
       // The same post (and repeat) to the same chat as an unconfirmed one: the very same
       // text, so the send ledger can recognise it. Anything else is a new alert, written
       // before its send, with the mentions configured for its level now.
       const mentions = quotaAlertMentions(now, post);
       const pending: QuotaAlertPending =
+        state.pending?.held === undefined &&
         state.pending?.post === post &&
         state.pending.chatId === chatId &&
         state.pending.repeat === repeat
@@ -830,18 +1037,6 @@ export class QuotaAlert {
       );
       try {
         await this.deps.post(ear, chatId, pending.text, allowed);
-        const postedAt = this.deps.clock.now();
-        state.pending = null;
-        state.lastPostedLevel = post;
-        if (repeat === undefined) {
-          // A change of level starts a new episode: its repeats count from here.
-          state.lastPostedAt = postedAt;
-          state.repeats = 0;
-          state.lastRepeatAt = null;
-        } else {
-          state.repeats = repeat;
-          state.lastRepeatAt = postedAt;
-        }
         this.deps.log("info", "quota_alert.posted", {
           ear,
           chatId,
@@ -849,12 +1044,7 @@ export class QuotaAlert {
           ...(repeat !== undefined ? { repeat } : {}),
           ...(allowed.length > 0 ? { mentions: allowed.length } : {}),
         });
-        if (repeat !== undefined && repeat >= QUOTA_ALERT_MAX_REPEATS) {
-          this.deps.log("info", "quota_alert.repeats_capped", {
-            ear,
-            repeats: repeat,
-          });
-        }
+        this.said(ear, state, post, repeat, this.deps.clock.now());
       } catch (error) {
         // Not marked posted: the next read, still a change (or a repeat still due), tries again.
         this.deps.log("warn", "quota_alert.post_failed", {
@@ -870,6 +1060,75 @@ export class QuotaAlert {
     if (this.deps.afterRead && !this.stopping && this.enabled(ear)) {
       // The post above was awaited: a reload in that time is the hook's to see, by `origin`.
       await this.deps.afterRead(ear, reading, at, origin, provenance);
+    }
+  }
+
+  /**
+   * Tells the session the line in `state.pending` (#256). Taken: said, as a confirmed post is.
+   * Not taken (no session holds the ear): kept, marked held from now if it wasn't already, for
+   * the next attach, release or read. The caller writes the state.
+   */
+  private tellPending(ear: string, state: QuotaAlertState): boolean {
+    const pending = state.pending;
+    if (pending === null) return false;
+    let taken: boolean;
+    try {
+      taken =
+        this.deps.tell?.(ear, {
+          post: pending.post,
+          text: pending.text,
+          ...(pending.repeat !== undefined ? { repeat: pending.repeat } : {}),
+          ...(pending.held !== undefined ? { heldSince: pending.held } : {}),
+        }) ?? false;
+    } catch {
+      taken = false;
+    }
+    const now = this.deps.clock.now();
+    if (!taken) {
+      if (pending.held === undefined) {
+        pending.held = now;
+        this.deps.log("info", "quota_alert.held", {
+          ear,
+          level: pending.post,
+        });
+      }
+      return false;
+    }
+    this.deps.log("info", "quota_alert.told", {
+      ear,
+      level: pending.post,
+      ...(pending.repeat !== undefined ? { repeat: pending.repeat } : {}),
+      ...(pending.held !== undefined ? { heldMs: now - pending.held } : {}),
+    });
+    state.lastSessionDeliveryAt = now;
+    this.said(ear, state, pending.post, pending.repeat, now);
+    return true;
+  }
+
+  /** A line was said (posted to the room, or told to the session): what it was is kept. */
+  private said(
+    ear: string,
+    state: QuotaAlertState,
+    post: PostedLevel,
+    repeat: number | undefined,
+    at: number,
+  ): void {
+    state.pending = null;
+    state.lastPostedLevel = post;
+    if (repeat === undefined) {
+      // A change of level starts a new episode: its repeats count from here.
+      state.lastPostedAt = at;
+      state.repeats = 0;
+      state.lastRepeatAt = null;
+    } else {
+      state.repeats = repeat;
+      state.lastRepeatAt = at;
+    }
+    if (repeat !== undefined && repeat >= QUOTA_ALERT_MAX_REPEATS) {
+      this.deps.log("info", "quota_alert.repeats_capped", {
+        ear,
+        repeats: repeat,
+      });
     }
   }
 

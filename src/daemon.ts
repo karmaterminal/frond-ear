@@ -97,7 +97,11 @@ import {
   type AccountSwapDriver,
   type SwapEar,
 } from "./account-swap.ts";
-import { QuotaAlert } from "./quota-alert.ts";
+import {
+  QuotaAlert,
+  quotaAlertNotice,
+  type QuotaAlertTold,
+} from "./quota-alert.ts";
 import {
   postWebhook,
   readWebhookUrl,
@@ -331,6 +335,11 @@ export interface DaemonOptions {
    * default; tests pass a fake. Only ever called by `postWebhook`, with the URL from that file.
    */
   quotaWebhookFetch?: QuotaFetch;
+  /**
+   * Whether the daemon runs with `--dry-run` (no Discord connection): quota alerts then go to
+   * each ear's attached session, not the room (#256). Default false.
+   */
+  dryRun?: boolean;
   /**
    * The account swap (#181), for tests only: cli.ts never passes it. Given the deps the daemon
    * built (real files, processes, tmux, rez reader), it returns what the daemon drives; by
@@ -1148,6 +1157,11 @@ export class Daemon {
       // Only the configured mention ids may ping, never anything the line itself names.
       post: (ear, chatId, text, mentions) =>
         this.postQuotaLine(ear, chatId, text, mentions),
+      // Without Discord, or when the ear asks for it, the line goes to the session (#256).
+      toSession: (ear) =>
+        this.options.dryRun === true ||
+        this.config.ears[ear]?.quotaAlert.deliver === "session",
+      tell: (ear, told) => this.tellQuota(ear, told),
       load: (ear) => this.store.runtimeState(`quota_alert.${ear}`),
       save: (ear, value) =>
         this.store.setRuntimeState(`quota_alert.${ear}`, value),
@@ -3087,6 +3101,8 @@ export class Daemon {
     this.touchHolder(ear, client);
     this.deliverWakes(ear, { all: true, held: true });
     this.releaseArmed(ear);
+    // A quota line held while no session held the ear (#256).
+    this.quotaAlert.release(ear);
     this.tick();
     this.armWakes();
   }
@@ -3309,9 +3325,12 @@ export class Daemon {
     // Accepted: a release of the holder's own session may name its Claude (#238 item 4).
     this.learnClaudePid(client, sessionId, message.hostPid);
     this.store.clearRuntimeState(`letters.armed.${ear}`);
+    const letters = this.deliverLetters(ear, client, source);
+    // A quota line still held (#256), as the letters are.
+    this.quotaAlert.release(ear);
     return {
       ok: true,
-      text: `${this.deliverLetters(ear, client, source)}${this.owedNote(ear, sessionId)}`,
+      text: `${letters}${this.owedNote(ear, sessionId)}`,
     };
   }
 
@@ -8844,6 +8863,26 @@ export class Daemon {
       }
       return true;
     };
+  }
+
+  /**
+   * A quota alert's line to the ear's attached session (#256), as a kind="quota" event: pushed
+   * like any frond-ear notice (to the session and its taps), or kept for inbox where the
+   * session's own silence or a pull target holds notices (#191, #177 X0). False when no session
+   * holds the ear: the quota alert keeps the line and tells it at the next attach or release.
+   */
+  private tellQuota(ear: string, told: QuotaAlertTold): boolean {
+    // No session holds the ear: nobody to tell, and nobody to hold a notice for (🪨 on #257).
+    // `notify` would put it in inbox for a pull target or under a standing silence and call it
+    // taken, so the quota alert's own held line would be spent with no session told. It stays
+    // held there instead, and the next holder's attach or release tells it, through that
+    // holder's silence or pull target, held for that session.
+    if (!this.attached.has(ear)) return false;
+    const taken = this.notify(ear, quotaAlertNotice(ear, told), (notice) =>
+      this.pushNotice(ear, notice),
+    );
+    if (taken) this.store.increment(`quota_alerts_session.${ear}`);
+    return taken;
   }
 
   /**

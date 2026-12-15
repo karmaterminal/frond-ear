@@ -417,6 +417,7 @@ test("config: the shipped example and a config with every setting at every depth
           mentions: { near: [PRINCIPAL], exhausted: [PRINCIPAL] },
           repeatExhaustedMinutes: 30,
           webhookUrlFile: "/srv/scribe/quota-webhook",
+          deliver: "session",
         },
         accounts: [
           {

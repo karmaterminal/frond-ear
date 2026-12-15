@@ -315,7 +315,16 @@ session, because a push there starts a turn (`pressure.warnings: "none"`).
   of it) and posts only when it is the alert's chat; the URL file is judged at its resolved path.
   The webhook's write goes through `RoomPermit.deliver`, so its egress row is `sent` (with the
   message id), `error` (stopped by a check, or a 4xx/5xx), or `unconfirmed` (handed to fetch,
-  no answer), like the bot's own unanswered writes.
+  no answer), like the bot's own unanswered writes. Under a dry-run daemon, or with
+  `deliver: "session"` (#256), the same line goes instead to the ear's attached session as a
+  `kind="quota"` notice (`tell`, through the daemon's `notify`/`pushNotice`, so a session's
+  silence or a pull target keeps it for `inbox`). With no session attached `tell` returns false
+  before `notify`, which would otherwise put it in `inbox` for nobody, so it stays in the
+  state's `pending`, marked `held`, and `QuotaAlert.release` tells it from the attach and the
+  accepted SessionStart release, only while the config still names the seat directory and chat
+  it was read for (the pending records its `claudeConfigDir`; one without it is dropped). A held
+  line was certainly not delivered, so unlike an unconfirmed room post it never calls for a
+  `back`, and dropping it is safe: the next read says it again if it is still true.
 
 - **Account flip, dry run** (off by default, `ears.<ear>.accounts` + `accountFlip`, #181).
   `AccountFlip` (`src/account-flip.ts`) runs inside each quota alert read (`afterRead`). When the
