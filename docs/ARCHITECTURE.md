@@ -321,8 +321,10 @@ session, because a push there starts a turn (`pressure.warnings: "none"`).
   silence or a pull target keeps it for `inbox`). With no session attached `tell` returns false
   before `notify`, which would otherwise put it in `inbox` for nobody, so it stays in the
   state's `pending`, marked `held`, and `QuotaAlert.release` tells it from the attach and the
-  accepted SessionStart release; a held line was certainly not delivered, so unlike an
-  unconfirmed room post it never calls for a `back`.
+  accepted SessionStart release, only while the config still names the seat directory and chat
+  it was read for (the pending records its `claudeConfigDir`; one without it is dropped). A held
+  line was certainly not delivered, so unlike an unconfirmed room post it never calls for a
+  `back`, and dropping it is safe: the next read says it again if it is still true.
 
 - **Account flip, dry run** (off by default, `ears.<ear>.accounts` + `accountFlip`, #181).
   `AccountFlip` (`src/account-flip.ts`) runs inside each quota alert read (`afterRead`). When the

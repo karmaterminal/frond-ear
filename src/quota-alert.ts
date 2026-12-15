@@ -298,6 +298,12 @@ export interface QuotaAlertPending {
    * delivered, so unlike an unconfirmed room post it never calls for a `back`.
    */
   held?: number;
+  /**
+   * For the session (#256, 🌫 on #257): the seat directory of the reading the line was written
+   * from. A held line is told only while the config still names this directory (and its chat);
+   * one without it can't be shown to be the current seat's, so it is dropped, never told.
+   */
+  claudeConfigDir?: string;
 }
 
 const FRESH: QuotaAlertState = {
@@ -395,6 +401,10 @@ function parsePending(v: unknown): QuotaAlertState["pending"] {
       : undefined;
   const held =
     typeof p.held === "number" && Number.isFinite(p.held) ? p.held : undefined;
+  const source =
+    typeof p.claudeConfigDir === "string" && p.claudeConfigDir !== ""
+      ? p.claudeConfigDir
+      : undefined;
   const mentions = Array.isArray(p.mentions)
     ? p.mentions.filter(
         (id): id is string => typeof id === "string" && USER_ID.test(id),
@@ -407,6 +417,7 @@ function parsePending(v: unknown): QuotaAlertState["pending"] {
     ...(repeat !== undefined ? { repeat } : {}),
     ...(mentions.length > 0 ? { mentions } : {}),
     ...(held !== undefined ? { held } : {}),
+    ...(source !== undefined ? { claudeConfigDir: source } : {}),
   };
 }
 
@@ -675,13 +686,43 @@ export class QuotaAlert {
       return;
     }
     const state = this.state(ear);
-    if (
-      state.pending?.held === undefined ||
-      state.pending.chatId !== this.deps.config(ear)?.chatId
-    ) {
+    if (state.pending?.held === undefined) return;
+    if (this.dropStaleHeld(ear, state, this.deps.config(ear))) {
+      this.save(ear, state);
       return;
     }
     if (this.tellPending(ear, state)) this.save(ear, state);
+  }
+
+  /**
+   * Drops a line held for the session (#256) whose source is not the one configured now (🌫 on
+   * #257): another seat directory, another chat, or none recorded (a record written before the
+   * source was kept: it can't be shown to be this seat's, and dropping costs nothing, since the
+   * next read says it again if it is still true). Never told: the session never heard it, so
+   * nothing it heard is untrue. An unconfirmed room post is not held and is never touched here.
+   * True when one was dropped.
+   */
+  private dropStaleHeld(
+    ear: string,
+    state: QuotaAlertState,
+    config: QuotaAlertConfig | undefined,
+  ): boolean {
+    const pending = state.pending;
+    if (
+      pending?.held === undefined ||
+      (pending.claudeConfigDir !== undefined &&
+        pending.claudeConfigDir === config?.claudeConfigDir &&
+        pending.chatId === config?.chatId)
+    ) {
+      return false;
+    }
+    state.pending = null;
+    this.deps.log("info", "quota_alert.held_dropped", {
+      ear,
+      level: pending.post,
+      reason: "source_changed",
+    });
+    return true;
   }
 
   /** Every read in flight, settled: for tests. */
@@ -889,6 +930,9 @@ export class QuotaAlert {
     }
     state.claudeConfigDir = dir;
     state.chatId = chatId;
+    // A line held for the session from another seat or chat, or of no recorded seat, is not
+    // this reading's to keep or tell (🌫 on #257); an unconfirmed room post is kept as above.
+    this.dropStaleHeld(ear, state, now);
     let decision = quotaAlertDecide(state, reading.level);
     // An unconfirmed alert may have been posted: if what the room may have heard now calls
     // for a line (exhausted, then back), say it, rather than staying quiet. A line held for the
@@ -957,6 +1001,7 @@ export class QuotaAlert {
         }),
         ...(repeat !== undefined ? { repeat } : {}),
         ...(held !== undefined ? { held } : {}),
+        claudeConfigDir: dir,
       };
       this.tellPending(ear, state);
     } else {

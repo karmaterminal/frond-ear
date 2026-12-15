@@ -78,10 +78,18 @@ const usage = (weekly: number, fiveHour: number) => ({
 
 class FakeUsage {
   public calls = 0;
-  public next: object = usage(10, 5);
+  /** A body, or an HTTP status to answer with instead. */
+  public next: object | number = usage(10, 5);
+  /** While set, a read waits for it, so a test can hold one out. */
+  public gate: Promise<void> | undefined;
   public readonly impl: QuotaFetch = async () => {
     this.calls += 1;
-    return new Response(JSON.stringify(this.next), { status: 200 });
+    const gate = this.gate;
+    if (gate) await gate;
+    const next = this.next;
+    return typeof next === "number"
+      ? new Response("{}", { status: next })
+      : new Response(JSON.stringify(next), { status: 200 });
   };
 }
 
@@ -508,6 +516,159 @@ test("control: with a session attached under a silence, the line goes to inbox a
   } finally {
     h.dispose();
   }
+});
+
+// ---- a held line's source (🌫 on #257) ----------------------------------------------------
+
+/**
+ * Seat A's exhausted line held with no session; A's next read held out while the config is
+ * reloaded onto `next` (same chat), a session attaches, then A's read lands (`landed`).
+ */
+async function heldThenReload(
+  h: Harness,
+  api: FakeUsage,
+  next: unknown,
+  landed: object | number,
+): Promise<Shim> {
+  await poll(h, 0);
+  api.next = usage(100, 100);
+  await poll(h, POLL);
+  assert.equal((quotaView(h).held as { level: string }).level, "exhausted");
+  let open!: () => void;
+  api.gate = new Promise<void>((resolve) => (open = resolve));
+  h.timers.advance(FAST); // A's read is out
+  await flush();
+  h.daemon.reloadConfig(config(next));
+  const shim = h.attach("scribe", { sessionId: SESSION });
+  assert.equal(quotaEvents(shim).length, 0, "release waits for the read out");
+  api.next = landed;
+  api.gate = undefined;
+  open();
+  await alert(h).settled();
+  await flush();
+  return shim;
+}
+
+test("🌫 #257: a line held from seat A is dropped, never told, when the ear was reloaded onto seat B (same chat) while A's read was out", async () => {
+  const api = new FakeUsage();
+  const a = seatDir();
+  const b = seatDir();
+  const h = harness(config(on(a)), {
+    now: NOW,
+    quotaFetch: api.impl,
+    dryRun: true,
+  });
+  try {
+    const shim = await heldThenReload(h, api, on(b), usage(3, 0));
+    assert.equal(quotaEvents(shim).length, 0, "A's line is not B's to tell");
+    assert.equal(Object.hasOwn(quotaView(h), "held"), false, "held cleared");
+    // B's own first read, at once after A's was discarded: B is healthy.
+    await poll(h, 0);
+    await poll(h, POLL);
+    assert.equal(quotaEvents(shim).length, 0, "nor a back from healthy B");
+    assert.equal(quotaView(h).lastPostedLevel, null);
+    assert.ok(h.logs.some((line) => line.includes("quota_alert.held_dropped")));
+  } finally {
+    h.dispose();
+  }
+});
+
+test("control: across a reload that keeps the seat and chat, a held line is still told once", async () => {
+  const api = new FakeUsage();
+  const dir = seatDir();
+  const h = harness(config(on(dir)), {
+    now: NOW,
+    quotaFetch: api.impl,
+    dryRun: true,
+  });
+  try {
+    // The read that lands is unknown: it neither tells nor drops the held line, so only the
+    // release after it can tell it.
+    const shim = await heldThenReload(
+      h,
+      api,
+      on(dir, { repeatExhaustedMinutes: 30 }),
+      503,
+    );
+    const events = quotaEvents(shim);
+    assert.equal(events.length, 1, "told once, by the deferred release");
+    assert.equal(events[0]!.meta.level, "exhausted");
+    assert.equal(
+      events[0]!.meta.held_since,
+      new Date(NOW + POLL).toISOString(),
+    );
+    assert.equal(Object.hasOwn(quotaView(h), "held"), false);
+    assert.equal(quotaView(h).lastPostedLevel, "exhausted");
+    await poll(h, FAST);
+    assert.equal(quotaEvents(shim).length, 1, "not again");
+  } finally {
+    h.dispose();
+  }
+});
+
+test("a held line stored without its seat (a record from before the seat was kept) is dropped at release, and the next read says it again if still true", async () => {
+  // Conservative way: drop, not tell. Without a seat the line can't be shown to be the one
+  // configured now, and telling another seat's level is the harm; dropping costs at most a
+  // read's delay, since lastPostedLevel says the session was never told and the next read that
+  // still finds the level tells it afresh.
+  const clock = new FakeClock(NOW);
+  const timers = new FakeTimers(clock);
+  const saved = new Map<string, string>([
+    [
+      "seat",
+      JSON.stringify({
+        level: "exhausted",
+        lastReadAt: NOW - FAST,
+        lastKnown: "exhausted",
+        claudeConfigDir: "/seat",
+        chatId: CHANNEL,
+        pending: {
+          post: "exhausted",
+          chatId: CHANNEL,
+          text: "seat quota exhausted: weekly 100% (read 02:56Z)",
+          held: NOW - FAST,
+        },
+      }),
+    ],
+  ]);
+  const told: QuotaAlertTold[] = [];
+  const component = new QuotaAlert({
+    clock,
+    timers,
+    ears: () => ["seat"],
+    config: () => ({
+      enabled: true,
+      chatId: CHANNEL,
+      claudeConfigDir: "/seat",
+    }),
+    read: async () => ({ level: "exhausted", weeklyPercent: 100 }),
+    post: async () => {
+      throw new Error("never the room");
+    },
+    toSession: () => true,
+    tell: (_ear, line) => {
+      told.push(line);
+      return true;
+    },
+    load: (ear) => saved.get(ear),
+    save: (ear, value) => saved.set(ear, value),
+    log: () => {},
+  });
+  assert.deepEqual(
+    (component.view("seat") as { held?: unknown }).held,
+    { level: "exhausted", since: NOW - FAST },
+    "the old record parses",
+  );
+  component.release("seat");
+  assert.equal(told.length, 0, "dropped, not told");
+  assert.match(saved.get("seat") ?? "", /"pending":null/u);
+  component.start();
+  timers.advance(0);
+  await component.settled();
+  assert.equal(told.length, 1, "the next read tells it afresh");
+  assert.equal(told[0]!.post, "exhausted");
+  assert.equal(told[0]!.heldSince, undefined);
+  component.shutdown();
 });
 
 // ---- the room, unchanged -----------------------------------------------------------------

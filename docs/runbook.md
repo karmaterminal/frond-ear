@@ -1475,7 +1475,10 @@ instead, as a frond-ear event (#256):
   target may then put it in its `inbox`. Only the latest change is held, not a backlog: `near`
   then `exhausted` while nobody is attached tells `exhausted` once. A reading that makes it untrue drops it
   (`quota_alert.held_dropped`): a seat back to `ok` before anyone attached is told nothing, since
-  it was never told `near`. A restart keeps what is held.
+  it was never told `near`. So does a config change that points the ear at another
+  `claudeConfigDir` or `chatId`: a held line is told only while the config still names the seat
+  and chat it was read for, even if the change lands while a read is out. A restart keeps what is
+  held.
 - `ear_status` shows `delivery: "session"`, `lastSessionDeliveryAt` (when a line last reached the
   session, or null), and `held: { level, since }` while one waits. The log says
   `quota_alert.told`, or `quota_alert.held` when no session took it.
