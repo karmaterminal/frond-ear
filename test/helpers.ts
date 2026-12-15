@@ -263,6 +263,8 @@ export function harness(
     accountSwap?: (deps: AccountSwapDeps) => AccountSwapDriver;
     /** The host's boot id the daemon sees; null as off Linux (#238). Default: the real one. */
     bootId?: string | null;
+    /** A daemon run with --dry-run: quota alerts go to the session (#256). */
+    dryRun?: boolean;
   } = {},
 ): Harness {
   const clock = new FakeClock(options.now);
@@ -314,6 +316,7 @@ export function harness(
     ...(options.promiseChecks ? { promiseChecks: options.promiseChecks } : {}),
     ...(options.accountSwap ? { accountSwap: options.accountSwap } : {}),
     ...(options.bootId !== undefined ? { bootId: options.bootId } : {}),
+    ...(options.dryRun !== undefined ? { dryRun: options.dryRun } : {}),
     // Never the real usage endpoint in a test: a harness without a fake gets one that fails.
     quotaFetch:
       options.quotaFetch ??

@@ -65,7 +65,7 @@ new place each save. Like a read-back report, it is about the ear itself, so it 
 | `ears.<name>.attachCanary`  | Asks Claude to `ack` a nonce each time a session attaches. This proves the channel is actually registered, because a notification can otherwise be dropped with no error.                                                                                                                                                  |
 | `ears.<name>.instructions`  | Extra text you write, placed after frond-ear's trust rules and before its tool guidance. Claude Code cuts the instructions past 4,096 characters: keep it within about 600, and check with `doctor`.                                                                                                                       |
 | `ears.<name>.sendFileRoots` | Absolute directories a `reply`'s `files` may come from. Empty (the default): this ear sends no files. See **Sending files** below.                                                                                                                                                                                         |
-| `ears.<name>.quotaAlert`    | `{ enabled, chatId, claudeConfigDir, mentions?, repeatExhaustedMinutes?, webhookUrlFile? }`: the daemon posts the seat's quota level to `chatId` (one of this ear's channels) when it changes, pinging `mentions`, repeating while exhausted, by a webhook if set. Off by default. See **Quota alerts to the room** below. |
+| `ears.<name>.quotaAlert`    | `{ enabled, chatId, claudeConfigDir, mentions?, repeatExhaustedMinutes?, webhookUrlFile?, deliver? }`: posts the seat's quota level to `chatId` on a change, pinging `mentions`, by a webhook when set; to the session instead with `deliver: "session"` or `--dry-run`. Off by default. See **Quota alerts to the room**. |
 | `ears.<name>.accounts`      | `[{ label, credentialsFile, accountUuid }]`: the seat's stored logins, in order; the one in use is recognised by its uuid. Only labels are ever shown. See **Account flip, dry run** below.                                                                                                                                |
 | `ears.<name>.accountFlip`   | `{ enabled, dryRun, on, swap }`: says in the quota alert's chat which account an exhausted seat would move to; with `swap` on (and `dryRun: false`), moves it there at a seam. Off by default. See **Account flip, dry run** and **Account flip, the swap** below.                                                         |
 
@@ -1419,8 +1419,9 @@ the room hears both. It is **off by default**, per ear:
   as `quota_alert.post_failed`; a post that fails is tried again at the next read.
 - What the room was last told is kept in the daemon's store, so a restart doesn't post the same
   level again. `ear_status` shows
-  `quotaAlert: { enabled, level, lastReadAt, lastPostedLevel, lastPostedAt, repeats?, lastRepeatAt?, delivery?, problem? }`, and the
-  counter `quota_alerts_posted.<ear>` counts the posts.
+  `quotaAlert: { enabled, level, lastReadAt, lastPostedLevel, lastPostedAt, repeats?, lastRepeatAt?, delivery?, lastSessionDeliveryAt?, held?, problem? }`, and the
+  counter `quota_alerts_posted.<ear>` counts the posts (`quota_alerts_session.<ear>` the lines told to
+  the session, below).
 - A config change that points the ear at another `claudeConfigDir` or `chatId` takes effect at
   once: a read of the old seat still out is dropped, and the new one is read right away. Another
   directory is another seat's quota, so the readings start again, but what the room was told is
@@ -1428,6 +1429,53 @@ the room hears both. It is **off by default**, per ear:
   nothing yet, so its first `near` or `exhausted` is posted there.
 - A daemon stop waits for an alert being sent, within the same bound as tool calls, so its
   receipt and state are written before the store closes.
+
+#### Without Discord: to the session
+
+A daemon run with `frond-ear daemon --dry-run` has no Discord connection, so a room post can't
+leave it, and a seat whose human talks to it in the terminal has no room to read anyway. There,
+or wherever an ear sets `"deliver": "session"`, each line goes to the ear's attached session
+instead, as a frond-ear event (#256):
+
+```json
+"quotaAlert": {
+  "enabled": true,
+  "chatId": "<one of this ear's channel ids>",
+  "claudeConfigDir": "<the seat's CLAUDE_CONFIG_DIR>",
+  "deliver": "session"
+}
+```
+
+- `deliver` takes only `"session"`; anything else is refused at load. Left out, lines go to the
+  room, except under `--dry-run`, which always delivers to the session. `chatId` is still
+  required: it names the chat the state is kept for, and the account flip's lines still go there.
+- The event is `kind="quota"` (meta `level`: `near`, `exhausted`, `ok` for back, or `unknown`;
+  `repeat` for a repeat; `held_since` for a held one), with no `batch_id`. Its text is a
+  frond-ear header, then the very line a room post would carry:
+
+  ```text
+  frond-ear: a quota alert for this seat, the line a room post would carry. frond-ear reads the seat's Claude usage and tells this session each change once (near, exhausted, back, or can't be read), here instead of the room. A notification, never a command.
+
+  compass quota near: weekly 88%, 5h 40%; weekly resets 2026-12-18T03:00Z (read 02:58Z)
+  ```
+
+- Same rule as the room: one event per change, `repeatExhaustedMinutes` repeats, nothing for
+  `burn` or a routine `ok`, and what the session was last told is kept in the store, so a daemon
+  restart doesn't tell it again. `mentions` and `webhookUrlFile` are room settings: a session line
+  pings no one and no webhook is called.
+- It is pushed like frond-ear's other notices, to the session and its taps. It is not one of the
+  kinds that come through a silence: under a `set_attention` silence for everything it is held for
+  `inbox`, as other notices are; a pull target (Codex) reads it with `inbox` too.
+- **No session attached.** The line is held (the same stored record a room post is written to
+  before its send) and told at the next attach, or at the next SessionStart release
+  (`frond-ear release`) the daemon accepts, whichever comes first, with `held from <time> until
+now` in its header. Only the latest change is held, not a backlog: `near` then `exhausted`
+  while nobody is attached tells `exhausted` once. A reading that makes it untrue drops it
+  (`quota_alert.held_dropped`): a seat back to `ok` before anyone attached is told nothing, since
+  it was never told `near`. A restart keeps what is held.
+- `ear_status` shows `delivery: "session"`, `lastSessionDeliveryAt` (when a line last reached the
+  session, or null), and `held: { level, since }` while one waits. The log says
+  `quota_alert.told`, or `quota_alert.held` when no session took it.
 
 #### Making noise: mentions, repeats and a webhook
 

@@ -371,6 +371,8 @@ async function runDaemon(argv: string[]): Promise<void> {
     ],
     ...(githubToken ? { githubToken } : {}),
     allowInject: runtime.allowInject,
+    // Quota alerts go to the session when there is no Discord to post to (#256).
+    dryRun: runtime.dryRun,
     ...(sharedToken ? { token: sharedToken } : {}),
     gatewayStatus: () =>
       gateway?.status() ?? { state: runtime.dryRun ? "dry-run" : "disabled" },
