@@ -8872,6 +8872,12 @@ export class Daemon {
    * holds the ear: the quota alert keeps the line and tells it at the next attach or release.
    */
   private tellQuota(ear: string, told: QuotaAlertTold): boolean {
+    // No session holds the ear: nobody to tell, and nobody to hold a notice for (🪨 on #257).
+    // `notify` would put it in inbox for a pull target or under a standing silence and call it
+    // taken, so the quota alert's own held line would be spent with no session told. It stays
+    // held there instead, and the next holder's attach or release tells it, through that
+    // holder's silence or pull target, held for that session.
+    if (!this.attached.has(ear)) return false;
     const taken = this.notify(ear, quotaAlertNotice(ear, told), (notice) =>
       this.pushNotice(ear, notice),
     );

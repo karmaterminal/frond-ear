@@ -318,7 +318,8 @@ session, because a push there starts a turn (`pressure.warnings: "none"`).
   no answer), like the bot's own unanswered writes. Under a dry-run daemon, or with
   `deliver: "session"` (#256), the same line goes instead to the ear's attached session as a
   `kind="quota"` notice (`tell`, through the daemon's `notify`/`pushNotice`, so a session's
-  silence or a pull target keeps it for `inbox`). With no session attached it stays in the
+  silence or a pull target keeps it for `inbox`). With no session attached `tell` returns false
+  before `notify`, which would otherwise put it in `inbox` for nobody, so it stays in the
   state's `pending`, marked `held`, and `QuotaAlert.release` tells it from the attach and the
   accepted SessionStart release; a held line was certainly not delivered, so unlike an
   unconfirmed room post it never calls for a `back`.

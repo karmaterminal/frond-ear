@@ -44,11 +44,14 @@ function seatDir(): string {
   return dir;
 }
 
-const config = (quotaAlert?: unknown) =>
+const config = (
+  quotaAlert?: unknown,
+  target: "claude-channel" | "codex" = "claude-channel",
+) =>
   testConfig({
     ears: {
       scribe: {
-        target: "claude-channel",
+        target,
         dms: true,
         attachCanary: false,
         channels: {
@@ -379,6 +382,129 @@ test("a line no session took is told at the SessionStart release", async () => {
       ["exhausted"],
     );
     assert.equal(Object.hasOwn(quotaView(h), "held"), false);
+  } finally {
+    h.dispose();
+  }
+});
+
+// ---- no session: a pull target or a standing silence still waits for one (🪨 on #257) ----
+
+/** frond-ear's held notices for the ear, as ear_status lists them (kinds only). */
+function heldKinds(h: Harness): string[] {
+  const status = h.daemon.earStatus("scribe") as {
+    ears: Array<{ heldNotices: Array<{ kind: string }> }>;
+  };
+  return status.ears[0]!.heldNotices.map((notice) => notice.kind);
+}
+
+/**
+ * The unattached case for an ear whose notices go to inbox (a pull target, or a silence for
+ * everything): the change stays held in the quota record while no session holds the ear, then
+ * lands in inbox once, for the session that attaches, and not again after a restart.
+ */
+async function heldUntilASessionHolds(
+  target: "claude-channel" | "codex",
+  before: (h: Harness) => Promise<void>,
+): Promise<void> {
+  const dir = seatDir();
+  const db = dbPath();
+  const api = new FakeUsage();
+  const first = harness(config(on(dir), target), {
+    now: NOW,
+    path: db,
+    quotaFetch: api.impl,
+    dryRun: true,
+  });
+  try {
+    await before(first);
+    await poll(first, 0);
+    api.next = usage(100, 100);
+    await poll(first, POLL);
+    assert.deepEqual(quotaView(first).held, {
+      level: "exhausted",
+      since: NOW + POLL,
+    });
+    assert.equal(quotaView(first).lastPostedLevel, null, "nobody told yet");
+    assert.deepEqual(
+      heldKinds(first),
+      [],
+      "not in inbox: no session to hold it for",
+    );
+    assert.equal(
+      first.store.counters()["quota_alerts_session.scribe"],
+      undefined,
+    );
+
+    const shim = first.attach("scribe", { sessionId: SESSION });
+    assert.equal(quotaEvents(shim).length, 0, "kept for inbox, not pushed");
+    assert.deepEqual(heldKinds(first), ["quota"], "in inbox once");
+    assert.equal(Object.hasOwn(quotaView(first), "held"), false);
+    assert.equal(quotaView(first).lastPostedLevel, "exhausted", "told");
+    await poll(first, FAST);
+    assert.deepEqual(heldKinds(first), ["quota"], "the next read adds nothing");
+  } finally {
+    first.dispose();
+  }
+  const second = harness(config(on(dir), target), {
+    now: NOW + POLL + 2 * FAST,
+    path: db,
+    quotaFetch: api.impl,
+    dryRun: true,
+  });
+  try {
+    const shim = second.attach("scribe", { sessionId: SESSION });
+    await poll(second, 0);
+    assert.deepEqual(
+      heldKinds(second),
+      ["quota"],
+      "not repeated after a restart",
+    );
+    const inbox = await second.call(shim, "inbox", {});
+    assert.equal(inbox.ok, true, inbox.text);
+    assert.equal(inbox.text.match(/kind="quota"/gu)?.length, 1, inbox.text);
+    assert.match(
+      inbox.text,
+      new RegExp(`held for session ${SESSION.slice(0, 8)}`, "u"),
+    );
+    assert.match(inbox.text, /scribe quota exhausted: weekly 100%, 5h 100%/u);
+    assert.deepEqual(heldKinds(second), [], "read once");
+  } finally {
+    second.dispose();
+  }
+}
+
+test("no session, codex pull target: held in the quota record until a session holds the ear, then in its inbox once", async () => {
+  await heldUntilASessionHolds("codex", async () => {});
+});
+
+test("no session, a standing silence for everything: held in the quota record until a session holds the ear, then in its inbox once", async () => {
+  await heldUntilASessionHolds("claude-channel", async (h) => {
+    // A session chooses silence and lets go; the silence stays with the ear.
+    const before = h.attach("scribe", { sessionId: SESSION });
+    const set = await h.call(before, "set_attention", { mode: "silent" });
+    assert.equal(set.ok, true, set.text);
+    before.close();
+  });
+});
+
+test("control: with a session attached under a silence, the line goes to inbox at once", async () => {
+  const api = new FakeUsage();
+  const h = harness(config(on(seatDir())), {
+    now: NOW,
+    quotaFetch: api.impl,
+    dryRun: true,
+  });
+  try {
+    const shim = h.attach("scribe", { sessionId: SESSION });
+    const set = await h.call(shim, "set_attention", { mode: "silent" });
+    assert.equal(set.ok, true, set.text);
+    await poll(h, 0);
+    api.next = usage(90, 10);
+    await poll(h, POLL);
+    assert.equal(quotaEvents(shim).length, 0, "a silence holds it");
+    assert.deepEqual(heldKinds(h), ["quota"]);
+    assert.equal(Object.hasOwn(quotaView(h), "held"), false);
+    assert.equal(quotaView(h).lastPostedLevel, "near");
   } finally {
     h.dispose();
   }

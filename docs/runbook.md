@@ -1465,12 +1465,15 @@ instead, as a frond-ear event (#256):
   pings no one and no webhook is called.
 - It is pushed like frond-ear's other notices, to the session and its taps. It is not one of the
   kinds that come through a silence: under a `set_attention` silence for everything it is held for
-  `inbox`, as other notices are; a pull target (Codex) reads it with `inbox` too.
-- **No session attached.** The line is held (the same stored record a room post is written to
-  before its send) and told at the next attach, or at the next SessionStart release
-  (`frond-ear release`) the daemon accepts, whichever comes first, with `held from <time> until
-now` in its header. Only the latest change is held, not a backlog: `near` then `exhausted`
-  while nobody is attached tells `exhausted` once. A reading that makes it untrue drops it
+  `inbox`, as other notices are; a pull target (Codex) reads it with `inbox` too. Either way only
+  once a session holds the ear: the inbox copy is held for that session.
+- **No session attached.** The line is held in the quota alert's own record (the same stored
+  record a room post is written to before its send), never in `inbox`, even for a pull target or
+  under a standing silence, since there is no session to hold it for. It is told at the next
+  attach, or at the next SessionStart release (`frond-ear release`) the daemon accepts, whichever
+  comes first, with `held from <time> until now` in its header; that session's silence or pull
+  target may then put it in its `inbox`. Only the latest change is held, not a backlog: `near`
+  then `exhausted` while nobody is attached tells `exhausted` once. A reading that makes it untrue drops it
   (`quota_alert.held_dropped`): a seat back to `ok` before anyone attached is told nothing, since
   it was never told `near`. A restart keeps what is held.
 - `ear_status` shows `delivery: "session"`, `lastSessionDeliveryAt` (when a line last reached the
