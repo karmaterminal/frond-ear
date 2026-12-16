@@ -34,7 +34,7 @@
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 
-import { PROMISE_LETTER_IDS } from "./promise-store.ts";
+import { PROMISE_LETTER_IDS, PROMISE_SCHEDULE_IDS } from "./promise-store.ts";
 
 /** The PROV-O Recommendation these terms come from, pinned. */
 export const PROV_RECOMMENDATION =
@@ -161,9 +161,9 @@ export function provDocument(input: ProvInput): Record<string, unknown> {
     })["@id"];
 
   for (const letter of input.letters) {
-    const id = `${base}:letter:${letter.id}`;
+    const id = `_:letter-${letter.id}`;
     const leave = add({
-      "@id": `${id}:leave`,
+      "@id": `${id}-leave`,
       "@type": "prov:Activity",
       "prov:startedAtTime": iso(letter.leftAt),
       "prov:endedAtTime": iso(letter.leftAt),
@@ -176,7 +176,7 @@ export function provDocument(input: ProvInput): Record<string, unknown> {
       derived.push(
         ref(
           add({
-            "@id": `${id}:assumed:${index + 1}`,
+            "@id": `${id}-assumed-${index + 1}`,
             "@type": ["prov:Entity", "frond:Assumption"],
             "prov:value": line,
           })["@id"],
@@ -221,7 +221,7 @@ export function provDocument(input: ProvInput): Record<string, unknown> {
     if (letter.deliveredAt !== null) {
       // The store keeps the latest delivery only; earlier ones are counted, not timed.
       add({
-        "@id": `${id}:delivery`,
+        "@id": `${id}-delivery`,
         "@type": ["prov:Activity", "frond:LetterDelivery"],
         "prov:startedAtTime": iso(letter.deliveredAt),
         "prov:used": ref(id),
@@ -230,7 +230,7 @@ export function provDocument(input: ProvInput): Record<string, unknown> {
     }
     if (letter.ackedAt !== null) {
       add({
-        "@id": `${id}:settle`,
+        "@id": `${id}-settle`,
         "@type": ["prov:Activity", "frond:Settle"],
         "prov:startedAtTime": iso(letter.ackedAt),
         "prov:used": ref(id),
@@ -240,9 +240,9 @@ export function provDocument(input: ProvInput): Record<string, unknown> {
 
   const byId = new Map(input.schedules.map((s) => [s.id, s]));
   for (const schedule of input.schedules) {
-    const id = `${base}:schedule:${schedule.id}`;
+    const id = `_:schedule-${schedule.id}`;
     const set = add({
-      "@id": `${id}:set`,
+      "@id": `${id}-set`,
       "@type": "prov:Activity",
       "prov:startedAtTime": iso(schedule.createdAt),
       "prov:endedAtTime": iso(schedule.createdAt),
@@ -268,10 +268,10 @@ export function provDocument(input: ProvInput): Record<string, unknown> {
   }
   for (const wake of input.wakes) {
     if (!byId.has(wake.scheduleId)) continue;
-    const schedule = `${base}:schedule:${wake.scheduleId}`;
-    const id = `${base}:wake:${wake.id}`;
+    const schedule = `_:schedule-${wake.scheduleId}`;
+    const id = `_:wake-${wake.id}`;
     const fire = add({
-      "@id": `${id}:fire`,
+      "@id": `${id}-fire`,
       "@type": ["prov:Activity", "frond:Firing"],
       "prov:startedAtTime": iso(wake.createdAt),
       "prov:used": ref(schedule),
@@ -290,7 +290,7 @@ export function provDocument(input: ProvInput): Record<string, unknown> {
     });
     if (wake.ackedAt !== null) {
       add({
-        "@id": `${id}:settle`,
+        "@id": `${id}-settle`,
         "@type": ["prov:Activity", "frond:Settle"],
         "prov:startedAtTime": iso(wake.ackedAt),
         "prov:used": ref(id),
@@ -309,13 +309,13 @@ export function provDocument(input: ProvInput): Record<string, unknown> {
         (w.ackedAt === null || w.ackedAt >= delivery.deliveredAt),
     );
     add({
-      "@id": `${base}:push:${part(delivery.nonce)}`,
+      "@id": `_:push-${part(delivery.nonce)}`,
       "@type": ["prov:Activity", "frond:WakePush"],
       "prov:startedAtTime": iso(delivery.deliveredAt),
       "prov:wasAssociatedWith": ref(session(delivery.sessionId)),
       ...(shown.length === 0
         ? {}
-        : { "prov:used": shown.map((w) => ref(`${base}:wake:${w.id}`)) }),
+        : { "prov:used": shown.map((w) => ref(`_:wake-${w.id}`)) }),
     });
   }
 
@@ -345,6 +345,10 @@ export function readProvInput(
     ...args: Array<string | number>
   ): Array<Record<string, unknown>> =>
     database.prepare(sql).all(...args) as Array<Record<string, unknown>>;
+  // A promise's letter and its trigger schedule (with that schedule's wakes and
+  // pushes) belong to the promise, not to this export (docs/prov.md).
+  const promiseFree = (column: string): string =>
+    has("promises") ? ` AND ${column} NOT IN (${PROMISE_SCHEDULE_IDS})` : "";
   const letters = has("letters")
     ? all(
         `SELECT id, session_id AS sessionId, reason, body, assumed, heard, left_at AS leftAt,
@@ -364,7 +368,7 @@ export function readProvInput(
     ? (all(
         `SELECT id, setter, kind, note, created_at AS createdAt, expires_at AS expiresAt, state,
                 ended_at AS endedAt, end_reason AS endReason
-           FROM schedules WHERE ear = ? ORDER BY id`,
+           FROM schedules WHERE ear = ?${promiseFree("id")} ORDER BY id`,
         ear,
       ) as unknown as ProvSchedule[])
     : [];
@@ -372,7 +376,7 @@ export function readProvInput(
     ? (all(
         `SELECT id, schedule_id AS scheduleId, kind, first_due AS firstDue,
                 latest_due AS latestDue, ticks, created_at AS createdAt, acked_at AS ackedAt
-           FROM wakes WHERE ear = ? ORDER BY id`,
+           FROM wakes WHERE ear = ?${promiseFree("schedule_id")} ORDER BY id`,
         ear,
       ) as unknown as ProvWake[])
     : [];
@@ -380,7 +384,8 @@ export function readProvInput(
     ? (all(
         `SELECT nonce, session_id AS sessionId, schedule_id AS scheduleId,
                 delivered_at AS deliveredAt, through_wake_id AS throughWakeId
-           FROM wake_deliveries WHERE ear = ? ORDER BY delivered_at, nonce`,
+           FROM wake_deliveries WHERE ear = ?${promiseFree("schedule_id")}
+           ORDER BY delivered_at, nonce`,
         ear,
       ) as unknown as ProvWakeDelivery[])
     : [];

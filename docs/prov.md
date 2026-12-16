@@ -17,7 +17,18 @@ resolves to this page.
 
 It opens the store read-only and writes no rows (SQLite may still leave `-wal`/`-shm`
 sidecars), works with the daemon running or stopped, and has no network side. It prints
-letter reasons and schedule notes, so it is for the seat's own shell, as the store file is.
+letter reasons, `assumed` lines, schedule notes and session ids, so it is for the seat's own
+shell, as the store file is. Hashing bodies doesn't make it shareable: review it first.
+
+### Identifiers
+
+Only the seat (`urn:frond-ear:<ear>`), its sessions (`…:session:<id>`) and heard references
+(`…:heard:…`) get IRIs. Store rows (letters, schedules, wakes, pushes and their
+activities) are **blank nodes**, local to one document (`_:letter-N`, `_:letter-N-leave`,
+`_:schedule-N`, `_:wake-N`, `_:push-<nonce>`). Row ids are only unique within one store,
+and two stores can serve the same ear name, so a global IRI built from them would merge
+unrelated records when graphs are combined. Merging documents keeps their blank nodes
+apart; joining the same record across two exports needs a stable store identity first.
 
 ## What maps to what
 
@@ -25,13 +36,13 @@ letter reasons and schedule notes, so it is for the seat's own shell, as the sto
 | --------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
 | the seat (ear)                                            | `prov:Agent`                                                                                                                                 |                                                                                             |
 | a session that held the ear                               | `prov:SoftwareAgent`                                                                                                                         | `prov:actedOnBehalfOf` the seat                                                             |
-| leaving a letter                                          | `prov:Activity` (`…:letter:N:leave`)                                                                                                         | `prov:wasAssociatedWith` the session                                                        |
+| leaving a letter                                          | `prov:Activity` (`_:letter-N-leave`)                                                                                                         | `prov:wasAssociatedWith` the session                                                        |
 | a letter                                                  | `prov:Entity`, `frond:Letter`                                                                                                                | `prov:wasGeneratedBy` the leave; `prov:wasAttributedTo` the session; `prov:generatedAtTime` |
 | a line of `assumed`                                       | `prov:Entity`, `frond:Assumption` with `prov:value`                                                                                          | the letter `prov:wasDerivedFrom` it                                                         |
 | a canticle record in `heard`                              | `prov:Entity`, `frond:HeardReference` (`…:heard:station:stream:epoch:seq`, with `frond:station`, `frond:stream`, `frond:epoch`, `frond:seq`) | the letter `prov:wasDerivedFrom` it                                                         |
 | delivering a letter (release after a compaction or start) | `prov:Activity`, `frond:LetterDelivery`                                                                                                      | `prov:used` the letter; `prov:wasAssociatedWith` the seat                                   |
 | settling a letter or wake (ack)                           | `prov:Activity`, `frond:Settle`                                                                                                              | `prov:used` it; **no agent**: the store doesn't record which session acked                  |
-| setting a schedule                                        | `prov:Activity` (`…:schedule:N:set`)                                                                                                         | `prov:wasAssociatedWith` the setter                                                         |
+| setting a schedule                                        | `prov:Activity` (`_:schedule-N-set`)                                                                                                         | `prov:wasAssociatedWith` the setter                                                         |
 | a schedule                                                | `prov:Entity`, `frond:Schedule`                                                                                                              | `prov:wasGeneratedBy` the set; `prov:wasAttributedTo` the setter                            |
 | a schedule firing                                         | `prov:Activity`, `frond:Firing`                                                                                                              | `prov:used` the schedule; `prov:wasAssociatedWith` the seat (the daemon)                    |
 | an occurrence (wake)                                      | `prov:Entity`, `frond:Wake`                                                                                                                  | `prov:wasGeneratedBy` the firing; `prov:wasDerivedFrom` the schedule                        |
@@ -56,7 +67,7 @@ writers against that table, and that no `prov:` term outside the Recommendation 
 - `frond:reason` (a letter's reason) and `frond:note` (a schedule's note) are the "why",
   so they are always included.
 - A letter's body is included as `frond:body` only with `--with-body`. Otherwise it appears
-  only as `frond:bodySha256`, so the export can be shared for its shape.
+  only as `frond:bodySha256`. That keeps the body out; it doesn't make the rest public.
 
 ### frond: terms
 
@@ -78,8 +89,9 @@ writers against that table, and that no `prov:` term outside the Recommendation 
   The canonical source encoding belongs to the canticle interface (#243, #249), and each
   reader's keeping of one source is its own node (project-57#180).
 
-- **Promises.** A letter or schedule that backs a promise belongs to the promise, so it is
-  left out here, as `letters` leaves it out. Promises get their own mapping next.
+- **Promises.** A promise's letter and its trigger schedule belong to the promise, so they
+  are left out here, as `letters` and `schedules` leave them out, and so are the trigger's
+  wakes and pushes. Promises get their own mapping next.
 - **Canticle custody** (`host_returned` → `prince_encountered` → `model_seen`) and the
   board's had / heard / let-go states: the other parts of #249.
 - **Earlier deliveries' times.** The store keeps the latest delivery of a letter; the
