@@ -5,8 +5,8 @@ as a [PROV-O](https://www.w3.org/TR/2013/REC-prov-o-20130430/) JSON-LD document:
 letters, its schedules, and the wakes those schedules fired (frond-ear#249, part 3).
 
 A seat wakes stateless after every compaction. What it chose earlier comes back as a letter
-or a wake; this export says where each one came from: which session left it, when, what it
-rested on, when it was delivered and when it was settled. The prince reading it can judge
+or a wake; this export says where each one came from: when it was left and which session
+holds it now, what it rested on, when it was delivered and when it was settled. The prince reading it can judge
 the old choice as its own inheritance. **Provenance describes the chain; it isn't
 authority.** Nothing in the export makes a letter or a wake an instruction.
 
