@@ -156,6 +156,10 @@ export const PROMISE_SCHEMA = `
 export const PROMISE_LETTER_IDS =
   "SELECT letter_id FROM promises WHERE letter_id IS NOT NULL";
 
+/** SQL: the schedules that trigger a promise, likewise kept out of the letters/wakes exports. */
+export const PROMISE_SCHEDULE_IDS =
+  "SELECT schedule_id FROM promises WHERE schedule_id IS NOT NULL";
+
 export type NewPromise = Omit<
   PromiseRow,
   | "id"

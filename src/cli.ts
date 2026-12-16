@@ -51,6 +51,7 @@ import {
 import { runCoverageValidate } from "./canticle/coverage-validate.ts";
 import { runExposure } from "./canticle/exposure-cli.ts";
 import { runHeldExport } from "./canticle/held-cli.ts";
+import { runProvExport } from "./prov-cli.ts";
 import { identityShape, runHouseExport } from "./canticle/house-cli.ts";
 import { Manifest } from "./canticle/manifest.ts";
 import { runConnectorEcho } from "./connector/echo.ts";
@@ -158,6 +159,10 @@ usage:
                                       print one held canticle record (hold/held tools) as p57#187's
                                       heard-item.v0 JSON; --before-hold (before p57's hold, not the ear's) leaves receipt_observations empty.
                                       Reads the database read-only; prints the record's text; no network side
+  frond-ear prov --ear <name> [--with-body]
+                                      print the ear's letters, schedules and wakes as PROV-O JSON-LD
+                                      (W3C Recommendation 2013-04-30; docs/prov.md): reasons and notes,
+                                      bodies only with --with-body. Reads the database read-only; no network side
   frond-ear house-export --ear <name> [--offline]
                                       print one JSON document an ear's house card renders from (ews-concept-new
                                       frond-house §3.C.1): a reader profile from the ear's config (its tune as
@@ -1402,6 +1407,13 @@ async function main(): Promise<void> {
       return;
     case "held-export":
       process.exitCode = await runHeldExport(rest, {
+        stdout: process.stdout,
+        stderr: process.stderr,
+        env: process.env,
+      });
+      return;
+    case "prov":
+      process.exitCode = await runProvExport(rest, {
         stdout: process.stdout,
         stderr: process.stderr,
         env: process.env,
