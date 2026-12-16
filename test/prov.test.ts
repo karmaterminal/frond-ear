@@ -1,0 +1,432 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import test from "node:test";
+
+import {
+  PROV_NAMESPACE,
+  PROV_RECOMMENDATION,
+  PROV_TIMES,
+  PROV_TYPING,
+  provDocument,
+  readProvInput,
+} from "../src/prov.ts";
+import { runProvExport } from "../src/prov-cli.ts";
+import { EventStore } from "../src/store.ts";
+
+const EAR = "gloss";
+const S1 = "11111111-1111-4111-8111-111111111111";
+const S2 = "22222222-2222-4222-8222-222222222222";
+const HOUR = 3600_000;
+
+// Every PROV-O class and property the 2013 Recommendation defines that this export may
+// use (§4.1 starting-point terms, §4.2 expanded terms). A term outside it is a typo or an
+// invention, not PROV-O.
+const PROV_TERMS = new Set([
+  "prov:Entity",
+  "prov:Activity",
+  "prov:Agent",
+  "prov:SoftwareAgent",
+  "prov:wasGeneratedBy",
+  "prov:used",
+  "prov:wasAttributedTo",
+  "prov:wasAssociatedWith",
+  "prov:actedOnBehalfOf",
+  "prov:wasDerivedFrom",
+  "prov:generatedAtTime",
+  "prov:invalidatedAtTime",
+  "prov:startedAtTime",
+  "prov:endedAtTime",
+  "prov:value",
+]);
+// prov:SoftwareAgent is a subclass of prov:Agent (§4.2).
+const SUPER: Record<string, string> = { "prov:SoftwareAgent": "prov:Agent" };
+
+type Node = Record<string, unknown> & {
+  "@id": string;
+  "@type": string | string[];
+};
+
+/** A store written only by frond-ear's own writers, then the path to it. */
+function populated(directory: string): string {
+  const path = join(directory, "ear.db");
+  const store = new EventStore(path);
+  const letter = (
+    n: number,
+    sessionId: string | null,
+    leftAt: number,
+    assumed: string[],
+  ) =>
+    store.leaveLetter({
+      ear: EAR,
+      sessionId,
+      reason: `reason ${n}`,
+      body: `body ${n}: the private why`,
+      bytes: 20,
+      assumed,
+      heard:
+        n === 1
+          ? [{ station: "silas", stream: "chatter", epoch: 7, seq: "42" }]
+          : [],
+      leftAt,
+      expiresAt: leftAt + 48 * HOUR,
+      releasesAtLeave: 0,
+      copyUnchecked: null,
+    });
+  const first = letter(1, S1, 1_000, ["#1957 head dc8d9e70", "rev 2 live"]);
+  letter(2, S1, 2_000, []);
+  letter(3, null, 3_000, []);
+  store.deliverLetters([first], "nonce-letter-1", 5_000);
+  store.ackLetters(EAR, "nonce-letter-1", 6_000);
+
+  const id = store.wakes.addSchedule({
+    ear: EAR,
+    setter: S1,
+    kind: "at",
+    note: "the 01:50Z landing check",
+    periodMs: null,
+    firstDue: 10_000,
+    nextDue: 10_000,
+    target: null,
+    cursor: null,
+    createdAt: 4_000,
+    expiresAt: 100 * HOUR,
+  });
+  const schedule = store.wakes.schedule(id);
+  assert.ok(schedule);
+  const wakeId = store.wakes.recordOccurrence(
+    schedule,
+    "tick",
+    "{}",
+    { end: "done", reason: "a one-shot" },
+    10_000,
+    () => {},
+  );
+  store.wakes.deliver(
+    {
+      nonce: "nonce-wake-1",
+      ear: EAR,
+      sessionId: S2,
+      scheduleId: id,
+      throughWakeId: wakeId,
+    },
+    11_000,
+  );
+  store.wakes.ack("nonce-wake-1", 12_000);
+
+  // A repeating schedule: its first occurrence is pushed and settled before the second
+  // fires, so the second push shows only what was still owed.
+  const every = store.wakes.addSchedule({
+    ear: EAR,
+    setter: S1,
+    kind: "every",
+    note: "the hourly sweep",
+    periodMs: HOUR,
+    firstDue: 20_000,
+    nextDue: 20_000,
+    target: null,
+    cursor: null,
+    createdAt: 4_000,
+    expiresAt: 100 * HOUR,
+  });
+  const fire = (at: number) => {
+    const current = store.wakes.schedule(every);
+    assert.ok(current);
+    return store.wakes.recordOccurrence(
+      current,
+      "tick",
+      "{}",
+      { next: at + HOUR },
+      at,
+      () => {},
+    );
+  };
+  const a = fire(20_000);
+  store.wakes.deliver(
+    {
+      nonce: "nonce-every-1",
+      ear: EAR,
+      sessionId: S2,
+      scheduleId: every,
+      throughWakeId: a,
+    },
+    21_000,
+  );
+  store.wakes.ack("nonce-every-1", 22_000);
+  const b = fire(30_000);
+  store.wakes.deliver(
+    {
+      nonce: "nonce-every-2",
+      ear: EAR,
+      sessionId: S2,
+      scheduleId: every,
+      throughWakeId: b,
+    },
+    31_000,
+  );
+  store.close();
+  return path;
+}
+
+function read(path: string, now: number, withBody = false) {
+  const database = new DatabaseSync(path, { readOnly: true });
+  try {
+    return provDocument({
+      ear: EAR,
+      now,
+      withBody,
+      ...readProvInput(database, EAR),
+    });
+  } finally {
+    database.close();
+  }
+}
+
+function graph(document: Record<string, unknown>): Map<string, Node> {
+  return new Map(
+    (document["@graph"] as Node[]).map((node) => [node["@id"], node]),
+  );
+}
+
+const types = (node: Node | undefined): string[] =>
+  node === undefined
+    ? []
+    : Array.isArray(node["@type"])
+      ? node["@type"]
+      : [node["@type"]];
+const isA = (node: Node | undefined, cls: string): boolean =>
+  types(node).some((t) => t === cls || SUPER[t] === cls);
+const refs = (value: unknown): string[] =>
+  value === undefined
+    ? []
+    : (Array.isArray(value) ? value : [value]).map(
+        (v) => (v as { "@id": string })["@id"],
+      );
+
+function withStore<T>(work: (path: string) => T): T {
+  const directory = mkdtempSync(join(tmpdir(), "frond-ear-prov-"));
+  try {
+    return work(populated(directory));
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+test("prov: every relation keeps the 2013 Recommendation's domain and range", () => {
+  withStore((path) => {
+    const document = read(path, 7_000);
+    assert.equal(
+      (document["@context"] as Record<string, string>).prov,
+      PROV_NAMESPACE,
+    );
+    assert.equal(PROV_NAMESPACE, "http://www.w3.org/ns/prov#");
+    assert.equal(document["frond:recommendation"], PROV_RECOMMENDATION);
+    const nodes = graph(document);
+    let checked = 0;
+    for (const node of nodes.values()) {
+      for (const t of types(node)) {
+        if (t.startsWith("prov:"))
+          assert.ok(PROV_TERMS.has(t), `${t} is not a PROV-O class`);
+      }
+      for (const [key, value] of Object.entries(node)) {
+        if (!key.startsWith("prov:")) continue;
+        assert.ok(PROV_TERMS.has(key), `${key} is not a PROV-O property`);
+        const typing = PROV_TYPING[key];
+        if (typing !== undefined) {
+          const [domain, range] = typing;
+          assert.ok(
+            isA(node, domain),
+            `${node["@id"]} uses ${key} but is not a ${domain}`,
+          );
+          for (const target of refs(value)) {
+            assert.ok(
+              isA(nodes.get(target), range),
+              `${key} from ${node["@id"]} to ${target}: not a ${range}`,
+            );
+            checked += 1;
+          }
+        } else if (PROV_TIMES[key] !== undefined) {
+          const owner = PROV_TIMES[key];
+          assert.ok(
+            isA(node, owner),
+            `${key} on ${node["@id"]}, not a ${owner}`,
+          );
+          assert.equal((value as { "@type": string })["@type"], "xsd:dateTime");
+        }
+      }
+    }
+    assert.ok(checked >= 15, `only ${checked} typed links checked`);
+  });
+});
+
+test("prov: a letter is generated by its leaving session, derived from what it rested on, and used by its delivery and settling", () => {
+  withStore((path) => {
+    const nodes = graph(read(path, 7_000));
+    const base = `urn:frond-ear:${EAR}`;
+    const letter = nodes.get(`${base}:letter:1`);
+    assert.ok(letter);
+    assert.deepEqual(refs(letter["prov:wasGeneratedBy"]), [
+      `${base}:letter:1:leave`,
+    ]);
+    assert.deepEqual(refs(letter["prov:wasAttributedTo"]), [
+      `${base}:session:${S1}`,
+    ]);
+    assert.deepEqual(
+      refs(nodes.get(`${base}:letter:1:leave`)?.["prov:wasAssociatedWith"]),
+      [`${base}:session:${S1}`],
+    );
+    assert.deepEqual(
+      refs(nodes.get(`${base}:session:${S1}`)?.["prov:actedOnBehalfOf"]),
+      [base],
+    );
+    assert.deepEqual(refs(letter["prov:wasDerivedFrom"]), [
+      `${base}:letter:1:assumed:1`,
+      `${base}:letter:1:assumed:2`,
+      "urn:canticle:silas:chatter:7:42",
+    ]);
+    assert.equal(
+      nodes.get(`${base}:letter:1:assumed:1`)?.["prov:value"],
+      "#1957 head dc8d9e70",
+    );
+    assert.deepEqual(
+      refs(nodes.get(`${base}:letter:1:delivery`)?.["prov:used"]),
+      [`${base}:letter:1`],
+    );
+    const settle = nodes.get(`${base}:letter:1:settle`);
+    assert.deepEqual(refs(settle?.["prov:used"]), [`${base}:letter:1`]);
+    // The store doesn't record which session acked: no agent is invented for it.
+    assert.equal(settle?.["prov:wasAssociatedWith"], undefined);
+    // Undelivered letters have no delivery; a letter left with no session names none.
+    assert.equal(nodes.get(`${base}:letter:2:delivery`), undefined);
+    assert.equal(
+      nodes.get(`${base}:letter:3`)?.["prov:wasAttributedTo"],
+      undefined,
+    );
+    assert.equal(
+      nodes.get(`${base}:letter:3:leave`)?.["prov:wasAssociatedWith"],
+      undefined,
+    );
+  });
+});
+
+test("prov: bodies are hashed unless asked for; reasons are the why and are kept", () => {
+  withStore((path) => {
+    const base = `urn:frond-ear:${EAR}`;
+    const hashed = graph(read(path, 7_000)).get(`${base}:letter:1`);
+    assert.equal(hashed?.["frond:reason"], "reason 1");
+    assert.equal(hashed?.["frond:body"], undefined);
+    assert.equal(
+      hashed?.["frond:bodySha256"],
+      createHash("sha256").update("body 1: the private why").digest("hex"),
+    );
+    assert.ok(!JSON.stringify(read(path, 7_000)).includes("the private why"));
+    assert.equal(
+      graph(read(path, 7_000, true)).get(`${base}:letter:1`)?.["frond:body"],
+      "body 1: the private why",
+    );
+  });
+});
+
+test("prov: expired letters and ended schedules are invalidated, not removed", () => {
+  withStore((path) => {
+    const base = `urn:frond-ear:${EAR}`;
+    const live = graph(read(path, 7_000));
+    assert.equal(
+      live.get(`${base}:letter:1`)?.["prov:invalidatedAtTime"],
+      undefined,
+    );
+    const later = graph(read(path, 1_000 + 48 * HOUR));
+    assert.deepEqual(
+      later.get(`${base}:letter:1`)?.["prov:invalidatedAtTime"],
+      {
+        "@value": new Date(1_000 + 48 * HOUR).toISOString(),
+        "@type": "xsd:dateTime",
+      },
+    );
+    const schedule = live.get(`${base}:schedule:1`);
+    assert.equal(schedule?.["frond:state"], "done");
+    assert.ok(schedule?.["prov:invalidatedAtTime"]);
+    assert.equal(schedule?.["frond:note"], "the 01:50Z landing check");
+  });
+});
+
+test("prov: a wake is generated by a firing that used its schedule, and the push that showed it names the session it went to", () => {
+  withStore((path) => {
+    const base = `urn:frond-ear:${EAR}`;
+    const nodes = graph(read(path, 20_000));
+    const wake = nodes.get(`${base}:wake:1`);
+    assert.ok(wake);
+    assert.deepEqual(
+      refs(
+        nodes.get(refs(wake["prov:wasGeneratedBy"])[0] ?? "")?.["prov:used"],
+      ),
+      [`${base}:schedule:1`],
+    );
+    assert.deepEqual(refs(wake["prov:wasDerivedFrom"]), [`${base}:schedule:1`]);
+    const push = nodes.get(`${base}:push:nonce-wake-1`);
+    assert.deepEqual(refs(push?.["prov:wasAssociatedWith"]), [
+      `${base}:session:${S2}`,
+    ]);
+    assert.deepEqual(refs(push?.["prov:used"]), [`${base}:wake:1`]);
+    assert.deepEqual(refs(nodes.get(`${base}:wake:1:settle`)?.["prov:used"]), [
+      `${base}:wake:1`,
+    ]);
+    // A push shows only what was still owed: the first occurrence, settled before the
+    // second push, is not in it.
+    assert.deepEqual(
+      refs(nodes.get(`${base}:push:nonce-every-1`)?.["prov:used"]),
+      [`${base}:wake:2`],
+    );
+    assert.deepEqual(
+      refs(nodes.get(`${base}:push:nonce-every-2`)?.["prov:used"]),
+      [`${base}:wake:3`],
+    );
+    // The schedule is attributed to its setter, not to the session the push reached.
+    assert.deepEqual(
+      refs(nodes.get(`${base}:schedule:1`)?.["prov:wasAttributedTo"]),
+      [`${base}:session:${S1}`],
+    );
+  });
+});
+
+test("prov: the CLI reads the store read-only and changes no row", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "frond-ear-prov-cli-"));
+  try {
+    const path = populated(directory);
+    const before = createHash("sha256")
+      .update(readFileSync(path))
+      .digest("hex");
+    let out = "";
+    let err = "";
+    const code = await runProvExport(
+      ["--ear", EAR],
+      {
+        stdout: { write: (t: string) => (out += t) },
+        stderr: { write: (t: string) => (err += t) },
+        env: { FROND_EAR_DATABASE: path },
+      },
+      () => 7_000,
+    );
+    assert.equal(code, 0, err);
+    const document = JSON.parse(out) as Record<string, unknown>;
+    assert.ok(graph(document).has(`urn:frond-ear:${EAR}:letter:1`));
+    assert.equal(
+      createHash("sha256").update(readFileSync(path)).digest("hex"),
+      before,
+    );
+    assert.equal(
+      await runProvExport([], {
+        stdout: { write: () => 0 },
+        stderr: { write: (t: string) => (err = t) },
+        env: {},
+      }),
+      1,
+    );
+    assert.match(err, /--ear is required/u);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
