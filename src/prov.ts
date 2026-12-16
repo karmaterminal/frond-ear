@@ -167,9 +167,7 @@ export function provDocument(input: ProvInput): Record<string, unknown> {
       "@type": "prov:Activity",
       "prov:startedAtTime": iso(letter.leftAt),
       "prov:endedAtTime": iso(letter.leftAt),
-      ...(letter.sessionId === null
-        ? {}
-        : { "prov:wasAssociatedWith": ref(session(letter.sessionId)) }),
+      "prov:wasAssociatedWith": ref(seat["@id"]),
     });
     const derived: Array<{ "@id": string }> = [];
     letter.assumed.forEach((line, index) => {
@@ -209,19 +207,22 @@ export function provDocument(input: ProvInput): Record<string, unknown> {
       "frond:bodySha256": sha256(letter.body),
       "prov:generatedAtTime": iso(letter.leftAt),
       "prov:wasGeneratedBy": ref(leave["@id"]),
+      "prov:wasAttributedTo": ref(seat["@id"]),
+      // The store rewrites session_id when a successor inherits the letter, so it names
+      // the current holder, not who left it: a frond: link, never PROV authorship.
       ...(letter.sessionId === null
         ? {}
-        : { "prov:wasAttributedTo": ref(session(letter.sessionId)) }),
+        : { "frond:heldBy": ref(session(letter.sessionId)) }),
       ...(derived.length === 0 ? {} : { "prov:wasDerivedFrom": derived }),
-      ...(letter.expiresAt <= input.now
-        ? { "prov:invalidatedAtTime": iso(letter.expiresAt) }
-        : {}),
+      // Expiry ends deliverability, not the record: a late ack still uses it, so this
+      // is not prov:invalidatedAtTime.
+      "frond:deliverableUntil": iso(letter.expiresAt),
       "frond:deliveries": letter.deliveries,
     });
     if (letter.deliveredAt !== null) {
       // The store keeps the latest delivery only; earlier ones are counted, not timed.
       add({
-        "@id": `${id}-delivery`,
+        "@id": `${id}-delivery-${letter.deliveries}`,
         "@type": ["prov:Activity", "frond:LetterDelivery"],
         "prov:startedAtTime": iso(letter.deliveredAt),
         "prov:used": ref(id),
@@ -246,7 +247,7 @@ export function provDocument(input: ProvInput): Record<string, unknown> {
       "@type": "prov:Activity",
       "prov:startedAtTime": iso(schedule.createdAt),
       "prov:endedAtTime": iso(schedule.createdAt),
-      "prov:wasAssociatedWith": ref(session(schedule.setter)),
+      "prov:wasAssociatedWith": ref(seat["@id"]),
     });
     const ended = schedule.state !== "active" && schedule.endedAt !== null;
     add({
@@ -257,7 +258,9 @@ export function provDocument(input: ProvInput): Record<string, unknown> {
       "frond:state": schedule.state,
       "prov:generatedAtTime": iso(schedule.createdAt),
       "prov:wasGeneratedBy": ref(set["@id"]),
-      "prov:wasAttributedTo": ref(session(schedule.setter)),
+      "prov:wasAttributedTo": ref(seat["@id"]),
+      // setter is rewritten on reownership too: the current holder, not the setter.
+      "frond:heldBy": ref(session(schedule.setter)),
       ...(ended
         ? { "prov:invalidatedAtTime": iso(schedule.endedAt as number) }
         : {}),
@@ -301,13 +304,18 @@ export function provDocument(input: ProvInput): Record<string, unknown> {
     if (!byId.has(delivery.scheduleId)) continue;
     // A push showed every owed occurrence of its schedule up to through_wake_id that
     // existed by then; acked ones before it were not owed, so they are left out.
-    const shown = input.wakes.filter(
+    const candidates = input.wakes.filter(
       (w) =>
         w.scheduleId === delivery.scheduleId &&
         w.id <= delivery.throughWakeId &&
-        w.createdAt <= delivery.deliveredAt &&
-        (w.ackedAt === null || w.ackedAt >= delivery.deliveredAt),
+        w.createdAt <= delivery.deliveredAt,
     );
+    // An ack in the same millisecond as the push could have come before or after it,
+    // and the store keeps no order between them: that one is "may have used", not used.
+    const shown = candidates.filter(
+      (w) => w.ackedAt === null || w.ackedAt > delivery.deliveredAt,
+    );
+    const tied = candidates.filter((w) => w.ackedAt === delivery.deliveredAt);
     add({
       "@id": `_:push-${part(delivery.nonce)}`,
       "@type": ["prov:Activity", "frond:WakePush"],
@@ -316,6 +324,9 @@ export function provDocument(input: ProvInput): Record<string, unknown> {
       ...(shown.length === 0
         ? {}
         : { "prov:used": shown.map((w) => ref(`_:wake-${w.id}`)) }),
+      ...(tied.length === 0
+        ? {}
+        : { "frond:mayHaveUsed": tied.map((w) => ref(`_:wake-${w.id}`)) }),
     });
   }
 
@@ -345,6 +356,23 @@ export function readProvInput(
     ...args: Array<string | number>
   ): Array<Record<string, unknown>> =>
     database.prepare(sql).all(...args) as Array<Record<string, unknown>>;
+  // One read transaction, so every SELECT sees the same snapshot while the daemon writes.
+  database.exec("BEGIN");
+  try {
+    return readAll(has, all, ear);
+  } finally {
+    database.exec("COMMIT");
+  }
+}
+
+function readAll(
+  has: (table: string) => boolean,
+  all: (
+    sql: string,
+    ...args: Array<string | number>
+  ) => Array<Record<string, unknown>>,
+  ear: string,
+): Omit<ProvInput, "ear" | "now" | "withBody"> {
   // A promise's letter and its trigger schedule (with that schedule's wakes and
   // pushes) belong to the promise, not to this export (docs/prov.md).
   const promiseFree = (column: string): string =>

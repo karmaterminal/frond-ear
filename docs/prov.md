@@ -16,7 +16,9 @@ prefix would name different terms). frond-ear's own terms use the `frond:` prefi
 resolves to this page.
 
 It opens the store read-only and writes no rows (SQLite may still leave `-wal`/`-shm`
-sidecars), works with the daemon running or stopped, and has no network side. It prints
+sidecars), works with the daemon running or stopped, and has no network side. It reads
+every table inside one read transaction, so a daemon writing meanwhile can't give it a push
+without the wake it showed. It prints
 letter reasons, `assumed` lines, schedule notes and session ids, so it is for the seat's own
 shell, as the store file is. Hashing bodies doesn't make it shareable: review it first.
 
@@ -32,21 +34,21 @@ apart; joining the same record across two exports needs a stable store identity 
 
 ## What maps to what
 
-| frond-ear                                                 | PROV-O                                                                                                                                       | Links                                                                                       |
-| --------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
-| the seat (ear)                                            | `prov:Agent`                                                                                                                                 |                                                                                             |
-| a session that held the ear                               | `prov:SoftwareAgent`                                                                                                                         | `prov:actedOnBehalfOf` the seat                                                             |
-| leaving a letter                                          | `prov:Activity` (`_:letter-N-leave`)                                                                                                         | `prov:wasAssociatedWith` the session                                                        |
-| a letter                                                  | `prov:Entity`, `frond:Letter`                                                                                                                | `prov:wasGeneratedBy` the leave; `prov:wasAttributedTo` the session; `prov:generatedAtTime` |
-| a line of `assumed`                                       | `prov:Entity`, `frond:Assumption` with `prov:value`                                                                                          | the letter `prov:wasDerivedFrom` it                                                         |
-| a canticle record in `heard`                              | `prov:Entity`, `frond:HeardReference` (`…:heard:station:stream:epoch:seq`, with `frond:station`, `frond:stream`, `frond:epoch`, `frond:seq`) | the letter `prov:wasDerivedFrom` it                                                         |
-| delivering a letter (release after a compaction or start) | `prov:Activity`, `frond:LetterDelivery`                                                                                                      | `prov:used` the letter; `prov:wasAssociatedWith` the seat                                   |
-| settling a letter or wake (ack)                           | `prov:Activity`, `frond:Settle`                                                                                                              | `prov:used` it; **no agent**: the store doesn't record which session acked                  |
-| setting a schedule                                        | `prov:Activity` (`_:schedule-N-set`)                                                                                                         | `prov:wasAssociatedWith` the setter                                                         |
-| a schedule                                                | `prov:Entity`, `frond:Schedule`                                                                                                              | `prov:wasGeneratedBy` the set; `prov:wasAttributedTo` the setter                            |
-| a schedule firing                                         | `prov:Activity`, `frond:Firing`                                                                                                              | `prov:used` the schedule; `prov:wasAssociatedWith` the seat (the daemon)                    |
-| an occurrence (wake)                                      | `prov:Entity`, `frond:Wake`                                                                                                                  | `prov:wasGeneratedBy` the firing; `prov:wasDerivedFrom` the schedule                        |
-| a push of wakes to a session                              | `prov:Activity`, `frond:WakePush`                                                                                                            | `prov:used` each occurrence it showed; `prov:wasAssociatedWith` that session                |
+| frond-ear                                                 | PROV-O                                                                                                                                       | Links                                                                                                                               |
+| --------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| the seat (ear)                                            | `prov:Agent`                                                                                                                                 |                                                                                                                                     |
+| a session that held the ear                               | `prov:SoftwareAgent`                                                                                                                         | `prov:actedOnBehalfOf` the seat                                                                                                     |
+| leaving a letter                                          | `prov:Activity` (`_:letter-N-leave`)                                                                                                         | `prov:wasAssociatedWith` the seat                                                                                                   |
+| a letter                                                  | `prov:Entity`, `frond:Letter`                                                                                                                | `prov:wasGeneratedBy` the leave; `prov:wasAttributedTo` the seat; `frond:heldBy` the session; `prov:generatedAtTime`                |
+| a line of `assumed`                                       | `prov:Entity`, `frond:Assumption` with `prov:value`                                                                                          | the letter `prov:wasDerivedFrom` it                                                                                                 |
+| a canticle record in `heard`                              | `prov:Entity`, `frond:HeardReference` (`…:heard:station:stream:epoch:seq`, with `frond:station`, `frond:stream`, `frond:epoch`, `frond:seq`) | the letter `prov:wasDerivedFrom` it                                                                                                 |
+| delivering a letter (release after a compaction or start) | `prov:Activity`, `frond:LetterDelivery`                                                                                                      | `prov:used` the letter; `prov:wasAssociatedWith` the seat                                                                           |
+| settling a letter or wake (ack)                           | `prov:Activity`, `frond:Settle`                                                                                                              | `prov:used` it; **no agent**: the store doesn't record which session acked                                                          |
+| setting a schedule                                        | `prov:Activity` (`_:schedule-N-set`)                                                                                                         | `prov:wasAssociatedWith` the seat                                                                                                   |
+| a schedule                                                | `prov:Entity`, `frond:Schedule`                                                                                                              | `prov:wasGeneratedBy` the set; `prov:wasAttributedTo` the seat; `frond:heldBy` the setter's session                                 |
+| a schedule firing                                         | `prov:Activity`, `frond:Firing`                                                                                                              | `prov:used` the schedule; `prov:wasAssociatedWith` the seat (the daemon)                                                            |
+| an occurrence (wake)                                      | `prov:Entity`, `frond:Wake`                                                                                                                  | `prov:wasGeneratedBy` the firing; `prov:wasDerivedFrom` the schedule                                                                |
+| a push of wakes to a session                              | `prov:Activity`, `frond:WakePush`                                                                                                            | `prov:used` each occurrence it showed; `frond:mayHaveUsed` one acked in the same millisecond; `prov:wasAssociatedWith` that session |
 
 Each relation keeps the Recommendation's domain and range (§4.1, §4.2): `wasGeneratedBy`
 Entity→Activity, `used` Activity→Entity, `wasAttributedTo` Entity→Agent,
@@ -56,11 +58,29 @@ writers against that table, and that no `prov:` term outside the Recommendation 
 
 ### Ending
 
-- A letter past `expires_at`, and a schedule that ended (`done`, `cancelled`, `expired`,
-  `orphaned`, `failed`), carry `prov:invalidatedAtTime`: they stopped being usable then.
-  The record of them stays in the export while the store keeps the row.
+- A schedule that ended (`done`, `cancelled`, `expired`, `orphaned`, `failed`) carries
+  `prov:invalidatedAtTime`: nothing fires from it after that.
+- A letter's `expires_at` is `frond:deliverableUntil`, not invalidation. Expiry ends its
+  delivery, not the record: an ack after expiry is valid and still uses the letter, and the
+  Recommendation says an invalidated entity is no longer available for use.
 - `prov:invalidatedAtTime` is not used for settling. A settled letter isn't gone; it was
   read. Settling is its own Activity.
+
+### Holders, not authors
+
+The store rewrites a letter's `session_id` and a schedule's `setter` when a successor
+session inherits them (#232, #233), and keeps no earlier value. So the session is the
+current holder (`frond:heldBy`), not who left or set the item. The PROV authorship links
+(`prov:wasAttributedTo`, and `prov:wasAssociatedWith` on the leave and set) name the seat,
+which is always true. Naming the original session needs an immutable issuer in the store
+first. A push's session is fixed when it is written, so pushes keep `prov:wasAssociatedWith`
+that session.
+
+### Same-millisecond acks
+
+A push shows the occurrences still owed when it is written. An ack stamped in the same
+millisecond as the push may have come before or after it, and the store keeps no order
+between them. Such an occurrence is `frond:mayHaveUsed`, never `prov:used`.
 
 ### Text
 
@@ -71,14 +91,17 @@ writers against that table, and that no `prov:` term outside the Recommendation 
 
 ### frond: terms
 
-| Term                                                                 | On               | Meaning                                                                |
-| -------------------------------------------------------------------- | ---------------- | ---------------------------------------------------------------------- |
-| `frond:ear`, `frond:sessionId`                                       | Agents           | the ear's name; the Claude Code / Copilot / Codex session id           |
-| `frond:station`, `frond:stream`, `frond:epoch`, `frond:seq`          | heard references | where a canticle record was heard, as the letter kept it               |
-| `frond:reason`, `frond:body`, `frond:bodySha256`, `frond:deliveries` | letters          | as above; `deliveries` counts pushes (the store times only the latest) |
-| `frond:kind`, `frond:note`, `frond:state`, `frond:endReason`         | schedules        | the schedule's kind, note, state and why it ended                      |
-| `frond:kind`, `frond:ticks`, `frond:firstDue`, `frond:latestDue`     | wakes            | the occurrence's kind and the due ticks it covers                      |
-| `frond:recommendation`, `frond:exportedAt`                           | document         | the pinned Recommendation; when the export was made                    |
+| Term                                                                 | On                 | Meaning                                                                |
+| -------------------------------------------------------------------- | ------------------ | ---------------------------------------------------------------------- |
+| `frond:ear`, `frond:sessionId`                                       | Agents             | the ear's name; the Claude Code / Copilot / Codex session id           |
+| `frond:station`, `frond:stream`, `frond:epoch`, `frond:seq`          | heard references   | where a canticle record was heard, as the letter kept it               |
+| `frond:reason`, `frond:body`, `frond:bodySha256`, `frond:deliveries` | letters            | as above; `deliveries` counts pushes (the store times only the latest) |
+| `frond:deliverableUntil`                                             | letters            | when delivery stops (`expires_at`); not invalidation                   |
+| `frond:heldBy`                                                       | letters, schedules | the session holding it now (rewritten on reownership)                  |
+| `frond:mayHaveUsed`                                                  | pushes             | an occurrence acked in the push's own millisecond                      |
+| `frond:kind`, `frond:note`, `frond:state`, `frond:endReason`         | schedules          | the schedule's kind, note, state and why it ended                      |
+| `frond:kind`, `frond:ticks`, `frond:firstDue`, `frond:latestDue`     | wakes              | the occurrence's kind and the due ticks it covers                      |
+| `frond:recommendation`, `frond:exportedAt`                           | document           | the pinned Recommendation; when the export was made                    |
 
 ## Not in this export (yet)
 
