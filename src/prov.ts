@@ -187,8 +187,16 @@ export function provDocument(input: ProvInput): Record<string, unknown> {
       derived.push(
         ref(
           add({
-            "@id": `urn:canticle:${part(heard.station)}:${part(heard.stream)}:${heard.epoch}:${part(heard.seq)}`,
-            "@type": ["prov:Entity", "frond:CanticleRecord"],
+            // The letter holds a reference as heard, not the record's durable source
+            // identity: binary-canticle binds a station to its full public key and an
+            // item to its digest (RFC-0001 §5), and the letter keeps neither. So the IRI
+            // is this ear's own, and the canticle coordinates ride as plain values.
+            "@id": `${base}:heard:${part(heard.station)}:${part(heard.stream)}:${heard.epoch}:${part(heard.seq)}`,
+            "@type": ["prov:Entity", "frond:HeardReference"],
+            "frond:station": heard.station,
+            "frond:stream": heard.stream,
+            "frond:epoch": heard.epoch,
+            "frond:seq": String(heard.seq),
           })["@id"],
         ),
       );
