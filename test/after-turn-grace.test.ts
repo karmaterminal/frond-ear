@@ -201,6 +201,186 @@ test("grace: through the real pressure hook, a Stop it nudges reports blocksStop
   }
 });
 
+/** A daemon on `path`'s store, its clock at `at`. */
+function reopen(path: string, at: number): H {
+  // The clock starts there: the daemon settles kept Stops as it is constructed.
+  return harness(testConfig(), { path, now: at });
+}
+
+function pendingView(h: H): {
+  count: number;
+  oldestAt: number | null;
+  discardedAtStart: number;
+} {
+  const status = h.daemon.status("scribe") as {
+    ears: Array<{
+      schedules: { pendingStops: ReturnType<typeof pendingView> };
+    }>;
+  };
+  const view = status.ears[0]?.schedules.pendingStops;
+  assert.ok(view);
+  return view;
+}
+
+/**
+ * A Stop kept in its grace, then the daemon goes (`how`), then comes back `downMs` later.
+ * Returns the new daemon, the schedule, and the Stop's time.
+ */
+async function restartInGrace(
+  how: "shutdown" | "crash",
+  downMs: number,
+  setup?: (h: H) => Promise<void>,
+): Promise<{ h2: H; id: number; stopAt: number; cleanup: () => void }> {
+  const h1 = harness();
+  const path = join(h1.directory, "ear.db");
+  const shim = h1.attach("scribe", { sessionId: A });
+  const id = await afterTurn(h1, shim, 0);
+  const stopAt = h1.clock.now();
+  await seam(h1);
+  assert.deepEqual(pendingView(h1), {
+    count: 1,
+    oldestAt: stopAt,
+    discardedAtStart: 0,
+  });
+  h1.timers.advance(GRACE / 4);
+  await setup?.(h1);
+  if (how === "shutdown") {
+    shim.close();
+    await h1.daemon.shutdown();
+  }
+  // A crash: no shutdown at all; the grace timer simply never runs.
+  assert.equal(armedAt(h1, id), null, "nothing armed as the daemon went");
+  const downAt = h1.clock.now();
+  h1.store.close();
+  const h2 = reopen(path, downAt + downMs);
+  return {
+    h2,
+    id,
+    stopAt,
+    cleanup: () => {
+      h2.dispose();
+      rmSync(h1.directory, { recursive: true, force: true });
+    },
+  };
+}
+
+for (const how of ["shutdown", "crash"] as const) {
+  test(`restart (${how}) during a Stop's grace: never armed early; discarded at start as unknown; the next Stop arms`, async () => {
+    const { h2, id, cleanup } = await restartInGrace(how, 30 * SECOND);
+    try {
+      assert.equal(
+        armedAt(h2, id),
+        null,
+        "its grace ran out while down: unknown",
+      );
+      assert.deepEqual(pendingView(h2), {
+        count: 0,
+        oldestAt: null,
+        discardedAtStart: 1,
+      });
+      h2.timers.advance(10 * GRACE);
+      assert.equal(armedAt(h2, id), null);
+      const shim = h2.attach("scribe", { sessionId: A });
+      assert.equal(wakes(shim).length, 0, "nothing pushed");
+      const nextAt = h2.clock.now();
+      await seam(h2);
+      h2.timers.advance(GRACE);
+      assert.equal(armedAt(h2, id), nextAt, "the session's next Stop arms it");
+    } finally {
+      cleanup();
+    }
+  });
+}
+
+test("restart during a Stop's grace, then the pressure hook's continuation: the turn goes on, nothing fires", async () => {
+  // The coordinator's interleaving: seam Stop, a graceful shutdown before the pressure
+  // report, then blocksStop. The shutdown must not arm it; the late continuation then
+  // finds a kept Stop (fast restart) and drops it.
+  const { h2, id, cleanup } = await restartInGrace("shutdown", GRACE / 4);
+  try {
+    assert.equal(
+      pendingView(h2).count,
+      1,
+      "resumed with the rest of its grace",
+    );
+    await continued(h2);
+    h2.timers.advance(10 * GRACE);
+    assert.equal(armedAt(h2, id), null);
+    assert.equal(pendingView(h2).count, 0);
+  } finally {
+    cleanup();
+  }
+});
+
+test("fast restart within the grace: the kept Stop gets the rest of its grace and arms at its own time", async () => {
+  const { h2, id, stopAt, cleanup } = await restartInGrace("crash", GRACE / 4);
+  try {
+    assert.equal(pendingView(h2).count, 1);
+    assert.equal(armedAt(h2, id), null);
+    // GRACE/4 passed before the crash and GRACE/4 while down: GRACE/2 is left.
+    h2.timers.advance(GRACE / 2 - 1);
+    assert.equal(armedAt(h2, id), null);
+    h2.timers.advance(1);
+    assert.equal(armedAt(h2, id), stopAt, "armed at the Stop's own time");
+    assert.equal(pendingView(h2).count, 0);
+  } finally {
+    cleanup();
+  }
+});
+
+test("a continuation kept before a restart still drops its Stop after it; one past its grace is discarded at start", async () => {
+  for (const downMs of [GRACE / 4, 30 * SECOND]) {
+    const h1 = harness();
+    const path = join(h1.directory, "ear.db");
+    try {
+      const shim = h1.attach("scribe", { sessionId: A });
+      const id = await afterTurn(h1, shim, 0);
+      await continued(h1); // the pressure hook first; the seam's report not yet in
+      shim.close();
+      await h1.daemon.shutdown();
+      const downAt = h1.clock.now();
+      h1.store.close();
+      const h2 = reopen(path, downAt + downMs);
+      try {
+        const report = await seam(h2);
+        h2.timers.advance(10 * GRACE);
+        if (downMs < GRACE) {
+          assert.match(report.text, /continued by the pressure hook/u);
+          assert.equal(
+            armedAt(h2, id),
+            null,
+            "the kept continuation dropped it",
+          );
+        } else {
+          // Past its grace: discarded at start, so this Stop is a new turn end.
+          assert.notEqual(armedAt(h2, id), null);
+        }
+      } finally {
+        h2.dispose();
+      }
+    } finally {
+      rmSync(h1.directory, { recursive: true, force: true });
+    }
+  }
+});
+
+test("a continuation that dropped a kept Stop is durable: a restart after it arms nothing", async () => {
+  const { h2, id, cleanup } = await restartInGrace(
+    "crash",
+    GRACE / 4,
+    async (h) => {
+      await continued(h);
+    },
+  );
+  try {
+    assert.equal(pendingView(h2).count, 0, "nothing kept to resume");
+    h2.timers.advance(10 * GRACE);
+    assert.equal(armedAt(h2, id), null);
+  } finally {
+    cleanup();
+  }
+});
+
 test("order: a Stop arms only what was asked before it, by the store's marks, not the wall clock", async () => {
   const h = harness();
   try {

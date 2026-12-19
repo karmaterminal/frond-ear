@@ -206,7 +206,12 @@ import {
   type GithubTarget,
   type PollOutcome,
 } from "./github.ts";
-import type { Schedule, Wake, WakeDelivery } from "./wake-store.ts";
+import type {
+  PendingStop,
+  Schedule,
+  Wake,
+  WakeDelivery,
+} from "./wake-store.ts";
 import {
   BUILTIN_CHECKS,
   PROMISE_LIMITS,
@@ -1039,12 +1044,9 @@ export class Daemon {
    * the pressure hook may yet say it continued that turn (`{"decision":"block"}`), and a
    * continued Stop is no turn end.
    */
-  private readonly pendingArms = new Map<
-    string,
-    { ear: string; session: string; at: number; mark: number; handle: unknown }
-  >();
-  /** A pressure hook's "I continued this Stop" that came before the seam's own report. */
-  private readonly continuedStops = new Map<string, number>();
+  private readonly pendingArms = new Map<string, unknown>();
+  /** Kept Stops discarded at start because their grace ran out while down, per ear. */
+  private readonly discardedStops = new Map<string, number>();
   private wakeTicking = false;
   /** The one GitHub poll pass in flight, if any: polls never run concurrently (#111). */
   private polling: Promise<void> | undefined;
@@ -1229,6 +1231,7 @@ export class Daemon {
       this.heldNotices.drop(ear, ["reload_rejected"]);
     }
     this.sweepAttachments();
+    this.resumePendingStops();
     const hear = this.options.canticleHear;
     this.canticle = hear
       ? new CanticleDelivery({
@@ -4820,31 +4823,31 @@ export class Daemon {
    * continued this Stop. Claude Code runs the two Stop hooks in no set order, so a
    * continuation already heard within the grace drops this Stop at once, and one heard
    * during the grace drops it then (`stopContinued`). A continued turn's own later Stop
-   * (stop_hook_active) is never continued again, and arms. Returns the hook's text.
+   * (stop_hook_active) is never continued again, and arms. Both are kept durably
+   * (`pending_stops`) the moment they arrive, so a restart never arms early: see
+   * `resumePendingStops`. Returns the hook's text.
    */
   private stopArms(ear: string, sessionId: string): string | undefined {
     const now = this.clock.now();
-    const key = `${ear}\u0000${sessionId}`;
     const grace = this.config.limits.afterTurnGraceMs;
-    const continued = this.continuedStops.get(key);
-    this.continuedStops.delete(key);
-    if (continued !== undefined && now - continued <= grace) {
-      this.logger.log("info", "wake.after_turn_held", {
-        ear,
-        session: sessionId.slice(0, 8),
-        order: "continuation first",
-      });
-      return "this Stop was continued by the pressure hook, so the turn hasn't ended: after-turn wakes wait for its real end";
+    const row = this.store.wakes.pendingStop(ear, sessionId);
+    if (row !== undefined && row.mark === null) {
+      this.store.wakes.dropPendingStop(ear, sessionId);
+      if (row.continuedAt !== null && now - row.continuedAt <= grace) {
+        this.logger.log("info", "wake.after_turn_held", {
+          ear,
+          session: sessionId.slice(0, 8),
+          order: "continuation first",
+        });
+        return "this Stop was continued by the pressure hook, so the turn hasn't ended: after-turn wakes wait for its real end";
+      }
     }
     // Its place in the order of asks and Stops, taken now: an ask during the grace is
     // after this Stop and waits for the next.
     const mark = this.store.wakes.nextArmMark();
-    const earlier = this.pendingArms.get(key);
-    if (earlier !== undefined) {
+    if (row !== undefined && row.mark !== null) {
       // A second Stop inside the first one's grace: the first wasn't continued so far.
-      this.timers.clearTimeout(earlier.handle);
-      this.pendingArms.delete(key);
-      this.armAfterTurn(earlier.ear, earlier.session, earlier.at, earlier.mark);
+      this.settlePendingStop(ear, sessionId);
     }
     if (grace === 0) {
       return this.armAfterTurn(ear, sessionId, now, mark);
@@ -4853,36 +4856,62 @@ export class Daemon {
       this.lastStopAt.set(ear, { session: sessionId, at: now });
       return undefined;
     }
+    this.store.wakes.holdStop(ear, sessionId, now, mark, now + grace);
+    this.timePendingStop(ear, sessionId, grace);
+    return `after-turn wakes arm in ${grace} ms, counted from this Stop, unless the pressure hook continues this turn`;
+  }
+
+  /** The timer that settles a kept Stop when its grace ends. */
+  private timePendingStop(ear: string, sessionId: string, ms: number): void {
+    const key = `${ear}\u0000${sessionId}`;
+    const earlier = this.pendingArms.get(key);
+    if (earlier !== undefined) {
+      this.timers.clearTimeout(earlier);
+    }
     const handle = this.timers.setTimeout(() => {
-      const pending = this.pendingArms.get(key);
-      if (pending?.handle !== handle) {
+      if (this.pendingArms.get(key) !== handle) {
         return;
       }
+      this.settlePendingStop(ear, sessionId);
+    }, ms);
+    this.pendingArms.set(key, handle);
+  }
+
+  /** A kept Stop whose grace passed uncontinued: it arms, then its row goes. */
+  private settlePendingStop(ear: string, sessionId: string): void {
+    const key = `${ear}\u0000${sessionId}`;
+    const handle = this.pendingArms.get(key);
+    if (handle !== undefined) {
+      this.timers.clearTimeout(handle);
       this.pendingArms.delete(key);
-      this.armAfterTurn(ear, sessionId, now, mark);
-    }, grace);
-    this.pendingArms.set(key, {
-      ear,
-      session: sessionId,
-      at: now,
-      mark,
-      handle,
-    });
-    return `after-turn wakes arm in ${grace} ms, counted from this Stop, unless the pressure hook continues this turn`;
+    }
+    const row = this.store.wakes.pendingStop(ear, sessionId);
+    if (row === undefined || row.mark === null || row.stopAt === null) {
+      return;
+    }
+    // Armed first, the row dropped after: a crash between leaves a row the next start
+    // discards, with the wakes already armed. Never the other way round (#263 review).
+    this.armAfterTurn(ear, sessionId, row.stopAt, row.mark);
+    this.store.wakes.dropPendingStop(ear, sessionId);
   }
 
   /**
    * The pressure hook continued a Stop of `sessionId` (#263 review): that turn hasn't
    * ended. A Stop waiting out its grace is dropped; otherwise the continuation is kept
-   * for the grace, for a seam report still to come. One after the grace changes nothing:
-   * the Stop has armed what it armed.
+   * (durably) for the grace, for a seam report still to come. One after the grace changes
+   * nothing: the Stop has armed what it armed.
    */
   private stopContinued(ear: string, sessionId: string): void {
     const key = `${ear}\u0000${sessionId}`;
-    const pending = this.pendingArms.get(key);
-    if (pending !== undefined) {
-      this.timers.clearTimeout(pending.handle);
-      this.pendingArms.delete(key);
+    const now = this.clock.now();
+    const row = this.store.wakes.pendingStop(ear, sessionId);
+    if (row !== undefined && row.mark !== null) {
+      const handle = this.pendingArms.get(key);
+      if (handle !== undefined) {
+        this.timers.clearTimeout(handle);
+        this.pendingArms.delete(key);
+      }
+      this.store.wakes.dropPendingStop(ear, sessionId);
       this.logger.log("info", "wake.after_turn_held", {
         ear,
         session: sessionId.slice(0, 8),
@@ -4890,24 +4919,60 @@ export class Daemon {
       });
       return;
     }
-    const now = this.clock.now();
     const grace = this.config.limits.afterTurnGraceMs;
-    for (const [other, at] of this.continuedStops) {
-      if (now - at > grace) {
-        this.continuedStops.delete(other);
-      }
-    }
-    if (this.continuedStops.size < 64) {
-      this.continuedStops.set(key, now);
+    this.store.wakes.dropContinuationsBefore(now - grace);
+    if (this.store.wakes.pendingStops().length < 64) {
+      this.store.wakes.holdContinuation(ear, sessionId, now);
     }
   }
 
-  /** Arms what the waiting Stops would have armed, at shutdown: they weren't continued. */
-  private flushPendingArms(): void {
-    for (const [key, pending] of this.pendingArms) {
-      this.timers.clearTimeout(pending.handle);
-      this.pendingArms.delete(key);
-      this.armAfterTurn(pending.ear, pending.session, pending.at, pending.mark);
+  /**
+   * At start (#263 review): the Stops a previous daemon kept and never settled. Never
+   * early, at worst late. A continuation still within its grace waits for its seam report;
+   * an older one is dropped. A Stop whose grace hasn't run out (a fast restart) gets the
+   * rest of it. One whose grace ran out while no daemon was listening is discarded: the
+   * pressure hook's continuation may have been lost in that gap, so whether the turn ended
+   * is unknown. Its wakes stay unarmed for the session's next Stop (or expired-unarmed at
+   * 6 h), and the log says so.
+   */
+  private resumePendingStops(): void {
+    let rows: PendingStop[];
+    try {
+      rows = this.store.wakes.pendingStops();
+    } catch {
+      return;
+    }
+    const now = this.clock.now();
+    const grace = this.config.limits.afterTurnGraceMs;
+    for (const row of rows) {
+      if (row.mark === null) {
+        if (row.continuedAt === null || now - row.continuedAt > grace) {
+          this.store.wakes.dropPendingStop(row.ear, row.session);
+        }
+        continue;
+      }
+      const left = (row.graceUntil ?? 0) - now;
+      if (left > 0 && this.config.ears[row.ear]) {
+        this.timePendingStop(row.ear, row.session, Math.min(left, grace));
+        this.logger.log("info", "wake.after_turn_stop_resumed", {
+          ear: row.ear,
+          session: row.session.slice(0, 8),
+          remainingMs: Math.min(left, grace),
+        });
+        continue;
+      }
+      this.store.wakes.dropPendingStop(row.ear, row.session);
+      this.discardedStops.set(
+        row.ear,
+        (this.discardedStops.get(row.ear) ?? 0) + 1,
+      );
+      this.logger.log("warn", "wake.after_turn_stop_discarded", {
+        ear: row.ear,
+        session: row.session.slice(0, 8),
+        stopAt: row.stopAt,
+        reason:
+          "its grace ran out while no daemon was listening, so a continuation may have been lost: nothing armed; the session's next Stop arms its wakes",
+      });
     }
   }
 
@@ -7256,6 +7321,28 @@ export class Daemon {
   }
 
   /** Counts, times and caps: a status read never shows a note or a target. */
+  /** Kept Stops of the ear waiting out their grace, and those discarded at start (#263). */
+  private pendingStopsView(ear: string): {
+    count: number;
+    oldestAt: number | null;
+    discardedAtStart: number;
+  } {
+    let kept: number[] = [];
+    try {
+      kept = this.store.wakes
+        .pendingStops()
+        .filter((row) => row.ear === ear && row.stopAt !== null)
+        .map((row) => row.stopAt as number);
+    } catch {
+      // a closed store shows none
+    }
+    return {
+      count: kept.length,
+      oldestAt: kept.length === 0 ? null : Math.min(...kept),
+      discardedAtStart: this.discardedStops.get(ear) ?? 0,
+    };
+  }
+
   private schedulesView(ear: string): object {
     const all = this.store.wakes.schedules(ear);
     const active = all.filter((schedule) => schedule.state === "active");
@@ -7277,6 +7364,7 @@ export class Daemon {
       // and promises' triggers alike; never armed within the window, they end expired-unarmed.
       unarmed: active.filter((schedule) => isUnarmed(schedule)).length,
       lastStopAt: this.lastStopAt.get(ear)?.at ?? null,
+      pendingStops: this.pendingStopsView(ear),
       promises: {
         live: promises.length,
         unarmed: promises.filter(
@@ -10103,7 +10191,11 @@ export class Daemon {
       this.timers.clearTimeout(this.sweepTimer);
       this.sweepTimer = undefined;
     }
-    this.flushPendingArms();
+    // Kept Stops are left in the store, unarmed (#263 review): the next start settles them.
+    for (const handle of this.pendingArms.values()) {
+      this.timers.clearTimeout(handle);
+    }
+    this.pendingArms.clear();
     if (this.wakeTimer !== undefined) {
       this.timers.clearTimeout(this.wakeTimer);
       this.wakeTimer = undefined;

@@ -165,6 +165,17 @@ export const WAKE_SCHEMA = `
   );
   CREATE INDEX IF NOT EXISTS schedules_ear ON schedules (ear, state);
   CREATE TABLE IF NOT EXISTS arm_marks (id INTEGER PRIMARY KEY AUTOINCREMENT);
+  CREATE TABLE IF NOT EXISTS pending_stops (
+    ear TEXT NOT NULL,
+    session TEXT NOT NULL,
+    stop_at INTEGER,
+    mark INTEGER,
+    grace_until INTEGER,
+    continued_at INTEGER,
+    PRIMARY KEY (ear, session),
+    CHECK ((mark IS NULL) = (stop_at IS NULL) AND (mark IS NULL) = (grace_until IS NULL)),
+    CHECK (mark IS NOT NULL OR continued_at IS NOT NULL)
+  );
   CREATE TABLE IF NOT EXISTS wakes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     schedule_id INTEGER NOT NULL,
@@ -198,6 +209,23 @@ export const WAKE_SCHEMA = `
 export type ScheduleAdvance =
   | { next: number }
   | { end: Exclude<ScheduleState, "active">; reason: string };
+
+/**
+ * One durable row per ear and session about a Stop not yet settled (#263 review): either a
+ * Stop report waiting out its grace (`mark` and the rest set), or the pressure hook's
+ * continuation that came before its seam report (`mark` null, `continuedAt` set).
+ */
+export interface PendingStop {
+  ear: string;
+  session: string;
+  stopAt: number | null;
+  mark: number | null;
+  graceUntil: number | null;
+  continuedAt: number | null;
+}
+
+const PENDING_STOP_COLUMNS = `ear, session, stop_at AS stopAt, mark, grace_until AS graceUntil,
+  continued_at AS continuedAt`;
 
 export class WakeStore {
   private readonly database: DatabaseSync;
@@ -338,6 +366,63 @@ export class WakeStore {
     const mark = Number(result.lastInsertRowid);
     this.database.prepare("DELETE FROM arm_marks WHERE id < ?").run(mark);
     return mark;
+  }
+
+  public pendingStop(ear: string, session: string): PendingStop | undefined {
+    return this.database
+      .prepare(
+        `SELECT ${PENDING_STOP_COLUMNS} FROM pending_stops WHERE ear = ? AND session = ?`,
+      )
+      .get(ear, session) as PendingStop | undefined;
+  }
+
+  public pendingStops(): PendingStop[] {
+    return this.database
+      .prepare(
+        `SELECT ${PENDING_STOP_COLUMNS} FROM pending_stops ORDER BY ear, session`,
+      )
+      .all() as unknown as PendingStop[];
+  }
+
+  /** A Stop report waiting out its grace, kept when it arrives (replacing any row). */
+  public holdStop(
+    ear: string,
+    session: string,
+    stopAt: number,
+    mark: number,
+    graceUntil: number,
+  ): void {
+    this.database
+      .prepare(
+        `INSERT OR REPLACE INTO pending_stops (ear, session, stop_at, mark, grace_until, continued_at)
+         VALUES (?, ?, ?, ?, ?, NULL)`,
+      )
+      .run(ear, session, stopAt, mark, graceUntil);
+  }
+
+  /** The pressure hook's continuation before its seam report: kept, replacing any row. */
+  public holdContinuation(ear: string, session: string, at: number): void {
+    this.database
+      .prepare(
+        `INSERT OR REPLACE INTO pending_stops (ear, session, stop_at, mark, grace_until, continued_at)
+         VALUES (?, ?, NULL, NULL, NULL, ?)`,
+      )
+      .run(ear, session, at);
+  }
+
+  public dropPendingStop(ear: string, session: string): void {
+    this.database
+      .prepare("DELETE FROM pending_stops WHERE ear = ? AND session = ?")
+      .run(ear, session);
+  }
+
+  /** Continuations with no seam report by `before`: too old to drop any Stop. */
+  public dropContinuationsBefore(before: number): void {
+    this.database
+      .prepare(
+        "DELETE FROM pending_stops WHERE mark IS NULL AND continued_at < ?",
+      )
+      .run(before);
   }
 
   /** Whether `setter` holds any unarmed after-turn wake on the ear: a Stop would arm it. */

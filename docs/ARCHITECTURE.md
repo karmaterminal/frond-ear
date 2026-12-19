@@ -232,7 +232,10 @@ A session can ask for its own compaction with `request_compaction`, and direct i
   waits `limits.afterTurnGraceMs` (`stopArms`) and is dropped if the pressure hook reports it
   continued that `Stop` (`blocksStop`, `stopContinued`), in either hook order. Order is the
   store's `arm_marks` AUTOINCREMENT sequence (`nextArmMark`), not the wall clock. The row's
-  setter is the authority: its `Stop` arms its wakes before its shim re-attaches.
+  setter is the authority: its `Stop` arms its wakes before its shim re-attaches. Kept `Stop`s
+  and early continuations are durable (`pending_stops`); shutdown arms none, and start resumes a
+  kept `Stop` still in its grace and discards one whose grace ran out while down
+  (`resumePendingStops`): never early, at worst late.
 - **Provenance and snooze (#263).** Each schedule stores a record of its ask (`prov`: asker,
   time, the turn as far as the daemon knows it, the trigger as asked, `valid_from`/`valid_until`,
   `assumed`), rendered into every wake (`provenanceLines`, `renderWake`). Past `valid_until` the
