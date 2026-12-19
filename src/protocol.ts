@@ -119,6 +119,11 @@ export type ClientMessage =
       hostPid?: number;
       /** With no CLAUDE_PID (a Codex hook), the hook's ancestor pids, as on a release (#177 X3). */
       hookPids?: number[];
+      /**
+       * On a Stop: this hook continued the turn (`{"decision":"block"}`), so it hasn't ended
+       * and after-turn wakes don't arm on this Stop (#263 review).
+       */
+      blocksStop?: true;
     }
   /**
    * `frond-ear pin` (#235): hold the ear for one session id, or (`null`) for any again. While

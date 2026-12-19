@@ -468,6 +468,7 @@ test("config: the shipped example and a config with every setting at every depth
       schedulesPerSession: 48,
       schedulesPerEar: 96,
       maxSnoozes: 5,
+      afterTurnGraceMs: 2_000,
     },
     paused: false,
     canticle: {

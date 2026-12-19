@@ -204,8 +204,9 @@ A session can ask for its own compaction with `request_compaction`, and direct i
   release hook); otherwise failed, with no retry. The outcome goes to the session as a
   `kind="elective_compaction"` event, at once or at its next attach.
 - In memory only, like a hold. `ear_status` shows the state under `compaction`, never the focus.
-- **Offered, never ordered (#263).** On an enabled ear with nothing in flight
-  (`ElectiveCompaction.offer`), the daemon's answer to a kept pressure report carries
+- **Offered, never ordered (#263).** On an enabled ear, only while `request_compaction` would
+  accept (nothing in flight, no cooldown, no standing hold of the session, no account swap;
+  `ElectiveCompaction.offer`, `withCompactionOffer`), the daemon's answer to a kept pressure report carries
   `compaction`, and the hook's top-two-band line and its `Stop` nudge add "or choose the seam"
   (`SEAM_OFFER`, `src/pressure.ts`). With `compaction.autoCompactWindowTokens` stated, those lines
   also give "~N% of your auto-compact window"; frond-ear never reads or guesses the seat's window.
@@ -227,7 +228,11 @@ A session can ask for its own compaction with `request_compaction`, and direct i
   (`PromiseStore.armAfterTurn`, one transaction), whether or not compaction is enabled. Another
   session's report or a compaction never arms it. Unarmed after 6 h (`AFTER_TURN_LIMITS`), it
   ends `expired-unarmed` through the normal end receipt (a schedule's ended wake, a promise's
-  receipt) and never fires. `claude-channel` only (`afterTurn` in `src/targets.ts`).
+  receipt) and never fires. `claude-channel` only (`afterTurn` in `src/targets.ts`). A `Stop`
+  waits `limits.afterTurnGraceMs` (`stopArms`) and is dropped if the pressure hook reports it
+  continued that `Stop` (`blocksStop`, `stopContinued`), in either hook order. Order is the
+  store's `arm_marks` AUTOINCREMENT sequence (`nextArmMark`), not the wall clock. The row's
+  setter is the authority: its `Stop` arms its wakes before its shim re-attaches.
 - **Provenance and snooze (#263).** Each schedule stores a record of its ask (`prov`: asker,
   time, the turn as far as the daemon knows it, the trigger as asked, `valid_from`/`valid_until`,
   `assumed`), rendered into every wake (`provenanceLines`, `renderWake`). Past `valid_until` the

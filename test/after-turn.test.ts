@@ -29,6 +29,12 @@ const SECOND = 1_000;
 const MINUTE = 60 * SECOND;
 const HOUR = 60 * MINUTE;
 
+/**
+ * These pin what a Stop arms, so a Stop arms at once here (limits.afterTurnGraceMs 0);
+ * test/after-turn-grace.test.ts pins the grace a continued Stop is dropped in.
+ */
+const noGrace = () => testConfig({ limits: { afterTurnGraceMs: 0 } });
+
 type H = ReturnType<typeof harness>;
 type Shim = ReturnType<H["attach"]>;
 
@@ -116,7 +122,7 @@ function compactionView(h: H): { enabled: boolean } {
 }
 
 test("after-turn: the same session's Stop arms it, due at the Stop's time plus N, with elective compaction off", async () => {
-  const h = harness();
+  const h = harness(noGrace());
   try {
     assert.equal(compactionView(h).enabled, false, "the default: off");
     const shim = h.attach("scribe", { sessionId: A });
@@ -163,7 +169,7 @@ test("after-turn: the same session's Stop arms it, due at the Stop's time plus N
 });
 
 test("after-turn 0: armed and due at the same Stop report, delivered right after the turn ends", async () => {
-  const h = harness();
+  const h = harness(noGrace());
   try {
     const shim = h.attach("scribe", { sessionId: A });
     const id = await afterTurn(h, shim, 0);
@@ -182,7 +188,7 @@ test("after-turn 0: armed and due at the same Stop report, delivered right after
 });
 
 test("after-turn: another session's Stop is refused or arms nothing of this one's; a Stop before the ask doesn't arm it", async () => {
-  const h = harness();
+  const h = harness(noGrace());
   try {
     const a = h.attach("scribe", { sessionId: A });
     // A Stop from before the ask is not this turn's end.
@@ -217,7 +223,7 @@ test("after-turn: another session's Stop is refused or arms nothing of this one'
 });
 
 test("after-turn: a compaction alone doesn't arm it; unarmed for 6 h it ends expired-unarmed with a receipt and never fires", async () => {
-  const h = harness();
+  const h = harness(noGrace());
   try {
     const shim = h.attach("scribe", { sessionId: A });
     const id = await afterTurn(h, shim, 60);
@@ -264,7 +270,7 @@ test("after-turn: a compaction alone doesn't arm it; unarmed for 6 h it ends exp
 });
 
 test("after-turn promise: armed by its owner's Stop, it fires at Stop + N with the letter and its observations", async () => {
-  const h = harness();
+  const h = harness(noGrace());
   try {
     const shim = h.attach("scribe", { sessionId: A });
     const id = await promiseAfterTurn(h, shim);
@@ -304,7 +310,7 @@ test("after-turn promise: armed by its owner's Stop, it fires at Stop + N with t
 });
 
 test("after-turn promise: never armed, it ends expired-unarmed with a receipt to its owner, and never fires", async () => {
-  const h = harness();
+  const h = harness(noGrace());
   try {
     const shim = h.attach("scribe", { sessionId: A });
     const id = await promiseAfterTurn(h, shim);
@@ -324,7 +330,7 @@ test("after-turn promise: never armed, it ends expired-unarmed with a receipt to
 });
 
 test("after-turn: unarmed rows survive a daemon restart, show in ear_status, and the restarted daemon's Stop arms them", async () => {
-  const h1 = harness();
+  const h1 = harness(noGrace());
   const path = join(h1.directory, "ear.db");
   try {
     const shim = h1.attach("scribe", { sessionId: A });
@@ -334,7 +340,7 @@ test("after-turn: unarmed rows survive a daemon restart, show in ear_status, and
     h1.daemon.shutdown();
     h1.store.close();
 
-    const h2 = harness(testConfig(), { path });
+    const h2 = harness(noGrace(), { path });
     try {
       h2.clock.value = h1.clock.now() + MINUTE;
       const again = h2.attach("scribe", { sessionId: A });
@@ -520,7 +526,7 @@ const V1_COLUMNS = `id, ear, owner, issuer, idem_key, payload_hash, revision, le
   ended_at, end_reason`;
 
 test("after-turn migration: a promises table from before #263 is rebuilt in place, rows, ids and guards kept, and its promise still fires", async () => {
-  const h1 = harness();
+  const h1 = harness(noGrace());
   const path = join(h1.directory, "ear.db");
   try {
     const shim = h1.attach("scribe", { sessionId: A });
@@ -556,7 +562,7 @@ test("after-turn migration: a promises table from before #263 is rebuilt in plac
     assert.doesNotMatch(old.sql, /expired-unarmed/u);
     side.close();
 
-    const h2 = harness(testConfig(), { path });
+    const h2 = harness(noGrace(), { path });
     try {
       h2.clock.value = h1.clock.now();
       const upgraded = new DatabaseSync(path, { readOnly: true });

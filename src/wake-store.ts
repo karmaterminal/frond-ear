@@ -72,6 +72,12 @@ export interface Schedule {
   snoozes: number;
   /** Each snooze (JSON SnoozeEntry[]); null for none. */
   snoozeLog: string | null;
+  /**
+   * When an after-turn wake went unarmed, as a mark in the store's one order of asks and
+   * Stop reports (`nextArmMark`); null for one stored before it. A Stop arms only what was
+   * asked before it in that order, whatever the wall clock did in between.
+   */
+  armSeq: number | null;
 }
 
 export type WakeKind = "tick" | "github" | "ended";
@@ -119,7 +125,7 @@ const SCHEDULE_COLUMNS = `id, ear, setter, kind, note, period_ms AS periodMs, fi
   created_at AS createdAt, expires_at AS expiresAt, setter_seen_at AS setterSeenAt,
   generation, state, ended_at AS endedAt, end_reason AS endReason, thread,
   after_turn_ms AS afterTurnMs, armed_at AS armedAt, unarmed_since AS unarmedSince, prov,
-  snoozes, snooze_log AS snoozeLog`;
+  snoozes, snooze_log AS snoozeLog, arm_seq AS armSeq`;
 
 const WAKE_COLUMNS = `id, schedule_id AS scheduleId, ear, setter, generation, kind,
   first_due AS firstDue, latest_due AS latestDue, ticks, facts, created_at AS createdAt,
@@ -154,9 +160,11 @@ export const WAKE_SCHEMA = `
     unarmed_since INTEGER,
     prov TEXT,
     snoozes INTEGER NOT NULL DEFAULT 0,
-    snooze_log TEXT
+    snooze_log TEXT,
+    arm_seq INTEGER
   );
   CREATE INDEX IF NOT EXISTS schedules_ear ON schedules (ear, state);
+  CREATE TABLE IF NOT EXISTS arm_marks (id INTEGER PRIMARY KEY AUTOINCREMENT);
   CREATE TABLE IF NOT EXISTS wakes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     schedule_id INTEGER NOT NULL,
@@ -243,6 +251,8 @@ export class WakeStore {
       ["prov", "TEXT"],
       ["snoozes", "INTEGER NOT NULL DEFAULT 0"],
       ["snooze_log", "TEXT"],
+      // Its place in the order of asks and Stop reports (#263 review), from arm_marks.
+      ["arm_seq", "INTEGER"],
     ] as const) {
       if (!scheduleColumns.has(column)) {
         database.exec(`ALTER TABLE schedules ADD COLUMN ${column} ${type}`);
@@ -288,8 +298,8 @@ export class WakeStore {
     const result = this.database
       .prepare(
         `INSERT INTO schedules (ear, setter, kind, note, period_ms, first_due, next_due, target,
-           cursor, created_at, expires_at, setter_seen_at, thread, after_turn_ms, prov)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           cursor, created_at, expires_at, setter_seen_at, thread, after_turn_ms, prov, arm_seq)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         schedule.ear,
@@ -307,8 +317,39 @@ export class WakeStore {
         schedule.thread ?? null,
         schedule.afterTurnMs ?? null,
         schedule.prov ?? null,
+        schedule.afterTurnMs === undefined || schedule.afterTurnMs === null
+          ? null
+          : this.nextArmMark(),
       );
     return Number(result.lastInsertRowid);
+  }
+
+  /**
+   * The next mark in the store's one order of asks and Stop reports (#263 review): strictly
+   * greater than every mark before it, across restarts and whatever the wall clock does
+   * (AUTOINCREMENT never reuses an id). An unarmed after-turn wake takes one when it is
+   * asked (or snoozed to after the turn), a Stop report takes one when it arrives, and the
+   * Stop arms only wakes whose mark is lower than its own.
+   */
+  public nextArmMark(): number {
+    const result = this.database
+      .prepare("INSERT INTO arm_marks DEFAULT VALUES")
+      .run();
+    const mark = Number(result.lastInsertRowid);
+    this.database.prepare("DELETE FROM arm_marks WHERE id < ?").run(mark);
+    return mark;
+  }
+
+  /** Whether `setter` holds any unarmed after-turn wake on the ear: a Stop would arm it. */
+  public hasUnarmed(ear: string, setter: string): boolean {
+    return (
+      this.database
+        .prepare(
+          `SELECT 1 AS hit FROM schedules WHERE ear = ? AND setter = ? AND state = 'active'
+             AND after_turn_ms IS NOT NULL AND armed_at IS NULL LIMIT 1`,
+        )
+        .get(ear, setter) !== undefined
+    );
   }
 
   /**
@@ -320,23 +361,37 @@ export class WakeStore {
    */
   public snooze(
     id: number,
+    throughWakeId: number,
     when: { until: number } | { afterTurn: true },
     entry: string,
     now: number,
   ): number[] {
     return this.transaction(() => {
-      const settled = (
+      const owed = (
         this.database
           .prepare(
             "SELECT id FROM wakes WHERE schedule_id = ? AND acked_at IS NULL ORDER BY id",
           )
           .all(id) as Array<{ id: number }>
       ).map((row) => row.id);
+      // Only what the delivery showed is settled (#263 review): a newer occurrence the
+      // setter hasn't read refuses the snooze, as an old nonce never settles a newer one.
+      if (owed.some((wakeId) => wakeId > throughWakeId)) {
+        throw new Error(
+          `a newer wake of schedule ${id} is owed; read it first (schedules, owed: true). Nothing changed`,
+        );
+      }
+      const settled = owed.filter((wakeId) => wakeId <= throughWakeId);
+      if (settled.length === 0) {
+        throw new Error(
+          `schedule ${id} has no wake owed to snooze from that delivery; nothing changed`,
+        );
+      }
       this.database
         .prepare(
-          "UPDATE wakes SET acked_at = ? WHERE schedule_id = ? AND acked_at IS NULL",
+          "UPDATE wakes SET acked_at = ? WHERE schedule_id = ? AND acked_at IS NULL AND id <= ?",
         )
-        .run(now, id);
+        .run(now, id, throughWakeId);
       const after = "afterTurn" in when;
       const result = this.database
         .prepare(
@@ -345,6 +400,7 @@ export class WakeStore {
              after_turn_ms = CASE WHEN ? THEN 0 ELSE after_turn_ms END,
              armed_at = CASE WHEN ? THEN NULL ELSE armed_at END,
              unarmed_since = CASE WHEN ? THEN ? ELSE unarmed_since END,
+             arm_seq = CASE WHEN ? THEN ? ELSE arm_seq END,
              snoozes = snoozes + 1,
              snooze_log = json_insert(COALESCE(snooze_log, '[]'), '$[#]', json(?)),
              setter_seen_at = MAX(setter_seen_at, ?)
@@ -356,6 +412,8 @@ export class WakeStore {
           after ? 1 : 0,
           after ? 1 : 0,
           now,
+          after ? 1 : 0,
+          after ? this.nextArmMark() : null,
           entry,
           now,
           id,
@@ -368,16 +426,18 @@ export class WakeStore {
   }
 
   /**
-   * The setter's Stop report at `stopAt` (#263): every active, unarmed after-turn wake it
-   * set on the ear at or before then, and within `armWindowMs` of then, is armed: due at
-   * `stopAt` plus its offset. Another session's wakes, one set after the report, and one
-   * past its window (it ends expired-unarmed instead) are untouched. The caller holds the
-   * transaction. Returns the schedule ids armed.
+   * The setter's Stop report, arriving at `stopAt` with mark `stopMark` (#263): every
+   * active, unarmed after-turn wake it set on the ear before that mark (`nextArmMark`: the
+   * order of asks and Stops, not the wall clock), and within `armWindowMs` of `stopAt`, is
+   * armed: due at `stopAt` plus its offset. Another session's wakes, one asked after the
+   * report, and one past its window (it ends expired-unarmed instead) are untouched. The
+   * caller holds the transaction. Returns the schedule ids armed.
    */
   public armAfterTurn(
     ear: string,
     setter: string,
     stopAt: number,
+    stopMark: number,
     armWindowMs: number,
   ): number[] {
     const ids = (
@@ -386,11 +446,11 @@ export class WakeStore {
           `SELECT id FROM schedules
             WHERE ear = ? AND setter = ? AND state = 'active'
               AND after_turn_ms IS NOT NULL AND armed_at IS NULL
-              AND COALESCE(unarmed_since, created_at) <= ?
+              AND COALESCE(arm_seq, 0) < ?
               AND COALESCE(unarmed_since, created_at) + ? > ?
             ORDER BY id`,
         )
-        .all(ear, setter, stopAt, armWindowMs, stopAt) as Array<{
+        .all(ear, setter, stopMark, armWindowMs, stopAt) as Array<{
         id: number;
       }>
     ).map((row) => row.id);
@@ -813,6 +873,22 @@ export class WakeStore {
         )
         .run(now, now, delivery.scheduleId, delivery.throughWakeId);
     });
+  }
+
+  /** The latest delivery of `scheduleId` to `sessionId`: the most it was shown. */
+  public latestDelivery(
+    ear: string,
+    scheduleId: number,
+    sessionId: string,
+  ): WakeDelivery | undefined {
+    return this.database
+      .prepare(
+        `SELECT nonce, ear, session_id AS sessionId, schedule_id AS scheduleId,
+                delivered_at AS deliveredAt, through_wake_id AS throughWakeId
+           FROM wake_deliveries WHERE ear = ? AND schedule_id = ? AND session_id = ?
+          ORDER BY through_wake_id DESC, delivered_at DESC LIMIT 1`,
+      )
+      .get(ear, scheduleId, sessionId) as WakeDelivery | undefined;
   }
 
   public delivery(ear: string, nonce: string): WakeDelivery | undefined {

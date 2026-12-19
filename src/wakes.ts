@@ -166,11 +166,11 @@ export function parseProvenanceArgs(
   const validFrom =
     args.valid_from === undefined || args.valid_from === null
       ? null
-      : parseAt(args.valid_from);
+      : parseAt(args.valid_from, "valid_from");
   const validUntil =
     args.valid_until === undefined || args.valid_until === null
       ? null
-      : parseAt(args.valid_until);
+      : parseAt(args.valid_until, "valid_until");
   if (validUntil !== null && validUntil <= now) {
     throw new Error(
       `valid_until is not in the future (${iso(validUntil)}; now is ${iso(now)})`,
@@ -262,7 +262,7 @@ function parsePeriod(raw: unknown): number {
   return ms;
 }
 
-export function parseAt(raw: unknown): number {
+export function parseAt(raw: unknown, key = "at"): number {
   if (typeof raw === "number" && Number.isSafeInteger(raw) && raw > 0) {
     return raw;
   }
@@ -278,7 +278,7 @@ export function parseAt(raw: unknown): number {
     }
   }
   throw new Error(
-    "at must be an ISO 8601 time with its zone (2026-11-23T09:00:00Z) or epoch milliseconds",
+    `${key} must be an ISO 8601 time with its zone (2026-11-23T09:00:00Z) or epoch milliseconds`,
   );
 }
 

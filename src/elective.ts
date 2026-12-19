@@ -1351,8 +1351,18 @@ export class ElectiveCompaction {
    * and nothing is already in flight for the ear, with the seat's explicit window if its
    * operator stated one. Undefined: no offer, and the lines read as before.
    */
-  public offer(ear: string): { autoCompactWindowTokens?: number } | undefined {
-    if (!this.enabled(ear) || this.requests.has(ear)) {
+  public offer(
+    ear: string,
+    sessionId: string,
+  ): { autoCompactWindowTokens?: number } | undefined {
+    // Never offer what request() would refuse now (#263 review): one in flight, the
+    // cooldown, or this session's own standing hold. (An account swap is the daemon's.)
+    if (
+      !this.enabled(ear) ||
+      this.requests.has(ear) ||
+      this.deps.clock.now() < (this.cooldownUntil.get(ear) ?? 0) ||
+      this.deps.holdActive(ear, sessionId)
+    ) {
       return undefined;
     }
     const window = this.deps.config(ear)?.compaction.autoCompactWindowTokens;

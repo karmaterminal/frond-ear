@@ -77,7 +77,8 @@
     "catchUpChats": 25,
     "schedulesPerSession": 48,
     "schedulesPerEar": 96,
-    "maxSnoozes": 5
+    "maxSnoozes": 5,
+    "afterTurnGraceMs": 2000
   },
   "paused": false,
   "canticle": {

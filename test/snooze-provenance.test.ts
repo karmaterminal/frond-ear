@@ -86,7 +86,7 @@ test("caps: the defaults hold 40 wakes laid down in one turn; the 49th of a sess
   }
 });
 
-test("caps: config validation (at least 1, at most 1000, per-session at most per-ear); maxSnoozes may be 0", () => {
+test("caps: config validation (at least 1, at most 1000, per-session at most per-ear; maxSnoozes at least 1); an unset session cap follows a lowered ear cap", () => {
   const base = testConfig();
   assert.equal(base.limits.schedulesPerSession, 48);
   assert.equal(base.limits.schedulesPerEar, 96);
@@ -104,7 +104,13 @@ test("caps: config validation (at least 1, at most 1000, per-session at most per
     () => raw({ schedulesPerSession: 50, schedulesPerEar: 40 }),
     /schedulesPerSession must be at most limits\.schedulesPerEar/u,
   );
-  assert.equal(testConfig({ limits: { maxSnoozes: 0 } }).limits.maxSnoozes, 0);
+  assert.throws(() => raw({ maxSnoozes: 0 }), /limits\.maxSnoozes/u);
+  assert.equal(raw({ maxSnoozes: 1 }).limits.maxSnoozes, 1);
+  assert.equal(raw({ schedulesPerEar: 10 }).limits.schedulesPerSession, 10);
+  assert.equal(raw({ schedulesPerEar: 200 }).limits.schedulesPerSession, 48);
+  assert.equal(testConfig().limits.afterTurnGraceMs, 2_000);
+  assert.equal(raw({ afterTurnGraceMs: 0 }).limits.afterTurnGraceMs, 0);
+  assert.throws(() => raw({ afterTurnGraceMs: 30_001 }), /at most 30000/u);
 });
 
 test("mid-turn: a wake that comes due while a turn runs is pushed at its due time, with no Stop needed", async () => {
@@ -172,7 +178,7 @@ test("snooze by seconds: settles the wake, the same schedule comes due again wit
 });
 
 test("snooze after_turn: unarmed until this session's next Stop, then due at once", async () => {
-  const h = harness();
+  const h = harness(testConfig({ limits: { afterTurnGraceMs: 0 } }));
   try {
     const shim = h.attach("scribe", { sessionId: A });
     const id = await setAt(h, shim, 5 * MINUTE);
@@ -200,7 +206,7 @@ test("snooze after_turn: unarmed until this session's next Stop, then due at onc
 });
 
 test("snooze after_turn: unarmed for 6 h from the snooze (not from creation), it ends expired-unarmed", async () => {
-  const h = harness();
+  const h = harness(testConfig({ limits: { afterTurnGraceMs: 0 } }));
   try {
     const shim = h.attach("scribe", { sessionId: A });
     const id = await setAt(h, shim, 5 * HOUR);

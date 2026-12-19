@@ -479,6 +479,7 @@ export class PromiseStore {
     ear: string,
     session: string,
     stopAt: number,
+    stopMark: number,
     armWindowMs: number,
   ): { schedules: number[]; promises: number[] } {
     return this.transaction(() => {
@@ -486,6 +487,7 @@ export class PromiseStore {
         ear,
         session,
         stopAt,
+        stopMark,
         armWindowMs,
       );
       if (schedules.length === 0) {

@@ -898,6 +898,9 @@ export async function runPressureCommand(
         {
           type: "pressure",
           ...report,
+          // This Stop is continued, not ended (#263 review): the daemon arms no after-turn
+          // wake on it. The owed stop line is printed whatever the daemon answers.
+          ...(owed?.kind === "stop" ? { blocksStop: true as const } : {}),
           ...(hostPid ? { hostPid } : {}),
           ...(hookPids.length > 0 ? { hookPids } : {}),
         },

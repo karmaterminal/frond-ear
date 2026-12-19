@@ -206,7 +206,7 @@ import {
   type GithubTarget,
   type PollOutcome,
 } from "./github.ts";
-import type { Schedule, Wake } from "./wake-store.ts";
+import type { Schedule, Wake, WakeDelivery } from "./wake-store.ts";
 import {
   BUILTIN_CHECKS,
   PROMISE_LIMITS,
@@ -1034,6 +1034,17 @@ export class Daemon {
     string,
     { session: string; at: number }
   >();
+  /**
+   * A Stop report waiting out its grace before it arms (#263 review), by ear and session:
+   * the pressure hook may yet say it continued that turn (`{"decision":"block"}`), and a
+   * continued Stop is no turn end.
+   */
+  private readonly pendingArms = new Map<
+    string,
+    { ear: string; session: string; at: number; mark: number; handle: unknown }
+  >();
+  /** A pressure hook's "I continued this Stop" that came before the seam's own report. */
+  private readonly continuedStops = new Map<string, number>();
   private wakeTicking = false;
   /** The one GitHub poll pass in flight, if any: polls never run concurrently (#111). */
   private polling: Promise<void> | undefined;
@@ -2696,6 +2707,7 @@ export class Daemon {
           ...(client.role === "cli"
             ? this.withCompactionOffer(
                 message.ear,
+                message.sessionId,
                 this.pressureRequest(message),
               )
             : {
@@ -4211,6 +4223,7 @@ export class Daemon {
     unknown?: unknown;
     hostPid?: unknown;
     hookPids?: unknown;
+    blocksStop?: unknown;
   }): { ok: boolean; text: string; notice?: string } {
     const ear = typeof message.ear === "string" ? message.ear : "";
     if (!this.config.ears[ear]) {
@@ -4225,6 +4238,11 @@ export class Daemon {
         ok: false,
         text: "the pressure report named no session; nothing kept",
       };
+    }
+    // This hook continued the session's Stop (#263 review): no turn end, so its after-turn
+    // wakes don't arm on it, whatever becomes of the reading itself.
+    if (message.event === "Stop" && message.blocksStop === true) {
+      this.stopContinued(ear, sessionId);
     }
     const client = this.attached.get(ear);
     let pullThread: string | undefined;
@@ -4394,12 +4412,19 @@ export class Daemon {
    */
   private withCompactionOffer<T extends { ok: boolean }>(
     ear: unknown,
+    sessionId: unknown,
     result: T,
   ): T & { compaction?: { autoCompactWindowTokens?: number } } {
-    if (!result.ok || typeof ear !== "string" || !this.config.ears[ear]) {
+    if (
+      !result.ok ||
+      typeof ear !== "string" ||
+      !this.config.ears[ear] ||
+      typeof sessionId !== "string" ||
+      this.accountSwap.active(ear)
+    ) {
       return result;
     }
-    const offer = this.elective.offer(ear);
+    const offer = this.elective.offer(ear, sessionId);
     return offer === undefined ? result : { ...result, compaction: offer };
   }
 
@@ -4761,14 +4786,25 @@ export class Daemon {
     }
     const client = this.attached.get(ear);
     if (!client || client.sessionId !== sessionId || client.wakeDoubt) {
-      return {
-        ok: false,
-        text: `ear ${ear} is not held by session ${sessionId.slice(0, 8)}; no seam`,
-      };
+      // The session's own unarmed wakes name it (#263 review): its Stop arms them even
+      // before its shim attaches again (a daemon restart between ask and Stop), and
+      // whoever holds the ear. Nothing else of the seam runs for a session not holding it.
+      const armed = this.store.wakes.hasUnarmed(ear, sessionId)
+        ? this.stopArms(ear, sessionId)
+        : undefined;
+      return armed === undefined
+        ? {
+            ok: false,
+            text: `ear ${ear} is not held by session ${sessionId.slice(0, 8)}; no seam`,
+          }
+        : {
+            ok: true,
+            text: `ear ${ear} is not held by session ${sessionId.slice(0, 8)}, so no seam; ${armed}`,
+          };
     }
     // The turn's end arms this session's after-turn wakes (#263), whatever the ear's
     // compaction config: a seam report is a turn end with elective compaction off too.
-    const armed = this.armAfterTurn(ear, sessionId);
+    const armed = this.stopArms(ear, sessionId);
     const elective = this.elective.stop(ear, sessionId);
     const text = armed === undefined ? elective : `${elective}; ${armed}`;
     // An armed account swap's seam (#181 §2): the swap checks the pid is among the holder
@@ -4779,12 +4815,114 @@ export class Daemon {
   }
 
   /**
-   * A Stop report of `sessionId`, the ear's holder (#263): its unarmed after-turn schedules
-   * and promises come due at now plus their offsets. Returns what it armed, for the hook's
-   * stderr, or undefined when nothing was armed.
+   * A Stop report of `sessionId` (#263): it arms that session's after-turn wakes once its
+   * grace passes (limits.afterTurnGraceMs) with no word from the pressure hook that it
+   * continued this Stop. Claude Code runs the two Stop hooks in no set order, so a
+   * continuation already heard within the grace drops this Stop at once, and one heard
+   * during the grace drops it then (`stopContinued`). A continued turn's own later Stop
+   * (stop_hook_active) is never continued again, and arms. Returns the hook's text.
    */
-  private armAfterTurn(ear: string, sessionId: string): string | undefined {
+  private stopArms(ear: string, sessionId: string): string | undefined {
     const now = this.clock.now();
+    const key = `${ear}\u0000${sessionId}`;
+    const grace = this.config.limits.afterTurnGraceMs;
+    const continued = this.continuedStops.get(key);
+    this.continuedStops.delete(key);
+    if (continued !== undefined && now - continued <= grace) {
+      this.logger.log("info", "wake.after_turn_held", {
+        ear,
+        session: sessionId.slice(0, 8),
+        order: "continuation first",
+      });
+      return "this Stop was continued by the pressure hook, so the turn hasn't ended: after-turn wakes wait for its real end";
+    }
+    // Its place in the order of asks and Stops, taken now: an ask during the grace is
+    // after this Stop and waits for the next.
+    const mark = this.store.wakes.nextArmMark();
+    const earlier = this.pendingArms.get(key);
+    if (earlier !== undefined) {
+      // A second Stop inside the first one's grace: the first wasn't continued so far.
+      this.timers.clearTimeout(earlier.handle);
+      this.pendingArms.delete(key);
+      this.armAfterTurn(earlier.ear, earlier.session, earlier.at, earlier.mark);
+    }
+    if (grace === 0) {
+      return this.armAfterTurn(ear, sessionId, now, mark);
+    }
+    if (!this.store.wakes.hasUnarmed(ear, sessionId)) {
+      this.lastStopAt.set(ear, { session: sessionId, at: now });
+      return undefined;
+    }
+    const handle = this.timers.setTimeout(() => {
+      const pending = this.pendingArms.get(key);
+      if (pending?.handle !== handle) {
+        return;
+      }
+      this.pendingArms.delete(key);
+      this.armAfterTurn(ear, sessionId, now, mark);
+    }, grace);
+    this.pendingArms.set(key, {
+      ear,
+      session: sessionId,
+      at: now,
+      mark,
+      handle,
+    });
+    return `after-turn wakes arm in ${grace} ms, counted from this Stop, unless the pressure hook continues this turn`;
+  }
+
+  /**
+   * The pressure hook continued a Stop of `sessionId` (#263 review): that turn hasn't
+   * ended. A Stop waiting out its grace is dropped; otherwise the continuation is kept
+   * for the grace, for a seam report still to come. One after the grace changes nothing:
+   * the Stop has armed what it armed.
+   */
+  private stopContinued(ear: string, sessionId: string): void {
+    const key = `${ear}\u0000${sessionId}`;
+    const pending = this.pendingArms.get(key);
+    if (pending !== undefined) {
+      this.timers.clearTimeout(pending.handle);
+      this.pendingArms.delete(key);
+      this.logger.log("info", "wake.after_turn_held", {
+        ear,
+        session: sessionId.slice(0, 8),
+        order: "seam first",
+      });
+      return;
+    }
+    const now = this.clock.now();
+    const grace = this.config.limits.afterTurnGraceMs;
+    for (const [other, at] of this.continuedStops) {
+      if (now - at > grace) {
+        this.continuedStops.delete(other);
+      }
+    }
+    if (this.continuedStops.size < 64) {
+      this.continuedStops.set(key, now);
+    }
+  }
+
+  /** Arms what the waiting Stops would have armed, at shutdown: they weren't continued. */
+  private flushPendingArms(): void {
+    for (const [key, pending] of this.pendingArms) {
+      this.timers.clearTimeout(pending.handle);
+      this.pendingArms.delete(key);
+      this.armAfterTurn(pending.ear, pending.session, pending.at, pending.mark);
+    }
+  }
+
+  /**
+   * A Stop of `sessionId` at `stopAt`, mark `stopMark`, that ended its turn (#263): its
+   * unarmed after-turn schedules and promises asked before it come due at `stopAt` plus
+   * their offsets. Returns what it armed, or undefined when nothing was armed.
+   */
+  private armAfterTurn(
+    ear: string,
+    sessionId: string,
+    stopAt: number,
+    stopMark: number,
+  ): string | undefined {
+    const now = stopAt;
     this.lastStopAt.set(ear, { session: sessionId, at: now });
     let armed: { schedules: number[]; promises: number[] };
     try {
@@ -4792,6 +4930,7 @@ export class Daemon {
         ear,
         sessionId,
         now,
+        stopMark,
         AFTER_TURN_LIMITS.armWindowMs,
       );
     } catch (error) {
@@ -6274,8 +6413,9 @@ export class Daemon {
   ): string {
     const which = args.snooze;
     let schedule: Schedule | undefined;
+    let delivery: WakeDelivery | undefined;
     if (typeof which === "string") {
-      const delivery = this.store.wakes.delivery(ear, which);
+      delivery = this.store.wakes.delivery(ear, which);
       if (!delivery || delivery.sessionId !== viewer) {
         throw new Error(
           `nonce "${which}" is not a wake delivered to this session; nothing changed`,
@@ -6310,6 +6450,14 @@ export class Daemon {
     if (schedule.state !== "done" || owed.length === 0) {
       throw new Error(
         `schedule ${schedule.id} has no wake owed to snooze (${schedule.state}); it snoozes once it has come due and before you ack it. Nothing changed`,
+      );
+    }
+    // By id: what this session was last shown of it. Either way only what a delivery
+    // showed is settled, and a newer owed wake refuses the snooze (#263 review).
+    delivery ??= this.store.wakes.latestDelivery(ear, schedule.id, viewer);
+    if (delivery === undefined) {
+      throw new Error(
+        `schedule ${schedule.id}'s wake hasn't been shown to this session yet; read it first (schedules, owed: true). Nothing changed`,
       );
     }
     const cap = this.config.limits.maxSnoozes;
@@ -6347,10 +6495,13 @@ export class Daemon {
         `snoozed, it could come due ${iso(latest)}, after the schedule expires (${iso(schedule.expiresAt)}); set a new one instead. Nothing changed`,
       );
     }
+    // Snoozed, it is active again and counts against the caps like a new schedule.
+    this.checkWakeCaps(ear, viewer);
     const entry: SnoozeEntry =
       until === undefined ? { at: now, afterTurn: true } : { at: now, until };
     const settled = this.store.wakes.snooze(
       schedule.id,
+      delivery.throughWakeId,
       until === undefined ? { afterTurn: true } : { until },
       JSON.stringify(entry),
       now,
@@ -9952,6 +10103,7 @@ export class Daemon {
       this.timers.clearTimeout(this.sweepTimer);
       this.sweepTimer = undefined;
     }
+    this.flushPendingArms();
     if (this.wakeTimer !== undefined) {
       this.timers.clearTimeout(this.wakeTimer);
       this.wakeTimer = undefined;
