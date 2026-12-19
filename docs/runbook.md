@@ -1194,18 +1194,25 @@ timed delivery, messaging you in current turn"_).
   marker was there (`subagent: true`, never the id), and the daemon ignores such reports. A tool
   call through the session's shim is not counted either: a subagent's MCP calls reach the same
   shim, and nothing in the call says whose it is.
-- **A new turn.** A main-thread `UserPromptSubmit` report means the latest `Stop` really ended
-  its turn: a `Stop` still waiting out its grace arms at once, at its own time, and activity
-  until the session's next `Stop` puts nothing back. Claude Code fires `UserPromptSubmit` on
+- **A new turn.** A main-thread `UserPromptSubmit` report is taken to mean the latest `Stop`
+  ended its turn: a `Stop` still waiting out its grace arms at once, at its own time, and
+  activity until the session's next `Stop` puts nothing back. That reading is not always true:
+  on our seats `UserPromptSubmit` **also fires mid-turn**, when a queued channel event joins a
+  turn that is still running (seen 10 times in one seat's transcripts, 12-19). After a false
+  `Stop`, such a mid-turn `UserPromptSubmit` arms the waiting `Stop` early; see the limits
+  below. Claude Code fires `UserPromptSubmit` on
   turns it starts itself too (scheduled tasks, a background subagent reporting back, a message
   from another session, per the hooks reference; on our seats also after channel events and
   task notifications). Each wake is put back at most 8 times
   (`AFTER_TURN_LIMITS.maxDeferrals`) in case some turn starts without one; past that it stays
   armed.
-- **The limits: activity the daemon never sees.** A continued turn that calls no tool before its
-  next `Stop`, a seat without the pressure hook on `PostToolUse` and `UserPromptSubmit`, or an
-  offset-0 wake that fired at the grace end before the continued turn's first tool use, can
-  still be early; and what the latest `Stop` armed is kept in memory, so a daemon restart
+- **The limits: activity the daemon never sees, or misreads.** A continued turn that calls no
+  tool before its next `Stop`, a seat without the pressure hook on `PostToolUse` and
+  `UserPromptSubmit`, an offset-0 wake that fired at the grace end before the continued turn's
+  first tool use, or a `UserPromptSubmit` fired mid-turn by a queued channel event after a false
+  `Stop` (read as a new turn), can still be early. On Claude Code versions whose hook input
+  has no `agent_id`, a background subagent's tool calls can't be told apart and count as the
+  main thread's activity, which puts wakes back (late, bounded by the 8 put-backs); and what the latest `Stop` armed is kept in memory, so a daemon restart
   between that `Stop` and the activity forgets it.
 - **Across a restart: late rather than early.** A `Stop` waiting out its grace, and a
   continuation that came before its seam report, are written to the store (`pending_stops`) the
