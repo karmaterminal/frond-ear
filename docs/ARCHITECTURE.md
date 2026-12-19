@@ -245,7 +245,9 @@ A session can ask for its own compaction with `request_compaction`, and direct i
   report without Claude Code's subagent `agent_id`; `sessionActive`): a waiting `Stop` is
   dropped and what the latest `Stop` armed and hasn't fired goes back to unarmed
   (`unarmAfterTurn`, at most `maxDeferrals` times per wake, its arm window restarted). A
-  main-thread `UserPromptSubmit` arms a waiting `Stop` at once (`turnStarted`). Shim tool calls
+  main-thread `UserPromptSubmit` arms a waiting `Stop` at once (`turnStarted`); it can also fire
+  mid-turn when a queued channel event joins a running turn, so after a false `Stop` this arms
+  early (a known limitation, in the runbook). Shim tool calls
   aren't counted: a subagent's come through the same shim.
 - **Provenance and snooze (#263).** Each schedule stores a record of its ask (`prov`: asker,
   time, the turn as far as the daemon knows it, the trigger as asked, `valid_from`/`valid_until`,
