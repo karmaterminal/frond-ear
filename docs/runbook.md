@@ -1179,20 +1179,34 @@ timed delivery, messaging you in current turn"_).
 - **Another plugin's continuation: the session's activity.** Another `Stop` hook can continue
   the turn without frond-ear's pressure hook knowing (ralph-loop's loop, security-guidance's
   blocking fallback). The daemon then learns it from the session's activity after the `Stop`
-  and before any `UserPromptSubmit`: a `PostToolUse` report from the pressure hook, or any tool
-  call through the session's own shim (signals the seat already sends; nothing new is
-  reported). A `Stop` still in its grace is dropped; what the latest `Stop` armed and hasn't
-  fired goes back to unarmed for the session's next `Stop` (its 6 h window unchanged), logged
-  as `wake.after_turn_unarmed`. A wake that already fired stays fired: delivered mid-turn, it
-  joins the running turn. A `UserPromptSubmit` report marks a new turn, after which activity
-  leaves armed wakes armed. Each wake is put back at most 8 times
-  (`AFTER_TURN_LIMITS.maxDeferrals`), so a seat whose turns start without a `UserPromptSubmit`
-  report (a channel event, say) can't defer it forever; past that it stays armed. The limit:
-  activity the daemon never sees. A continued turn that calls no tool before its next `Stop`, a
-  seat without the pressure hook on `PostToolUse`, or an offset-0 wake that fired at the grace
-  end before the continued turn's first tool use, can still be early; and what the latest
-  `Stop` armed is kept in memory, so a daemon restart between that `Stop` and the activity
-  forgets it.
+  and before its next turn starts: a `PostToolUse` report from the pressure hook on the
+  session's **main thread** (a signal the seat already sends; nothing new is reported). A `Stop`
+  still in its grace is dropped; what the latest `Stop` armed and hasn't fired goes back to
+  unarmed for the session's next `Stop`, logged as `wake.after_turn_unarmed`. A put-back starts
+  a schedule's 6 h arm window again (a promise keeps its own, which its expiry covers). A wake
+  that already fired stays fired: delivered mid-turn, it arrives as a normal notification in the
+  running turn.
+- **What is not activity.** A background subagent's tool calls fire the session's `PostToolUse`
+  hooks under the parent's `session_id`, while the parent's turn may have ended. Claude Code
+  marks them: its hook input carries `agent_id`, "present only when the hook fires from within
+  a subagent … absent for the main thread, even in --agent sessions" (Claude Code 2.1.337's
+  hook input schema; the hooks reference says the same). The pressure hook passes only that the
+  marker was there (`subagent: true`, never the id), and the daemon ignores such reports. A tool
+  call through the session's shim is not counted either: a subagent's MCP calls reach the same
+  shim, and nothing in the call says whose it is.
+- **A new turn.** A main-thread `UserPromptSubmit` report means the latest `Stop` really ended
+  its turn: a `Stop` still waiting out its grace arms at once, at its own time, and activity
+  until the session's next `Stop` puts nothing back. Claude Code fires `UserPromptSubmit` on
+  turns it starts itself too (scheduled tasks, a background subagent reporting back, a message
+  from another session, per the hooks reference; on our seats also after channel events and
+  task notifications). Each wake is put back at most 8 times
+  (`AFTER_TURN_LIMITS.maxDeferrals`) in case some turn starts without one; past that it stays
+  armed.
+- **The limits: activity the daemon never sees.** A continued turn that calls no tool before its
+  next `Stop`, a seat without the pressure hook on `PostToolUse` and `UserPromptSubmit`, or an
+  offset-0 wake that fired at the grace end before the continued turn's first tool use, can
+  still be early; and what the latest `Stop` armed is kept in memory, so a daemon restart
+  between that `Stop` and the activity forgets it.
 - **Across a restart: late rather than early.** A `Stop` waiting out its grace, and a
   continuation that came before its seam report, are written to the store (`pending_stops`) the
   moment they arrive; a continuation that drops a kept `Stop` deletes it in the same write. A

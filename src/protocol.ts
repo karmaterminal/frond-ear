@@ -124,6 +124,11 @@ export type ClientMessage =
        * and after-turn wakes don't arm on this Stop (#263 review).
        */
       blocksStop?: true;
+      /**
+       * The hook fired inside a subagent (Claude Code's agent_id in its input): its tool use
+       * is not the session's own activity, and never puts a Stop's wakes back (#263).
+       */
+      subagent?: true;
     }
   /**
    * `frond-ear pin` (#235): hold the ear for one session id, or (`null`) for any again. While

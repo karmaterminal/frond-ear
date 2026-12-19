@@ -525,6 +525,7 @@ export class PromiseStore {
     ids: readonly number[],
     stopAt: number,
     maxDeferrals: number,
+    now: number,
   ): { schedules: number[]; promises: number[] } {
     return this.transaction(() => {
       const schedules = this.wakes.unarmAfterTurn(
@@ -533,6 +534,7 @@ export class PromiseStore {
         ids,
         stopAt,
         maxDeferrals,
+        now,
       );
       if (schedules.length === 0) {
         return { schedules, promises: [] };
@@ -550,6 +552,13 @@ export class PromiseStore {
         this.database
           .prepare(
             `UPDATE promises SET armed_at = NULL WHERE id IN (${promises.join(",")})`,
+          )
+          .run();
+        // A promise keeps its own arm window, which its expiry was set to cover.
+        this.database
+          .prepare(
+            `UPDATE schedules SET unarmed_since = NULL
+              WHERE id IN (SELECT schedule_id FROM promises WHERE id IN (${promises.join(",")}))`,
           )
           .run();
       }

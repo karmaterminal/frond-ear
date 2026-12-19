@@ -241,9 +241,12 @@ A session can ask for its own compaction with `request_compaction`, and direct i
   every kept `Stop` (`resumePendingStops`): a restart during a grace defers arming to the
   session's next `Stop`. Never armed by a `Stop` frond-ear knows was continued; late rather than
   early across restarts. Another plugin's continuation shows as the
-  session's activity before any `UserPromptSubmit` (a `PostToolUse` pressure report, a shim tool
-  call; `sessionActive`): a waiting `Stop` is dropped and what the latest `Stop` armed and
-  hasn't fired goes back to unarmed (`unarmAfterTurn`, at most `maxDeferrals` times per wake).
+  session's main-thread activity before its next `UserPromptSubmit` (a `PostToolUse` pressure
+  report without Claude Code's subagent `agent_id`; `sessionActive`): a waiting `Stop` is
+  dropped and what the latest `Stop` armed and hasn't fired goes back to unarmed
+  (`unarmAfterTurn`, at most `maxDeferrals` times per wake, its arm window restarted). A
+  main-thread `UserPromptSubmit` arms a waiting `Stop` at once (`turnStarted`). Shim tool calls
+  aren't counted: a subagent's come through the same shim.
 - **Provenance and snooze (#263).** Each schedule stores a record of its ask (`prov`: asker,
   time, the turn as far as the daemon knows it, the trigger as asked, `valid_from`/`valid_until`,
   `assumed`), rendered into every wake (`provenanceLines`, `renderWake`). Past `valid_until` the

@@ -622,6 +622,7 @@ export function pressureHookInput(raw: string): {
   transcriptPath?: string;
   event?: string;
   stopHookActive?: boolean;
+  subagent?: true;
 } {
   const parsed: unknown = JSON.parse(raw);
   if (typeof parsed !== "object" || parsed === null) {
@@ -638,6 +639,11 @@ export function pressureHookInput(raw: string): {
     ...(transcriptPath ? { transcriptPath } : {}),
     ...(event ? { event } : {}),
     ...(input.stop_hook_active === true ? { stopHookActive: true } : {}),
+    // Claude Code marks a hook fired inside a subagent with agent_id (absent on the main
+    // thread). Only its presence is passed on (#263), never its value.
+    ...(typeof input.agent_id === "string" && input.agent_id !== ""
+      ? { subagent: true as const }
+      : {}),
   };
 }
 
@@ -679,6 +685,8 @@ export interface PressureReport {
   event?: string;
   /** The newest usage row was invalid: tokens are null because unknown, not because compacted (#109). */
   unknown?: true;
+  /** The hook fired inside a subagent (its input carried agent_id): not the session's own turn (#263). */
+  subagent?: true;
 }
 
 /** The seat's idle-compaction floor, when its environment sets one. */
@@ -799,6 +807,7 @@ export function runPressure(argv: string[], io: PressureIo): number {
         ...(idleFloor !== undefined ? { idleFloor } : {}),
         ...(input.event ? { event: input.event } : {}),
         ...(reading.unknown ? { unknown: true as const } : {}),
+        ...(input.subagent ? { subagent: true as const } : {}),
       });
     }
     // Already continuing because of a Stop hook: never ask again, or a turn

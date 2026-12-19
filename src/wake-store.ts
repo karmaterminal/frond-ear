@@ -565,8 +565,9 @@ export class WakeStore {
    * The session was active again after the Stop at `stopAt` (#263): that Stop didn't end
    * its turn after all (another plugin's Stop hook continued it). Of `ids`, the ones that
    * Stop armed and that haven't fired go back to unarmed, for the session's next Stop;
-   * each at most `maxDeferrals` times, after which it stays armed. Their arm window is
-   * unchanged. The caller holds the transaction. Returns the ids put back.
+   * each at most `maxDeferrals` times, after which it stays armed. Its 6 h arm window starts
+   * again at `now`, so a put-back never ends it expired-unarmed sooner than a fresh ask
+   * would. The caller holds the transaction. Returns the ids put back.
    */
   public unarmAfterTurn(
     ear: string,
@@ -574,6 +575,7 @@ export class WakeStore {
     ids: readonly number[],
     stopAt: number,
     maxDeferrals: number,
+    now: number,
   ): number[] {
     if (ids.length === 0) {
       return [];
@@ -593,10 +595,10 @@ export class WakeStore {
       this.database
         .prepare(
           `UPDATE schedules SET armed_at = NULL, first_due = NULL, next_due = NULL,
-             deferrals = deferrals + 1
+             deferrals = deferrals + 1, unarmed_since = ?
             WHERE id IN (${back.join(",")})`,
         )
-        .run();
+        .run(now);
     }
     return back;
   }

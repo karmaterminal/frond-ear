@@ -2878,15 +2878,8 @@ export class Daemon {
           });
           return;
         }
-        // A tool call from the session holding the ear is activity: a Stop since then
-        // didn't end its turn (#263 review).
-        if (
-          client.ear !== undefined &&
-          client.sessionId !== undefined &&
-          this.attached.get(client.ear) === client
-        ) {
-          this.sessionActive(client.ear, client.sessionId, "tool");
-        }
+        // Not counted as the session's activity (#263 review): a subagent's MCP calls come
+        // through this same shim, and nothing in the call says whose they are.
         const work = this.callTool(client, message.tool, message.args ?? {});
         this.inFlight.add(work);
         const settled = () => this.inFlight.delete(work);
@@ -4246,6 +4239,7 @@ export class Daemon {
     hostPid?: unknown;
     hookPids?: unknown;
     blocksStop?: unknown;
+    subagent?: unknown;
   }): { ok: boolean; text: string; notice?: string } {
     const ear = typeof message.ear === "string" ? message.ear : "";
     if (!this.config.ears[ear]) {
@@ -4265,12 +4259,14 @@ export class Daemon {
     // wakes don't arm on it, whatever becomes of the reading itself.
     if (message.event === "Stop" && message.blocksStop === true) {
       this.stopContinued(ear, sessionId);
+    } else if (message.subagent === true) {
+      // A subagent's tool use runs under its parent's session id, while the parent's turn
+      // may well have ended: never the session's own activity (#263 review).
     } else if (message.event === "PostToolUse") {
       // The turn is running: a Stop since then didn't end it (#263 review).
-      this.sessionActive(ear, sessionId, "pressure");
+      this.sessionActive(ear, sessionId);
     } else if (message.event === "UserPromptSubmit") {
-      // A new turn: the latest Stop ended the last one, so what it armed stays armed.
-      this.armedByStop.delete(`${ear}\u0000${sessionId}`);
+      this.turnStarted(ear, sessionId);
     }
     const client = this.attached.get(ear);
     let pullThread: string | undefined;
@@ -4969,11 +4965,7 @@ export class Daemon {
    * unarmed for the session's next Stop. A wake that already fired stays fired: it joins
    * the turn that is running.
    */
-  private sessionActive(
-    ear: string,
-    sessionId: string,
-    source: "pressure" | "tool",
-  ): void {
+  private sessionActive(ear: string, sessionId: string): void {
     const key = `${ear}\u0000${sessionId}`;
     try {
       const row = this.store.wakes.pendingStop(ear, sessionId);
@@ -4987,7 +4979,7 @@ export class Daemon {
         this.logger.log("info", "wake.after_turn_held", {
           ear,
           session: sessionId.slice(0, 8),
-          order: `activity (${source})`,
+          order: "activity",
         });
       }
       const armed = this.armedByStop.get(key);
@@ -5001,12 +4993,12 @@ export class Daemon {
         armed.schedules,
         armed.stopAt,
         AFTER_TURN_LIMITS.maxDeferrals,
+        this.clock.now(),
       );
       if (back.schedules.length > 0) {
         this.logger.log("info", "wake.after_turn_unarmed", {
           ear,
           session: sessionId.slice(0, 8),
-          source,
           schedules: back.schedules.length,
           promises: back.promises.length,
         });
@@ -5018,6 +5010,24 @@ export class Daemon {
         reason: error instanceof Error ? error.message : String(error),
       });
     }
+  }
+
+  /**
+   * A UserPromptSubmit report from the session's main thread (#263 review): a new turn
+   * started, so its latest Stop really ended the last one. A Stop still waiting out its
+   * grace arms now, at its own time, and activity until the session's next Stop puts
+   * nothing back.
+   */
+  private turnStarted(ear: string, sessionId: string): void {
+    try {
+      this.settlePendingStop(ear, sessionId);
+    } catch (error) {
+      this.logger.log("error", "wake.after_turn_activity_failed", {
+        ear,
+        reason: error instanceof Error ? error.message : String(error),
+      });
+    }
+    this.armedByStop.delete(`${ear}\u0000${sessionId}`);
   }
 
   /**

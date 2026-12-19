@@ -1,13 +1,20 @@
 /**
  * #263, second review: another plugin's Stop hook (ralph-loop, security-guidance) can
  * continue a Stop without frond-ear's pressure hook knowing. The session's activity after
- * the Stop shows it: a PostToolUse pressure report, or a tool call through its shim. A Stop
+ * the Stop shows it: a PostToolUse pressure report from its main thread (not a subagent's,
+ * which carries agent_id; nor a shim tool call, which can't say whose it is). A Stop
  * still in its grace is dropped; wakes the Stop armed that haven't fired go back to unarmed
  * for the next Stop. A UserPromptSubmit report marks a new turn. Also: promise takes
  * valid_from / valid_until and its wake leads with stale past them.
  */
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+
+import type { PressureReport } from "../src/pressure.ts";
+import { pressureHookInput, runPressure } from "../src/pressure.ts";
 
 import { PRINCIPAL, ROOM, harness, testConfig } from "./helpers.ts";
 
@@ -40,11 +47,16 @@ const seam = (h: H) =>
   cliMessage(h, { type: "compact_seam", sessionId: A, event: "Stop" });
 
 /** The pressure hook's report from `event`: PostToolUse is the turn running. */
-const hook = (h: H, event: "PostToolUse" | "UserPromptSubmit") =>
+const hook = (
+  h: H,
+  event: "PostToolUse" | "UserPromptSubmit",
+  subagent = false,
+) =>
   cliMessage(h, {
     type: "pressure",
     sessionId: A,
     event,
+    ...(subagent ? { subagent: true } : {}),
     tokens: 90_000,
     band: null,
     boundary: null,
@@ -98,10 +110,13 @@ test("foreign block, activity after the grace: an armed wake not yet fired goes 
       "armed: frond-ear heard no continuation",
     );
 
-    // The continued turn calls one of frond-ear's tools: activity from the session.
+    // A shim tool call alone is not activity: a subagent's calls come the same way.
     h.timers.advance(MINUTE);
     const listed = await h.call(shim, "schedules", {});
     assert.equal(listed.ok, true, listed.text);
+    assert.equal(armedAt(h, id), firstAt, "a shim call puts nothing back");
+    // The continued turn's main thread runs a tool: its PostToolUse report.
+    await hook(h, "PostToolUse");
     assert.equal(armedAt(h, id), null, "back to unarmed");
     assert.equal(h.store.wakes.schedule(id)?.nextDue, null);
     assert.equal(h.store.wakes.schedule(id)?.deferrals, 1);
@@ -179,6 +194,81 @@ test("deferrals are bounded: after 8, an armed wake stays armed", async () => {
     await hook(h, "PostToolUse");
     assert.equal(armedAt(h, id), stopAt, "the ninth time it stays armed");
     assert.equal(h.store.wakes.schedule(id)?.deferrals, 8);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("a new turn inside the grace (UserPromptSubmit) arms the waiting Stop at once, at its own time; that turn's activity puts nothing back", async () => {
+  const h = harness();
+  try {
+    const shim = h.attach("scribe", { sessionId: A });
+    const id = await afterTurn(h, shim, 300);
+    const stopAt = h.clock.now();
+    await seam(h);
+    h.timers.advance(300); // a queued channel event starts the next turn at +0.3 s
+    await hook(h, "UserPromptSubmit");
+    assert.equal(
+      armedAt(h, id),
+      stopAt,
+      "armed now, from the Stop that ended the turn",
+    );
+    h.timers.advance(GRACE);
+    await hook(h, "PostToolUse"); // the new turn's first tool
+    assert.equal(
+      armedAt(h, id),
+      stopAt,
+      "the new turn's activity puts nothing back",
+    );
+    h.timers.advance(300 * SECOND - 300 - GRACE);
+    assert.equal(wakes(shim).length, 1, "due at that Stop + 300 s");
+  } finally {
+    h.dispose();
+  }
+});
+
+test("a background subagent's tool use (agent_id in the hook input) is not the session's activity", async () => {
+  const h = harness();
+  try {
+    const shim = h.attach("scribe", { sessionId: A });
+    const id = await afterTurn(h, shim, 600);
+    const stopAt = h.clock.now();
+    await seam(h);
+    h.timers.advance(GRACE / 2);
+    await hook(h, "PostToolUse", true); // inside the grace: the Stop still arms
+    h.timers.advance(GRACE);
+    assert.equal(armedAt(h, id), stopAt);
+    for (let call = 0; call < 20; call += 1) {
+      h.timers.advance(10 * SECOND);
+      await hook(h, "PostToolUse", true);
+    }
+    assert.equal(
+      armedAt(h, id),
+      stopAt,
+      "still armed: the parent's turn ended",
+    );
+    assert.equal(h.store.wakes.schedule(id)?.deferrals, 0);
+    h.timers.advance(600 * SECOND);
+    assert.equal(wakes(shim).length, 1, "fires at Stop + 600 s");
+  } finally {
+    h.dispose();
+  }
+});
+
+test("a put-back starts the wake's 6 h arm window again", async () => {
+  const h = harness(testConfig({ limits: { afterTurnGraceMs: 0 } }));
+  try {
+    const shim = h.attach("scribe", { sessionId: A });
+    const id = await afterTurn(h, shim, 60);
+    h.timers.advance(5 * 60 * MINUTE); // 5 h after the ask
+    await seam(h);
+    await hook(h, "PostToolUse");
+    const backAt = h.clock.now();
+    assert.equal(h.store.wakes.schedule(id)?.unarmedSince, backAt);
+    h.timers.advance(2 * 60 * MINUTE); // 7 h after the ask, 2 h after the put-back
+    assert.equal(h.store.wakes.schedule(id)?.state, "active");
+    await seam(h);
+    assert.notEqual(armedAt(h, id), null, "the next Stop still arms it");
   } finally {
     h.dispose();
   }
@@ -266,5 +356,63 @@ test("promise: valid_until is kept, and its wake read after it leads with stale;
     assert.match(bad.text, /^valid_until must be an ISO 8601 time/u);
   } finally {
     h.dispose();
+  }
+});
+
+test("the pressure hook passes only that a hook fired inside a subagent (agent_id present), never the id", () => {
+  const base = {
+    session_id: A,
+    transcript_path: "/tmp/t.jsonl",
+    hook_event_name: "PostToolUse",
+  };
+  assert.equal(pressureHookInput(JSON.stringify(base)).subagent, undefined);
+  assert.equal(
+    pressureHookInput(
+      JSON.stringify({ ...base, agent_id: "agent-123", agent_type: "Explore" }),
+    ).subagent,
+    true,
+  );
+  assert.equal(
+    pressureHookInput(JSON.stringify({ ...base, agent_type: "Explore" }))
+      .subagent,
+    undefined,
+    "agent_type alone (an --agent session's main thread) is not a subagent",
+  );
+
+  const dir = mkdtempSync(join(tmpdir(), "fe-subagent-"));
+  try {
+    const transcript = join(dir, "s.jsonl");
+    writeFileSync(
+      transcript,
+      `${JSON.stringify({
+        type: "assistant",
+        message: {
+          role: "assistant",
+          usage: {
+            input_tokens: 10,
+            cache_read_input_tokens: 89_890,
+            cache_creation_input_tokens: 50,
+            output_tokens: 50,
+          },
+        },
+      })}\n`,
+    );
+    const reports: PressureReport[] = [];
+    runPressure(["--hook", "--ear", "scribe"], {
+      stdin: JSON.stringify({
+        ...base,
+        transcript_path: transcript,
+        agent_id: "agent-secret-id",
+      }),
+      stdout: { write: () => true },
+      stderr: { write: () => true },
+      env: { XDG_STATE_HOME: join(dir, "state") },
+      onReading: (report) => reports.push(report),
+    });
+    assert.equal(reports.length, 1);
+    assert.equal(reports[0]?.subagent, true);
+    assert.doesNotMatch(JSON.stringify(reports[0]), /agent-secret-id/u);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
