@@ -17,7 +17,14 @@ import { LETTER_LIMITS, parseLeave, type LeaveRequest } from "./letters.ts";
 import type { PromiseRow, PromiseState, Wanted } from "./promise-store.ts";
 import { cleanName, cleanText, type Notification } from "./render.ts";
 import type { ScheduleState } from "./wake-store.ts";
-import { parseAt, iso, shortSession } from "./wakes.ts";
+import {
+  AFTER_TURN_LIMITS,
+  armDeadline,
+  iso,
+  parseAfterTurn,
+  parseAt,
+  shortSession,
+} from "./wakes.ts";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -390,7 +397,10 @@ export interface PromiseRequest {
   letter: LeaveRequest;
   proposedFirstAct: string | null;
   lines: PromiseLine[];
-  dueAt: number;
+  /** Null for an after-turn promise (#263): it has no due time until a Stop arms it. */
+  dueAt: number | null;
+  /** after_turn_seconds in ms, or null for a promise due at a time of its own. */
+  afterTurnMs: number | null;
   expiresAt: number;
   maxChain: number | null;
   maxCost: number | null;
@@ -504,16 +514,30 @@ export function parsePromise(
   }
   if (args.every !== undefined && args.every !== null) {
     throw new Error(
-      "a promise is one-shot: it takes at or in_seconds, never every. To look again after it, settle it and make a new promise that continues it",
+      "a promise is one-shot: it takes at, in_seconds or after_turn_seconds, never every. To look again after it, settle it and make a new promise that continues it",
     );
   }
   const hasAt = args.at !== undefined && args.at !== null;
   const hasIn = args.in_seconds !== undefined && args.in_seconds !== null;
-  if (hasAt === hasIn) {
-    throw new Error("a promise takes exactly one of at or in_seconds");
+  const hasAfter =
+    args.after_turn_seconds !== undefined && args.after_turn_seconds !== null;
+  if (hasAfter && (hasAt || hasIn)) {
+    throw new Error(
+      "after_turn_seconds is its own trigger, counted from when this turn ends: a promise takes exactly one of at, in_seconds or after_turn_seconds",
+    );
   }
+  if (!hasAfter && hasAt === hasIn) {
+    throw new Error(
+      "a promise takes exactly one of at, in_seconds or after_turn_seconds",
+    );
+  }
+  const afterTurnMs = hasAfter ? parseAfterTurn(args.after_turn_seconds) : null;
+  // An after-turn promise has no due time yet: its latest possible one (armed at the end of
+  // its window) bounds its expiry, so whenever the Stop comes it is due before it expires.
   let dueAt: number;
-  if (hasAt) {
+  if (afterTurnMs !== null) {
+    dueAt = armDeadline(now) + afterTurnMs;
+  } else if (hasAt) {
     dueAt = parseAt(args.at);
   } else {
     const seconds = Number(args.in_seconds);
@@ -522,7 +546,7 @@ export function parsePromise(
     }
     dueAt = now + seconds * 1_000;
   }
-  if (dueAt < now + PROMISE_LIMITS.minDelayMs) {
+  if (afterTurnMs === null && dueAt < now + PROMISE_LIMITS.minDelayMs) {
     throw new Error(
       `a promise comes due at least ${PROMISE_LIMITS.minDelayMs / 1_000} seconds from now (due ${iso(dueAt)}; now ${iso(now)})`,
     );
@@ -575,7 +599,9 @@ export function parsePromise(
   const expiresAt = now + letter.ttlMs;
   if (dueAt >= expiresAt) {
     throw new Error(
-      `the promise comes due (${iso(dueAt)}) after it expires (${iso(expiresAt)}); raise expires_in_seconds (at most ${LETTER_LIMITS.maxTtlSeconds})`,
+      afterTurnMs === null
+        ? `the promise comes due (${iso(dueAt)}) after it expires (${iso(expiresAt)}); raise expires_in_seconds (at most ${LETTER_LIMITS.maxTtlSeconds})`
+        : `an after-turn promise can come due as late as ${iso(dueAt)} (armed up to ${AFTER_TURN_LIMITS.armWindowMs / HOUR} h from now, then after_turn_seconds), after it expires (${iso(expiresAt)}); raise expires_in_seconds (at most ${LETTER_LIMITS.maxTtlSeconds})`,
     );
   }
   const maxChain = boundArg(args, "max_chain", PROMISE_LIMITS.maxMaxChain);
@@ -606,7 +632,12 @@ export function parsePromise(
         .map((key) => [key, line.spec[key]]),
       expect: line.expect,
     })),
-    trigger: hasAt ? { at: dueAt } : { in_seconds: Number(args.in_seconds) },
+    trigger:
+      afterTurnMs !== null
+        ? { after_turn_seconds: afterTurnMs / 1_000 }
+        : hasAt
+          ? { at: dueAt }
+          : { in_seconds: Number(args.in_seconds) },
     expires_in_seconds:
       rawTtl === undefined || rawTtl === null ? "default" : Number(rawTtl),
     max_chain: maxChain,
@@ -618,7 +649,8 @@ export function parsePromise(
     letter,
     proposedFirstAct,
     lines,
-    dueAt,
+    dueAt: afterTurnMs === null ? dueAt : null,
+    afterTurnMs,
     expiresAt,
     maxChain,
     maxCost,
@@ -760,11 +792,32 @@ export function chainOf(promise: PromiseRow): number {
   return promise.chainId ?? promise.id;
 }
 
+/**
+ * When it comes due, as a reader takes it: the due time, and for an after-turn promise
+ * (#263) how it got it, or that it still waits for its owner's next Stop report.
+ */
+export function dueText(promise: PromiseRow): string[] {
+  if (promise.afterTurnMs !== null) {
+    const after = `${promise.afterTurnMs / 1_000} s after a turn ends`;
+    if (promise.armedAt === null) {
+      return promise.state === "pending"
+        ? [
+            `${after}: unarmed until its owner's next Stop report (by ${iso(armDeadline(promise.createdAt))}, else expired-unarmed)`,
+          ]
+        : [`${after}: never armed`];
+    }
+    return [
+      `due ${iso(promise.dueAt ?? promise.armedAt + promise.afterTurnMs)} (${after}: armed by the Stop at ${iso(promise.armedAt)})`,
+    ];
+  }
+  return promise.dueAt !== null ? [`due ${iso(promise.dueAt)}`] : [];
+}
+
 export function header(promise: PromiseRow, viewer: string | null): string {
   return [
     `[promise ${promise.id}`,
     `made ${iso(promise.createdAt)} by ${promise.owner === viewer ? "this session" : `session ${shortSession(promise.owner)}`}`,
-    ...(promise.dueAt !== null ? [`due ${iso(promise.dueAt)}`] : []),
+    ...dueText(promise),
     `hop ${promise.hop} of ${promise.maxChain} in chain ${chainOf(promise)}`,
     `evidence reads ${promise.chainCost} of ${promise.maxCost}`,
     `expires ${iso(promise.expiresAt)}`,
@@ -882,7 +935,7 @@ export function listPromises(
       const parts = [
         `promise ${promise.id}`,
         promise.state,
-        ...(promise.dueAt !== null ? [`due ${iso(promise.dueAt)}`] : []),
+        ...dueText(promise),
         `expires ${iso(promise.expiresAt)}`,
         `hop ${promise.hop}/${promise.maxChain} chain ${chainOf(promise)}`,
       ];

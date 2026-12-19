@@ -54,6 +54,13 @@ export interface Schedule {
    * the column existed.
    */
   thread: string | null;
+  /**
+   * An after-turn wake's offset (#263): due this long after the setter's next Stop report.
+   * Null for every other schedule.
+   */
+  afterTurnMs: number | null;
+  /** The Stop report that armed an after-turn wake; null until then (unarmed). */
+  armedAt: number | null;
 }
 
 export type WakeKind = "tick" | "github" | "ended";
@@ -99,7 +106,8 @@ export interface WakeDelivery {
 const SCHEDULE_COLUMNS = `id, ear, setter, kind, note, period_ms AS periodMs, first_due AS firstDue,
   next_due AS nextDue, target, cursor, failures, failing_since AS failingSince,
   created_at AS createdAt, expires_at AS expiresAt, setter_seen_at AS setterSeenAt,
-  generation, state, ended_at AS endedAt, end_reason AS endReason, thread`;
+  generation, state, ended_at AS endedAt, end_reason AS endReason, thread,
+  after_turn_ms AS afterTurnMs, armed_at AS armedAt`;
 
 const WAKE_COLUMNS = `id, schedule_id AS scheduleId, ear, setter, generation, kind,
   first_due AS firstDue, latest_due AS latestDue, ticks, facts, created_at AS createdAt,
@@ -128,7 +136,9 @@ export const WAKE_SCHEMA = `
       CHECK (state IN ('active', 'done', 'cancelled', 'expired', 'orphaned', 'failed')),
     ended_at INTEGER,
     end_reason TEXT,
-    thread TEXT
+    thread TEXT,
+    after_turn_ms INTEGER,
+    armed_at INTEGER
   );
   CREATE INDEX IF NOT EXISTS schedules_ear ON schedules (ear, state);
   CREATE TABLE IF NOT EXISTS wakes (
@@ -202,6 +212,14 @@ export class WakeStore {
     if (!scheduleColumns.has("thread")) {
       database.exec("ALTER TABLE schedules ADD COLUMN thread TEXT");
     }
+    // An after-turn wake (#263) keeps its offset and the Stop that armed it. A schedule
+    // stored before the columns has neither: it has a due time of its own.
+    if (!scheduleColumns.has("after_turn_ms")) {
+      database.exec("ALTER TABLE schedules ADD COLUMN after_turn_ms INTEGER");
+    }
+    if (!scheduleColumns.has("armed_at")) {
+      database.exec("ALTER TABLE schedules ADD COLUMN armed_at INTEGER");
+    }
     const items = database
       .prepare(
         "SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = 'wake_delivery_items'",
@@ -234,12 +252,14 @@ export class WakeStore {
     expiresAt: number;
     /** A pull target's thread it was set on (#233); omitted or null for none. */
     thread?: string | null;
+    /** An after-turn wake's offset (#263), stored unarmed; omitted or null for none. */
+    afterTurnMs?: number | null;
   }): number {
     const result = this.database
       .prepare(
         `INSERT INTO schedules (ear, setter, kind, note, period_ms, first_due, next_due, target,
-           cursor, created_at, expires_at, setter_seen_at, thread)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           cursor, created_at, expires_at, setter_seen_at, thread, after_turn_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         schedule.ear,
@@ -255,8 +275,48 @@ export class WakeStore {
         schedule.expiresAt,
         schedule.createdAt,
         schedule.thread ?? null,
+        schedule.afterTurnMs ?? null,
       );
     return Number(result.lastInsertRowid);
+  }
+
+  /**
+   * The setter's Stop report at `stopAt` (#263): every active, unarmed after-turn wake it
+   * set on the ear at or before then, and within `armWindowMs` of then, is armed: due at
+   * `stopAt` plus its offset. Another session's wakes, one set after the report, and one
+   * past its window (it ends expired-unarmed instead) are untouched. The caller holds the
+   * transaction. Returns the schedule ids armed.
+   */
+  public armAfterTurn(
+    ear: string,
+    setter: string,
+    stopAt: number,
+    armWindowMs: number,
+  ): number[] {
+    const ids = (
+      this.database
+        .prepare(
+          `SELECT id FROM schedules
+            WHERE ear = ? AND setter = ? AND state = 'active'
+              AND after_turn_ms IS NOT NULL AND armed_at IS NULL
+              AND created_at <= ? AND created_at + ? > ?
+            ORDER BY id`,
+        )
+        .all(ear, setter, stopAt, armWindowMs, stopAt) as Array<{
+        id: number;
+      }>
+    ).map((row) => row.id);
+    if (ids.length === 0) {
+      return [];
+    }
+    this.database
+      .prepare(
+        `UPDATE schedules SET armed_at = ?, first_due = ? + after_turn_ms,
+           next_due = ? + after_turn_ms
+          WHERE id IN (${ids.join(",")})`,
+      )
+      .run(stopAt, stopAt, stopAt);
+    return ids;
   }
 
   public schedule(id: number): Schedule | undefined {

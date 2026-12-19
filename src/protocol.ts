@@ -76,8 +76,9 @@ export type ClientMessage =
     }
   /**
    * A seat's Stop hook (`frond-ear compact-seam --hook`, #176): this session's turn
-   * ended, the seam an armed elective compaction waits for. `event` is the hook's own
-   * hook_event_name; only "Stop" is a seam.
+   * ended, the seam an armed elective compaction waits for, and the turn end this
+   * session's after-turn wakes are armed by (#263), whether or not compaction is enabled.
+   * `event` is the hook's own hook_event_name; only "Stop" is a seam.
    */
   | {
       type: "compact_seam";
@@ -153,6 +154,12 @@ export type DaemonMessage =
       block?: string;
       /** pressure only (#107): a one-time line for the session, e.g. its hold ended. */
       notice?: string;
+      /**
+       * pressure only (#263): present when the ear's elective compaction is enabled and free,
+       * so the hook's top-band and Stop lines may offer request_compaction; with the seat's
+       * explicit auto-compact window when its operator stated one.
+       */
+      compaction?: { autoCompactWindowTokens?: number };
     }
   | { type: "detached"; reason: string };
 

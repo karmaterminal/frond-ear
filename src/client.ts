@@ -79,6 +79,28 @@ export type CliRequest =
   | { type: "pin"; ear: string; sessionId: string | null };
 
 /**
+ * A pressure answer's compaction offer (#263), kept only in its known shape: anything else
+ * offers nothing, so the hook's lines read as before.
+ */
+function compactionOffer(
+  raw: unknown,
+): { compaction: { autoCompactWindowTokens?: number } } | undefined {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return undefined;
+  }
+  const window = (raw as { autoCompactWindowTokens?: unknown })
+    .autoCompactWindowTokens;
+  if (window === undefined) {
+    return { compaction: {} };
+  }
+  return typeof window === "number" &&
+    Number.isSafeInteger(window) &&
+    window > 0
+    ? { compaction: { autoCompactWindowTokens: window } }
+    : undefined;
+}
+
+/**
  * `request` stopped waiting. The daemon may have taken the request and still be
  * working on it.
  */
@@ -93,7 +115,13 @@ export function request(
   message: CliRequest,
   env: NodeJS.ProcessEnv = process.env,
   timeoutMs?: number,
-): Promise<{ ok: boolean; text: string; block?: string; notice?: string }> {
+): Promise<{
+  ok: boolean;
+  text: string;
+  block?: string;
+  notice?: string;
+  compaction?: { autoCompactWindowTokens?: number };
+}> {
   return new Promise((resolve, reject) => {
     // Read before connecting: an unreadable token file rejects here instead of
     // throwing from the socket's connect handler.
@@ -133,6 +161,7 @@ export function request(
             ...(typeof reply.notice === "string"
               ? { notice: reply.notice }
               : {}),
+            ...(compactionOffer(reply.compaction) ?? {}),
           });
         }
       },

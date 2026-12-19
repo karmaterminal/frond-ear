@@ -139,7 +139,9 @@ usage:
                                       for a Stop hook (#176): tells the daemon this session's turn ended, the
                                       seam an armed request_compaction waits for (it then reads the ear's own
                                       configured tmux pane and types /compact only when it reads idle), and
-                                      the seam an armed account swap (#181) stops CLAUDE_PID at. Reads
+                                      the seam an armed account swap (#181) stops CLAUDE_PID at, and the
+                                      turn end that arms this session's after_turn_seconds wakes (#263,
+                                      compaction enabled or not). Reads
                                       session_id and hook_event_name on stdin; prints nothing on stdout;
                                       always exits 0. Without --hook: --session <id> names the session
   frond-ear pressure --hook [--ear <name>] [--bands 150k,200k,300k,450k,650k]

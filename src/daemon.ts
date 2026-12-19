@@ -172,9 +172,12 @@ import {
 } from "./letters.ts";
 import type { GuideSourceView, HearView } from "./canticle/receptor.ts";
 import {
+  AFTER_TURN_LIMITS,
   WAKE_LIMITS,
+  armDeadline,
   attentionAt,
   dueStep,
+  isUnarmed,
   listSchedules,
   parseNote,
   parseSchedule,
@@ -1023,6 +1026,8 @@ export class Daemon {
   private readonly derivedInFlight = new Set<number>();
   /** The one timer for schedules, watches, orphans and re-pushes (#111). */
   private wakeTimer: unknown;
+  /** Each ear's latest accepted Stop report (#263), since the daemon started. */
+  private readonly lastStopAt = new Map<string, number>();
   private wakeTicking = false;
   /** The one GitHub poll pass in flight, if any: polls never run concurrently (#111). */
   private polling: Promise<void> | undefined;
@@ -2683,7 +2688,10 @@ export class Daemon {
           type: "result",
           id: message.id,
           ...(client.role === "cli"
-            ? this.pressureRequest(message)
+            ? this.withCompactionOffer(
+                message.ear,
+                this.pressureRequest(message),
+              )
             : {
                 ok: false,
                 text: `only a CLI client (frond-ear pressure --hook) can report pressure, not a ${client.role ?? "client"}`,
@@ -4373,6 +4381,22 @@ export class Daemon {
     return { ok: true, text: `pressure kept for ear ${ear}` };
   }
 
+  /**
+   * A kept pressure report's answer, with what the hook's lines may offer (#263): the
+   * elective seam, when the ear's compaction is enabled and free, and the seat's explicit
+   * auto-compact window if its operator stated one. A refused report offers nothing.
+   */
+  private withCompactionOffer<T extends { ok: boolean }>(
+    ear: unknown,
+    result: T,
+  ): T & { compaction?: { autoCompactWindowTokens?: number } } {
+    if (!result.ok || typeof ear !== "string" || !this.config.ears[ear]) {
+      return result;
+    }
+    const offer = this.elective.offer(ear);
+    return offer === undefined ? result : { ...result, compaction: offer };
+  }
+
   /** A hold ends without its session's release: drop it and owe the session a notice. */
   private endHold(ear: string, why: "expired" | "a compaction ran"): void {
     const hold = this.holds.get(ear);
@@ -4736,12 +4760,53 @@ export class Daemon {
         text: `ear ${ear} is not held by session ${sessionId.slice(0, 8)}; no seam`,
       };
     }
-    const text = this.elective.stop(ear, sessionId);
+    // The turn's end arms this session's after-turn wakes (#263), whatever the ear's
+    // compaction config: a seam report is a turn end with elective compaction off too.
+    const armed = this.armAfterTurn(ear, sessionId);
+    const elective = this.elective.stop(ear, sessionId);
+    const text = armed === undefined ? elective : `${elective}; ${armed}`;
     // An armed account swap's seam (#181 §2): the swap checks the pid is among the holder
     // shim's host pids itself. No pid (an older hook): a pid it can never accept, so the Stop
     // is recorded as skipped, nothing stopped.
     const swap = this.swapStop(ear, sessionId, message.hostPid);
     return { ok: true, text: swap === undefined ? text : `${text}; ${swap}` };
+  }
+
+  /**
+   * A Stop report of `sessionId`, the ear's holder (#263): its unarmed after-turn schedules
+   * and promises come due at now plus their offsets. Returns what it armed, for the hook's
+   * stderr, or undefined when nothing was armed.
+   */
+  private armAfterTurn(ear: string, sessionId: string): string | undefined {
+    const now = this.clock.now();
+    this.lastStopAt.set(ear, now);
+    let armed: { schedules: number[]; promises: number[] };
+    try {
+      armed = this.store.promises.armAfterTurn(
+        ear,
+        sessionId,
+        now,
+        AFTER_TURN_LIMITS.armWindowMs,
+      );
+    } catch (error) {
+      this.logger.log("error", "wake.after_turn_arm_failed", {
+        ear,
+        session: sessionId.slice(0, 8),
+        reason: error instanceof Error ? error.message : String(error),
+      });
+      return "after-turn wakes not armed: the store refused";
+    }
+    if (armed.schedules.length === 0) {
+      return undefined;
+    }
+    this.logger.log("info", "wake.after_turn_armed", {
+      ear,
+      session: sessionId.slice(0, 8),
+      schedules: armed.schedules.length,
+      promises: armed.promises.length,
+    });
+    this.armWakes();
+    return `armed after-turn schedule${armed.schedules.length === 1 ? "" : "s"} ${armed.schedules.join(", ")}`;
   }
 
   /** An elective outcome to its session: now if it holds the ear, else at its next attach. */
@@ -6069,6 +6134,13 @@ export class Daemon {
       consider(promise.expiresAt);
       if (
         promise.state === "pending" &&
+        promise.afterTurnMs !== null &&
+        promise.armedAt === null
+      ) {
+        consider(armDeadline(promise.createdAt));
+      }
+      if (
+        promise.state === "pending" &&
         promise.dueAt !== null &&
         (promise.dueAt > now || holders.get(promise.ear) === promise.owner)
       ) {
@@ -6132,11 +6204,31 @@ export class Daemon {
     }
   }
 
+  /** after_turn_seconds needs a target whose Stop hook reports the turn's end (#263). */
+  private requireAfterTurn(ear: string): void {
+    const target = this.config.ears[ear]?.target ?? "claude-channel";
+    const cannot = targetCannot(target, "afterTurn");
+    if (cannot !== null) {
+      throw new Error(
+        `after_turn_seconds needs a claude-channel ear; ear ${ear} is ${target}. ${cannot}. Nothing was set`,
+      );
+    }
+  }
+
+  /** What an after-turn wake waits for (#263), as the tool's result says it. */
+  private afterTurnText(ear: string, afterTurnMs: number, now: number): string {
+    const lastStop = this.lastStopAt.get(ear);
+    return `unarmed: due ${afterTurnMs / 1_000} s after this session's next Stop report (the seat's Stop hook running frond-ear compact-seam --hook, which reports when this turn ends). A compaction doesn't arm it, and another session's Stop never does. If no Stop of this session arms it by ${iso(armDeadline(now))} (${AFTER_TURN_LIMITS.armWindowMs / 3_600_000} h), it ends expired-unarmed with a receipt and never fires${lastStop === undefined ? `. frond-ear has heard no Stop report on ear ${ear} since the daemon started: check the seat's Stop hook runs compact-seam` : ""}`;
+  }
+
   private scheduleTool(client: Client, args: Record<string, unknown>): string {
     const ear = this.requireHolder(client, "set a schedule");
     const setter = this.requireWakeSession(client, "set a schedule");
     const now = this.clock.now();
     const request = parseSchedule(args, now);
+    if (request.afterTurnMs !== null) {
+      this.requireAfterTurn(ear);
+    }
     this.checkWakeCaps(ear, setter);
     const id = this.store.wakes.addSchedule({
       ear,
@@ -6151,17 +6243,23 @@ export class Daemon {
       createdAt: now,
       expiresAt: request.expiresAt,
       thread: this.pullStamp(ear, setter),
+      afterTurnMs: request.afterTurnMs,
     });
     this.logger.log("info", "wake.schedule_set", {
       ear,
       scheduleId: id,
       kind: request.kind,
+      ...(request.afterTurnMs !== null
+        ? { afterTurnMs: request.afterTurnMs }
+        : {}),
     });
     this.armWakes();
     const when =
-      request.kind === "at"
-        ? `due ${iso(request.firstDue)}`
-        : `every ${request.periodMs! / 60_000} minutes from ${iso(request.firstDue)} (a fixed cadence: delivery and ack never shift it)`;
+      request.afterTurnMs !== null
+        ? this.afterTurnText(ear, request.afterTurnMs, now)
+        : request.kind === "at"
+          ? `due ${iso(request.firstDue!)}`
+          : `every ${request.periodMs! / 60_000} minutes from ${iso(request.firstDue!)} (a fixed cadence: delivery and ack never shift it)`;
     if (!this.hears(ear)) {
       return `schedule ${id} set: ${when}; expires ${iso(request.expiresAt)}. When it comes due, frond-ear writes a wake owed to this session. ${PULL_WAKE_TEXT} Another session, after a /clear say, is told it exists, never shown it. The schedules tool lists, reads or cancels it.`;
     }
@@ -6331,6 +6429,9 @@ export class Daemon {
     const now = this.clock.now();
     this.store.prunePromises(now, PROMISE_LIMITS.keepEndedMs);
     const request = parsePromise(args, now, this.promiseChecks);
+    if (request.afterTurnMs !== null) {
+      this.requireAfterTurn(ear);
+    }
     // Dedupe, not mutation: one key names one payload for as long as the row is kept.
     const existing = this.store.promises.byKey(ear, owner, request.idemKey);
     if (existing) {
@@ -6401,6 +6502,7 @@ export class Daemon {
         lines: JSON.stringify(request.lines),
         baseline: "[]",
         dueAt: null,
+        afterTurnMs: null,
         expiresAt: now,
         chainId: chain.chainId,
         hop: chain.hop,
@@ -6463,6 +6565,7 @@ export class Daemon {
         createdAt: now,
         expiresAt: request.expiresAt,
         thread: this.pullStamp(ear, owner),
+        afterTurnMs: request.afterTurnMs,
       },
       {
         ear,
@@ -6474,6 +6577,7 @@ export class Daemon {
         lines: JSON.stringify(request.lines),
         baseline: JSON.stringify(baseline),
         dueAt: request.dueAt,
+        afterTurnMs: request.afterTurnMs,
         expiresAt: request.expiresAt,
         chainId: chain.chainId,
         hop: chain.hop,
@@ -6493,7 +6597,7 @@ export class Daemon {
     });
     this.armWakes();
     const unreadable = baseline.filter((item) => !item.ok).length;
-    return `promise ${id} made: due ${iso(request.dueAt)}, expires ${iso(request.expiresAt)}; hop ${chain.hop} of ${chain.maxChain}, evidence reads ${chain.spent + cost} of ${chain.maxCost}${unchecked === null ? "" : `; copy check: ${unchecked}`}. ${unreadable === 0 ? "Every line's baseline was read." : `${unreadable} line${unreadable === 1 ? "'s" : "s'"} evidence could not be read now; if it still can't be when the promise comes due, that line is unknown.`} When it comes due and this session holds the ear, frond-ear reads each line again and ${this.hears(ear) ? "wakes you with the letter and what it observed" : "holds the letter and what it observed for this session: nothing starts a turn on this target, so it waits until you check schedules with owed: true"}. It is one-shot, and ${PROMISE_LINE}. If another session holds the ear then, it waits for this one and is handed to no one; it ends orphaned if this session is reset in its own Claude process, cancelled if the ear is removed, and expired-unsettled if unanswered at expiry. promises lists, reads, settles and drops it.`;
+    return `promise ${id} made: ${request.dueAt !== null ? `due ${iso(request.dueAt)}` : this.afterTurnText(ear, request.afterTurnMs!, now)}, expires ${iso(request.expiresAt)}; hop ${chain.hop} of ${chain.maxChain}, evidence reads ${chain.spent + cost} of ${chain.maxCost}${unchecked === null ? "" : `; copy check: ${unchecked}`}. ${unreadable === 0 ? "Every line's baseline was read." : `${unreadable} line${unreadable === 1 ? "'s" : "s'"} evidence could not be read now; if it still can't be when the promise comes due, that line is unknown.`} When it comes due and this session holds the ear, frond-ear reads each line again and ${this.hears(ear) ? "wakes you with the letter and what it observed" : "holds the letter and what it observed for this session: nothing starts a turn on this target, so it waits until you check schedules with owed: true"}. It is one-shot, and ${PROMISE_LINE}. If another session holds the ear then, it waits for this one and is handed to no one; it ends orphaned if this session is reset in its own Claude process, cancelled if the ear is removed, and expired-unsettled if unanswered at expiry. promises lists, reads, settles and drops it.`;
   }
 
   private promisesTool(client: Client, args: Record<string, unknown>): string {
@@ -6657,6 +6761,31 @@ export class Daemon {
         ? undefined
         : this.store.wakes.schedule(promise.scheduleId);
     const facts = (line: string) => JSON.stringify({ lines: [line] });
+    // Never armed in its window (#263): it ends expired-unarmed, and never fires on a guess.
+    // Checked before expiry, which always comes later: a daemon down past both says why.
+    if (
+      promise.state === "pending" &&
+      promise.afterTurnMs !== null &&
+      promise.armedAt === null &&
+      now >= armDeadline(promise.createdAt)
+    ) {
+      const reason = `no Stop report from its owner's session within ${AFTER_TURN_LIMITS.armWindowMs / 3_600_000} h armed it, so it never came due`;
+      this.store.promises.endWithReceipt(
+        promise,
+        schedule,
+        "expired-unarmed",
+        reason,
+        facts(
+          `promise ${promise.id} ended expired-unarmed at ${iso(now)}: it waited for this session's next Stop report (frond-ear compact-seam --hook) to start its ${promise.afterTurnMs / 1_000} s, and ${reason}. frond-ear infers neither keep nor drop; make a new promise if you still want one`,
+        ),
+        now,
+      );
+      this.logger.log("info", "promise.expired_unarmed", {
+        ear: promise.ear,
+        promiseId: promise.id,
+      });
+      return;
+    }
     if (now >= promise.expiresAt) {
       const reason =
         promise.state === "fired"
@@ -6821,9 +6950,25 @@ export class Daemon {
       .filter((at): at is number => at !== null);
     const kind = (name: Schedule["kind"]): number =>
       active.filter((schedule) => schedule.kind === name).length;
+    const promises = this.store.promises
+      .live()
+      .filter((promise) => promise.ear === ear);
     return {
       active: active.length,
       byKind: { at: kind("at"), every: kind("every"), github: kind("github") },
+      // After-turn wakes (#263) waiting for their setter's next Stop report: plain schedules
+      // and promises' triggers alike; never armed within the window, they end expired-unarmed.
+      unarmed: active.filter((schedule) => isUnarmed(schedule)).length,
+      lastStopAt: this.lastStopAt.get(ear) ?? null,
+      promises: {
+        live: promises.length,
+        unarmed: promises.filter(
+          (promise) =>
+            promise.state === "pending" &&
+            promise.afterTurnMs !== null &&
+            promise.armedAt === null,
+        ).length,
+      },
       nextDueAt: dues.length > 0 ? Math.min(...dues) : null,
       owed: owed.length,
       owedToHolder:

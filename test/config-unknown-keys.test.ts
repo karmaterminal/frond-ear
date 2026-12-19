@@ -186,7 +186,7 @@ test("config: an unknown key is refused at every depth, with its path and the ne
     [
       "an ear's compaction",
       (c) => (c.ears.scribe.compaction = { enabled: false, pane: "%1" }),
-      /^ears\.scribe\.compaction\.pane: unknown key, not a setting \(ears\.scribe\.compaction takes enabled, tmuxTarget, tmuxSocket\)/u,
+      /^ears\.scribe\.compaction\.pane: unknown key, not a setting \(ears\.scribe\.compaction takes enabled, tmuxTarget, tmuxSocket, autoCompactWindowTokens\)/u,
     ],
     [
       "an ear's quota alert",
@@ -409,6 +409,7 @@ test("config: the shipped example and a config with every setting at every depth
           enabled: true,
           tmuxTarget: "scribe:0.0",
           tmuxSocket: "/srv/scribe/tmux.sock",
+          autoCompactWindowTokens: 400_000,
         },
         quotaAlert: {
           enabled: true,

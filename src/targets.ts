@@ -12,7 +12,7 @@
 import type { EarTarget } from "./config.ts";
 
 /** Something a target either can do or can't, with the reason it can't. */
-export type Capability = "holdCompaction" | "requestCompaction";
+export type Capability = "holdCompaction" | "requestCompaction" | "afterTurn";
 
 /** `true`, or why not: a short reason a refusal quotes. */
 export type Verdict = true | { readonly no: string };
@@ -65,6 +65,11 @@ export interface TargetCapabilities {
   readonly holdCompaction: Verdict;
   /** request_compaction (#176): a post-compaction hook that proves the compaction ran. */
   readonly requestCompaction: Verdict;
+  /**
+   * after_turn_seconds on schedule and promise (#263): a Stop hook that reports the
+   * holder's own turn end (`frond-ear compact-seam --hook`), naming the holder's session.
+   */
+  readonly afterTurn: Verdict;
 }
 
 export const TARGET_CAPABILITIES: Readonly<
@@ -83,6 +88,7 @@ export const TARGET_CAPABILITIES: Readonly<
     },
     holdCompaction: true,
     requestCompaction: true,
+    afterTurn: true,
   },
   "copilot-extension": {
     events: "push",
@@ -100,6 +106,9 @@ export const TARGET_CAPABILITIES: Readonly<
     },
     requestCompaction: {
       no: "Copilot CLI has /compact too, but no post-compaction hook (its sessionStart doesn't fire on a compaction, and preCompact only notifies), so nothing could prove the compaction happened (#177)",
+    },
+    afterTurn: {
+      no: "nothing reports a Copilot CLI turn's end to frond-ear (no Stop hook runs frond-ear compact-seam), so an after-turn wake could never be armed (#263)",
     },
   },
   // #177 X0: tools only. Codex CLI is an MCP client, but no way is known yet to put an
@@ -126,6 +135,9 @@ export const TARGET_CAPABILITIES: Readonly<
     },
     requestCompaction: {
       no: "Codex CLI's /compact takes no focus text and nothing wired yet proves a compaction ran (#177 X5)",
+    },
+    afterTurn: {
+      no: "no Codex CLI hook reports this session's turn end to frond-ear under the holder's own session id, so an after-turn wake could never be armed (#263)",
     },
   },
 };

@@ -204,6 +204,12 @@ A session can ask for its own compaction with `request_compaction`, and direct i
   release hook); otherwise failed, with no retry. The outcome goes to the session as a
   `kind="elective_compaction"` event, at once or at its next attach.
 - In memory only, like a hold. `ear_status` shows the state under `compaction`, never the focus.
+- **Offered, never ordered (#263).** On an enabled ear with nothing in flight
+  (`ElectiveCompaction.offer`), the daemon's answer to a kept pressure report carries
+  `compaction`, and the hook's top-two-band line and its `Stop` nudge add "or choose the seam"
+  (`SEAM_OFFER`, `src/pressure.ts`). With `compaction.autoCompactWindowTokens` stated, those lines
+  also give "~N% of your auto-compact window"; frond-ear never reads or guesses the seat's window.
+  Nothing stops Claude Code's own auto-compaction landing first.
 
 ## Schedules and wakes
 
@@ -215,6 +221,13 @@ A session can ask for its own compaction with `request_compaction`, and direct i
 - On pushed targets, while its setter holds the ear, an owed wake is pushed again after an hour,
   then after twice as long each time, up to a day (`repushAt`, `src/wakes.ts:41-47`, `236-245`).
   Codex gets no wake push or re-push; `schedules` with `owed: true` reads what remains owed.
+- **After this turn (#263).** `after_turn_seconds` on `schedule` and `promise` stores the wake
+  unarmed (`after_turn_ms`, `armed_at` on `schedules` and `promises`). The holder's own `Stop`
+  report (`compact_seam`) arms it, due at the report's time plus N
+  (`PromiseStore.armAfterTurn`, one transaction), whether or not compaction is enabled. Another
+  session's report or a compaction never arms it. Unarmed after 6 h (`AFTER_TURN_LIMITS`), it
+  ends `expired-unarmed` through the normal end receipt (a schedule's ended wake, a promise's
+  receipt) and never fires. `claude-channel` only (`afterTurn` in `src/targets.ts`).
 - An ear holds at most 32 active schedules, and a session 16. A schedule whose setter hasn't held
   the ear for 7 days retires, and what it already owes stays owed. An occurrence nobody settles is
   dropped after 30 days, and counted (`WAKE_LIMITS`, `src/wakes.ts:22-53`).
@@ -284,7 +297,8 @@ session, because a push there starts a turn (`pressure.warnings: "none"`).
   starts the bands again. They are absolute counts because one long session compacted anywhere
   from 200k to 970k tokens (`src/pressure.ts:1-15`; `DEFAULT_BANDS`, `src/pressure.ts:27`). On
   `Stop` it can continue a turn, once per band from the second band up (`stopStep`,
-  `src/pressure.ts:340-366`).
+  `src/pressure.ts:340-366`). On an ear with elective compaction enabled, the top two bands' line
+  and the `Stop` nudge also offer `request_compaction` (#263, "Elective compaction" above).
 - **Quota** (#129; opt-in with `FROND_EAR_QUOTA=claude`). The same hook reads the seat's Claude
   subscription usage when its last reading is 30 minutes old (hooks running at once can each read
   then; `src/quota.ts:384-392`), and says the level when it changes:

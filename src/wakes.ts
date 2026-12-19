@@ -53,11 +53,65 @@ export const WAKE_LIMITS = {
   maxTimerMs: DAY,
 } as const;
 
+/**
+ * A wake counted from the end of the turn that asks for it (#263): `after_turn_seconds` on
+ * `schedule` and `promise`. It is held unarmed until the setter's own next Stop report
+ * (`frond-ear compact-seam --hook`), which sets its due time to that report's time plus N.
+ */
+export const AFTER_TURN_LIMITS = {
+  /** 0 is "the moment this turn ends": armed and due at the same Stop report. */
+  minSeconds: 0,
+  /** Seven days: as long as a promise may live. */
+  maxSeconds: 7 * 24 * 60 * 60,
+  /**
+   * How long an unarmed wake waits for its setter's Stop report. Not armed by then, it ends
+   * expired-unarmed with a receipt and never fires on a guess.
+   */
+  armWindowMs: 6 * HOUR,
+} as const;
+
+/** Validates `after_turn_seconds`: whole seconds, from 0 to 7 days. Returns milliseconds. */
+export function parseAfterTurn(raw: unknown): number {
+  const seconds = Number(raw);
+  if (
+    typeof raw !== "number" ||
+    !Number.isInteger(seconds) ||
+    seconds < AFTER_TURN_LIMITS.minSeconds ||
+    seconds > AFTER_TURN_LIMITS.maxSeconds
+  ) {
+    throw new Error(
+      `after_turn_seconds must be a whole number of seconds from ${AFTER_TURN_LIMITS.minSeconds} to ${AFTER_TURN_LIMITS.maxSeconds}`,
+    );
+  }
+  return seconds * 1_000;
+}
+
+/** Whether a schedule waits, unarmed, for its setter's next Stop report (#263). */
+export function isUnarmed(schedule: {
+  state: ScheduleState;
+  afterTurnMs: number | null;
+  armedAt: number | null;
+}): boolean {
+  return (
+    schedule.state === "active" &&
+    schedule.afterTurnMs !== null &&
+    schedule.armedAt === null
+  );
+}
+
+/** When an unarmed wake made at `createdAt` ends expired-unarmed. */
+export function armDeadline(createdAt: number): number {
+  return createdAt + AFTER_TURN_LIMITS.armWindowMs;
+}
+
 export interface ScheduleRequest {
   kind: "at" | "every";
   note: string;
   periodMs: number | null;
-  firstDue: number;
+  /** Null for an after-turn wake (#263): it has no due time until it is armed. */
+  firstDue: number | null;
+  /** after_turn_seconds in ms, or null for a schedule with a due time now. */
+  afterTurnMs: number | null;
   expiresAt: number;
 }
 
@@ -151,6 +205,33 @@ export function parseSchedule(
   const note = parseNote(args);
   const hasAt = args.at !== undefined && args.at !== null;
   const hasEvery = args.every !== undefined && args.every !== null;
+  const hasIn = args.in_seconds !== undefined && args.in_seconds !== null;
+  if (
+    args.after_turn_seconds !== undefined &&
+    args.after_turn_seconds !== null
+  ) {
+    if (hasAt || hasEvery || hasIn) {
+      throw new Error(
+        "after_turn_seconds is its own trigger, counted from when this turn ends: it takes no at, in_seconds or every",
+      );
+    }
+    const afterTurnMs = parseAfterTurn(args.after_turn_seconds);
+    const expiresAt = parseTtl(args, now);
+    const latest = armDeadline(now) + afterTurnMs;
+    if (latest >= expiresAt) {
+      throw new Error(
+        `an after-turn wake can come due as late as ${iso(latest)} (armed up to ${AFTER_TURN_LIMITS.armWindowMs / HOUR} h from now, then after_turn_seconds), after the schedule expires (${iso(expiresAt)}); raise ttl_days`,
+      );
+    }
+    return {
+      kind: "at",
+      note,
+      periodMs: null,
+      firstDue: null,
+      afterTurnMs,
+      expiresAt,
+    };
+  }
   if (!hasAt && !hasEvery) {
     throw new Error(
       "schedule takes at or every: at (one time), every (a period), or both (at is then the first due time)",
@@ -173,6 +254,7 @@ export function parseSchedule(
     note,
     periodMs,
     firstDue,
+    afterTurnMs: null,
     expiresAt,
   };
 }
@@ -193,6 +275,15 @@ export interface DueStep {
 export function dueStep(schedule: Schedule, now: number): DueStep | null {
   if (schedule.state !== "active" || schedule.kind === "github") {
     return null;
+  }
+  if (isUnarmed(schedule)) {
+    const deadline = armDeadline(schedule.createdAt);
+    if (now >= deadline) {
+      return { ticks: null, ...expiredUnarmed(schedule, deadline) };
+    }
+    return now >= schedule.expiresAt
+      ? { ticks: null, ...expiry(schedule) }
+      : null;
   }
   const next = schedule.nextDue;
   if (next !== null && next <= now && next < schedule.expiresAt) {
@@ -217,6 +308,26 @@ export function dueStep(schedule: Schedule, now: number): DueStep | null {
     return { ticks: null, ...expiry(schedule) };
   }
   return null;
+}
+
+/** The end-receipt state of an after-turn wake never armed in time (#263). */
+export const EXPIRED_UNARMED = "expired-unarmed";
+
+function expiredUnarmed(
+  schedule: Schedule,
+  deadline: number,
+): Omit<DueStep, "ticks"> {
+  const reason = `${EXPIRED_UNARMED}: no Stop report from this session within ${AFTER_TURN_LIMITS.armWindowMs / HOUR} h`;
+  return {
+    advance: { end: "expired", reason },
+    notice: {
+      facts: JSON.stringify({
+        lines: [
+          `schedule ${schedule.id} ended ${EXPIRED_UNARMED} at ${iso(deadline)}: it waited for this session's next Stop report (frond-ear compact-seam --hook) to start its ${duration(schedule.afterTurnMs ?? 0)} and none came within ${AFTER_TURN_LIMITS.armWindowMs / HOUR} h, so it never fired. Set a new one if you still want it.`,
+        ],
+      } satisfies WakeFacts),
+    },
+  };
 }
 
 function expiry(schedule: Schedule): Omit<DueStep, "ticks"> {
@@ -248,6 +359,9 @@ export function repushAt(wake: Wake): number | null {
 export function attentionAt(schedule: Schedule): number | null {
   if (schedule.state !== "active") {
     return null;
+  }
+  if (isUnarmed(schedule)) {
+    return Math.min(armDeadline(schedule.createdAt), schedule.expiresAt);
   }
   return schedule.nextDue === null
     ? schedule.expiresAt
@@ -293,6 +407,12 @@ export function describe(schedule: Schedule, target?: string): string {
   if (schedule.kind === "github") {
     return target ? `wake_on ${target}` : "wake_on github";
   }
+  if (schedule.afterTurnMs !== null) {
+    const after = `${duration(schedule.afterTurnMs)} after a turn ends`;
+    return schedule.armedAt === null
+      ? `${after} (unarmed: waits for this session's next Stop report)`
+      : `${after} (armed by the Stop at ${iso(schedule.armedAt)}, due ${iso(schedule.firstDue ?? schedule.armedAt + schedule.afterTurnMs)})`;
+  }
   return schedule.kind === "at"
     ? `at ${iso(schedule.firstDue ?? schedule.createdAt)}`
     : `every ${duration(schedule.periodMs ?? 0)} from ${iso(schedule.firstDue ?? schedule.createdAt)}`;
@@ -321,7 +441,13 @@ export function renderWake(
   const before = Math.max(...owed.map((wake) => wake.deliveries));
   // How late the oldest due time this event carries is being delivered.
   const late = Math.max(0, now - firstDue);
-  const ended = schedule.state === "active" ? undefined : schedule.state;
+  const ended =
+    schedule.state === "active"
+      ? undefined
+      : schedule.state === "expired" &&
+          schedule.endReason?.startsWith(EXPIRED_UNARMED)
+        ? EXPIRED_UNARMED
+        : schedule.state;
   const header = [
     `[schedule ${schedule.id}`,
     describe(schedule, target),
@@ -448,6 +574,15 @@ function owedCount(wakes: Wake[], scheduleId: number): number {
 }
 
 function stateText(schedule: Schedule): string {
+  if (isUnarmed(schedule)) {
+    return `active, unarmed until this session's next Stop report (by ${iso(armDeadline(schedule.createdAt))}, else expired-unarmed)`;
+  }
+  if (
+    schedule.state === "expired" &&
+    schedule.endReason?.startsWith(EXPIRED_UNARMED)
+  ) {
+    return `${EXPIRED_UNARMED}${schedule.endedAt !== null ? ` ${iso(schedule.endedAt)}` : ""}`;
+  }
   if (schedule.state === "active") {
     return schedule.nextDue === null
       ? "active"

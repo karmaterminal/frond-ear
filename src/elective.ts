@@ -60,6 +60,14 @@ export interface CompactionConfig {
   tmuxTarget: string | null;
   /** An absolute tmux socket path (-S), for a seat not on tmux's default socket. */
   tmuxSocket: string | null;
+  /**
+   * The seat's explicit auto-compact window, in tokens (#263), when its operator states
+   * one: the same number the seat set with Claude Code's `autoCompactWindow` setting,
+   * `CLAUDE_CODE_AUTO_COMPACT_WINDOW` or `--autocompact`. frond-ear can't read which of those
+   * a running Claude Code took, so it never guesses: absent, the pressure lines say no
+   * percentage. Present, they say "~N% of your auto-compact window" beside the offer.
+   */
+  autoCompactWindowTokens?: number;
 }
 
 export const COMPACTION_OFF: CompactionConfig = {
@@ -86,6 +94,7 @@ export function parseCompaction(
     "enabled",
     "tmuxTarget",
     "tmuxSocket",
+    "autoCompactWindowTokens",
   ]);
   const enabled = fields.enabled ?? false;
   if (typeof enabled !== "boolean") {
@@ -117,12 +126,28 @@ export function parseCompaction(
       `ears.${name}.compaction.tmuxSocket must be an absolute path (no ..)`,
     );
   }
+  const window = fields.autoCompactWindowTokens;
+  if (
+    window !== undefined &&
+    (typeof window !== "number" ||
+      !Number.isSafeInteger(window) ||
+      window < AUTO_COMPACT_WINDOW_RANGE.min ||
+      window > AUTO_COMPACT_WINDOW_RANGE.max)
+  ) {
+    throw new Error(
+      `ears.${name}.compaction.autoCompactWindowTokens must be a whole number of tokens from ${AUTO_COMPACT_WINDOW_RANGE.min} to ${AUTO_COMPACT_WINDOW_RANGE.max} (the seat's explicit auto-compact window)`,
+    );
+  }
   return {
     enabled,
     tmuxTarget: target as string | null,
     tmuxSocket: socket as string | null,
+    ...(window !== undefined ? { autoCompactWindowTokens: window } : {}),
   };
 }
+
+/** What autoCompactWindowTokens may be: Claude Code takes no explicit window under 100k. */
+export const AUTO_COMPACT_WINDOW_RANGE = { min: 100_000, max: 10_000_000 };
 
 /**
  * The summary direction, as it will be typed after `/compact `: one line, NFC, runs of
@@ -1310,19 +1335,42 @@ export class ElectiveCompaction {
     return this.requests.has(ear);
   }
 
-  /** ear_status's view: the state, never the focus text. */
-  public view(ear: string): object {
+  /** Whether request_compaction can arm on the ear at all: a claude-channel ear, enabled, with its pane. */
+  public enabled(ear: string): boolean {
     const config = this.deps.config(ear);
-    const enabled =
+    return (
       config !== undefined &&
       targetCan(config.target, "requestCompaction") &&
       config.compaction.enabled &&
-      config.compaction.tmuxTarget !== null;
+      config.compaction.tmuxTarget !== null
+    );
+  }
+
+  /**
+   * What the pressure hook's lines may offer (#263): the elective seam, when it is enabled
+   * and nothing is already in flight for the ear, with the seat's explicit window if its
+   * operator stated one. Undefined: no offer, and the lines read as before.
+   */
+  public offer(ear: string): { autoCompactWindowTokens?: number } | undefined {
+    if (!this.enabled(ear) || this.requests.has(ear)) {
+      return undefined;
+    }
+    const window = this.deps.config(ear)?.compaction.autoCompactWindowTokens;
+    return window !== undefined ? { autoCompactWindowTokens: window } : {};
+  }
+
+  /** ear_status's view: the state, never the focus text. */
+  public view(ear: string): object {
+    const enabled = this.enabled(ear);
     const request = this.requests.get(ear);
     const last = this.last.get(ear);
     return {
       enabled,
       state: request?.state ?? (enabled ? "idle" : "off"),
+      // The seat's explicit window as its operator stated it (#263), or null: the pressure
+      // lines give a percentage only with one.
+      autoCompactWindowTokens:
+        this.deps.config(ear)?.compaction.autoCompactWindowTokens ?? null,
       request: request
         ? {
             session: short(request.sessionId),

@@ -28,6 +28,7 @@ export type PromiseState =
   | "orphaned"
   | "cancelled"
   | "expired-unsettled"
+  | "expired-unarmed"
   | "bound-reached";
 
 export const LIVE_STATES: readonly PromiseState[] = ["pending", "fired"];
@@ -53,7 +54,16 @@ export interface PromiseRow {
   baseline: string;
   /** JSON: one result per line, read when it fired. */
   observed: string | null;
+  /**
+   * When it comes due: the asked time, or for an after-turn promise (#263) the Stop report
+   * that armed it plus its offset; null while such a promise is unarmed (and for a
+   * bound-reached receipt).
+   */
   dueAt: number | null;
+  /** after_turn_seconds in ms (#263); null for a promise with a due time of its own. */
+  afterTurnMs: number | null;
+  /** The Stop report that armed an after-turn promise; null until then. */
+  armedAt: number | null;
   expiresAt: number;
   /** The chain's first promise; null for a first promise (its own id). */
   chainId: number | null;
@@ -74,14 +84,17 @@ export interface PromiseRow {
 
 const COLUMNS = `id, ear, owner, issuer, idem_key AS idemKey, payload_hash AS payloadHash,
   revision, letter_id AS letterId, schedule_id AS scheduleId,
-  proposed_first_act AS proposedFirstAct, lines, baseline, observed, due_at AS dueAt,
-  expires_at AS expiresAt, chain_id AS chainId, hop, max_chain AS maxChain,
+  proposed_first_act AS proposedFirstAct, lines, baseline, observed,
+  COALESCE(due_at, armed_at + after_turn_ms) AS dueAt, after_turn_ms AS afterTurnMs,
+  armed_at AS armedAt, expires_at AS expiresAt, chain_id AS chainId, hop, max_chain AS maxChain,
   max_cost AS maxCost, chain_cost AS chainCost, continues, state, wanted,
   verdict_note AS verdictNote, created_at AS createdAt, fired_at AS firedAt,
   ended_at AS endedAt, end_reason AS endReason`;
 
-export const PROMISE_SCHEMA = `
-  CREATE TABLE IF NOT EXISTS promises (
+/** The promises table under `name`: the live schema, and the shape a rebuild copies into. */
+function promiseTable(name: string): string {
+  return `
+  CREATE TABLE IF NOT EXISTS ${name} (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ear TEXT NOT NULL,
     owner TEXT NOT NULL,
@@ -104,23 +117,36 @@ export const PROMISE_SCHEMA = `
     chain_cost INTEGER NOT NULL,
     continues INTEGER UNIQUE,
     state TEXT NOT NULL CHECK (state IN ('pending', 'fired', 'settled', 'dropped',
-      'orphaned', 'cancelled', 'expired-unsettled', 'bound-reached')),
+      'orphaned', 'cancelled', 'expired-unsettled', 'expired-unarmed', 'bound-reached')),
     wanted TEXT CHECK (wanted IN ('keep', 'drop', 'revise')),
     verdict_note TEXT,
     created_at INTEGER NOT NULL,
     fired_at INTEGER,
     ended_at INTEGER,
     end_reason TEXT,
+    after_turn_ms INTEGER,
+    armed_at INTEGER,
     UNIQUE (ear, owner, idem_key),
     CHECK ((wanted IS NULL) = (state NOT IN ('settled', 'dropped'))),
     CHECK (state = 'bound-reached' OR (hop <= max_chain AND chain_cost <= max_cost)),
-    CHECK (state <> 'bound-reached' OR (letter_id IS NULL AND schedule_id IS NULL))
-  );
+    CHECK (state <> 'bound-reached' OR (letter_id IS NULL AND schedule_id IS NULL)),
+    CHECK (after_turn_ms IS NULL OR due_at IS NULL)
+  );`;
+}
+
+/** The columns a promises table had before after-turn promises (#263). */
+const PROMISE_V1_COLUMNS = `id, ear, owner, issuer, idem_key, payload_hash, revision, letter_id,
+  schedule_id, proposed_first_act, lines, baseline, observed, due_at, expires_at, chain_id, hop,
+  max_chain, max_cost, chain_cost, continues, state, wanted, verdict_note, created_at, fired_at,
+  ended_at, end_reason`;
+
+export const PROMISE_SCHEMA = `
+  ${promiseTable("promises")}
   CREATE INDEX IF NOT EXISTS promises_live ON promises (state, ear);
   CREATE TRIGGER IF NOT EXISTS promises_payload_immutable
     BEFORE UPDATE OF ear, owner, issuer, idem_key, payload_hash, revision, letter_id,
       schedule_id, proposed_first_act, lines, baseline, due_at, expires_at, chain_id, hop,
-      max_chain, max_cost, chain_cost, continues, created_at ON promises
+      max_chain, max_cost, chain_cost, continues, created_at, after_turn_ms ON promises
     BEGIN
       SELECT RAISE(ABORT, 'a promise''s payload is immutable: dedupe, not mutation');
     END;
@@ -130,6 +156,13 @@ export const PROMISE_SCHEMA = `
       OR (OLD.state = 'fired' AND NEW.state = 'pending')
     BEGIN
       SELECT RAISE(ABORT, 'a promise''s terminal state is final');
+    END;
+  CREATE TRIGGER IF NOT EXISTS promises_armed_once
+    BEFORE UPDATE OF armed_at ON promises
+    WHEN OLD.armed_at IS NOT NULL OR OLD.after_turn_ms IS NULL
+      OR OLD.state <> 'pending'
+    BEGIN
+      SELECT RAISE(ABORT, 'a promise is armed once, while pending, and only if it waits for a turn end');
     END;
   CREATE TRIGGER IF NOT EXISTS promises_one_shot
     BEFORE INSERT ON promises
@@ -163,6 +196,7 @@ export const PROMISE_SCHEDULE_IDS =
 export type NewPromise = Omit<
   PromiseRow,
   | "id"
+  | "armedAt"
   | "revision"
   | "observed"
   | "wanted"
@@ -170,7 +204,8 @@ export type NewPromise = Omit<
   | "firedAt"
   | "endedAt"
   | "endReason"
-> & { endedAt?: number; endReason?: string };
+  | "afterTurnMs"
+> & { endedAt?: number; endReason?: string; afterTurnMs?: number | null };
 
 export class PromiseStore {
   private readonly database: DatabaseSync;
@@ -185,7 +220,55 @@ export class PromiseStore {
     this.database = database;
     this.transaction = transaction;
     this.wakes = wakes;
+    // An older table is rebuilt before the schema's triggers are made: one of them names
+    // columns only the rebuilt table has.
+    this.upgrade();
     database.exec(PROMISE_SCHEMA);
+  }
+
+  /**
+   * A promises table from before after-turn promises (#263) has no expired-unarmed state in
+   * its CHECK and no after_turn_ms or armed_at: rebuilt in place, in one transaction, every
+   * row and id kept, and the AUTOINCREMENT high-water mark too, so a pruned id is never
+   * handed out again. The letters triggers name the table, so they go first; PROMISE_SCHEMA
+   * then makes the index and every trigger again.
+   */
+  private upgrade(): void {
+    const table = this.database
+      .prepare(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'promises'",
+      )
+      .get() as { sql: string } | undefined;
+    if (table === undefined || table.sql.includes("'expired-unarmed'")) {
+      return;
+    }
+    this.transaction(() => {
+      const sequence = this.database
+        .prepare("SELECT seq FROM sqlite_sequence WHERE name = 'promises'")
+        .get() as { seq: number } | undefined;
+      this.database.exec(`
+        DROP TRIGGER IF EXISTS promises_letter_fixed;
+        DROP TRIGGER IF EXISTS promises_letter_kept;
+        ${promiseTable("promises_rebuilt")}
+        INSERT INTO promises_rebuilt (${PROMISE_V1_COLUMNS})
+          SELECT ${PROMISE_V1_COLUMNS} FROM promises;
+        DROP TABLE promises;
+        ALTER TABLE promises_rebuilt RENAME TO promises;
+      `);
+      if (sequence !== undefined) {
+        this.database
+          .prepare(
+            "UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = 'promises'",
+          )
+          .run(sequence.seq);
+        this.database
+          .prepare(
+            "INSERT INTO sqlite_sequence (name, seq) SELECT 'promises', ? WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'promises')",
+          )
+          .run(sequence.seq);
+      }
+      this.database.exec(PROMISE_SCHEMA);
+    });
   }
 
   /** Inserts one row; the caller holds the transaction (EventStore.issuePromise). */
@@ -195,8 +278,8 @@ export class PromiseStore {
         `INSERT INTO promises (ear, owner, issuer, idem_key, payload_hash, letter_id,
            schedule_id, proposed_first_act, lines, baseline, due_at, expires_at, chain_id,
            hop, max_chain, max_cost, chain_cost, continues, state, created_at, ended_at,
-           end_reason)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           end_reason, after_turn_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         row.ear,
@@ -221,6 +304,7 @@ export class PromiseStore {
         row.createdAt,
         row.endedAt ?? null,
         row.endReason ?? null,
+        row.afterTurnMs ?? null,
       );
     return Number(result.lastInsertRowid);
   }
@@ -360,7 +444,7 @@ export class PromiseStore {
   public endWithReceipt(
     promise: PromiseRow,
     schedule: Schedule | undefined,
-    state: "orphaned" | "cancelled" | "expired-unsettled",
+    state: "orphaned" | "cancelled" | "expired-unsettled" | "expired-unarmed",
     reason: string,
     facts: string,
     now: number,
@@ -384,6 +468,47 @@ export class PromiseStore {
           }
         : null;
     this.wakes.recordOccurrence(schedule, "ended", facts, advance, now, move);
+  }
+
+  /**
+   * The owner's Stop report at `stopAt` (#263): its unarmed after-turn wakes on the ear, plain
+   * schedules and promises' triggers alike, are armed (WakeStore.armAfterTurn), and each such
+   * promise records the same Stop, all in one transaction. Returns what was armed.
+   */
+  public armAfterTurn(
+    ear: string,
+    session: string,
+    stopAt: number,
+    armWindowMs: number,
+  ): { schedules: number[]; promises: number[] } {
+    return this.transaction(() => {
+      const schedules = this.wakes.armAfterTurn(
+        ear,
+        session,
+        stopAt,
+        armWindowMs,
+      );
+      if (schedules.length === 0) {
+        return { schedules, promises: [] };
+      }
+      const promises = (
+        this.database
+          .prepare(
+            `SELECT id FROM promises WHERE state = 'pending' AND owner = ?
+               AND armed_at IS NULL AND after_turn_ms IS NOT NULL
+               AND schedule_id IN (${schedules.join(",")}) ORDER BY id`,
+          )
+          .all(session) as Array<{ id: number }>
+      ).map((row) => row.id);
+      if (promises.length > 0) {
+        this.database
+          .prepare(
+            `UPDATE promises SET armed_at = ? WHERE id IN (${promises.join(",")})`,
+          )
+          .run(stopAt);
+      }
+      return { schedules, promises };
+    });
   }
 
   /** The owner drops a live promise: its trigger is cancelled; what it already owes stays owed. */

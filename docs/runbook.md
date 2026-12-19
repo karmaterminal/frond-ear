@@ -1013,6 +1013,39 @@ at each attach (one `display-message`, no capture, no keys) and shows what it fo
 socket. The daemon runs `tmux` as its own user, so the pane must be on a tmux server that user can
 reach, on the daemon's host.
 
+**The pressure lines offer it (#263).** On an ear whose compaction is enabled (and with no request
+already armed, firing or fired), the pressure hook's band line at the **top two bands** (450k and
+650k by default) and its `Stop` nudge add one choice beside the others: _"or choose the seam:
+leave a letter, then request_compaction(focus) to direct the summary yourself"_. It is an offer,
+never an order. The daemon says whether to make it in its answer to the hook's pressure report
+(`compaction` in the result), so a hook with no `--ear`, a down daemon or a refused report prints
+the lines as before. On an ear with compaction off, every line is unchanged.
+
+`autoCompactWindowTokens` (optional, a whole number from 100000 to 10000000) states the seat's
+explicit auto-compact window, the same number the seat set with Claude Code's `autoCompactWindow`
+setting, `CLAUDE_CODE_AUTO_COMPACT_WINDOW` or `--autocompact`. frond-ear doesn't read the seat's
+settings: a launch flag, an environment variable, managed settings and several settings files can
+each set the window, and a hook can't see which one the running Claude Code took. So it never
+guesses. With the field set, the lines that carry the offer also say "~N% of your auto-compact
+window". Without it they say nothing about a percentage. Keep it equal to the seat's real window;
+a stale number makes a wrong percentage.
+
+```json
+"compaction": {
+  "enabled": true,
+  "tmuxTarget": "frond-gloss",
+  "autoCompactWindowTokens": 600000
+}
+```
+
+**A head start, not a guarantee.** Nothing stops Claude Code's own auto-compaction landing first:
+an idle compaction (about 55 min after the last request) or one at the window can come before the
+session takes the offer, and the request fires only at an idle seam after a `Stop`. To give the
+elective path room, a seat can set an explicit `autoCompactWindow` above the size where it usually
+asks (so the top bands are crossed well before the window), and state the same number in
+`autoCompactWindowTokens`. frond-ear never blocks the automatic one for this; `hold_compaction` is
+the separate, explicit tool for putting one off.
+
 **Hooks**, beside the `SessionStart` release above:
 
 ```json
@@ -1050,9 +1083,15 @@ reach, on the daemon's host.
 so it can never hold a turn open. It can sit beside `pressure --hook` on `Stop`. If the pressure
 hook's once-per-band nudge continues the turn, the pane reads busy and the seam is skipped.
 
+The same `Stop` report also arms the session's after-turn wakes (`after_turn_seconds`, #263; see
+[Schedules and wakes](#schedules-and-wakes-what-the-daemon-keeps-for-a-session-111)). That
+doesn't depend on `compaction.enabled`: install the `Stop` hook on a seat that uses
+`after_turn_seconds` even when elective compaction stays off.
+
 **What `ear_status` shows**, under `compaction`:
 
 - `enabled` and `state` (`off`, `idle`, `armed`, `firing` or `fired`);
+- `autoCompactWindowTokens`: the window the config states (#263), or `null`;
 - `request`: the session, `reason`, `focusChars`, `requestedAt`, `armExpiresAt`, `stopsSeen`,
   `skips`, `lastSkip`, `reading`, `firedAt` and `precompactAt`;
 - `last`: `done`, `failed` or `cancelled`, with when and why;
@@ -1091,8 +1130,37 @@ frond-ear's facts, and any external text quoted and labelled as untrusted eviden
 no wake event: use `schedules` with `owed: true` and ack the returned nonce.
 
 **`schedule`** takes `at` (ISO 8601 with its zone, or epoch ms), `every` (seconds, or `"90m"`,
-`"2h"`, `"1d"`; at least 5 minutes), or both (`at` is then the first due time); a `note` (≤ 2000
-bytes); and `ttl_days` (1 to 30, default 30). Over a limit it refuses, never trims.
+`"2h"`, `"1d"`; at least 5 minutes), or both (`at` is then the first due time); or
+`after_turn_seconds` alone (below); a `note` (≤ 2000 bytes); and `ttl_days` (1 to 30, default 30).
+Over a limit it refuses, never trims.
+
+**After this turn (`after_turn_seconds`, #263).** A time counted from when the tool is called
+lands mid-turn or overshoots, because the turn's length isn't known yet. `after_turn_seconds: N`
+(whole seconds, 0 to 604800) on `schedule` or `promise` counts from the end of the turn instead.
+`0` means the moment the turn ends ("remind me as soon as I let go"); the 60 s floor is
+`in_seconds`' alone. It refuses `at`, `in_seconds` and `every` beside it.
+
+- The wake is stored **unarmed**, with no due time. The seat's `Stop` hook
+  (`compact-seam --hook`, as for elective compaction) reports the turn's end; the first such
+  report from **the same session**, while it holds the ear, arms it: due at the report's time + N.
+  A report from before the call doesn't count, and later reports don't move an armed one.
+- Another session's `Stop` never arms it: refused while it doesn't hold the ear, and arming only
+  its own wakes when it does. A compaction (`PreCompact`, `SessionStart` compact) is not a turn
+  end and doesn't arm it either; the same session's next `Stop` does.
+- Not armed within **6 hours**, it ends **expired-unarmed** with a receipt owed to its setter (a
+  schedule's last wake, `ended: expired-unarmed`; a promise's receipt, state `expired-unarmed`).
+  It never fires on a guess.
+- Only `claude-channel` ears: Copilot CLI and Codex have no `Stop` hook that reports the holder's
+  own turn end, so it is refused there with the reason (`afterTurn` in `src/targets.ts`).
+- Arming doesn't depend on elective compaction: the `Stop` report arms wakes with
+  `compaction.enabled` off too. A seat without the `Stop` hook never arms one; the tool's result
+  warns when the daemon has heard no `Stop` on the ear since it started.
+- Unarmed rows are in the store like any schedule and survive a daemon restart. `ear_status` shows
+  `schedules.unarmed` (plain schedules and promises' triggers), `schedules.promises.unarmed`, and
+  `schedules.lastStopAt` (the latest accepted `Stop` since the daemon started). `schedules` lists
+  one as `unarmed until this session's next Stop report`.
+- One `Stop` that the pressure hook's nudge continues (a `{"decision":"block"}`) still arms at
+  that first `Stop`: the wake counts from it, not from the end of the extra step.
 
 - **Fixed cadence.** `every` comes due at first due time + k × period. Delivery and ack never shift
   it. A wall clock that jumps back fires nothing twice; one that jumps forward is coalesced.
@@ -1217,11 +1285,12 @@ names are external text, quoted under a label that says so (at most 600 characte
 }
 ```
 
-`ear_status` under `schedules` shows `active`, `byKind`, `nextDueAt`, `owed`, `owedToHolder`,
+`ear_status` under `schedules` shows `active`, `byKind`, `unarmed`, `lastStopAt`, `promises`
+(`live`, `unarmed`), `nextDueAt`, `owed`, `owedToHolder`,
 `lastDeliveredAt`, `lastAckedAt`, `orphaned`, `retiredOrphaned`, `droppedUnacked`,
 `holderIdentity`, `github` and `caps`. These are counts and times for seat-pulse, never a note or a
 target. The daemon logs `wake.schedule_set`, `wake.delivered`, `wake.settled`,
-`wake.schedule_ended`, `wake.schedule_orphaned`, `wake.watch_set`, `wake.github_polled`,
+`wake.schedule_ended`, `wake.schedule_orphaned`, `wake.after_turn_armed`, `wake.watch_set`, `wake.github_polled`,
 `wake.watch_fired`, `wake.watch_failed`, `wake.github_backoff` and `ear.wake_identity_doubt`, none
 of them with a note, a target's text or the token.
 
@@ -1325,7 +1394,11 @@ last chance to leave a letter, and no prompt or tool call follows it to carry a 
 from the second band up (200k by default), it prints Claude Code's `{"decision":"block","reason":…}`
 once per band, so the turn takes one more step, offered three ways as equals: leave a letter if
 threads changed, ask for a later turn with `schedule` if something is left it wants to do (on
-Codex a due one waits until the session checks `schedules`), or just stop.
+Codex a due one waits until the session checks `schedules`), or just stop. On an ear with elective
+compaction enabled it offers a fourth, as an equal: choose the seam with a letter and
+`request_compaction` (see [Elective compaction](#elective-compaction-a-session-takes-its-compaction-at-a-seam-it-chooses-176)).
+The band line makes the same offer at the top two bands. Without compaction enabled the lines are
+unchanged.
 It is silent when `stop_hook_active` is set (the turn is already continuing because of a Stop
 hook), so a turn is never held open. It keeps its own Stop band, which resets with the others on a
 compaction, and never takes the line a prompt or tool call still owes. It still exits 0, never 2.
