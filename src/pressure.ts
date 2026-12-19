@@ -446,16 +446,48 @@ export function formatTokens(tokens: number): string {
     : `${Math.round(tokens / 1000)}k`;
 }
 
+/**
+ * What the daemon said the lines may offer (#263): present only when the ear's elective
+ * compaction is enabled (and free), with the seat's explicit auto-compact window when its
+ * operator stated one. Absent, every line reads exactly as without it.
+ */
+export interface CompactionOffer {
+  autoCompactWindowTokens?: number;
+}
+
+/** The offer, an equal choice beside the others, never an order (#263). */
+export const SEAM_OFFER =
+  "choose the seam: leave a letter, then request_compaction(focus) to direct the summary yourself";
+
+/**
+ * "~N% of your auto-compact window", only from a window the operator stated: never a guess
+ * (auto-compaction has landed anywhere from 200k to 970k without one).
+ */
+function windowShare(tokens: number, offer: CompactionOffer | undefined) {
+  const window = offer?.autoCompactWindowTokens;
+  return window !== undefined && window > 0
+    ? `; ~${Math.round((tokens / window) * 100)}% of your auto-compact window`
+    : "";
+}
+
+/** Whether `band` is one of the top two, where the band line offers the seam (#263). */
+export function offersSeam(band: number, bands: readonly number[]): boolean {
+  return band >= bands.length - 2;
+}
+
 export function pressureLine(
   tokens: number,
   band: number,
   bands: readonly number[],
+  offer?: CompactionOffer,
 ): string {
   const top = band === bands.length - 1;
+  const seam = offer !== undefined && offersSeam(band, bands);
   return (
     `frond-ear pressure: context is ~${formatTokens(tokens)} tokens (past the ${formatTokens(bands[band] ?? 0)} band` +
-    `${top ? ", the last one" : ""}). A compaction can land at any size, with no warning. ` +
-    "If your threads changed since your last letter, leave one now: leave_letter(reason, body, assumed)."
+    `${top ? ", the last one" : ""}${seam ? windowShare(tokens, offer) : ""}). A compaction can land at any size, with no warning. ` +
+    "If your threads changed since your last letter, leave one now: leave_letter(reason, body, assumed)." +
+    (seam ? ` Or ${SEAM_OFFER}; either is fine.` : "")
   );
 }
 
@@ -467,14 +499,38 @@ export function stopLine(
   tokens: number,
   band: number,
   bands: readonly number[],
+  offer?: CompactionOffer,
 ): string {
   return (
-    `frond-ear pressure: this turn is ending at ~${formatTokens(tokens)} tokens (past the ${formatTokens(bands[band] ?? 0)} band). ` +
+    `frond-ear pressure: this turn is ending at ~${formatTokens(tokens)} tokens (past the ${formatTokens(bands[band] ?? 0)} band${windowShare(tokens, offer)}). ` +
     "Compactions at this size mostly land idle, about 55 minutes after the last request, with no warning. " +
     "Any of these is fine: leave a letter if your threads changed since your last one (leave_letter: reason, body, assumed); " +
     "ask for a later turn if something is left you want to do (schedule: at, note; on Codex it waits until you next check schedules); " +
+    (offer !== undefined ? `${SEAM_OFFER}; ` : "") +
     "or just stop. This nudge comes once per band."
   );
+}
+
+/**
+ * A line the hook owes, before the daemon's answer says whether it may offer the seam
+ * (#263): the band line (on PostToolUse or UserPromptSubmit) or the Stop nudge.
+ */
+export interface OwedLine {
+  kind: "band" | "stop";
+  event: string;
+  tokens: number;
+  band: number;
+  bands: readonly number[];
+}
+
+/** What the hook prints for an owed line: Claude Code's added-context or block JSON. */
+export function renderOwedLine(
+  line: OwedLine,
+  offer?: CompactionOffer,
+): string {
+  return line.kind === "stop"
+    ? `${stopHookOutput(stopLine(line.tokens, line.band, line.bands, offer))}\n`
+    : `${hookOutput(line.event, pressureLine(line.tokens, line.band, line.bands, offer))}\n`;
 }
 
 export function parseBands(value: string | undefined): number[] {
@@ -566,6 +622,7 @@ export function pressureHookInput(raw: string): {
   transcriptPath?: string;
   event?: string;
   stopHookActive?: boolean;
+  subagent?: true;
 } {
   const parsed: unknown = JSON.parse(raw);
   if (typeof parsed !== "object" || parsed === null) {
@@ -582,6 +639,11 @@ export function pressureHookInput(raw: string): {
     ...(transcriptPath ? { transcriptPath } : {}),
     ...(event ? { event } : {}),
     ...(input.stop_hook_active === true ? { stopHookActive: true } : {}),
+    // Claude Code marks a hook fired inside a subagent with agent_id (absent on the main
+    // thread). Only its presence is passed on (#263), never its value.
+    ...(typeof input.agent_id === "string" && input.agent_id !== ""
+      ? { subagent: true as const }
+      : {}),
   };
 }
 
@@ -597,6 +659,11 @@ export interface PressureIo {
   env: NodeJS.ProcessEnv;
   /** Handed each hook reading, when an ear is named (#98). */
   onReading?: (report: PressureReport) => void;
+  /**
+   * Handed the line the hook owes instead of printing it (#263), so the caller can print
+   * it once the daemon says whether it may offer the seam. Absent: printed as it is.
+   */
+  onLine?: (line: OwedLine) => void;
 }
 
 /** What the hook tells the daemon (#98): one reading of one session, for one ear. */
@@ -618,6 +685,8 @@ export interface PressureReport {
   event?: string;
   /** The newest usage row was invalid: tokens are null because unknown, not because compacted (#109). */
   unknown?: true;
+  /** The hook fired inside a subagent (its input carried agent_id): not the session's own turn (#263). */
+  subagent?: true;
 }
 
 /** The seat's idle-compaction floor, when its environment sets one. */
@@ -738,6 +807,7 @@ export function runPressure(argv: string[], io: PressureIo): number {
         ...(idleFloor !== undefined ? { idleFloor } : {}),
         ...(input.event ? { event: input.event } : {}),
         ...(reading.unknown ? { unknown: true as const } : {}),
+        ...(input.subagent ? { subagent: true as const } : {}),
       });
     }
     // Already continuing because of a Stop hook: never ask again, or a turn
@@ -763,7 +833,7 @@ export function runPressure(argv: string[], io: PressureIo): number {
       );
       saveState(dir, input.sessionId, state);
       if (nudge !== undefined) {
-        io.stdout.write(`${stopHookOutput(stopLine(tokens, nudge, bands))}\n`);
+        owe(io, { kind: "stop", event: "Stop", tokens, band: nudge, bands });
       }
       return 0;
     }
@@ -775,14 +845,27 @@ export function runPressure(argv: string[], io: PressureIo): number {
     );
     saveState(dir, input.sessionId, state);
     if (announce !== undefined) {
-      io.stdout.write(
-        `${hookOutput(input.event ?? "PostToolUse", pressureLine(tokens, announce, bands))}\n`,
-      );
+      owe(io, {
+        kind: "band",
+        event: input.event ?? "PostToolUse",
+        tokens,
+        band: announce,
+        bands,
+      });
     }
   } catch {
     // A gauge that can't read says nothing rather than block the session.
   }
   return 0;
+}
+
+/** An owed line to the caller that takes it (#263), else printed as it is, offering nothing. */
+function owe(io: PressureIo, line: OwedLine): void {
+  if (io.onLine) {
+    io.onLine(line);
+    return;
+  }
+  io.stdout.write(renderOwedLine(line));
 }
 
 /**
@@ -797,6 +880,7 @@ export async function runPressureCommand(
   io: PressureIo,
 ): Promise<number> {
   let report: PressureReport | undefined;
+  let owed: OwedLine | undefined;
   let printed = "";
   const code = runPressure(argv, {
     ...io,
@@ -805,8 +889,12 @@ export async function runPressureCommand(
     onReading: (reading) => {
       report = reading;
     },
+    onLine: (line) => {
+      owed = line;
+    },
   });
   let notice: string | undefined;
+  let offer: CompactionOffer | undefined;
   if (report) {
     try {
       // CLAUDE_PID ties a session change this hook sees to the shim (#111). A Codex hook
@@ -819,6 +907,9 @@ export async function runPressureCommand(
         {
           type: "pressure",
           ...report,
+          // This Stop is continued, not ended (#263 review): the daemon arms no after-turn
+          // wake on it. The owed stop line is printed whatever the daemon answers.
+          ...(owed?.kind === "stop" ? { blocksStop: true as const } : {}),
           ...(hostPid ? { hostPid } : {}),
           ...(hookPids.length > 0 ? { hookPids } : {}),
         },
@@ -826,9 +917,14 @@ export async function runPressureCommand(
         REPORT_TIMEOUT_MS,
       );
       notice = typeof result.notice === "string" ? result.notice : undefined;
+      // Only a kept report's answer can say the ear offers the seam (#263).
+      offer = result.ok ? result.compaction : undefined;
     } catch {
       // Best effort: the gauge in the session's own context is unchanged.
     }
+  }
+  if (owed !== undefined) {
+    printed += renderOwedLine(owed, offer);
   }
   let out = withNotice(printed, report?.event, notice);
   // Quota bands (opt-in: FROND_EAR_QUOTA=claude), said beside the band line and any daemon

@@ -54,6 +54,36 @@ export interface Schedule {
    * the column existed.
    */
   thread: string | null;
+  /**
+   * An after-turn wake's offset (#263): due this long after the setter's next Stop report.
+   * Null for every other schedule.
+   */
+  afterTurnMs: number | null;
+  /** The Stop report that armed an after-turn wake; null until then (unarmed). */
+  armedAt: number | null;
+  /**
+   * When an after-turn wake last went unarmed, if not at its creation: a snooze to "after
+   * this turn" (#263) starts its 6 h window again from then. Null: from `createdAt`.
+   */
+  unarmedSince: number | null;
+  /** frond-ear's record of the ask (JSON WakeProvenance, #263); null for one set before it. */
+  prov: string | null;
+  /** How many times its setter snoozed it (#263). */
+  snoozes: number;
+  /** Each snooze (JSON SnoozeEntry[]); null for none. */
+  snoozeLog: string | null;
+  /**
+   * When an after-turn wake went unarmed, as a mark in the store's one order of asks and
+   * Stop reports (`nextArmMark`); null for one stored before it. A Stop arms only what was
+   * asked before it in that order, whatever the wall clock did in between.
+   */
+  armSeq: number | null;
+  /**
+   * How many times the session's activity after the Stop that armed it showed that Stop
+   * hadn't ended the turn, putting it back to unarmed (#263). Bounded: see
+   * AFTER_TURN_LIMITS.maxDeferrals.
+   */
+  deferrals: number;
 }
 
 export type WakeKind = "tick" | "github" | "ended";
@@ -99,7 +129,9 @@ export interface WakeDelivery {
 const SCHEDULE_COLUMNS = `id, ear, setter, kind, note, period_ms AS periodMs, first_due AS firstDue,
   next_due AS nextDue, target, cursor, failures, failing_since AS failingSince,
   created_at AS createdAt, expires_at AS expiresAt, setter_seen_at AS setterSeenAt,
-  generation, state, ended_at AS endedAt, end_reason AS endReason, thread`;
+  generation, state, ended_at AS endedAt, end_reason AS endReason, thread,
+  after_turn_ms AS afterTurnMs, armed_at AS armedAt, unarmed_since AS unarmedSince, prov,
+  snoozes, snooze_log AS snoozeLog, arm_seq AS armSeq, deferrals`;
 
 const WAKE_COLUMNS = `id, schedule_id AS scheduleId, ear, setter, generation, kind,
   first_due AS firstDue, latest_due AS latestDue, ticks, facts, created_at AS createdAt,
@@ -128,9 +160,29 @@ export const WAKE_SCHEMA = `
       CHECK (state IN ('active', 'done', 'cancelled', 'expired', 'orphaned', 'failed')),
     ended_at INTEGER,
     end_reason TEXT,
-    thread TEXT
+    thread TEXT,
+    after_turn_ms INTEGER,
+    armed_at INTEGER,
+    unarmed_since INTEGER,
+    prov TEXT,
+    snoozes INTEGER NOT NULL DEFAULT 0,
+    snooze_log TEXT,
+    arm_seq INTEGER,
+    deferrals INTEGER NOT NULL DEFAULT 0
   );
   CREATE INDEX IF NOT EXISTS schedules_ear ON schedules (ear, state);
+  CREATE TABLE IF NOT EXISTS arm_marks (id INTEGER PRIMARY KEY AUTOINCREMENT);
+  CREATE TABLE IF NOT EXISTS pending_stops (
+    ear TEXT NOT NULL,
+    session TEXT NOT NULL,
+    stop_at INTEGER,
+    mark INTEGER,
+    grace_until INTEGER,
+    continued_at INTEGER,
+    PRIMARY KEY (ear, session),
+    CHECK ((mark IS NULL) = (stop_at IS NULL) AND (mark IS NULL) = (grace_until IS NULL)),
+    CHECK (mark IS NOT NULL OR continued_at IS NOT NULL)
+  );
   CREATE TABLE IF NOT EXISTS wakes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     schedule_id INTEGER NOT NULL,
@@ -164,6 +216,23 @@ export const WAKE_SCHEMA = `
 export type ScheduleAdvance =
   | { next: number }
   | { end: Exclude<ScheduleState, "active">; reason: string };
+
+/**
+ * One durable row per ear and session about a Stop not yet settled (#263 review): either a
+ * Stop report waiting out its grace (`mark` and the rest set), or the pressure hook's
+ * continuation that came before its seam report (`mark` null, `continuedAt` set).
+ */
+export interface PendingStop {
+  ear: string;
+  session: string;
+  stopAt: number | null;
+  mark: number | null;
+  graceUntil: number | null;
+  continuedAt: number | null;
+}
+
+const PENDING_STOP_COLUMNS = `ear, session, stop_at AS stopAt, mark, grace_until AS graceUntil,
+  continued_at AS continuedAt`;
 
 export class WakeStore {
   private readonly database: DatabaseSync;
@@ -202,6 +271,30 @@ export class WakeStore {
     if (!scheduleColumns.has("thread")) {
       database.exec("ALTER TABLE schedules ADD COLUMN thread TEXT");
     }
+    // An after-turn wake (#263) keeps its offset and the Stop that armed it. A schedule
+    // stored before the columns has neither: it has a due time of its own.
+    if (!scheduleColumns.has("after_turn_ms")) {
+      database.exec("ALTER TABLE schedules ADD COLUMN after_turn_ms INTEGER");
+    }
+    if (!scheduleColumns.has("armed_at")) {
+      database.exec("ALTER TABLE schedules ADD COLUMN armed_at INTEGER");
+    }
+    // Provenance and snoozes (#263). A schedule stored before them has no record of its ask
+    // (its wake says so) and was never snoozed.
+    for (const [column, type] of [
+      ["unarmed_since", "INTEGER"],
+      ["prov", "TEXT"],
+      ["snoozes", "INTEGER NOT NULL DEFAULT 0"],
+      ["snooze_log", "TEXT"],
+      // Its place in the order of asks and Stop reports (#263 review), from arm_marks.
+      ["arm_seq", "INTEGER"],
+      // Times activity after its Stop put an armed after-turn wake back to unarmed (#263).
+      ["deferrals", "INTEGER NOT NULL DEFAULT 0"],
+    ] as const) {
+      if (!scheduleColumns.has(column)) {
+        database.exec(`ALTER TABLE schedules ADD COLUMN ${column} ${type}`);
+      }
+    }
     const items = database
       .prepare(
         "SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = 'wake_delivery_items'",
@@ -234,12 +327,16 @@ export class WakeStore {
     expiresAt: number;
     /** A pull target's thread it was set on (#233); omitted or null for none. */
     thread?: string | null;
+    /** An after-turn wake's offset (#263), stored unarmed; omitted or null for none. */
+    afterTurnMs?: number | null;
+    /** The record of the ask (JSON WakeProvenance, #263); omitted or null for none. */
+    prov?: string | null;
   }): number {
     const result = this.database
       .prepare(
         `INSERT INTO schedules (ear, setter, kind, note, period_ms, first_due, next_due, target,
-           cursor, created_at, expires_at, setter_seen_at, thread)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           cursor, created_at, expires_at, setter_seen_at, thread, after_turn_ms, prov, arm_seq)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         schedule.ear,
@@ -255,8 +352,255 @@ export class WakeStore {
         schedule.expiresAt,
         schedule.createdAt,
         schedule.thread ?? null,
+        schedule.afterTurnMs ?? null,
+        schedule.prov ?? null,
+        schedule.afterTurnMs === undefined || schedule.afterTurnMs === null
+          ? null
+          : this.nextArmMark(),
       );
     return Number(result.lastInsertRowid);
+  }
+
+  /**
+   * The next mark in the store's one order of asks and Stop reports (#263 review): strictly
+   * greater than every mark before it, across restarts and whatever the wall clock does
+   * (AUTOINCREMENT never reuses an id). An unarmed after-turn wake takes one when it is
+   * asked (or snoozed to after the turn), a Stop report takes one when it arrives, and the
+   * Stop arms only wakes whose mark is lower than its own.
+   */
+  public nextArmMark(): number {
+    const result = this.database
+      .prepare("INSERT INTO arm_marks DEFAULT VALUES")
+      .run();
+    const mark = Number(result.lastInsertRowid);
+    this.database.prepare("DELETE FROM arm_marks WHERE id < ?").run(mark);
+    return mark;
+  }
+
+  public pendingStop(ear: string, session: string): PendingStop | undefined {
+    return this.database
+      .prepare(
+        `SELECT ${PENDING_STOP_COLUMNS} FROM pending_stops WHERE ear = ? AND session = ?`,
+      )
+      .get(ear, session) as PendingStop | undefined;
+  }
+
+  public pendingStops(): PendingStop[] {
+    return this.database
+      .prepare(
+        `SELECT ${PENDING_STOP_COLUMNS} FROM pending_stops ORDER BY ear, session`,
+      )
+      .all() as unknown as PendingStop[];
+  }
+
+  /** A Stop report waiting out its grace, kept when it arrives (replacing any row). */
+  public holdStop(
+    ear: string,
+    session: string,
+    stopAt: number,
+    mark: number,
+    graceUntil: number,
+  ): void {
+    this.database
+      .prepare(
+        `INSERT OR REPLACE INTO pending_stops (ear, session, stop_at, mark, grace_until, continued_at)
+         VALUES (?, ?, ?, ?, ?, NULL)`,
+      )
+      .run(ear, session, stopAt, mark, graceUntil);
+  }
+
+  /** The pressure hook's continuation before its seam report: kept, replacing any row. */
+  public holdContinuation(ear: string, session: string, at: number): void {
+    this.database
+      .prepare(
+        `INSERT OR REPLACE INTO pending_stops (ear, session, stop_at, mark, grace_until, continued_at)
+         VALUES (?, ?, NULL, NULL, NULL, ?)`,
+      )
+      .run(ear, session, at);
+  }
+
+  public dropPendingStop(ear: string, session: string): void {
+    this.database
+      .prepare("DELETE FROM pending_stops WHERE ear = ? AND session = ?")
+      .run(ear, session);
+  }
+
+  /** Continuations with no seam report by `before`: too old to drop any Stop. */
+  public dropContinuationsBefore(before: number): void {
+    this.database
+      .prepare(
+        "DELETE FROM pending_stops WHERE mark IS NULL AND continued_at < ?",
+      )
+      .run(before);
+  }
+
+  /** Whether `setter` holds any unarmed after-turn wake on the ear: a Stop would arm it. */
+  public hasUnarmed(ear: string, setter: string): boolean {
+    return (
+      this.database
+        .prepare(
+          `SELECT 1 AS hit FROM schedules WHERE ear = ? AND setter = ? AND state = 'active'
+             AND after_turn_ms IS NOT NULL AND armed_at IS NULL LIMIT 1`,
+        )
+        .get(ear, setter) !== undefined
+    );
+  }
+
+  /**
+   * A snooze (#263): the schedule's owed occurrences are settled (the setter saw them and
+   * said "not yet"), and the same schedule, its note and its record of the ask kept, comes
+   * due again: at `until`, or unarmed until the setter's next Stop report (`afterTurn`,
+   * offset 0, its 6 h window counted from now). The count and the log grow by one. One
+   * transaction. Returns the occurrence ids settled.
+   */
+  public snooze(
+    id: number,
+    throughWakeId: number,
+    when: { until: number } | { afterTurn: true },
+    entry: string,
+    now: number,
+  ): number[] {
+    return this.transaction(() => {
+      const owed = (
+        this.database
+          .prepare(
+            "SELECT id FROM wakes WHERE schedule_id = ? AND acked_at IS NULL ORDER BY id",
+          )
+          .all(id) as Array<{ id: number }>
+      ).map((row) => row.id);
+      // Only what the delivery showed is settled (#263 review): a newer occurrence the
+      // setter hasn't read refuses the snooze, as an old nonce never settles a newer one.
+      if (owed.some((wakeId) => wakeId > throughWakeId)) {
+        throw new Error(
+          `a newer wake of schedule ${id} is owed; read it first (schedules, owed: true). Nothing changed`,
+        );
+      }
+      const settled = owed.filter((wakeId) => wakeId <= throughWakeId);
+      if (settled.length === 0) {
+        throw new Error(
+          `schedule ${id} has no wake owed to snooze from that delivery; nothing changed`,
+        );
+      }
+      this.database
+        .prepare(
+          "UPDATE wakes SET acked_at = ? WHERE schedule_id = ? AND acked_at IS NULL AND id <= ?",
+        )
+        .run(now, id, throughWakeId);
+      const after = "afterTurn" in when;
+      const result = this.database
+        .prepare(
+          `UPDATE schedules SET state = 'active', ended_at = NULL, end_reason = NULL,
+             next_due = ?,
+             after_turn_ms = CASE WHEN ? THEN 0 ELSE after_turn_ms END,
+             armed_at = CASE WHEN ? THEN NULL ELSE armed_at END,
+             unarmed_since = CASE WHEN ? THEN ? ELSE unarmed_since END,
+             arm_seq = CASE WHEN ? THEN ? ELSE arm_seq END,
+             snoozes = snoozes + 1,
+             snooze_log = json_insert(COALESCE(snooze_log, '[]'), '$[#]', json(?)),
+             setter_seen_at = MAX(setter_seen_at, ?)
+           WHERE id = ? AND kind = 'at'`,
+        )
+        .run(
+          after ? null : when.until,
+          after ? 1 : 0,
+          after ? 1 : 0,
+          after ? 1 : 0,
+          now,
+          after ? 1 : 0,
+          after ? this.nextArmMark() : null,
+          entry,
+          now,
+          id,
+        );
+      if (Number(result.changes) !== 1) {
+        throw new Error(`schedule ${id} can't be snoozed; nothing changed`);
+      }
+      return settled;
+    });
+  }
+
+  /**
+   * The setter's Stop report, arriving at `stopAt` with mark `stopMark` (#263): every
+   * active, unarmed after-turn wake it set on the ear before that mark (`nextArmMark`: the
+   * order of asks and Stops, not the wall clock), and within `armWindowMs` of `stopAt`, is
+   * armed: due at `stopAt` plus its offset. Another session's wakes, one asked after the
+   * report, and one past its window (it ends expired-unarmed instead) are untouched. The
+   * caller holds the transaction. Returns the schedule ids armed.
+   */
+  public armAfterTurn(
+    ear: string,
+    setter: string,
+    stopAt: number,
+    stopMark: number,
+    armWindowMs: number,
+  ): number[] {
+    const ids = (
+      this.database
+        .prepare(
+          `SELECT id FROM schedules
+            WHERE ear = ? AND setter = ? AND state = 'active'
+              AND after_turn_ms IS NOT NULL AND armed_at IS NULL
+              AND COALESCE(arm_seq, 0) < ?
+              AND COALESCE(unarmed_since, created_at) + ? > ?
+            ORDER BY id`,
+        )
+        .all(ear, setter, stopMark, armWindowMs, stopAt) as Array<{
+        id: number;
+      }>
+    ).map((row) => row.id);
+    if (ids.length === 0) {
+      return [];
+    }
+    this.database
+      .prepare(
+        `UPDATE schedules SET armed_at = ?, first_due = ? + after_turn_ms,
+           next_due = ? + after_turn_ms
+          WHERE id IN (${ids.join(",")})`,
+      )
+      .run(stopAt, stopAt, stopAt);
+    return ids;
+  }
+
+  /**
+   * The session was active again after the Stop at `stopAt` (#263): that Stop didn't end
+   * its turn after all (another plugin's Stop hook continued it). Of `ids`, the ones that
+   * Stop armed and that haven't fired go back to unarmed, for the session's next Stop;
+   * each at most `maxDeferrals` times, after which it stays armed. Its 6 h arm window starts
+   * again at `now`, so a put-back never ends it expired-unarmed sooner than a fresh ask
+   * would. The caller holds the transaction. Returns the ids put back.
+   */
+  public unarmAfterTurn(
+    ear: string,
+    setter: string,
+    ids: readonly number[],
+    stopAt: number,
+    maxDeferrals: number,
+    now: number,
+  ): number[] {
+    if (ids.length === 0) {
+      return [];
+    }
+    const back = (
+      this.database
+        .prepare(
+          `SELECT id FROM schedules
+            WHERE id IN (${ids.map(() => "?").join(",")}) AND ear = ? AND setter = ?
+              AND state = 'active' AND after_turn_ms IS NOT NULL AND armed_at = ?
+              AND deferrals < ?
+            ORDER BY id`,
+        )
+        .all(...ids, ear, setter, stopAt, maxDeferrals) as Array<{ id: number }>
+    ).map((row) => row.id);
+    if (back.length > 0) {
+      this.database
+        .prepare(
+          `UPDATE schedules SET armed_at = NULL, first_due = NULL, next_due = NULL,
+             deferrals = deferrals + 1, unarmed_since = ?
+            WHERE id IN (${back.join(",")})`,
+        )
+        .run(now);
+    }
+    return back;
   }
 
   public schedule(id: number): Schedule | undefined {
@@ -665,6 +1009,22 @@ export class WakeStore {
         )
         .run(now, now, delivery.scheduleId, delivery.throughWakeId);
     });
+  }
+
+  /** The latest delivery of `scheduleId` to `sessionId`: the most it was shown. */
+  public latestDelivery(
+    ear: string,
+    scheduleId: number,
+    sessionId: string,
+  ): WakeDelivery | undefined {
+    return this.database
+      .prepare(
+        `SELECT nonce, ear, session_id AS sessionId, schedule_id AS scheduleId,
+                delivered_at AS deliveredAt, through_wake_id AS throughWakeId
+           FROM wake_deliveries WHERE ear = ? AND schedule_id = ? AND session_id = ?
+          ORDER BY through_wake_id DESC, delivered_at DESC LIMIT 1`,
+      )
+      .get(ear, scheduleId, sessionId) as WakeDelivery | undefined;
   }
 
   public delivery(ear: string, nonce: string): WakeDelivery | undefined {

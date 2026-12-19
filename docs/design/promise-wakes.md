@@ -96,6 +96,9 @@ or drop), the tests hash every table of the store before and after it.
    The line says why, and nothing is inferred from it.
 4. **expired-unsettled:** this covers both a fired promise that was seen but never answered and one
    that never fired because the owner was away. A late `settle` is refused and changes nothing.
+5. **expired-unarmed (#263):** a promise made with `after_turn_seconds` waits, unarmed, for its
+   owner's next `Stop` report. If none arms it within 6 h, it ends `expired-unarmed` with a receipt
+   and never fires; like expiry, it records no answer.
 
 ## Defaults this prototype picked (open for review)
 

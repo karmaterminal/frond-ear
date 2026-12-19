@@ -129,6 +129,20 @@ export interface Config {
     catchUpMessages: number;
     /** Chats read back then, the most recently active first. */
     catchUpChats: number;
+    /**
+     * Active schedules and watches one session may hold (#263): enough to lay down a day of
+     * wakes in one turn. Promises' triggers count too.
+     */
+    schedulesPerSession: number;
+    /** Active schedules and watches per ear, all sessions together. */
+    schedulesPerEar: number;
+    /** Snoozes one wake takes (#263); its wake at the cap says it can take no more. */
+    maxSnoozes: number;
+    /**
+     * How long a Stop report waits before it arms after-turn wakes (#263 review), for the
+     * pressure hook to say it continued that Stop. 0 arms at once.
+     */
+    afterTurnGraceMs: number;
   };
   /** Kill switch: keep ingesting, stop pushing. */
   paused: boolean;
@@ -986,6 +1000,10 @@ const LIMITS_KEYS = [
   "retentionMs",
   "catchUpMessages",
   "catchUpChats",
+  "schedulesPerSession",
+  "schedulesPerEar",
+  "maxSnoozes",
+  "afterTurnGraceMs",
 ];
 const CANTICLE_KEYS = [
   "enabled",
@@ -1322,6 +1340,41 @@ export function parseConfig(candidate: unknown): Config {
   if (catchUpChats > 100) {
     throw new Error("limits.catchUpChats must be at most 100");
   }
+  const schedulesPerEar = integer(
+    limitsInput.schedulesPerEar,
+    SCHEDULE_CAPS.perEar,
+    "limits.schedulesPerEar",
+    1,
+  );
+  // Unset, the session's cap follows a lowered ear cap rather than refusing the config.
+  const schedulesPerSession = integer(
+    limitsInput.schedulesPerSession,
+    Math.min(SCHEDULE_CAPS.perSession, schedulesPerEar),
+    "limits.schedulesPerSession",
+    1,
+  );
+  if (
+    schedulesPerSession > SCHEDULE_CAPS.max ||
+    schedulesPerEar > SCHEDULE_CAPS.max
+  ) {
+    throw new Error(
+      `limits.schedulesPerSession and limits.schedulesPerEar must be at most ${SCHEDULE_CAPS.max}`,
+    );
+  }
+  if (schedulesPerSession > schedulesPerEar) {
+    throw new Error(
+      "limits.schedulesPerSession must be at most limits.schedulesPerEar",
+    );
+  }
+  const afterTurnGraceMs = integer(
+    limitsInput.afterTurnGraceMs,
+    SCHEDULE_CAPS.afterTurnGraceMs,
+    "limits.afterTurnGraceMs",
+    0,
+  );
+  if (afterTurnGraceMs > 30_000) {
+    throw new Error("limits.afterTurnGraceMs must be at most 30000");
+  }
   const principals = snowflakes(candidate.principals, "principals");
   const peerAgents = snowflakes(candidate.peerAgents, "peerAgents");
   // After principals and peerAgents, whose own error names a malformed ID's list first. Like
@@ -1390,12 +1443,33 @@ export function parseConfig(candidate: unknown): Config {
       ),
       catchUpMessages,
       catchUpChats,
+      schedulesPerSession,
+      schedulesPerEar,
+      // At least 1: a wake that could never be snoozed would offer, and cap, nothing.
+      maxSnoozes: integer(
+        limitsInput.maxSnoozes,
+        SCHEDULE_CAPS.snoozes,
+        "limits.maxSnoozes",
+        1,
+      ),
+      afterTurnGraceMs,
     },
     paused: candidate.paused === true,
     ...canticleField(parseCanticle(candidate.canticle, ears)),
     ...githubField(parseGithub(candidate.github, ears)),
   };
 }
+
+/** Schedule caps (#263): defaults that let a seat lay down ~40 wakes in one turn, and a ceiling. */
+export const SCHEDULE_CAPS = {
+  perSession: 48,
+  perEar: 96,
+  max: 1_000,
+  /** Snoozes per wake (limits.maxSnoozes). */
+  snoozes: 5,
+  /** A Stop's wait for the pressure hook's continuation (limits.afterTurnGraceMs). */
+  afterTurnGraceMs: 2_000,
+} as const;
 
 const GITHUB_REPO = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/u;
 

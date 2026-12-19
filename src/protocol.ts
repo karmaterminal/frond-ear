@@ -76,8 +76,9 @@ export type ClientMessage =
     }
   /**
    * A seat's Stop hook (`frond-ear compact-seam --hook`, #176): this session's turn
-   * ended, the seam an armed elective compaction waits for. `event` is the hook's own
-   * hook_event_name; only "Stop" is a seam.
+   * ended, the seam an armed elective compaction waits for, and the turn end this
+   * session's after-turn wakes are armed by (#263), whether or not compaction is enabled.
+   * `event` is the hook's own hook_event_name; only "Stop" is a seam.
    */
   | {
       type: "compact_seam";
@@ -118,6 +119,16 @@ export type ClientMessage =
       hostPid?: number;
       /** With no CLAUDE_PID (a Codex hook), the hook's ancestor pids, as on a release (#177 X3). */
       hookPids?: number[];
+      /**
+       * On a Stop: this hook continued the turn (`{"decision":"block"}`), so it hasn't ended
+       * and after-turn wakes don't arm on this Stop (#263 review).
+       */
+      blocksStop?: true;
+      /**
+       * The hook fired inside a subagent (Claude Code's agent_id in its input): its tool use
+       * is not the session's own activity, and never puts a Stop's wakes back (#263).
+       */
+      subagent?: true;
     }
   /**
    * `frond-ear pin` (#235): hold the ear for one session id, or (`null`) for any again. While
@@ -153,6 +164,12 @@ export type DaemonMessage =
       block?: string;
       /** pressure only (#107): a one-time line for the session, e.g. its hold ended. */
       notice?: string;
+      /**
+       * pressure only (#263): present when the ear's elective compaction is enabled and free,
+       * so the hook's top-band and Stop lines may offer request_compaction; with the seat's
+       * explicit auto-compact window when its operator stated one.
+       */
+      compaction?: { autoCompactWindowTokens?: number };
     }
   | { type: "detached"; reason: string };
 

@@ -913,7 +913,7 @@ test("promise: refuses what it can't hold, rather than trimming it", async () =>
     await refused({ in_seconds: 30 }, /at least 60 seconds from now/u);
     await refused(
       { in_seconds: 600, at: "2026-12-09T00:00:00Z" },
-      /exactly one of at or in_seconds/u,
+      /exactly one of at, in_seconds or after_turn_seconds/u,
     );
     await refused(
       { in_seconds: (8 * DAY) / 1000 },

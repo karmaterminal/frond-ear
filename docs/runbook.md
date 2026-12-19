@@ -77,13 +77,13 @@ new place each save. Like a read-back report, it is about the ear itself, so it 
 
 **Timing, loops and limits**
 
-| Field         | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `defaults`    | `quietWindowMs` sets how long the room must be quiet before a flush. `maxDelayMs` caps how long continuous chatter can delay one. `priorityQuietMs` is the short wait after a mention. `historyLimit` caps how much context is kept.                                                                                                                                                                                                                                                   |
-| `botLoop`     | If more than `maxEvents` bot messages arrive within `windowMs` in one chat, bot messages stop waking the session for `cooldownMs`.                                                                                                                                                                                                                                                                                                                                                     |
-| `ambientWake` | If more than `maxEvents` mention- or reply-driven wakes from ambient (non-principal, non-peer) users arrive within `windowMs` in one chat, further ones stop waking the session for `cooldownMs`. They are kept as context.                                                                                                                                                                                                                                                            |
-| `limits`      | Per-message and per-notification size caps, the per-ear pending cap, retention time, and how much is read back after an outage too long for Discord to resume the session: `catchUpMessages` per chat (50; 0 turns it off) in the `catchUpChats` most recently active chats (25). `maxAttachmentBytes` caps one `fetch_attachment` download (8 MiB); `maxSendFileBytes` caps the files one `reply` carries, in total (10 MiB, Discord's own limit for a bot without a boosted server). |
-| `paused`      | Kill switch. Messages are still ingested, but nothing is pushed.                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| Field         | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `defaults`    | `quietWindowMs` sets how long the room must be quiet before a flush. `maxDelayMs` caps how long continuous chatter can delay one. `priorityQuietMs` is the short wait after a mention. `historyLimit` caps how much context is kept.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `botLoop`     | If more than `maxEvents` bot messages arrive within `windowMs` in one chat, bot messages stop waking the session for `cooldownMs`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `ambientWake` | If more than `maxEvents` mention- or reply-driven wakes from ambient (non-principal, non-peer) users arrive within `windowMs` in one chat, further ones stop waking the session for `cooldownMs`. They are kept as context.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `limits`      | Per-message and per-notification size caps, the per-ear pending cap, retention time, and how much is read back after an outage too long for Discord to resume the session: `catchUpMessages` per chat (50; 0 turns it off) in the `catchUpChats` most recently active chats (25). `schedulesPerSession` (48) and `schedulesPerEar` (96) cap active schedules and watches; `maxSnoozes` (5, at least 1) caps snoozes of one wake; `afterTurnGraceMs` (2000) is how long a `Stop` waits for the pressure hook before it arms after-turn wakes (#263). `maxAttachmentBytes` caps one `fetch_attachment` download (8 MiB); `maxSendFileBytes` caps the files one `reply` carries, in total (10 MiB, Discord's own limit for a bot without a boosted server). |
+| `paused`      | Kill switch. Messages are still ingested, but nothing is pushed.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 
 Most config changes take effect without a restart. Canticle's source and `tune` are exceptions: restart the daemon after changing them ([§8](#8-hear-binary-canticle-optional)).
 
@@ -1013,6 +1013,40 @@ at each attach (one `display-message`, no capture, no keys) and shows what it fo
 socket. The daemon runs `tmux` as its own user, so the pane must be on a tmux server that user can
 reach, on the daemon's host.
 
+**The pressure lines offer it (#263).** On an ear whose compaction is enabled, and only while
+`request_compaction` would accept it from this session (no request armed, firing or fired, not in
+the 10-minute cooldown, no hold of this session standing, no account swap under way), the pressure hook's band line at the **top two bands** (450k and
+650k by default) and its `Stop` nudge add one choice beside the others: _"or choose the seam:
+leave a letter, then request_compaction(focus) to direct the summary yourself"_. It is an offer,
+never an order. The daemon says whether to make it in its answer to the hook's pressure report
+(`compaction` in the result), so a hook with no `--ear`, a down daemon or a refused report prints
+the lines as before. On an ear with compaction off, every line is unchanged.
+
+`autoCompactWindowTokens` (optional, a whole number from 100000 to 10000000) states the seat's
+explicit auto-compact window, the same number the seat set with Claude Code's `autoCompactWindow`
+setting, `CLAUDE_CODE_AUTO_COMPACT_WINDOW` or `--autocompact`. frond-ear doesn't read the seat's
+settings: a launch flag, an environment variable, managed settings and several settings files can
+each set the window, and a hook can't see which one the running Claude Code took. So it never
+guesses. With the field set, the lines that carry the offer also say "~N% of your auto-compact
+window". Without it they say nothing about a percentage. Keep it equal to the seat's real window;
+a stale number makes a wrong percentage.
+
+```json
+"compaction": {
+  "enabled": true,
+  "tmuxTarget": "frond-gloss",
+  "autoCompactWindowTokens": 600000
+}
+```
+
+**A head start, not a guarantee.** Nothing stops Claude Code's own auto-compaction landing first:
+an idle compaction (about 55 min after the last request) or one at the window can come before the
+session takes the offer, and the request fires only at an idle seam after a `Stop`. To give the
+elective path room, a seat can set an explicit `autoCompactWindow` above the size where it usually
+asks (so the top bands are crossed well before the window), and state the same number in
+`autoCompactWindowTokens`. frond-ear never blocks the automatic one for this; `hold_compaction` is
+the separate, explicit tool for putting one off.
+
 **Hooks**, beside the `SessionStart` release above:
 
 ```json
@@ -1050,9 +1084,15 @@ reach, on the daemon's host.
 so it can never hold a turn open. It can sit beside `pressure --hook` on `Stop`. If the pressure
 hook's once-per-band nudge continues the turn, the pane reads busy and the seam is skipped.
 
+The same `Stop` report also arms the session's after-turn wakes (`after_turn_seconds`, #263; see
+[Schedules and wakes](#schedules-and-wakes-what-the-daemon-keeps-for-a-session-111)). That
+doesn't depend on `compaction.enabled`: install the `Stop` hook on a seat that uses
+`after_turn_seconds` even when elective compaction stays off.
+
 **What `ear_status` shows**, under `compaction`:
 
 - `enabled` and `state` (`off`, `idle`, `armed`, `firing` or `fired`);
+- `autoCompactWindowTokens`: the window the config states (#263), or `null`;
 - `request`: the session, `reason`, `focusChars`, `requestedAt`, `armExpiresAt`, `stopsSeen`,
   `skips`, `lastSkip`, `reading`, `firedAt` and `precompactAt`;
 - `last`: `done`, `failed` or `cancelled`, with when and why;
@@ -1091,8 +1131,158 @@ frond-ear's facts, and any external text quoted and labelled as untrusted eviden
 no wake event: use `schedules` with `owed: true` and ack the returned nonce.
 
 **`schedule`** takes `at` (ISO 8601 with its zone, or epoch ms), `every` (seconds, or `"90m"`,
-`"2h"`, `"1d"`; at least 5 minutes), or both (`at` is then the first due time); a `note` (≤ 2000
-bytes); and `ttl_days` (1 to 30, default 30). Over a limit it refuses, never trims.
+`"2h"`, `"1d"`; at least 5 minutes), or both (`at` is then the first due time); or
+`after_turn_seconds` alone (below); a `note` (≤ 2000 bytes); and `ttl_days` (1 to 30, default 30).
+Optionally `valid_from` / `valid_until` (same forms as `at`) and `assumed` (up to 8 short claims,
+200 characters each, as a letter's), for its provenance (below). Over a limit it refuses, never
+trims.
+
+**After this turn (`after_turn_seconds`, #263).** A time counted from when the tool is called
+lands mid-turn or overshoots, because the turn's length isn't known yet. `after_turn_seconds: N`
+(whole seconds, 0 to 604800) on `schedule` or `promise` counts from the turn's end, as
+frond-ear observes it, instead. `0` means that moment ("remind me as soon as I let go"); the 60 s
+floor is `in_seconds`' alone. It refuses `at`, `in_seconds` and `every` beside it.
+
+**The anchor, exactly:** N seconds after the last `Stop` frond-ear observed for this session
+that wasn't followed by that session's activity within the grace. It is **best-effort against
+`Stop` hooks frond-ear can't see**. What frond-ear guarantees: a wake is never armed by a `Stop`
+frond-ear knows was continued (its own pressure hook's block, or the session's observed
+activity), and across a daemon restart it is late rather than early.
+
+**Known limitation (a false `Stop`).** A foreign `Stop`-blocking hook (another plugin's) continues
+the turn, and the session shows no activity frond-ear observes within the grace: that `Stop`
+starts the after-turn timer early, though the turn hasn't ended. An offset-0 wake then lands
+mid-turn, and a later one counts from that false `Stop`. This is a gap, not intended behaviour.
+How such a delivery is presented is the ordinary one for any wake that comes due during an
+active turn: a normal notification in the current turn (figs: _"it should collapse if your in a
+timed delivery, messaging you in current turn"_).
+
+- The wake is stored **unarmed**, with no due time. The seat's `Stop` hook
+  (`compact-seam --hook`, as for elective compaction) reports the turn's end; the first such
+  report from **the same session** that ends its turn arms it: due at the report's time + N.
+  A report from before the call doesn't count, and later reports don't move an armed one.
+- "Before" is the store's order, not the wall clock: each ask (and each snooze to after the turn)
+  and each `Stop` report takes the next mark of one AUTOINCREMENT sequence, and a `Stop` arms only
+  wakes with a lower mark. A clock step back between ask and `Stop` doesn't strand a wake, and an
+  ask made during a `Stop`'s grace (below) waits for the next `Stop`.
+- **A continued `Stop` is no turn end.** When the pressure hook continues a `Stop` (its
+  once-per-band nudge, `{"decision":"block"}`), the turn goes on, so nothing arms on that `Stop`.
+  The hook tells the daemon (`blocksStop` on its pressure report). Claude Code runs the two `Stop`
+  hooks in no set order, so a `Stop` report waits out a grace (`limits.afterTurnGraceMs`, 2000 ms
+  by default, 0 to 30000; 0 arms at once) before it arms: a continuation heard in the grace, before
+  or after the seam's report, drops that `Stop`. The continued turn's own later `Stop`
+  (`stop_hook_active`, which the pressure hook never continues) arms, at that `Stop`'s time. A
+  continuation heard after the grace changes nothing: that `Stop` has already armed what it
+  armed. So does one that never reaches the daemon (no daemon, the hook's report timing out).
+  Logged as `wake.after_turn_held`. A continuation reported before its seam report and left
+  unmatched can make the next `Stop` inside its grace count as continued: late, not early.
+- **Another plugin's continuation: the session's activity.** Another `Stop` hook can continue
+  the turn without frond-ear's pressure hook knowing (ralph-loop's loop, security-guidance's
+  blocking fallback). The daemon then learns it from the session's activity after the `Stop`
+  and before its next turn starts: a `PostToolUse` report from the pressure hook on the
+  session's **main thread** (a signal the seat already sends; nothing new is reported). A `Stop`
+  still in its grace is dropped; what the latest `Stop` armed and hasn't fired goes back to
+  unarmed for the session's next `Stop`, logged as `wake.after_turn_unarmed`. A put-back starts
+  a schedule's 6 h arm window again (a promise keeps its own, which its expiry covers). A wake
+  that already fired stays fired: delivered mid-turn, it arrives as a normal notification in the
+  running turn.
+- **What is not activity.** A background subagent's tool calls fire the session's `PostToolUse`
+  hooks under the parent's `session_id`, while the parent's turn may have ended. Claude Code
+  marks them: its hook input carries `agent_id`, "present only when the hook fires from within
+  a subagent … absent for the main thread, even in --agent sessions" (Claude Code 2.1.337's
+  hook input schema; the hooks reference says the same). The pressure hook passes only that the
+  marker was there (`subagent: true`, never the id), and the daemon ignores such reports. A tool
+  call through the session's shim is not counted either: a subagent's MCP calls reach the same
+  shim, and nothing in the call says whose it is.
+- **A new turn.** A main-thread `UserPromptSubmit` report means the latest `Stop` really ended
+  its turn: a `Stop` still waiting out its grace arms at once, at its own time, and activity
+  until the session's next `Stop` puts nothing back. Claude Code fires `UserPromptSubmit` on
+  turns it starts itself too (scheduled tasks, a background subagent reporting back, a message
+  from another session, per the hooks reference; on our seats also after channel events and
+  task notifications). Each wake is put back at most 8 times
+  (`AFTER_TURN_LIMITS.maxDeferrals`) in case some turn starts without one; past that it stays
+  armed.
+- **The limits: activity the daemon never sees.** A continued turn that calls no tool before its
+  next `Stop`, a seat without the pressure hook on `PostToolUse` and `UserPromptSubmit`, or an
+  offset-0 wake that fired at the grace end before the continued turn's first tool use, can
+  still be early; and what the latest `Stop` armed is kept in memory, so a daemon restart
+  between that `Stop` and the activity forgets it.
+- **Across a restart: late rather than early.** A `Stop` waiting out its grace, and a
+  continuation that came before its seam report, are written to the store (`pending_stops`) the
+  moment they arrive; a continuation that drops a kept `Stop` deletes it in the same write. A
+  graceful shutdown arms nothing: kept `Stop`s stay kept. At start the daemon **discards every
+  kept `Stop`**, whatever was left of its grace: the daemon was down for part of that grace, so
+  the pressure hook's continuation may have been sent into the gap and lost, and whether the turn
+  ended is unknown. **A restart during a grace defers arming to the session's next `Stop`**; the
+  wakes stay unarmed until then, or end `expired-unarmed` at 6 h. Logged as
+  `wake.after_turn_stop_discarded` (warn, `reason` `restart-in-grace` or
+  `grace-expired-while-down`). A continuation still within its grace is kept across the restart,
+  so a seam report of the `Stop` it continued, arriving after the restart, is still dropped; an
+  older one is discarded. `ear_status` shows `schedules.pendingStops` (`count`, `oldestAt`, and
+  `discardedAtStart` since this start).
+- The row's own session is the authority: a session's `Stop` arms its own unarmed wakes even when
+  it doesn't hold the ear at that moment (a daemon restart between the ask and the `Stop`, before
+  the shim attaches again), and the wakes are owed and pushed once it does. Nothing else of the
+  seam runs for it. Another session's `Stop` never arms them; one with no unarmed wakes of its own
+  is refused as before. A compaction (`PreCompact`, `SessionStart` compact) is not a turn end and
+  doesn't arm it either; the same session's next `Stop` does.
+- Not armed within **6 hours**, it ends **expired-unarmed** with a receipt owed to its setter (a
+  schedule's last wake, `ended: expired-unarmed`; a promise's receipt, state `expired-unarmed`).
+  It never fires on a guess.
+- Only `claude-channel` ears: Copilot CLI and Codex have no `Stop` hook that reports the holder's
+  own turn end, so it is refused there with the reason (`afterTurn` in `src/targets.ts`).
+- Arming doesn't depend on elective compaction: the `Stop` report arms wakes with
+  `compaction.enabled` off too. A seat without the `Stop` hook never arms one; the tool's result
+  warns when the daemon has heard no `Stop` on the ear since it started.
+- Unarmed rows are in the store like any schedule and survive a daemon restart. `ear_status` shows
+  `schedules.unarmed` (plain schedules and promises' triggers), `schedules.promises.unarmed`, and
+  `schedules.lastStopAt` (the latest accepted `Stop` since the daemon started). `schedules` lists
+  one as `unarmed until this session's next Stop report`.
+- **Rollback.** A daemon from before #263 doesn't know these rows. It leaves an armed after-turn
+  promise to end `expired-unsettled` at its expiry, and an unarmed after-turn schedule (no due
+  time) sits until its ttl. Before a downgrade, let them fire or cancel them (`schedules` cancel,
+  `promises` drop); `ear_status` counts them under `schedules.unarmed` and
+  `schedules.promises`. It also refuses a config with the new keys, so remove them first:
+  `limits.afterTurnGraceMs`, `limits.schedulesPerSession`, `limits.schedulesPerEar`,
+  `limits.maxSnoozes` and `ears.<ear>.compaction.autoCompactWindowTokens`.
+- A `Stop` discarded at start (above) tells no one but the log (`wake.after_turn_stop_discarded`)
+  and `ear_status` (`schedules.pendingStops.discardedAtStart`): on an idle seat its wakes wait
+  for the next `Stop`, or end `expired-unarmed`, with a receipt, at their 6 h.
+
+**Due mid-turn.** A wake that comes due while a turn is running is pushed at its due time, like
+any other: nothing holds a wake for the turn's end (wakes, like your letters, come through even a
+silence you chose). frond-ear's part ends at the push: when the session sees it is up to
+Claude Code, which queues a channel notification for the session's next boundary. frond-ear adds no
+turn-end gate of its own.
+
+**Provenance on every wake (#263).** frond-ear keeps a record of the ask with each schedule and
+shows it, to its setter, in every wake: who asked (short session id, ear), when, the turn it was
+asked in as far as frond-ear knows it (after that session's latest accepted `Stop`, within the
+compaction boundary its pressure hook last read), the trigger as asked, the `valid_from` /
+`valid_until` window and the `assumed` lines if given, and the snooze history. The meta carries
+`asked_by`, `asked_at`, `valid_until` and `snoozes`. A wake read after its `valid_until` leads with
+`stale: this was valid until …; re-read before acting.` (meta `stale: "true"`), and one read
+before its `valid_from` with `not yet valid: …` (`stale: "not-yet-valid"`). It never refuses or
+drops the wake for that: the setter decides. A schedule stored before #263 says
+`provenance: none recorded`. A promise takes `valid_from` / `valid_until` too (kept on its trigger's record), and its
+wake leads with the same `stale:` or `not yet valid:` line; it carries `asked_by` and `asked_at`; its letter,
+claims and hash are the rest of its record.
+
+**Snooze: "yes, but not yet" (#263).** `schedules` with `snooze` (the wake's nonce, or the
+schedule id) and either `seconds` (at least 60) or `after_turn: true` takes a one-shot wake you
+were handed and has the same schedule come due again: `seconds` from now, or the moment this
+session's next `Stop` report comes (unarmed until then, with its 6 h window counted from the
+snooze, else `expired-unarmed`). In one transaction it settles the owed wake, keeps the note and
+the record of the ask, adds one to the snooze count and logs the snooze. It settles only what the
+delivery showed (the nonce's, or by id the latest one shown to this session): if a newer wake of
+the schedule is owed, the snooze is refused with "a newer wake … is owed; read it first", as an
+old nonce never settles a newer wake. A snoozed schedule is active again, so it counts against
+the caps like a new one. Each later wake says
+`snoozed N times of M` with the history. At the cap (`limits.maxSnoozes`, 5 by default, at least 1) the wake
+says `snooze cap reached … it can't be snoozed again`, and a further snooze is refused: the cap is
+never silent. Only the setter, only a plain one-shot schedule (`every` ticks again anyway, a
+`wake_on` watch has its own trigger, a promise is settled with `promises`), and only while a wake
+of it is owed (after it came due, before you ack it). Logged as `wake.snoozed`.
 
 - **Fixed cadence.** `every` comes due at first due time + k × period. Delivery and ack never shift
   it. A wall clock that jumps back fires nothing twice; one that jumps forward is coalesced.
@@ -1115,8 +1305,9 @@ bytes); and `ttl_days` (1 to 30, default 30). Over a limit it refuses, never tri
   last owed wake saying it expired and will not fire again; nothing goes silent, as the 11-18 sweep
   did. An owed wake nobody settles is dropped 30 days after it was written, and counted in
   `ear_status` (`schedules.droppedUnacked`).
-- **Limits.** 16 active schedules or watches per session, 32 per ear, a 5-minute minimum period,
-  30 days ttl. A setter that has not held the ear for 7 days has its schedules **retired as
+- **Limits.** 48 active schedules or watches per session and 96 per ear by default
+  (`limits.schedulesPerSession`, `limits.schedulesPerEar`, 1 to 1000, the session's at most the
+  ear's; unset, the session's cap is the lower of 48 and the ear's; enough to lay down ~40 wakes in one turn, #263), a 5-minute minimum period, 30 days ttl. A setter that has not held the ear for 7 days has its schedules **retired as
   orphaned**: no more ticks, what they already owe stays owed. `ear_status` counts active schedules
   whose setter isn't the holder (`schedules.orphaned`) and those retired (`retiredOrphaned`).
 
@@ -1217,11 +1408,12 @@ names are external text, quoted under a label that says so (at most 600 characte
 }
 ```
 
-`ear_status` under `schedules` shows `active`, `byKind`, `nextDueAt`, `owed`, `owedToHolder`,
+`ear_status` under `schedules` shows `active`, `byKind`, `unarmed`, `lastStopAt`, `promises`
+(`live`, `unarmed`), `nextDueAt`, `owed`, `owedToHolder`,
 `lastDeliveredAt`, `lastAckedAt`, `orphaned`, `retiredOrphaned`, `droppedUnacked`,
 `holderIdentity`, `github` and `caps`. These are counts and times for seat-pulse, never a note or a
 target. The daemon logs `wake.schedule_set`, `wake.delivered`, `wake.settled`,
-`wake.schedule_ended`, `wake.schedule_orphaned`, `wake.watch_set`, `wake.github_polled`,
+`wake.schedule_ended`, `wake.schedule_orphaned`, `wake.after_turn_armed`, `wake.watch_set`, `wake.github_polled`,
 `wake.watch_fired`, `wake.watch_failed`, `wake.github_backoff` and `ear.wake_identity_doubt`, none
 of them with a note, a target's text or the token.
 
@@ -1325,7 +1517,11 @@ last chance to leave a letter, and no prompt or tool call follows it to carry a 
 from the second band up (200k by default), it prints Claude Code's `{"decision":"block","reason":…}`
 once per band, so the turn takes one more step, offered three ways as equals: leave a letter if
 threads changed, ask for a later turn with `schedule` if something is left it wants to do (on
-Codex a due one waits until the session checks `schedules`), or just stop.
+Codex a due one waits until the session checks `schedules`), or just stop. On an ear with elective
+compaction enabled it offers a fourth, as an equal: choose the seam with a letter and
+`request_compaction` (see [Elective compaction](#elective-compaction-a-session-takes-its-compaction-at-a-seam-it-chooses-176)).
+The band line makes the same offer at the top two bands. Without compaction enabled the lines are
+unchanged.
 It is silent when `stop_hook_active` is set (the turn is already continuing because of a Stop
 hook), so a turn is never held open. It keeps its own Stop band, which resets with the others on a
 compaction, and never takes the line a prompt or tool call still owes. It still exits 0, never 2.

@@ -204,6 +204,13 @@ A session can ask for its own compaction with `request_compaction`, and direct i
   release hook); otherwise failed, with no retry. The outcome goes to the session as a
   `kind="elective_compaction"` event, at once or at its next attach.
 - In memory only, like a hold. `ear_status` shows the state under `compaction`, never the focus.
+- **Offered, never ordered (#263).** On an enabled ear, only while `request_compaction` would
+  accept (nothing in flight, no cooldown, no standing hold of the session, no account swap;
+  `ElectiveCompaction.offer`, `withCompactionOffer`), the daemon's answer to a kept pressure report carries
+  `compaction`, and the hook's top-two-band line and its `Stop` nudge add "or choose the seam"
+  (`SEAM_OFFER`, `src/pressure.ts`). With `compaction.autoCompactWindowTokens` stated, those lines
+  also give "~N% of your auto-compact window"; frond-ear never reads or guesses the seat's window.
+  Nothing stops Claude Code's own auto-compaction landing first.
 
 ## Schedules and wakes
 
@@ -215,9 +222,41 @@ A session can ask for its own compaction with `request_compaction`, and direct i
 - On pushed targets, while its setter holds the ear, an owed wake is pushed again after an hour,
   then after twice as long each time, up to a day (`repushAt`, `src/wakes.ts:41-47`, `236-245`).
   Codex gets no wake push or re-push; `schedules` with `owed: true` reads what remains owed.
-- An ear holds at most 32 active schedules, and a session 16. A schedule whose setter hasn't held
-  the ear for 7 days retires, and what it already owes stays owed. An occurrence nobody settles is
-  dropped after 30 days, and counted (`WAKE_LIMITS`, `src/wakes.ts:22-53`).
+- **After this turn (#263).** The anchor: N seconds after the last `Stop` frond-ear observed for
+  the session that wasn't followed by that session's activity within the grace; best-effort
+  against `Stop` hooks frond-ear can't see. Known limitation: a foreign blocking hook with no
+  observed activity in the grace starts the timer early (a false `Stop`), so an offset-0 wake can
+  land mid-turn; a gap, not intended. `after_turn_seconds`
+  on `schedule` and `promise` stores the wake unarmed (`after_turn_ms`, `armed_at` on `schedules` and `promises`). The holder's own `Stop`
+  report (`compact_seam`) arms it, due at the report's time plus N
+  (`PromiseStore.armAfterTurn`, one transaction), whether or not compaction is enabled. Another
+  session's report or a compaction never arms it. Unarmed after 6 h (`AFTER_TURN_LIMITS`), it
+  ends `expired-unarmed` through the normal end receipt (a schedule's ended wake, a promise's
+  receipt) and never fires. `claude-channel` only (`afterTurn` in `src/targets.ts`). A `Stop`
+  waits `limits.afterTurnGraceMs` (`stopArms`) and is dropped if the pressure hook reports it
+  continued that `Stop` (`blocksStop`, `stopContinued`), in either hook order. Order is the
+  store's `arm_marks` AUTOINCREMENT sequence (`nextArmMark`), not the wall clock. The row's
+  setter is the authority: its `Stop` arms its wakes before its shim re-attaches. Kept `Stop`s
+  and early continuations are durable (`pending_stops`); shutdown arms none, and start discards
+  every kept `Stop` (`resumePendingStops`): a restart during a grace defers arming to the
+  session's next `Stop`. Never armed by a `Stop` frond-ear knows was continued; late rather than
+  early across restarts. Another plugin's continuation shows as the
+  session's main-thread activity before its next `UserPromptSubmit` (a `PostToolUse` pressure
+  report without Claude Code's subagent `agent_id`; `sessionActive`): a waiting `Stop` is
+  dropped and what the latest `Stop` armed and hasn't fired goes back to unarmed
+  (`unarmAfterTurn`, at most `maxDeferrals` times per wake, its arm window restarted). A
+  main-thread `UserPromptSubmit` arms a waiting `Stop` at once (`turnStarted`). Shim tool calls
+  aren't counted: a subagent's come through the same shim.
+- **Provenance and snooze (#263).** Each schedule stores a record of its ask (`prov`: asker,
+  time, the turn as far as the daemon knows it, the trigger as asked, `valid_from`/`valid_until`,
+  `assumed`), rendered into every wake (`provenanceLines`, `renderWake`). Past `valid_until` the
+  wake leads with `stale:`. `schedules` snooze settles a one-shot's owed wake and re-arms the same
+  row (`WakeStore.snooze`, one transaction: `snoozes`, `snooze_log`, `unarmed_since` for an
+  after-turn snooze); at `limits.maxSnoozes` the wake says so and further snoozes are refused.
+- An ear holds at most 96 active schedules, and a session 48, by default (`limits.schedulesPerEar`,
+  `limits.schedulesPerSession`; `SCHEDULE_CAPS`, `src/config.ts`). A schedule whose setter hasn't
+  held the ear for 7 days retires, and what it already owes stays owed. An occurrence nobody
+  settles is dropped after 30 days, and counted (`WAKE_LIMITS`, `src/wakes.ts`).
 - `wake_on` only reads: GET only, to the configured API origin, no redirects, and only
   repositories the ear's config allows. Text it brings back is quoted as untrusted evidence
   (`src/github.ts:1-10`).
@@ -284,7 +323,8 @@ session, because a push there starts a turn (`pressure.warnings: "none"`).
   starts the bands again. They are absolute counts because one long session compacted anywhere
   from 200k to 970k tokens (`src/pressure.ts:1-15`; `DEFAULT_BANDS`, `src/pressure.ts:27`). On
   `Stop` it can continue a turn, once per band from the second band up (`stopStep`,
-  `src/pressure.ts:340-366`).
+  `src/pressure.ts:340-366`). On an ear with elective compaction enabled, the top two bands' line
+  and the `Stop` nudge also offer `request_compaction` (#263, "Elective compaction" above).
 - **Quota** (#129; opt-in with `FROND_EAR_QUOTA=claude`). The same hook reads the seat's Claude
   subscription usage when its last reading is 30 minutes old (hooks running at once can each read
   then; `src/quota.ts:384-392`), and says the level when it changes:

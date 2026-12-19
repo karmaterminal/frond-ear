@@ -17,7 +17,15 @@ import { LETTER_LIMITS, parseLeave, type LeaveRequest } from "./letters.ts";
 import type { PromiseRow, PromiseState, Wanted } from "./promise-store.ts";
 import { cleanName, cleanText, type Notification } from "./render.ts";
 import type { ScheduleState } from "./wake-store.ts";
-import { parseAt, iso, shortSession } from "./wakes.ts";
+import {
+  AFTER_TURN_LIMITS,
+  armDeadline,
+  iso,
+  parseAfterTurn,
+  parseProvenanceArgs,
+  parseAt,
+  shortSession,
+} from "./wakes.ts";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -390,12 +398,18 @@ export interface PromiseRequest {
   letter: LeaveRequest;
   proposedFirstAct: string | null;
   lines: PromiseLine[];
-  dueAt: number;
+  /** Null for an after-turn promise (#263): it has no due time until a Stop arms it. */
+  dueAt: number | null;
+  /** after_turn_seconds in ms, or null for a promise due at a time of its own. */
+  afterTurnMs: number | null;
   expiresAt: number;
   maxChain: number | null;
   maxCost: number | null;
   continues: number | null;
   payloadHash: string;
+  /** The optional validity window (#263), as on schedule: a wake read outside it says so. */
+  validFrom: number | null;
+  validUntil: number | null;
 }
 
 const IDEM_KEY = /^[A-Za-z0-9._:-]{1,80}$/u;
@@ -504,16 +518,36 @@ export function parsePromise(
   }
   if (args.every !== undefined && args.every !== null) {
     throw new Error(
-      "a promise is one-shot: it takes at or in_seconds, never every. To look again after it, settle it and make a new promise that continues it",
+      "a promise is one-shot: it takes at, in_seconds or after_turn_seconds, never every. To look again after it, settle it and make a new promise that continues it",
     );
   }
   const hasAt = args.at !== undefined && args.at !== null;
   const hasIn = args.in_seconds !== undefined && args.in_seconds !== null;
-  if (hasAt === hasIn) {
-    throw new Error("a promise takes exactly one of at or in_seconds");
+  const hasAfter =
+    args.after_turn_seconds !== undefined && args.after_turn_seconds !== null;
+  if (hasAfter && (hasAt || hasIn)) {
+    throw new Error(
+      "after_turn_seconds is its own trigger, counted from the turn's end as frond-ear observes it: a promise takes exactly one of at, in_seconds or after_turn_seconds",
+    );
   }
+  if (!hasAfter && hasAt === hasIn) {
+    throw new Error(
+      "a promise takes exactly one of at, in_seconds or after_turn_seconds",
+    );
+  }
+  const afterTurnMs = hasAfter ? parseAfterTurn(args.after_turn_seconds) : null;
+  // valid_from / valid_until as schedule takes them (#263). A promise's `assumed` is its
+  // claims, so only the window is read here.
+  const { validFrom, validUntil } = parseProvenanceArgs(
+    { valid_from: args.valid_from, valid_until: args.valid_until },
+    now,
+  );
+  // An after-turn promise has no due time yet: its latest possible one (armed at the end of
+  // its window) bounds its expiry, so whenever the Stop comes it is due before it expires.
   let dueAt: number;
-  if (hasAt) {
+  if (afterTurnMs !== null) {
+    dueAt = armDeadline(now) + afterTurnMs;
+  } else if (hasAt) {
     dueAt = parseAt(args.at);
   } else {
     const seconds = Number(args.in_seconds);
@@ -522,7 +556,7 @@ export function parsePromise(
     }
     dueAt = now + seconds * 1_000;
   }
-  if (dueAt < now + PROMISE_LIMITS.minDelayMs) {
+  if (afterTurnMs === null && dueAt < now + PROMISE_LIMITS.minDelayMs) {
     throw new Error(
       `a promise comes due at least ${PROMISE_LIMITS.minDelayMs / 1_000} seconds from now (due ${iso(dueAt)}; now ${iso(now)})`,
     );
@@ -575,7 +609,9 @@ export function parsePromise(
   const expiresAt = now + letter.ttlMs;
   if (dueAt >= expiresAt) {
     throw new Error(
-      `the promise comes due (${iso(dueAt)}) after it expires (${iso(expiresAt)}); raise expires_in_seconds (at most ${LETTER_LIMITS.maxTtlSeconds})`,
+      afterTurnMs === null
+        ? `the promise comes due (${iso(dueAt)}) after it expires (${iso(expiresAt)}); raise expires_in_seconds (at most ${LETTER_LIMITS.maxTtlSeconds})`
+        : `an after-turn promise can come due as late as ${iso(dueAt)} (armed up to ${AFTER_TURN_LIMITS.armWindowMs / HOUR} h from now, then after_turn_seconds), after it expires (${iso(expiresAt)}); raise expires_in_seconds (at most ${LETTER_LIMITS.maxTtlSeconds})`,
     );
   }
   const maxChain = boundArg(args, "max_chain", PROMISE_LIMITS.maxMaxChain);
@@ -606,7 +642,17 @@ export function parsePromise(
         .map((key) => [key, line.spec[key]]),
       expect: line.expect,
     })),
-    trigger: hasAt ? { at: dueAt } : { in_seconds: Number(args.in_seconds) },
+    // The window joins the trigger only when given, so a promise asked before it hashes
+    // as it did.
+    trigger: {
+      ...(afterTurnMs !== null
+        ? { after_turn_seconds: afterTurnMs / 1_000 }
+        : hasAt
+          ? { at: dueAt }
+          : { in_seconds: Number(args.in_seconds) }),
+      ...(validFrom !== null ? { valid_from: validFrom } : {}),
+      ...(validUntil !== null ? { valid_until: validUntil } : {}),
+    },
     expires_in_seconds:
       rawTtl === undefined || rawTtl === null ? "default" : Number(rawTtl),
     max_chain: maxChain,
@@ -618,12 +664,15 @@ export function parsePromise(
     letter,
     proposedFirstAct,
     lines,
-    dueAt,
+    dueAt: afterTurnMs === null ? dueAt : null,
+    afterTurnMs,
     expiresAt,
     maxChain,
     maxCost,
     continues,
     payloadHash,
+    validFrom,
+    validUntil,
   };
 }
 
@@ -760,11 +809,32 @@ export function chainOf(promise: PromiseRow): number {
   return promise.chainId ?? promise.id;
 }
 
+/**
+ * When it comes due, as a reader takes it: the due time, and for an after-turn promise
+ * (#263) how it got it, or that it still waits for its owner's next Stop report.
+ */
+export function dueText(promise: PromiseRow): string[] {
+  if (promise.afterTurnMs !== null) {
+    const after = `${promise.afterTurnMs / 1_000} s after a turn ends`;
+    if (promise.armedAt === null) {
+      return promise.state === "pending"
+        ? [
+            `${after}: unarmed until its owner's next Stop report (by ${iso(armDeadline(promise.createdAt))}, else expired-unarmed)`,
+          ]
+        : [`${after}: never armed`];
+    }
+    return [
+      `due ${iso(promise.dueAt ?? promise.armedAt + promise.afterTurnMs)} (${after}: armed by the Stop at ${iso(promise.armedAt)})`,
+    ];
+  }
+  return promise.dueAt !== null ? [`due ${iso(promise.dueAt)}`] : [];
+}
+
 export function header(promise: PromiseRow, viewer: string | null): string {
   return [
     `[promise ${promise.id}`,
     `made ${iso(promise.createdAt)} by ${promise.owner === viewer ? "this session" : `session ${shortSession(promise.owner)}`}`,
-    ...(promise.dueAt !== null ? [`due ${iso(promise.dueAt)}`] : []),
+    ...dueText(promise),
     `hop ${promise.hop} of ${promise.maxChain} in chain ${chainOf(promise)}`,
     `evidence reads ${promise.chainCost} of ${promise.maxCost}`,
     `expires ${iso(promise.expiresAt)}`,
@@ -834,6 +904,9 @@ export function renderPromiseWake(
   wakeIds: number[],
   deliveries: number,
   viewer: string,
+  /** Its validity window (#263), from its trigger's record of the ask; omitted for none. */
+  validity?: { validFrom?: number; validUntil?: number },
+  now?: number,
 ): Notification {
   const what =
     promise.state === "fired" || receipts.length === 0
@@ -849,7 +922,20 @@ export function renderPromiseWake(
     promise.state === "fired" || receipts.length === 0
       ? " You asked for this: check whether the next step still makes sense; changing course, revising or dropping it is fine."
       : "";
-  const content = `frond-ear: ${what}. ${PROMISE_LINE[0]!.toUpperCase()}${PROMISE_LINE.slice(1)}: the letter is what you thought then, the observations are frond-ear's, and nothing here is done for you.${asked} ack nonce "${nonce}" marks this wake seen and nothing more; promises settle (id ${promise.id}, nonce "${nonce}", wanted) records your answer. Until one of them, it comes back.\n\n${lines.join("\n")}`;
+  // Read outside its window, a promise's wake says so first (#263), as a schedule's does.
+  const at = now ?? Date.now();
+  const stale =
+    validity?.validUntil !== undefined && at > validity.validUntil
+      ? `stale: this was valid until ${iso(validity.validUntil)}; re-read before acting.\n\n`
+      : validity?.validFrom !== undefined && at < validity.validFrom
+        ? `not yet valid: this is valid from ${iso(validity.validFrom)}; re-read before acting.\n\n`
+        : "";
+  if (validity?.validFrom !== undefined || validity?.validUntil !== undefined) {
+    lines.push(
+      `[valid${validity.validFrom !== undefined ? ` from ${iso(validity.validFrom)}` : ""}${validity.validUntil !== undefined ? ` until ${iso(validity.validUntil)}` : ""}]`,
+    );
+  }
+  const content = `${stale}frond-ear: ${what}. ${PROMISE_LINE[0]!.toUpperCase()}${PROMISE_LINE.slice(1)}: the letter is what you thought then, the observations are frond-ear's, and nothing here is done for you.${asked} ack nonce "${nonce}" marks this wake seen and nothing more; promises settle (id ${promise.id}, nonce "${nonce}", wanted) records your answer. Until one of them, it comes back.\n\n${lines.join("\n")}`;
   return {
     content,
     meta: {
@@ -864,6 +950,16 @@ export function renderPromiseWake(
       wakes: String(wakeIds.length),
       nonce,
       delivered_before: String(deliveries),
+      // The same provenance keys a schedule's wake carries (#263); a promise's letter,
+      // claims and hash, in the content, are the rest of its record.
+      asked_by: shortSession(promise.owner),
+      asked_at: new Date(promise.createdAt).toISOString(),
+      ...(validity?.validUntil !== undefined
+        ? { valid_until: new Date(validity.validUntil).toISOString() }
+        : {}),
+      ...(stale !== ""
+        ? { stale: stale.startsWith("stale") ? "true" : "not-yet-valid" }
+        : {}),
     },
   };
 }
@@ -882,7 +978,7 @@ export function listPromises(
       const parts = [
         `promise ${promise.id}`,
         promise.state,
-        ...(promise.dueAt !== null ? [`due ${iso(promise.dueAt)}`] : []),
+        ...dueText(promise),
         `expires ${iso(promise.expiresAt)}`,
         `hop ${promise.hop}/${promise.maxChain} chain ${chainOf(promise)}`,
       ];
