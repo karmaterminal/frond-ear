@@ -129,6 +129,15 @@ export interface Config {
     catchUpMessages: number;
     /** Chats read back then, the most recently active first. */
     catchUpChats: number;
+    /**
+     * Active schedules and watches one session may hold (#263): enough to lay down a day of
+     * wakes in one turn. Promises' triggers count too.
+     */
+    schedulesPerSession: number;
+    /** Active schedules and watches per ear, all sessions together. */
+    schedulesPerEar: number;
+    /** Snoozes one wake takes (#263); its wake at the cap says it can take no more. */
+    maxSnoozes: number;
   };
   /** Kill switch: keep ingesting, stop pushing. */
   paused: boolean;
@@ -986,6 +995,9 @@ const LIMITS_KEYS = [
   "retentionMs",
   "catchUpMessages",
   "catchUpChats",
+  "schedulesPerSession",
+  "schedulesPerEar",
+  "maxSnoozes",
 ];
 const CANTICLE_KEYS = [
   "enabled",
@@ -1322,6 +1334,31 @@ export function parseConfig(candidate: unknown): Config {
   if (catchUpChats > 100) {
     throw new Error("limits.catchUpChats must be at most 100");
   }
+  const schedulesPerSession = integer(
+    limitsInput.schedulesPerSession,
+    SCHEDULE_CAPS.perSession,
+    "limits.schedulesPerSession",
+    1,
+  );
+  const schedulesPerEar = integer(
+    limitsInput.schedulesPerEar,
+    SCHEDULE_CAPS.perEar,
+    "limits.schedulesPerEar",
+    1,
+  );
+  if (
+    schedulesPerSession > SCHEDULE_CAPS.max ||
+    schedulesPerEar > SCHEDULE_CAPS.max
+  ) {
+    throw new Error(
+      `limits.schedulesPerSession and limits.schedulesPerEar must be at most ${SCHEDULE_CAPS.max}`,
+    );
+  }
+  if (schedulesPerSession > schedulesPerEar) {
+    throw new Error(
+      "limits.schedulesPerSession must be at most limits.schedulesPerEar",
+    );
+  }
   const principals = snowflakes(candidate.principals, "principals");
   const peerAgents = snowflakes(candidate.peerAgents, "peerAgents");
   // After principals and peerAgents, whose own error names a malformed ID's list first. Like
@@ -1390,12 +1427,29 @@ export function parseConfig(candidate: unknown): Config {
       ),
       catchUpMessages,
       catchUpChats,
+      schedulesPerSession,
+      schedulesPerEar,
+      maxSnoozes: integer(
+        limitsInput.maxSnoozes,
+        SCHEDULE_CAPS.snoozes,
+        "limits.maxSnoozes",
+        0,
+      ),
     },
     paused: candidate.paused === true,
     ...canticleField(parseCanticle(candidate.canticle, ears)),
     ...githubField(parseGithub(candidate.github, ears)),
   };
 }
+
+/** Schedule caps (#263): defaults that let a seat lay down ~40 wakes in one turn, and a ceiling. */
+export const SCHEDULE_CAPS = {
+  perSession: 48,
+  perEar: 96,
+  max: 1_000,
+  /** Snoozes per wake (limits.maxSnoozes). */
+  snoozes: 5,
+} as const;
 
 const GITHUB_REPO = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/u;
 

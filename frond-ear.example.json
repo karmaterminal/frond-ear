@@ -74,7 +74,10 @@
     "maxPendingPerEar": 500,
     "retentionMs": 1209600000,
     "catchUpMessages": 50,
-    "catchUpChats": 25
+    "catchUpChats": 25,
+    "schedulesPerSession": 48,
+    "schedulesPerEar": 96,
+    "maxSnoozes": 5
   },
   "paused": false,
   "canticle": {

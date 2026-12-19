@@ -61,6 +61,17 @@ export interface Schedule {
   afterTurnMs: number | null;
   /** The Stop report that armed an after-turn wake; null until then (unarmed). */
   armedAt: number | null;
+  /**
+   * When an after-turn wake last went unarmed, if not at its creation: a snooze to "after
+   * this turn" (#263) starts its 6 h window again from then. Null: from `createdAt`.
+   */
+  unarmedSince: number | null;
+  /** frond-ear's record of the ask (JSON WakeProvenance, #263); null for one set before it. */
+  prov: string | null;
+  /** How many times its setter snoozed it (#263). */
+  snoozes: number;
+  /** Each snooze (JSON SnoozeEntry[]); null for none. */
+  snoozeLog: string | null;
 }
 
 export type WakeKind = "tick" | "github" | "ended";
@@ -107,7 +118,8 @@ const SCHEDULE_COLUMNS = `id, ear, setter, kind, note, period_ms AS periodMs, fi
   next_due AS nextDue, target, cursor, failures, failing_since AS failingSince,
   created_at AS createdAt, expires_at AS expiresAt, setter_seen_at AS setterSeenAt,
   generation, state, ended_at AS endedAt, end_reason AS endReason, thread,
-  after_turn_ms AS afterTurnMs, armed_at AS armedAt`;
+  after_turn_ms AS afterTurnMs, armed_at AS armedAt, unarmed_since AS unarmedSince, prov,
+  snoozes, snooze_log AS snoozeLog`;
 
 const WAKE_COLUMNS = `id, schedule_id AS scheduleId, ear, setter, generation, kind,
   first_due AS firstDue, latest_due AS latestDue, ticks, facts, created_at AS createdAt,
@@ -138,7 +150,11 @@ export const WAKE_SCHEMA = `
     end_reason TEXT,
     thread TEXT,
     after_turn_ms INTEGER,
-    armed_at INTEGER
+    armed_at INTEGER,
+    unarmed_since INTEGER,
+    prov TEXT,
+    snoozes INTEGER NOT NULL DEFAULT 0,
+    snooze_log TEXT
   );
   CREATE INDEX IF NOT EXISTS schedules_ear ON schedules (ear, state);
   CREATE TABLE IF NOT EXISTS wakes (
@@ -220,6 +236,18 @@ export class WakeStore {
     if (!scheduleColumns.has("armed_at")) {
       database.exec("ALTER TABLE schedules ADD COLUMN armed_at INTEGER");
     }
+    // Provenance and snoozes (#263). A schedule stored before them has no record of its ask
+    // (its wake says so) and was never snoozed.
+    for (const [column, type] of [
+      ["unarmed_since", "INTEGER"],
+      ["prov", "TEXT"],
+      ["snoozes", "INTEGER NOT NULL DEFAULT 0"],
+      ["snooze_log", "TEXT"],
+    ] as const) {
+      if (!scheduleColumns.has(column)) {
+        database.exec(`ALTER TABLE schedules ADD COLUMN ${column} ${type}`);
+      }
+    }
     const items = database
       .prepare(
         "SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = 'wake_delivery_items'",
@@ -254,12 +282,14 @@ export class WakeStore {
     thread?: string | null;
     /** An after-turn wake's offset (#263), stored unarmed; omitted or null for none. */
     afterTurnMs?: number | null;
+    /** The record of the ask (JSON WakeProvenance, #263); omitted or null for none. */
+    prov?: string | null;
   }): number {
     const result = this.database
       .prepare(
         `INSERT INTO schedules (ear, setter, kind, note, period_ms, first_due, next_due, target,
-           cursor, created_at, expires_at, setter_seen_at, thread, after_turn_ms)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           cursor, created_at, expires_at, setter_seen_at, thread, after_turn_ms, prov)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         schedule.ear,
@@ -276,8 +306,65 @@ export class WakeStore {
         schedule.createdAt,
         schedule.thread ?? null,
         schedule.afterTurnMs ?? null,
+        schedule.prov ?? null,
       );
     return Number(result.lastInsertRowid);
+  }
+
+  /**
+   * A snooze (#263): the schedule's owed occurrences are settled (the setter saw them and
+   * said "not yet"), and the same schedule, its note and its record of the ask kept, comes
+   * due again: at `until`, or unarmed until the setter's next Stop report (`afterTurn`,
+   * offset 0, its 6 h window counted from now). The count and the log grow by one. One
+   * transaction. Returns the occurrence ids settled.
+   */
+  public snooze(
+    id: number,
+    when: { until: number } | { afterTurn: true },
+    entry: string,
+    now: number,
+  ): number[] {
+    return this.transaction(() => {
+      const settled = (
+        this.database
+          .prepare(
+            "SELECT id FROM wakes WHERE schedule_id = ? AND acked_at IS NULL ORDER BY id",
+          )
+          .all(id) as Array<{ id: number }>
+      ).map((row) => row.id);
+      this.database
+        .prepare(
+          "UPDATE wakes SET acked_at = ? WHERE schedule_id = ? AND acked_at IS NULL",
+        )
+        .run(now, id);
+      const after = "afterTurn" in when;
+      const result = this.database
+        .prepare(
+          `UPDATE schedules SET state = 'active', ended_at = NULL, end_reason = NULL,
+             next_due = ?,
+             after_turn_ms = CASE WHEN ? THEN 0 ELSE after_turn_ms END,
+             armed_at = CASE WHEN ? THEN NULL ELSE armed_at END,
+             unarmed_since = CASE WHEN ? THEN ? ELSE unarmed_since END,
+             snoozes = snoozes + 1,
+             snooze_log = json_insert(COALESCE(snooze_log, '[]'), '$[#]', json(?)),
+             setter_seen_at = MAX(setter_seen_at, ?)
+           WHERE id = ? AND kind = 'at'`,
+        )
+        .run(
+          after ? null : when.until,
+          after ? 1 : 0,
+          after ? 1 : 0,
+          after ? 1 : 0,
+          now,
+          entry,
+          now,
+          id,
+        );
+      if (Number(result.changes) !== 1) {
+        throw new Error(`schedule ${id} can't be snoozed; nothing changed`);
+      }
+      return settled;
+    });
   }
 
   /**
@@ -299,7 +386,8 @@ export class WakeStore {
           `SELECT id FROM schedules
             WHERE ear = ? AND setter = ? AND state = 'active'
               AND after_turn_ms IS NOT NULL AND armed_at IS NULL
-              AND created_at <= ? AND created_at + ? > ?
+              AND COALESCE(unarmed_since, created_at) <= ?
+              AND COALESCE(unarmed_since, created_at) + ? > ?
             ORDER BY id`,
         )
         .all(ear, setter, stopAt, armWindowMs, stopAt) as Array<{

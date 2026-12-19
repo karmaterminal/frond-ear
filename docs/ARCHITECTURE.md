@@ -228,9 +228,16 @@ A session can ask for its own compaction with `request_compaction`, and direct i
   session's report or a compaction never arms it. Unarmed after 6 h (`AFTER_TURN_LIMITS`), it
   ends `expired-unarmed` through the normal end receipt (a schedule's ended wake, a promise's
   receipt) and never fires. `claude-channel` only (`afterTurn` in `src/targets.ts`).
-- An ear holds at most 32 active schedules, and a session 16. A schedule whose setter hasn't held
-  the ear for 7 days retires, and what it already owes stays owed. An occurrence nobody settles is
-  dropped after 30 days, and counted (`WAKE_LIMITS`, `src/wakes.ts:22-53`).
+- **Provenance and snooze (#263).** Each schedule stores a record of its ask (`prov`: asker,
+  time, the turn as far as the daemon knows it, the trigger as asked, `valid_from`/`valid_until`,
+  `assumed`), rendered into every wake (`provenanceLines`, `renderWake`). Past `valid_until` the
+  wake leads with `stale:`. `schedules` snooze settles a one-shot's owed wake and re-arms the same
+  row (`WakeStore.snooze`, one transaction: `snoozes`, `snooze_log`, `unarmed_since` for an
+  after-turn snooze); at `limits.maxSnoozes` the wake says so and further snoozes are refused.
+- An ear holds at most 96 active schedules, and a session 48, by default (`limits.schedulesPerEar`,
+  `limits.schedulesPerSession`; `SCHEDULE_CAPS`, `src/config.ts`). A schedule whose setter hasn't
+  held the ear for 7 days retires, and what it already owes stays owed. An occurrence nobody
+  settles is dropped after 30 days, and counted (`WAKE_LIMITS`, `src/wakes.ts`).
 - `wake_on` only reads: GET only, to the configured API origin, no redirects, and only
   repositories the ear's config allows. Text it brings back is quoted as untrusted evidence
   (`src/github.ts:1-10`).

@@ -465,6 +465,9 @@ test("config: the shipped example and a config with every setting at every depth
       retentionMs: 1_209_600_000,
       catchUpMessages: 50,
       catchUpChats: 25,
+      schedulesPerSession: 48,
+      schedulesPerEar: 96,
+      maxSnoozes: 5,
     },
     paused: false,
     canticle: {

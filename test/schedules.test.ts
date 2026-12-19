@@ -125,7 +125,10 @@ test("schedule: an every schedule fires on its fixed cadence, owed to its setter
 });
 
 test("schedule: refuses what it can't hold, rather than trimming it", async () => {
-  const h = harness();
+  // The caps are config (#263); this ear sets the pre-#263 ones to keep the mechanism pinned.
+  const h = harness(
+    testConfig({ limits: { schedulesPerSession: 16, schedulesPerEar: 32 } }),
+  );
   try {
     const shim = h.attach("scribe", { sessionId: A });
     const refused = async (args: Record<string, unknown>, pattern: RegExp) => {

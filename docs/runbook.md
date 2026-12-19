@@ -77,13 +77,13 @@ new place each save. Like a read-back report, it is about the ear itself, so it 
 
 **Timing, loops and limits**
 
-| Field         | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `defaults`    | `quietWindowMs` sets how long the room must be quiet before a flush. `maxDelayMs` caps how long continuous chatter can delay one. `priorityQuietMs` is the short wait after a mention. `historyLimit` caps how much context is kept.                                                                                                                                                                                                                                                   |
-| `botLoop`     | If more than `maxEvents` bot messages arrive within `windowMs` in one chat, bot messages stop waking the session for `cooldownMs`.                                                                                                                                                                                                                                                                                                                                                     |
-| `ambientWake` | If more than `maxEvents` mention- or reply-driven wakes from ambient (non-principal, non-peer) users arrive within `windowMs` in one chat, further ones stop waking the session for `cooldownMs`. They are kept as context.                                                                                                                                                                                                                                                            |
-| `limits`      | Per-message and per-notification size caps, the per-ear pending cap, retention time, and how much is read back after an outage too long for Discord to resume the session: `catchUpMessages` per chat (50; 0 turns it off) in the `catchUpChats` most recently active chats (25). `maxAttachmentBytes` caps one `fetch_attachment` download (8 MiB); `maxSendFileBytes` caps the files one `reply` carries, in total (10 MiB, Discord's own limit for a bot without a boosted server). |
-| `paused`      | Kill switch. Messages are still ingested, but nothing is pushed.                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| Field         | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `defaults`    | `quietWindowMs` sets how long the room must be quiet before a flush. `maxDelayMs` caps how long continuous chatter can delay one. `priorityQuietMs` is the short wait after a mention. `historyLimit` caps how much context is kept.                                                                                                                                                                                                                                                                                                                                                                                             |
+| `botLoop`     | If more than `maxEvents` bot messages arrive within `windowMs` in one chat, bot messages stop waking the session for `cooldownMs`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `ambientWake` | If more than `maxEvents` mention- or reply-driven wakes from ambient (non-principal, non-peer) users arrive within `windowMs` in one chat, further ones stop waking the session for `cooldownMs`. They are kept as context.                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `limits`      | Per-message and per-notification size caps, the per-ear pending cap, retention time, and how much is read back after an outage too long for Discord to resume the session: `catchUpMessages` per chat (50; 0 turns it off) in the `catchUpChats` most recently active chats (25). `schedulesPerSession` (48) and `schedulesPerEar` (96) cap active schedules and watches; `maxSnoozes` (5) caps snoozes of one wake (#263). `maxAttachmentBytes` caps one `fetch_attachment` download (8 MiB); `maxSendFileBytes` caps the files one `reply` carries, in total (10 MiB, Discord's own limit for a bot without a boosted server). |
+| `paused`      | Kill switch. Messages are still ingested, but nothing is pushed.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 
 Most config changes take effect without a restart. Canticle's source and `tune` are exceptions: restart the daemon after changing them ([§8](#8-hear-binary-canticle-optional)).
 
@@ -1132,7 +1132,9 @@ no wake event: use `schedules` with `owed: true` and ack the returned nonce.
 **`schedule`** takes `at` (ISO 8601 with its zone, or epoch ms), `every` (seconds, or `"90m"`,
 `"2h"`, `"1d"`; at least 5 minutes), or both (`at` is then the first due time); or
 `after_turn_seconds` alone (below); a `note` (≤ 2000 bytes); and `ttl_days` (1 to 30, default 30).
-Over a limit it refuses, never trims.
+Optionally `valid_from` / `valid_until` (same forms as `at`) and `assumed` (up to 8 short claims,
+200 characters each, as a letter's), for its provenance (below). Over a limit it refuses, never
+trims.
 
 **After this turn (`after_turn_seconds`, #263).** A time counted from when the tool is called
 lands mid-turn or overshoots, because the turn's length isn't known yet. `after_turn_seconds: N`
@@ -1162,6 +1164,36 @@ lands mid-turn or overshoots, because the turn's length isn't known yet. `after_
 - One `Stop` that the pressure hook's nudge continues (a `{"decision":"block"}`) still arms at
   that first `Stop`: the wake counts from it, not from the end of the extra step.
 
+**Due mid-turn.** A wake that comes due while a turn is running is pushed at its due time, like
+any other: nothing holds a wake for the turn's end (wakes, like your letters, come through even a
+silence you chose). frond-ear's part ends at the push: when the session sees it is up to
+Claude Code, which queues a channel notification for the session's next boundary. frond-ear adds no
+turn-end gate of its own.
+
+**Provenance on every wake (#263).** frond-ear keeps a record of the ask with each schedule and
+shows it, to its setter, in every wake: who asked (short session id, ear), when, the turn it was
+asked in as far as frond-ear knows it (after that session's latest accepted `Stop`, within the
+compaction boundary its pressure hook last read), the trigger as asked, the `valid_from` /
+`valid_until` window and the `assumed` lines if given, and the snooze history. The meta carries
+`asked_by`, `asked_at`, `valid_until` and `snoozes`. A wake read after its `valid_until` leads with
+`stale: this was valid until …; re-read before acting.` (meta `stale: "true"`), and one read
+before its `valid_from` with `not yet valid: …` (`stale: "not-yet-valid"`). It never refuses or
+drops the wake for that: the setter decides. A schedule stored before #263 says
+`provenance: none recorded`. A promise's wake carries `asked_by` and `asked_at` too; its letter,
+claims and hash are the rest of its record.
+
+**Snooze: "yes, but not yet" (#263).** `schedules` with `snooze` (the wake's nonce, or the
+schedule id) and either `seconds` (at least 60) or `after_turn: true` takes a one-shot wake you
+were handed and has the same schedule come due again: `seconds` from now, or the moment this
+session's next `Stop` report comes (unarmed until then, with its 6 h window counted from the
+snooze, else `expired-unarmed`). In one transaction it settles the owed wake, keeps the note and
+the record of the ask, adds one to the snooze count and logs the snooze. Each later wake says
+`snoozed N times of M` with the history. At the cap (`limits.maxSnoozes`, 5 by default) the wake
+says `snooze cap reached … it can't be snoozed again`, and a further snooze is refused: the cap is
+never silent. Only the setter, only a plain one-shot schedule (`every` ticks again anyway, a
+`wake_on` watch has its own trigger, a promise is settled with `promises`), and only while a wake
+of it is owed (after it came due, before you ack it). Logged as `wake.snoozed`.
+
 - **Fixed cadence.** `every` comes due at first due time + k × period. Delivery and ack never shift
   it. A wall clock that jumps back fires nothing twice; one that jumps forward is coalesced.
 - **One transaction per due step.** frond-ear writes the occurrence (a stable id and a generation)
@@ -1183,8 +1215,9 @@ lands mid-turn or overshoots, because the turn's length isn't known yet. `after_
   last owed wake saying it expired and will not fire again; nothing goes silent, as the 11-18 sweep
   did. An owed wake nobody settles is dropped 30 days after it was written, and counted in
   `ear_status` (`schedules.droppedUnacked`).
-- **Limits.** 16 active schedules or watches per session, 32 per ear, a 5-minute minimum period,
-  30 days ttl. A setter that has not held the ear for 7 days has its schedules **retired as
+- **Limits.** 48 active schedules or watches per session and 96 per ear by default
+  (`limits.schedulesPerSession`, `limits.schedulesPerEar`, 1 to 1000, the session's at most the
+  ear's; enough to lay down ~40 wakes in one turn, #263), a 5-minute minimum period, 30 days ttl. A setter that has not held the ear for 7 days has its schedules **retired as
   orphaned**: no more ticks, what they already owe stays owed. `ear_status` counts active schedules
   whose setter isn't the holder (`schedules.orphaned`) and those retired (`retiredOrphaned`).
 

@@ -917,6 +917,10 @@ export function renderPromiseWake(
       wakes: String(wakeIds.length),
       nonce,
       delivered_before: String(deliveries),
+      // The same provenance keys a schedule's wake carries (#263); a promise's letter,
+      // claims and hash, in the content, are the rest of its record.
+      asked_by: shortSession(promise.owner),
+      asked_at: new Date(promise.createdAt).toISOString(),
     },
   };
 }

@@ -173,6 +173,7 @@ import {
 import type { GuideSourceView, HearView } from "./canticle/receptor.ts";
 import {
   AFTER_TURN_LIMITS,
+  SNOOZE_LIMITS,
   WAKE_LIMITS,
   armDeadline,
   attentionAt,
@@ -188,7 +189,9 @@ import {
   renderWake,
   repushAt,
   shortSession,
+  type SnoozeEntry,
   type WakeFacts,
+  type WakeProvenance,
 } from "./wakes.ts";
 import {
   GITHUB_LIMITS,
@@ -1027,7 +1030,10 @@ export class Daemon {
   /** The one timer for schedules, watches, orphans and re-pushes (#111). */
   private wakeTimer: unknown;
   /** Each ear's latest accepted Stop report (#263), since the daemon started. */
-  private readonly lastStopAt = new Map<string, number>();
+  private readonly lastStopAt = new Map<
+    string,
+    { session: string; at: number }
+  >();
   private wakeTicking = false;
   /** The one GitHub poll pass in flight, if any: polls never run concurrently (#111). */
   private polling: Promise<void> | undefined;
@@ -4779,7 +4785,7 @@ export class Daemon {
    */
   private armAfterTurn(ear: string, sessionId: string): string | undefined {
     const now = this.clock.now();
-    this.lastStopAt.set(ear, now);
+    this.lastStopAt.set(ear, { session: sessionId, at: now });
     let armed: { schedules: number[]; promises: number[] };
     try {
       armed = this.store.promises.armAfterTurn(
@@ -5639,6 +5645,12 @@ export class Daemon {
       createdAt: at,
       expiresAt,
       thread: this.pullStamp(ear, setter),
+      prov: this.provenance(ear, setter, at, {
+        trigger: { wake_on: describeTarget(first.target) },
+        validFrom: null,
+        validUntil: null,
+        assumed: [],
+      }),
     });
     this.logger.log("info", "wake.watch_set", { ear, scheduleId: id });
     const what = describeTarget(first.target);
@@ -5887,7 +5899,14 @@ export class Daemon {
     const promise = this.store.promises.bySchedule(scheduleId);
     const notification = promise
       ? this.promiseWake(promise, wakes, nonce, session)
-      : renderWake(schedule, wakes, nonce, now, this.targetText(schedule));
+      : renderWake(
+          schedule,
+          wakes,
+          nonce,
+          now,
+          this.targetText(schedule),
+          this.config.limits.maxSnoozes,
+        );
     this.store.wakes.deliver(
       {
         nonce,
@@ -6192,16 +6211,159 @@ export class Daemon {
       .active()
       .filter((schedule) => schedule.ear === ear);
     const mine = active.filter((schedule) => schedule.setter === setter).length;
-    if (mine >= WAKE_LIMITS.maxPerSession) {
+    const { schedulesPerSession, schedulesPerEar } = this.config.limits;
+    if (mine >= schedulesPerSession) {
       throw new Error(
-        `this session already has ${mine} active schedules (the limit per session is ${WAKE_LIMITS.maxPerSession}); cancel one with the schedules tool first`,
+        `this session already has ${mine} active schedules (the limit per session is ${schedulesPerSession}, limits.schedulesPerSession); cancel one with the schedules tool first`,
       );
     }
-    if (active.length >= WAKE_LIMITS.maxPerEar) {
+    if (active.length >= schedulesPerEar) {
       throw new Error(
-        `ear ${ear} already holds ${active.length} active schedules (the limit per ear is ${WAKE_LIMITS.maxPerEar}); ear_status counts those of sessions that no longer hold it under schedules.orphaned`,
+        `ear ${ear} already holds ${active.length} active schedules (the limit per ear is ${schedulesPerEar}, limits.schedulesPerEar); ear_status counts those of sessions that no longer hold it under schedules.orphaned`,
       );
     }
+  }
+
+  /**
+   * The record of an ask (#263): who asked and when, the turn it was asked in as far as
+   * frond-ear knows (after the asker's own latest Stop; within the compaction boundary its
+   * pressure hook last read), the trigger as asked, and what the setter added.
+   */
+  private provenance(
+    ear: string,
+    session: string,
+    now: number,
+    asked: {
+      trigger: Record<string, string | number>;
+      validFrom: number | null;
+      validUntil: number | null;
+      assumed: string[];
+    },
+  ): string {
+    const stop = this.lastStopAt.get(ear);
+    const reading = this.pressure.get(ear);
+    const turn = {
+      ...(stop?.session === session ? { afterStopAt: stop.at } : {}),
+      ...(reading?.sessionId === session && reading.boundary !== null
+        ? { boundary: reading.boundary }
+        : {}),
+    };
+    const prov: WakeProvenance = {
+      askedAt: now,
+      askedBy: session,
+      ear,
+      ...(Object.keys(turn).length > 0 ? { turn } : {}),
+      trigger: asked.trigger,
+      ...(asked.validFrom !== null ? { validFrom: asked.validFrom } : {}),
+      ...(asked.validUntil !== null ? { validUntil: asked.validUntil } : {}),
+      ...(asked.assumed.length > 0 ? { assumed: asked.assumed } : {}),
+    };
+    return JSON.stringify(prov);
+  }
+
+  /**
+   * `schedules` snooze (#263): the setter's "yes, but not yet" on a one-shot wake it was
+   * handed. The same schedule, note and record of the ask come due again, `seconds` from
+   * now or after the turn now running; the count grows, and a wake at the cap says so.
+   */
+  private snoozeSchedule(
+    ear: string,
+    viewer: string | null,
+    args: Record<string, unknown>,
+    now: number,
+  ): string {
+    const which = args.snooze;
+    let schedule: Schedule | undefined;
+    if (typeof which === "string") {
+      const delivery = this.store.wakes.delivery(ear, which);
+      if (!delivery || delivery.sessionId !== viewer) {
+        throw new Error(
+          `nonce "${which}" is not a wake delivered to this session; nothing changed`,
+        );
+      }
+      schedule = this.store.wakes.schedule(delivery.scheduleId);
+    } else {
+      const id = Number(which);
+      schedule = Number.isSafeInteger(id)
+        ? this.store.wakes.schedule(id)
+        : undefined;
+    }
+    if (!schedule || schedule.ear !== ear) {
+      throw new Error(`no schedule ${String(which)} on ear ${ear}`);
+    }
+    if (viewer === null || viewer !== schedule.setter) {
+      throw new Error(
+        `only the session that set schedule ${schedule.id} can snooze it; nothing changed`,
+      );
+    }
+    const promise = this.store.promises.bySchedule(schedule.id);
+    if (promise || schedule.kind !== "at") {
+      throw new Error(
+        `schedule ${schedule.id} is ${promise ? `promise ${promise.id}'s trigger` : schedule.kind === "every" ? "recurring: its next tick comes anyway" : "a wake_on watch"}: only a one-shot schedule's wake is snoozed; nothing changed`,
+      );
+    }
+    const owed = this.store.wakes
+      .owed(ear)
+      .filter(
+        (wake) => wake.scheduleId === schedule.id && wake.kind === "tick",
+      );
+    if (schedule.state !== "done" || owed.length === 0) {
+      throw new Error(
+        `schedule ${schedule.id} has no wake owed to snooze (${schedule.state}); it snoozes once it has come due and before you ack it. Nothing changed`,
+      );
+    }
+    const cap = this.config.limits.maxSnoozes;
+    if (schedule.snoozes >= cap) {
+      throw new Error(
+        `schedule ${schedule.id} was snoozed ${schedule.snoozes} times, the cap (limits.maxSnoozes): act on it, ack it, or set a new schedule. Nothing changed`,
+      );
+    }
+    const afterTurn = args.after_turn === true;
+    const hasSeconds = args.seconds !== undefined && args.seconds !== null;
+    if (afterTurn === hasSeconds) {
+      throw new Error(
+        "snooze takes exactly one of seconds (at least 60) or after_turn: true",
+      );
+    }
+    let until: number | undefined;
+    if (hasSeconds) {
+      const seconds = args.seconds;
+      if (
+        typeof seconds !== "number" ||
+        !Number.isInteger(seconds) ||
+        seconds < SNOOZE_LIMITS.minSeconds
+      ) {
+        throw new Error(
+          `seconds must be a whole number, at least ${SNOOZE_LIMITS.minSeconds}`,
+        );
+      }
+      until = now + seconds * 1_000;
+    } else {
+      this.requireAfterTurn(ear);
+    }
+    const latest = until ?? armDeadline(now);
+    if (latest >= schedule.expiresAt) {
+      throw new Error(
+        `snoozed, it could come due ${iso(latest)}, after the schedule expires (${iso(schedule.expiresAt)}); set a new one instead. Nothing changed`,
+      );
+    }
+    const entry: SnoozeEntry =
+      until === undefined ? { at: now, afterTurn: true } : { at: now, until };
+    const settled = this.store.wakes.snooze(
+      schedule.id,
+      until === undefined ? { afterTurn: true } : { until },
+      JSON.stringify(entry),
+      now,
+    );
+    this.logger.log("info", "wake.snoozed", {
+      ear,
+      scheduleId: schedule.id,
+      snoozes: schedule.snoozes + 1,
+      afterTurn: until === undefined,
+    });
+    this.armWakes();
+    const count = schedule.snoozes + 1;
+    return `schedule ${schedule.id} snoozed (${count} of ${cap}): ${until === undefined ? `due the moment this session's next Stop report comes (unarmed until then; expired-unarmed if none by ${iso(armDeadline(now))})` : `due ${iso(until)}`}. Its note and record of the ask are kept; ${settled.length === 1 ? "the wake you had is" : `the ${settled.length} wakes you had are`} settled.${count >= cap ? " That was the last snooze it takes: the next wake says so." : ""}`;
   }
 
   /** after_turn_seconds needs a target whose Stop hook reports the turn's end (#263). */
@@ -6244,6 +6406,7 @@ export class Daemon {
       expiresAt: request.expiresAt,
       thread: this.pullStamp(ear, setter),
       afterTurnMs: request.afterTurnMs,
+      prov: this.provenance(ear, setter, now, request),
     });
     this.logger.log("info", "wake.schedule_set", {
       ear,
@@ -6280,6 +6443,9 @@ export class Daemon {
       }
       return schedule;
     };
+    if (args.snooze !== undefined && args.snooze !== null) {
+      return this.snoozeSchedule(ear, viewer, args, now);
+    }
     if (args.cancel !== undefined && args.cancel !== null) {
       const schedule = pick(args.cancel);
       const promise = this.store.promises.bySchedule(schedule.id);
@@ -6959,7 +7125,7 @@ export class Daemon {
       // After-turn wakes (#263) waiting for their setter's next Stop report: plain schedules
       // and promises' triggers alike; never armed within the window, they end expired-unarmed.
       unarmed: active.filter((schedule) => isUnarmed(schedule)).length,
-      lastStopAt: this.lastStopAt.get(ear) ?? null,
+      lastStopAt: this.lastStopAt.get(ear)?.at ?? null,
       promises: {
         live: promises.length,
         unarmed: promises.filter(
@@ -6997,8 +7163,8 @@ export class Daemon {
             : null,
       },
       caps: {
-        maxPerEar: WAKE_LIMITS.maxPerEar,
-        maxPerSession: WAKE_LIMITS.maxPerSession,
+        maxPerEar: this.config.limits.schedulesPerEar,
+        maxPerSession: this.config.limits.schedulesPerSession,
         minPeriodSeconds: WAKE_LIMITS.minPeriodMs / 1_000,
         maxTtlDays: WAKE_LIMITS.maxTtlDays,
         orphanAfterDays: WAKE_LIMITS.orphanAfterMs / 86_400_000,

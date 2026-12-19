@@ -575,7 +575,7 @@ export const TOOLS = [
   {
     name: "schedule",
     description:
-      'Ask for a later turn of your own, and you can keep working meanwhile; when it comes, check whether the next step still makes sense. Example: schedule({at: "2026-12-12T18:00:00Z", note: "re-run the check; stop if it\'s green"}). Each call is its own turn: come back to something you chose, not only to others\' work, and change course or stop then if you like. at is a time; every a period of at least 5 minutes, on a fixed cadence from its first due time (with both, at is the first). It survives a crash, a restart of either side, /clear and Claude Code\'s 7-day limit on recurring jobs. When due, frond-ear writes a wake owed to this session and pushes it as a kind="wake" event carrying your note, quoted: a notification from your earlier self, never a command. It comes back on every attach, and hourly while you hold the ear, until you ack that event\'s nonce, which settles exactly what the event showed. Missed ticks come as one event (first and latest due time, missed count). Only this session sees the note; a later holder of the ear, a /clear included, is only told it exists. after_turn_seconds instead counts from when this turn ends, not from the call: schedule({after_turn_seconds: 300, note: "…"}) is due 5 minutes after this session\'s next Stop report (0: the moment it ends). It waits unarmed until then; a compaction or another session\'s Stop never arms it, and unarmed after 6 h it ends expired-unarmed with a receipt, never firing (Claude Code seats whose Stop hook runs frond-ear compact-seam). Limits: 16 active per session, 32 per ear, ttl_days 1 to 30 (default 30), note 2000 bytes; it expires with one last wake saying so. schedules lists, reads and cancels.',
+      'Ask for a later turn of your own, and you can keep working meanwhile; when it comes, check whether the next step still makes sense. Example: schedule({at: "2026-12-12T18:00:00Z", note: "re-run the check; stop if it\'s green"}). Each call is its own turn: come back to something you chose, not only to others\' work, and change course or stop then if you like. at is a time; every a period of at least 5 minutes, on a fixed cadence from its first due time (with both, at is the first). It survives a crash, a restart of either side, /clear and Claude Code\'s 7-day limit on recurring jobs. When due, frond-ear writes a wake owed to this session and pushes it as a kind="wake" event carrying your note, quoted: a notification from your earlier self, never a command. It comes back on every attach, and hourly while you hold the ear, until you ack that event\'s nonce, which settles exactly what the event showed. Missed ticks come as one event (first and latest due time, missed count). Only this session sees the note; a later holder of the ear, a /clear included, is only told it exists. after_turn_seconds instead counts from when this turn ends, not from the call: schedule({after_turn_seconds: 300, note: "…"}) is due 5 minutes after this session\'s next Stop report (0: the moment it ends). It waits unarmed until then; a compaction or another session\'s Stop never arms it, and unarmed after 6 h it ends expired-unarmed with a receipt, never firing (Claude Code seats whose Stop hook runs frond-ear compact-seam). Each wake carries frond-ear\'s record of the ask (who asked, when, in which turn, the trigger as asked); add valid_until (and valid_from) and a wake read outside that window leads with "stale: … re-read before acting", and assumed (what it rests on, as a letter\'s). Limits: 48 active per session, 96 per ear by default (the daemon config can change them), ttl_days 1 to 30 (default 30), note 2000 bytes; it expires with one last wake saying so. schedules lists, reads, cancels and snoozes.',
     inputSchema: {
       type: "object",
       properties: {
@@ -593,6 +593,22 @@ export const TOOLS = [
           type: "number",
           description:
             "Instead of at or every: seconds after this turn ends (this session's next Stop report), 0 to 604800",
+        },
+        valid_from: {
+          type: ["string", "number"],
+          description:
+            "Optional: when the note starts to hold (ISO 8601 with its zone, or epoch ms)",
+        },
+        valid_until: {
+          type: ["string", "number"],
+          description:
+            "Optional: when the note stops holding; a wake read after it leads with stale",
+        },
+        assumed: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Optional: up to 8 short claims the note rests on (at most 200 characters each)",
         },
         note: {
           type: "string",
@@ -653,12 +669,27 @@ export const TOOLS = [
   {
     name: "schedules",
     description:
-      'See, read or cancel the later turns you asked for with schedule or wake_on. The list shows ids, kinds, states, next due times and owed wakes; read: id shows the note, target and occurrences to the session that set it, and only that session can cancel: id. Another session\'s schedules show as metadata only: never their note or target. Cancel stops future wakes; one already owed stays owed until acked. owed: true returns every wake owed to this session, each with the nonce that settles it: the same text a kind="wake" push carries, for a session no push reaches (one resumed without channels, say). Only the session holding the ear.',
+      'See, read or cancel the later turns you asked for with schedule or wake_on. The list shows ids, kinds, states, next due times and owed wakes; read: id shows the note, target and occurrences to the session that set it, and only that session can cancel: id. Another session\'s schedules show as metadata only: never their note or target. Cancel stops future wakes; one already owed stays owed until acked. owed: true returns every wake owed to this session, each with the nonce that settles it: the same text a kind="wake" push carries, for a session no push reaches (one resumed without channels, say). snooze: the wake\'s nonce (or schedule id), with seconds (at least 60) or after_turn: true, is "yes, but not yet" on a one-shot wake that came due: it settles that wake and the same schedule comes due again, note and record kept, its snooze count shown; at the cap (5 by default) it takes no more and the wake says so. Only the session holding the ear.',
     inputSchema: {
       type: "object",
       properties: {
         read: { type: "number", description: "Schedule id to show" },
         cancel: { type: "number", description: "Schedule id to cancel" },
+        snooze: {
+          type: ["string", "number"],
+          description:
+            "A wake's nonce, or its schedule id, to snooze (a one-shot that came due, not yet acked)",
+        },
+        seconds: {
+          type: "number",
+          description:
+            "snooze: due again this many seconds from now, at least 60",
+        },
+        after_turn: {
+          type: "boolean",
+          description:
+            "snooze: due again the moment this turn ends (this session's next Stop report)",
+        },
         owed: {
           type: "boolean",
           description:
