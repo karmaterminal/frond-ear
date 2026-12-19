@@ -1164,17 +1164,16 @@ lands mid-turn or overshoots, because the turn's length isn't known yet. `after_
 - **Across a restart: never early, at worst late.** A `Stop` waiting out its grace, and a
   continuation that came before its seam report, are written to the store (`pending_stops`) the
   moment they arrive; a continuation that drops a kept `Stop` deletes it in the same write. A
-  graceful shutdown arms nothing: kept `Stop`s stay kept. At start the daemon settles them: a
-  continuation still within its grace waits for its seam report, an older one is dropped; a `Stop`
-  whose grace hasn't run out (a fast restart) gets the rest of it and arms at its own time unless
-  a continuation comes; a `Stop` whose grace ran out while no daemon was listening is
-  **discarded**, because the pressure hook's continuation may have been sent into that gap and
-  lost, so whether the turn ended is unknown. Its wakes stay unarmed: the session's next `Stop`
-  arms them, or they end `expired-unarmed` at 6 h. Logged as `wake.after_turn_stop_resumed` and
-  `wake.after_turn_stop_discarded` (warn); `ear_status` shows `schedules.pendingStops`
-  (`count`, `oldestAt`, and `discardedAtStart` since this start). The one window left: on a
-  fast restart, a continuation sent while the daemon was down is lost, and the resumed `Stop`
-  arms at its grace end.
+  graceful shutdown arms nothing: kept `Stop`s stay kept. At start the daemon **discards every
+  kept `Stop`**, whatever was left of its grace: the daemon was down for part of that grace, so
+  the pressure hook's continuation may have been sent into the gap and lost, and whether the turn
+  ended is unknown. **A restart during a grace defers arming to the session's next `Stop`**; the
+  wakes stay unarmed until then, or end `expired-unarmed` at 6 h. Logged as
+  `wake.after_turn_stop_discarded` (warn, `reason` `restart-in-grace` or
+  `grace-expired-while-down`). A continuation still within its grace is kept across the restart,
+  so a seam report of the `Stop` it continued, arriving after the restart, is still dropped; an
+  older one is discarded. `ear_status` shows `schedules.pendingStops` (`count`, `oldestAt`, and
+  `discardedAtStart` since this start).
 - The row's own session is the authority: a session's `Stop` arms its own unarmed wakes even when
   it doesn't hold the ear at that moment (a daemon restart between the ask and the `Stop`, before
   the shim attaches again), and the wakes are owed and pushed once it does. Nothing else of the

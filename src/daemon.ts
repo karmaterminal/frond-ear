@@ -4928,12 +4928,12 @@ export class Daemon {
 
   /**
    * At start (#263 review): the Stops a previous daemon kept and never settled. Never
-   * early, at worst late. A continuation still within its grace waits for its seam report;
-   * an older one is dropped. A Stop whose grace hasn't run out (a fast restart) gets the
-   * rest of it. One whose grace ran out while no daemon was listening is discarded: the
-   * pressure hook's continuation may have been lost in that gap, so whether the turn ended
-   * is unknown. Its wakes stay unarmed for the session's next Stop (or expired-unarmed at
-   * 6 h), and the log says so.
+   * early, at worst late. Every kept Stop is discarded, whatever was left of its grace:
+   * the daemon was down for part of that grace, so the pressure hook's continuation may
+   * have been sent into the gap and lost, and whether the turn ended is unknown. Its wakes
+   * stay unarmed for the session's next Stop (or expired-unarmed at 6 h), and the log says
+   * which (`restart-in-grace`, `grace-expired-while-down`). A continuation still within its
+   * grace is kept: a seam report of the Stop it continued may yet arrive, and must not arm.
    */
   private resumePendingStops(): void {
     let rows: PendingStop[];
@@ -4951,16 +4951,10 @@ export class Daemon {
         }
         continue;
       }
-      const left = (row.graceUntil ?? 0) - now;
-      if (left > 0 && this.config.ears[row.ear]) {
-        this.timePendingStop(row.ear, row.session, Math.min(left, grace));
-        this.logger.log("info", "wake.after_turn_stop_resumed", {
-          ear: row.ear,
-          session: row.session.slice(0, 8),
-          remainingMs: Math.min(left, grace),
-        });
-        continue;
-      }
+      const reason =
+        (row.graceUntil ?? 0) > now
+          ? "restart-in-grace"
+          : "grace-expired-while-down";
       this.store.wakes.dropPendingStop(row.ear, row.session);
       this.discardedStops.set(
         row.ear,
@@ -4970,8 +4964,9 @@ export class Daemon {
         ear: row.ear,
         session: row.session.slice(0, 8),
         stopAt: row.stopAt,
-        reason:
-          "its grace ran out while no daemon was listening, so a continuation may have been lost: nothing armed; the session's next Stop arms its wakes",
+        reason,
+        detail:
+          "the daemon was down for part of its grace, so a continuation may have been lost: nothing armed; the session's next Stop arms its wakes",
       });
     }
   }

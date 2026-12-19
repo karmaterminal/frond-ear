@@ -293,36 +293,43 @@ for (const how of ["shutdown", "crash"] as const) {
 }
 
 test("restart during a Stop's grace, then the pressure hook's continuation: the turn goes on, nothing fires", async () => {
-  // The coordinator's interleaving: seam Stop, a graceful shutdown before the pressure
-  // report, then blocksStop. The shutdown must not arm it; the late continuation then
-  // finds a kept Stop (fast restart) and drops it.
+  // The review's interleaving: seam Stop, a graceful shutdown before the pressure report,
+  // then blocksStop after a fast restart. The shutdown arms nothing, the start discards
+  // the kept Stop, and the late continuation finds nothing to arm.
   const { h2, id, cleanup } = await restartInGrace("shutdown", GRACE / 4);
   try {
-    assert.equal(
-      pendingView(h2).count,
-      1,
-      "resumed with the rest of its grace",
-    );
+    assert.deepEqual(pendingView(h2), {
+      count: 0,
+      oldestAt: null,
+      discardedAtStart: 1,
+    });
     await continued(h2);
     h2.timers.advance(10 * GRACE);
     assert.equal(armedAt(h2, id), null);
-    assert.equal(pendingView(h2).count, 0);
   } finally {
     cleanup();
   }
 });
 
-test("fast restart within the grace: the kept Stop gets the rest of its grace and arms at its own time", async () => {
-  const { h2, id, stopAt, cleanup } = await restartInGrace("crash", GRACE / 4);
+test("fast restart within the grace: the kept Stop is discarded (a continuation may have been lost while down); the next Stop arms", async () => {
+  const { h2, id, cleanup } = await restartInGrace("crash", GRACE / 4);
   try {
-    assert.equal(pendingView(h2).count, 1);
-    assert.equal(armedAt(h2, id), null);
-    // GRACE/4 passed before the crash and GRACE/4 while down: GRACE/2 is left.
-    h2.timers.advance(GRACE / 2 - 1);
-    assert.equal(armedAt(h2, id), null);
-    h2.timers.advance(1);
-    assert.equal(armedAt(h2, id), stopAt, "armed at the Stop's own time");
-    assert.equal(pendingView(h2).count, 0);
+    // GRACE/4 passed before the crash and GRACE/4 while down: half its grace was left.
+    assert.deepEqual(pendingView(h2), {
+      count: 0,
+      oldestAt: null,
+      discardedAtStart: 1,
+    });
+    h2.timers.advance(10 * GRACE);
+    assert.equal(
+      armedAt(h2, id),
+      null,
+      "never armed from a Stop it can't vouch for",
+    );
+    const nextAt = h2.clock.now();
+    await seam(h2);
+    h2.timers.advance(GRACE);
+    assert.equal(armedAt(h2, id), nextAt, "the session's next Stop arms it");
   } finally {
     cleanup();
   }
