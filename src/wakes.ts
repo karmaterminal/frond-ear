@@ -66,6 +66,12 @@ export const AFTER_TURN_LIMITS = {
    * expired-unarmed with a receipt and never fires on a guess.
    */
   armWindowMs: 6 * HOUR,
+  /**
+   * How many times the session's activity after a Stop may put a wake that Stop armed back
+   * to unarmed. Bounded so a session whose turns start with no UserPromptSubmit report
+   * (a channel event, say) can't defer an armed wake forever; past it, it stays armed.
+   */
+  maxDeferrals: 8,
 } as const;
 
 /** Validates `after_turn_seconds`: whole seconds, from 0 to 7 days. Returns milliseconds. */
@@ -504,9 +510,15 @@ export function describe(schedule: Schedule, target?: string): string {
     return target ? `wake_on ${target}` : "wake_on github";
   }
   if (schedule.snoozes > 0) {
-    return isUnarmed(schedule)
-      ? `snoozed ${schedule.snoozes}× to after a turn ends (unarmed: waits for this session's next Stop report)`
-      : `snoozed ${schedule.snoozes}× to ${iso(schedule.nextDue ?? schedule.createdAt)}`;
+    const last = snoozesOf(schedule).at(-1);
+    if (isUnarmed(schedule)) {
+      return `snoozed ${schedule.snoozes}× to after a turn ends (unarmed: waits for this session's next Stop report)`;
+    }
+    if (last?.afterTurn && schedule.armedAt !== null) {
+      return `snoozed ${schedule.snoozes}× to after a turn ends (armed by the Stop at ${iso(schedule.armedAt)})`;
+    }
+    // The snooze's own end, not the creation time, once it fired and next_due is gone.
+    return `snoozed ${schedule.snoozes}× to ${iso(last?.until ?? schedule.nextDue ?? schedule.createdAt)}`;
   }
   if (schedule.afterTurnMs !== null) {
     const after = `${duration(schedule.afterTurnMs)} after a turn ends`;

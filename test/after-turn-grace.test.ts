@@ -395,8 +395,25 @@ test("order: a Stop arms only what was asked before it, by the store's marks, no
     const before = await afterTurn(h, shim, 60);
     await seam(h);
     h.timers.advance(GRACE / 2);
-    // Asked during that Stop's grace: after the Stop, so it waits for the next one.
-    const during = await afterTurn(h, shim, 60);
+    // A row stored during that Stop's grace: after the Stop in the store's order, so it
+    // waits for the next one. (Written to the store directly: an ask through the tool is
+    // the session's activity, which drops the waiting Stop altogether.)
+    const now = h.clock.now();
+    const during = h.store.wakes.addSchedule({
+      ear: "scribe",
+      setter: A,
+      kind: "at",
+      note: "stored during the grace",
+      periodMs: null,
+      firstDue: null,
+      nextDue: null,
+      target: null,
+      cursor: null,
+      createdAt: now,
+      expiresAt: now + 24 * 60 * MINUTE,
+      thread: null,
+      afterTurnMs: 60 * SECOND,
+    });
     h.timers.advance(GRACE);
     assert.notEqual(armedAt(h, before), null);
     assert.equal(armedAt(h, during), null, "asked after the Stop");

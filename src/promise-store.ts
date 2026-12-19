@@ -157,12 +157,13 @@ export const PROMISE_SCHEMA = `
     BEGIN
       SELECT RAISE(ABORT, 'a promise''s terminal state is final');
     END;
-  CREATE TRIGGER IF NOT EXISTS promises_armed_once
+  DROP TRIGGER IF EXISTS promises_armed_once;
+  CREATE TRIGGER IF NOT EXISTS promises_armed_guard
     BEFORE UPDATE OF armed_at ON promises
-    WHEN OLD.armed_at IS NOT NULL OR OLD.after_turn_ms IS NULL
-      OR OLD.state <> 'pending'
+    WHEN OLD.after_turn_ms IS NULL OR OLD.state <> 'pending'
+      OR (NEW.armed_at IS NOT NULL AND OLD.armed_at IS NOT NULL)
     BEGIN
-      SELECT RAISE(ABORT, 'a promise is armed once, while pending, and only if it waits for a turn end');
+      SELECT RAISE(ABORT, 'a promise is armed (or put back to unarmed) only while pending, only if it waits for a turn end, and never armed twice over');
     END;
   CREATE TRIGGER IF NOT EXISTS promises_one_shot
     BEFORE INSERT ON promises
@@ -508,6 +509,49 @@ export class PromiseStore {
             `UPDATE promises SET armed_at = ? WHERE id IN (${promises.join(",")})`,
           )
           .run(stopAt);
+      }
+      return { schedules, promises };
+    });
+  }
+
+  /**
+   * The owner's session was active after the Stop at `stopAt` (#263): what that Stop armed
+   * and hasn't fired goes back to unarmed (`WakeStore.unarmAfterTurn`), promises with
+   * their triggers. One transaction.
+   */
+  public unarmAfterTurn(
+    ear: string,
+    session: string,
+    ids: readonly number[],
+    stopAt: number,
+    maxDeferrals: number,
+  ): { schedules: number[]; promises: number[] } {
+    return this.transaction(() => {
+      const schedules = this.wakes.unarmAfterTurn(
+        ear,
+        session,
+        ids,
+        stopAt,
+        maxDeferrals,
+      );
+      if (schedules.length === 0) {
+        return { schedules, promises: [] };
+      }
+      const promises = (
+        this.database
+          .prepare(
+            `SELECT id FROM promises WHERE state = 'pending' AND owner = ?
+               AND armed_at IS NOT NULL AND schedule_id IN (${schedules.join(",")})
+             ORDER BY id`,
+          )
+          .all(session) as Array<{ id: number }>
+      ).map((row) => row.id);
+      if (promises.length > 0) {
+        this.database
+          .prepare(
+            `UPDATE promises SET armed_at = NULL WHERE id IN (${promises.join(",")})`,
+          )
+          .run();
       }
       return { schedules, promises };
     });

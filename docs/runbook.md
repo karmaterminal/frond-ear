@@ -1160,14 +1160,31 @@ lands mid-turn or overshoots, because the turn's length isn't known yet. `after_
   (`stop_hook_active`, which the pressure hook never continues) arms, at that `Stop`'s time. A
   continuation heard after the grace changes nothing: that `Stop` has already armed what it
   armed. So does one that never reaches the daemon (no daemon, the hook's report timing out).
-  Logged as `wake.after_turn_held`.
-- **Across a restart: never early, at worst late.** A `Stop` waiting out its grace, and a
+  Logged as `wake.after_turn_held`. A continuation reported before its seam report and left
+  unmatched can make the next `Stop` inside its grace count as continued: late, never early.
+- **Another plugin's continuation: the session's activity.** Another `Stop` hook can continue
+  the turn without frond-ear's pressure hook knowing (ralph-loop's loop, security-guidance's
+  blocking fallback). The daemon then learns it from the session's activity after the `Stop`
+  and before any `UserPromptSubmit`: a `PostToolUse` report from the pressure hook, or any tool
+  call through the session's own shim (signals the seat already sends; nothing new is
+  reported). A `Stop` still in its grace is dropped; what the latest `Stop` armed and hasn't
+  fired goes back to unarmed for the session's next `Stop` (its 6 h window unchanged), logged
+  as `wake.after_turn_unarmed`. A wake that already fired stays fired: delivered mid-turn, it
+  joins the running turn. A `UserPromptSubmit` report marks a new turn, after which activity
+  leaves armed wakes armed. Each wake is put back at most 8 times
+  (`AFTER_TURN_LIMITS.maxDeferrals`), so a seat whose turns start without a `UserPromptSubmit`
+  report (a channel event, say) can't defer it forever; past that it stays armed. The limit:
+  activity the daemon never sees. A continued turn that calls no tool before its next `Stop`, a
+  seat without the pressure hook on `PostToolUse`, or an offset-0 wake that fired at the grace
+  end before the continued turn's first tool use, can still be early; and what the latest
+  `Stop` armed is kept in memory, so a daemon restart between that `Stop` and the activity
+  forgets it.: never early, at worst late.** A `Stop` waiting out its grace, and a
   continuation that came before its seam report, are written to the store (`pending_stops`) the
   moment they arrive; a continuation that drops a kept `Stop` deletes it in the same write. A
   graceful shutdown arms nothing: kept `Stop`s stay kept. At start the daemon **discards every
   kept `Stop`**, whatever was left of its grace: the daemon was down for part of that grace, so
   the pressure hook's continuation may have been sent into the gap and lost, and whether the turn
-  ended is unknown. **A restart during a grace defers arming to the session's next `Stop`**; the
+  ended is unknown. **A restart during a grace defers arming to the session's next `Stop`\*\*; the
   wakes stay unarmed until then, or end `expired-unarmed` at 6 h. Logged as
   `wake.after_turn_stop_discarded` (warn, `reason` `restart-in-grace` or
   `grace-expired-while-down`). A continuation still within its grace is kept across the restart,
@@ -1196,7 +1213,12 @@ lands mid-turn or overshoots, because the turn's length isn't known yet. `after_
   promise to end `expired-unsettled` at its expiry, and an unarmed after-turn schedule (no due
   time) sits until its ttl. Before a downgrade, let them fire or cancel them (`schedules` cancel,
   `promises` drop); `ear_status` counts them under `schedules.unarmed` and
-  `schedules.promises`.
+  `schedules.promises`. It also refuses a config with the new keys, so remove them first:
+  `limits.afterTurnGraceMs`, `limits.schedulesPerSession`, `limits.schedulesPerEar`,
+  `limits.maxSnoozes` and `ears.<ear>.compaction.autoCompactWindowTokens`.
+- A `Stop` discarded at start (above) tells no one but the log (`wake.after_turn_stop_discarded`)
+  and `ear_status` (`schedules.pendingStops.discardedAtStart`): on an idle seat its wakes wait
+  for the next `Stop`, or end `expired-unarmed`, with a receipt, at their 6 h.
 
 **Due mid-turn.** A wake that comes due while a turn is running is pushed at its due time, like
 any other: nothing holds a wake for the turn's end (wakes, like your letters, come through even a
@@ -1213,7 +1235,8 @@ compaction boundary its pressure hook last read), the trigger as asked, the `val
 `stale: this was valid until …; re-read before acting.` (meta `stale: "true"`), and one read
 before its `valid_from` with `not yet valid: …` (`stale: "not-yet-valid"`). It never refuses or
 drops the wake for that: the setter decides. A schedule stored before #263 says
-`provenance: none recorded`. A promise's wake carries `asked_by` and `asked_at` too; its letter,
+`provenance: none recorded`. A promise takes `valid_from` / `valid_until` too (kept on its trigger's record), and its
+wake leads with the same `stale:` or `not yet valid:` line; it carries `asked_by` and `asked_at`; its letter,
 claims and hash are the rest of its record.
 
 **Snooze: "yes, but not yet" (#263).** `schedules` with `snooze` (the wake's nonce, or the

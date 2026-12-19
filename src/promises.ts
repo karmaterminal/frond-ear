@@ -22,6 +22,7 @@ import {
   armDeadline,
   iso,
   parseAfterTurn,
+  parseProvenanceArgs,
   parseAt,
   shortSession,
 } from "./wakes.ts";
@@ -406,6 +407,9 @@ export interface PromiseRequest {
   maxCost: number | null;
   continues: number | null;
   payloadHash: string;
+  /** The optional validity window (#263), as on schedule: a wake read outside it says so. */
+  validFrom: number | null;
+  validUntil: number | null;
 }
 
 const IDEM_KEY = /^[A-Za-z0-9._:-]{1,80}$/u;
@@ -532,6 +536,12 @@ export function parsePromise(
     );
   }
   const afterTurnMs = hasAfter ? parseAfterTurn(args.after_turn_seconds) : null;
+  // valid_from / valid_until as schedule takes them (#263). A promise's `assumed` is its
+  // claims, so only the window is read here.
+  const { validFrom, validUntil } = parseProvenanceArgs(
+    { valid_from: args.valid_from, valid_until: args.valid_until },
+    now,
+  );
   // An after-turn promise has no due time yet: its latest possible one (armed at the end of
   // its window) bounds its expiry, so whenever the Stop comes it is due before it expires.
   let dueAt: number;
@@ -632,12 +642,17 @@ export function parsePromise(
         .map((key) => [key, line.spec[key]]),
       expect: line.expect,
     })),
-    trigger:
-      afterTurnMs !== null
+    // The window joins the trigger only when given, so a promise asked before it hashes
+    // as it did.
+    trigger: {
+      ...(afterTurnMs !== null
         ? { after_turn_seconds: afterTurnMs / 1_000 }
         : hasAt
           ? { at: dueAt }
-          : { in_seconds: Number(args.in_seconds) },
+          : { in_seconds: Number(args.in_seconds) }),
+      ...(validFrom !== null ? { valid_from: validFrom } : {}),
+      ...(validUntil !== null ? { valid_until: validUntil } : {}),
+    },
     expires_in_seconds:
       rawTtl === undefined || rawTtl === null ? "default" : Number(rawTtl),
     max_chain: maxChain,
@@ -656,6 +671,8 @@ export function parsePromise(
     maxCost,
     continues,
     payloadHash,
+    validFrom,
+    validUntil,
   };
 }
 
@@ -887,6 +904,9 @@ export function renderPromiseWake(
   wakeIds: number[],
   deliveries: number,
   viewer: string,
+  /** Its validity window (#263), from its trigger's record of the ask; omitted for none. */
+  validity?: { validFrom?: number; validUntil?: number },
+  now?: number,
 ): Notification {
   const what =
     promise.state === "fired" || receipts.length === 0
@@ -902,7 +922,20 @@ export function renderPromiseWake(
     promise.state === "fired" || receipts.length === 0
       ? " You asked for this: check whether the next step still makes sense; changing course, revising or dropping it is fine."
       : "";
-  const content = `frond-ear: ${what}. ${PROMISE_LINE[0]!.toUpperCase()}${PROMISE_LINE.slice(1)}: the letter is what you thought then, the observations are frond-ear's, and nothing here is done for you.${asked} ack nonce "${nonce}" marks this wake seen and nothing more; promises settle (id ${promise.id}, nonce "${nonce}", wanted) records your answer. Until one of them, it comes back.\n\n${lines.join("\n")}`;
+  // Read outside its window, a promise's wake says so first (#263), as a schedule's does.
+  const at = now ?? Date.now();
+  const stale =
+    validity?.validUntil !== undefined && at > validity.validUntil
+      ? `stale: this was valid until ${iso(validity.validUntil)}; re-read before acting.\n\n`
+      : validity?.validFrom !== undefined && at < validity.validFrom
+        ? `not yet valid: this is valid from ${iso(validity.validFrom)}; re-read before acting.\n\n`
+        : "";
+  if (validity?.validFrom !== undefined || validity?.validUntil !== undefined) {
+    lines.push(
+      `[valid${validity.validFrom !== undefined ? ` from ${iso(validity.validFrom)}` : ""}${validity.validUntil !== undefined ? ` until ${iso(validity.validUntil)}` : ""}]`,
+    );
+  }
+  const content = `${stale}frond-ear: ${what}. ${PROMISE_LINE[0]!.toUpperCase()}${PROMISE_LINE.slice(1)}: the letter is what you thought then, the observations are frond-ear's, and nothing here is done for you.${asked} ack nonce "${nonce}" marks this wake seen and nothing more; promises settle (id ${promise.id}, nonce "${nonce}", wanted) records your answer. Until one of them, it comes back.\n\n${lines.join("\n")}`;
   return {
     content,
     meta: {
@@ -921,6 +954,12 @@ export function renderPromiseWake(
       // claims and hash, in the content, are the rest of its record.
       asked_by: shortSession(promise.owner),
       asked_at: new Date(promise.createdAt).toISOString(),
+      ...(validity?.validUntil !== undefined
+        ? { valid_until: new Date(validity.validUntil).toISOString() }
+        : {}),
+      ...(stale !== ""
+        ? { stale: stale.startsWith("stale") ? "true" : "not-yet-valid" }
+        : {}),
     },
   };
 }

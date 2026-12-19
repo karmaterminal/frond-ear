@@ -582,7 +582,7 @@ test("after-turn migration: a promises table from before #263 is rebuilt in plac
             .all() as Array<{ name: string }>
         ).map((row) => row.name);
         assert.deepEqual(triggers, [
-          "promises_armed_once",
+          "promises_armed_guard",
           "promises_letter_fixed",
           "promises_letter_kept",
           "promises_one_shot",

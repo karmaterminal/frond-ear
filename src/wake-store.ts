@@ -78,6 +78,12 @@ export interface Schedule {
    * asked before it in that order, whatever the wall clock did in between.
    */
   armSeq: number | null;
+  /**
+   * How many times the session's activity after the Stop that armed it showed that Stop
+   * hadn't ended the turn, putting it back to unarmed (#263). Bounded: see
+   * AFTER_TURN_LIMITS.maxDeferrals.
+   */
+  deferrals: number;
 }
 
 export type WakeKind = "tick" | "github" | "ended";
@@ -125,7 +131,7 @@ const SCHEDULE_COLUMNS = `id, ear, setter, kind, note, period_ms AS periodMs, fi
   created_at AS createdAt, expires_at AS expiresAt, setter_seen_at AS setterSeenAt,
   generation, state, ended_at AS endedAt, end_reason AS endReason, thread,
   after_turn_ms AS afterTurnMs, armed_at AS armedAt, unarmed_since AS unarmedSince, prov,
-  snoozes, snooze_log AS snoozeLog, arm_seq AS armSeq`;
+  snoozes, snooze_log AS snoozeLog, arm_seq AS armSeq, deferrals`;
 
 const WAKE_COLUMNS = `id, schedule_id AS scheduleId, ear, setter, generation, kind,
   first_due AS firstDue, latest_due AS latestDue, ticks, facts, created_at AS createdAt,
@@ -161,7 +167,8 @@ export const WAKE_SCHEMA = `
     prov TEXT,
     snoozes INTEGER NOT NULL DEFAULT 0,
     snooze_log TEXT,
-    arm_seq INTEGER
+    arm_seq INTEGER,
+    deferrals INTEGER NOT NULL DEFAULT 0
   );
   CREATE INDEX IF NOT EXISTS schedules_ear ON schedules (ear, state);
   CREATE TABLE IF NOT EXISTS arm_marks (id INTEGER PRIMARY KEY AUTOINCREMENT);
@@ -281,6 +288,8 @@ export class WakeStore {
       ["snooze_log", "TEXT"],
       // Its place in the order of asks and Stop reports (#263 review), from arm_marks.
       ["arm_seq", "INTEGER"],
+      // Times activity after its Stop put an armed after-turn wake back to unarmed (#263).
+      ["deferrals", "INTEGER NOT NULL DEFAULT 0"],
     ] as const) {
       if (!scheduleColumns.has(column)) {
         database.exec(`ALTER TABLE schedules ADD COLUMN ${column} ${type}`);
@@ -550,6 +559,46 @@ export class WakeStore {
       )
       .run(stopAt, stopAt, stopAt);
     return ids;
+  }
+
+  /**
+   * The session was active again after the Stop at `stopAt` (#263): that Stop didn't end
+   * its turn after all (another plugin's Stop hook continued it). Of `ids`, the ones that
+   * Stop armed and that haven't fired go back to unarmed, for the session's next Stop;
+   * each at most `maxDeferrals` times, after which it stays armed. Their arm window is
+   * unchanged. The caller holds the transaction. Returns the ids put back.
+   */
+  public unarmAfterTurn(
+    ear: string,
+    setter: string,
+    ids: readonly number[],
+    stopAt: number,
+    maxDeferrals: number,
+  ): number[] {
+    if (ids.length === 0) {
+      return [];
+    }
+    const back = (
+      this.database
+        .prepare(
+          `SELECT id FROM schedules
+            WHERE id IN (${ids.map(() => "?").join(",")}) AND ear = ? AND setter = ?
+              AND state = 'active' AND after_turn_ms IS NOT NULL AND armed_at = ?
+              AND deferrals < ?
+            ORDER BY id`,
+        )
+        .all(...ids, ear, setter, stopAt, maxDeferrals) as Array<{ id: number }>
+    ).map((row) => row.id);
+    if (back.length > 0) {
+      this.database
+        .prepare(
+          `UPDATE schedules SET armed_at = NULL, first_due = NULL, next_due = NULL,
+             deferrals = deferrals + 1
+            WHERE id IN (${back.join(",")})`,
+        )
+        .run();
+    }
+    return back;
   }
 
   public schedule(id: number): Schedule | undefined {

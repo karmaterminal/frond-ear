@@ -235,7 +235,10 @@ A session can ask for its own compaction with `request_compaction`, and direct i
   setter is the authority: its `Stop` arms its wakes before its shim re-attaches. Kept `Stop`s
   and early continuations are durable (`pending_stops`); shutdown arms none, and start discards
   every kept `Stop` (`resumePendingStops`): a restart during a grace defers arming to the
-  session's next `Stop`. Never early, at worst late.
+  session's next `Stop`. Never early, at worst late. Another plugin's continuation shows as the
+  session's activity before any `UserPromptSubmit` (a `PostToolUse` pressure report, a shim tool
+  call; `sessionActive`): a waiting `Stop` is dropped and what the latest `Stop` armed and
+  hasn't fired goes back to unarmed (`unarmAfterTurn`, at most `maxDeferrals` times per wake).
 - **Provenance and snooze (#263).** Each schedule stores a record of its ask (`prov`: asker,
   time, the turn as far as the daemon knows it, the trigger as asked, `valid_from`/`valid_until`,
   `assumed`), rendered into every wake (`provenanceLines`, `renderWake`). Past `valid_until` the

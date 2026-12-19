@@ -179,6 +179,7 @@ import {
   attentionAt,
   dueStep,
   isUnarmed,
+  provenanceOf,
   listSchedules,
   parseNote,
   parseSchedule,
@@ -1045,6 +1046,15 @@ export class Daemon {
    * continued Stop is no turn end.
    */
   private readonly pendingArms = new Map<string, unknown>();
+  /**
+   * What the latest Stop of a session armed (#263), until a UserPromptSubmit report shows
+   * a new turn began: activity from the session before that means the Stop didn't end the
+   * turn (another plugin's Stop hook continued it), and those wakes go back to unarmed.
+   */
+  private readonly armedByStop = new Map<
+    string,
+    { stopAt: number; schedules: number[] }
+  >();
   /** Kept Stops discarded at start because their grace ran out while down, per ear. */
   private readonly discardedStops = new Map<string, number>();
   private wakeTicking = false;
@@ -2868,6 +2878,15 @@ export class Daemon {
           });
           return;
         }
+        // A tool call from the session holding the ear is activity: a Stop since then
+        // didn't end its turn (#263 review).
+        if (
+          client.ear !== undefined &&
+          client.sessionId !== undefined &&
+          this.attached.get(client.ear) === client
+        ) {
+          this.sessionActive(client.ear, client.sessionId, "tool");
+        }
         const work = this.callTool(client, message.tool, message.args ?? {});
         this.inFlight.add(work);
         const settled = () => this.inFlight.delete(work);
@@ -4246,6 +4265,12 @@ export class Daemon {
     // wakes don't arm on it, whatever becomes of the reading itself.
     if (message.event === "Stop" && message.blocksStop === true) {
       this.stopContinued(ear, sessionId);
+    } else if (message.event === "PostToolUse") {
+      // The turn is running: a Stop since then didn't end it (#263 review).
+      this.sessionActive(ear, sessionId, "pressure");
+    } else if (message.event === "UserPromptSubmit") {
+      // A new turn: the latest Stop ended the last one, so what it armed stays armed.
+      this.armedByStop.delete(`${ear}\u0000${sessionId}`);
     }
     const client = this.attached.get(ear);
     let pullThread: string | undefined;
@@ -4807,7 +4832,17 @@ export class Daemon {
     }
     // The turn's end arms this session's after-turn wakes (#263), whatever the ear's
     // compaction config: a seam report is a turn end with elective compaction off too.
-    const armed = this.stopArms(ear, sessionId);
+    // Guarded: a store failure here never skips the elective or swap seam below.
+    let armed: string | undefined;
+    try {
+      armed = this.stopArms(ear, sessionId);
+    } catch (error) {
+      this.logger.log("error", "wake.after_turn_stop_failed", {
+        ear,
+        reason: error instanceof Error ? error.message : String(error),
+      });
+      armed = "after-turn wakes not armed: the store refused";
+    }
     const elective = this.elective.stop(ear, sessionId);
     const text = armed === undefined ? elective : `${elective}; ${armed}`;
     // An armed account swap's seam (#181 §2): the swap checks the pid is among the holder
@@ -4927,6 +4962,65 @@ export class Daemon {
   }
 
   /**
+   * The session was active (a PostToolUse pressure report, or a tool call through its
+   * shim) after a Stop and before any UserPromptSubmit (#263 review): that Stop didn't end
+   * the turn, whoever continued it (another plugin's Stop hook, say). A Stop still waiting
+   * out its grace is dropped, and what the latest Stop armed and hasn't fired goes back to
+   * unarmed for the session's next Stop. A wake that already fired stays fired: it joins
+   * the turn that is running.
+   */
+  private sessionActive(
+    ear: string,
+    sessionId: string,
+    source: "pressure" | "tool",
+  ): void {
+    const key = `${ear}\u0000${sessionId}`;
+    try {
+      const row = this.store.wakes.pendingStop(ear, sessionId);
+      if (row !== undefined && row.mark !== null) {
+        const handle = this.pendingArms.get(key);
+        if (handle !== undefined) {
+          this.timers.clearTimeout(handle);
+          this.pendingArms.delete(key);
+        }
+        this.store.wakes.dropPendingStop(ear, sessionId);
+        this.logger.log("info", "wake.after_turn_held", {
+          ear,
+          session: sessionId.slice(0, 8),
+          order: `activity (${source})`,
+        });
+      }
+      const armed = this.armedByStop.get(key);
+      if (armed === undefined) {
+        return;
+      }
+      this.armedByStop.delete(key);
+      const back = this.store.promises.unarmAfterTurn(
+        ear,
+        sessionId,
+        armed.schedules,
+        armed.stopAt,
+        AFTER_TURN_LIMITS.maxDeferrals,
+      );
+      if (back.schedules.length > 0) {
+        this.logger.log("info", "wake.after_turn_unarmed", {
+          ear,
+          session: sessionId.slice(0, 8),
+          source,
+          schedules: back.schedules.length,
+          promises: back.promises.length,
+        });
+        this.armWakes();
+      }
+    } catch (error) {
+      this.logger.log("error", "wake.after_turn_activity_failed", {
+        ear,
+        reason: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  /**
    * At start (#263 review): the Stops a previous daemon kept and never settled. Never
    * early, at worst late. Every kept Stop is discarded, whatever was left of its grace:
    * the daemon was down for part of that grace, so the pressure hook's continuation may
@@ -5001,8 +5095,16 @@ export class Daemon {
       });
       return "after-turn wakes not armed: the store refused";
     }
+    const key = `${ear}\u0000${sessionId}`;
     if (armed.schedules.length === 0) {
+      this.armedByStop.delete(key);
       return undefined;
+    }
+    this.armedByStop.set(key, { stopAt: now, schedules: armed.schedules });
+    while (this.armedByStop.size > 256) {
+      const oldest = this.armedByStop.keys().next().value;
+      if (oldest === undefined) break;
+      this.armedByStop.delete(oldest);
     }
     this.logger.log("info", "wake.after_turn_armed", {
       ear,
@@ -6943,6 +7045,16 @@ export class Daemon {
         expiresAt: request.expiresAt,
         thread: this.pullStamp(ear, owner),
         afterTurnMs: request.afterTurnMs,
+        // Its trigger's record of the ask (#263): the window the promise's wake reads.
+        prov: this.provenance(ear, owner, now, {
+          trigger:
+            request.afterTurnMs !== null
+              ? { after_turn_seconds: request.afterTurnMs / 1_000 }
+              : { at: iso(request.dueAt ?? now) },
+          validFrom: request.validFrom,
+          validUntil: request.validUntil,
+          assumed: [],
+        }),
       },
       {
         ear,
@@ -7090,6 +7202,11 @@ export class Daemon {
         }
       }
     }
+    const trigger =
+      promise.scheduleId === null
+        ? undefined
+        : this.store.wakes.schedule(promise.scheduleId);
+    const prov = trigger ? provenanceOf(trigger) : undefined;
     return renderPromiseWake(
       promise,
       this.store.promiseLetter(promise.letterId),
@@ -7098,6 +7215,13 @@ export class Daemon {
       wakes.map((wake) => wake.id),
       Math.max(...wakes.map((wake) => wake.deliveries)),
       viewer,
+      {
+        ...(prov?.validFrom !== undefined ? { validFrom: prov.validFrom } : {}),
+        ...(prov?.validUntil !== undefined
+          ? { validUntil: prov.validUntil }
+          : {}),
+      },
+      this.clock.now(),
     );
   }
 
