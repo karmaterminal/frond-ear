@@ -149,7 +149,7 @@ test('config: quotaAlert.deliver takes only "session", and is absent unless set'
 
 // ---- to an attached session --------------------------------------------------------------
 
-test("dry run: ok -> near -> exhausted -> ok tells the attached session exactly three quota events, and the room nothing", async () => {
+test("dry run: ok -> warn 90 -> exhausted -> ok tells the attached session exactly three quota events, and the room nothing", async () => {
   const api = new FakeUsage();
   const h = harness(config(on(seatDir())), {
     now: NOW,
@@ -162,7 +162,7 @@ test("dry run: ok -> near -> exhausted -> ok tells the attached session exactly 
     assert.equal(api.calls, 1);
     api.next = usage(90, 40);
     await poll(h, POLL);
-    await poll(h, FAST); // still near: said once
+    await poll(h, FAST); // still 90: said once
     api.next = usage(100, 100);
     await poll(h, FAST);
     api.next = usage(3, 0);
@@ -173,7 +173,7 @@ test("dry run: ok -> near -> exhausted -> ok tells the attached session exactly 
     assert.deepEqual(
       events.map((event) => event.content.split("\n\n")[1]),
       [
-        "scribe quota near: weekly 90%, 5h 40%; weekly resets 2026-12-08T03:00Z (read 03:08Z)",
+        "scribe quota warn 90%: weekly 90%, 5h 40%; weekly resets 2026-12-08T03:00Z (read 03:08Z)",
         "scribe quota exhausted: weekly 100%, 5h 100%; weekly resets 2026-12-08T03:00Z (read 03:12Z)",
         "scribe quota back: weekly 3%, 5h 0%; weekly resets 2026-12-08T03:00Z (read 03:14Z)",
       ],
@@ -182,7 +182,7 @@ test("dry run: ok -> near -> exhausted -> ok tells the attached session exactly 
     assert.deepEqual(
       events.map((event) => event.meta),
       [
-        { kind: "quota", ear: "scribe", level: "near" },
+        { kind: "quota", ear: "scribe", level: "warn", step: "90" },
         { kind: "quota", ear: "scribe", level: "exhausted" },
         { kind: "quota", ear: "scribe", level: "ok" },
       ],
@@ -263,7 +263,8 @@ test("unattached: a change is held, told once at attach, and not again after a r
     api.next = usage(90, 10);
     await poll(first, POLL);
     assert.deepEqual(quotaView(first).held, {
-      level: "near",
+      level: "warn",
+      step: 90,
       since: NOW + POLL,
     });
     api.next = usage(100, 100);
@@ -339,7 +340,7 @@ test("unattached: a held change the next reading makes untrue is dropped, never 
     await poll(h, 0);
     api.next = usage(90, 10);
     await poll(h, POLL);
-    assert.equal((quotaView(h).held as { level: string }).level, "near");
+    assert.equal((quotaView(h).held as { level: string }).level, "warn");
     api.next = usage(5, 0);
     await poll(h, FAST);
     assert.equal(Object.hasOwn(quotaView(h), "held"), false);
@@ -349,7 +350,7 @@ test("unattached: a held change the next reading makes untrue is dropped, never 
     assert.equal(
       quotaEvents(shim).length,
       0,
-      "the session was never told near, so ok is no change to it",
+      "the session was never told the warn, so ok is no change to it",
     );
   } finally {
     h.dispose();
@@ -512,7 +513,8 @@ test("control: with a session attached under a silence, the line goes to inbox a
     assert.equal(quotaEvents(shim).length, 0, "a silence holds it");
     assert.deepEqual(heldKinds(h), ["quota"]);
     assert.equal(Object.hasOwn(quotaView(h), "held"), false);
-    assert.equal(quotaView(h).lastPostedLevel, "near");
+    assert.equal(quotaView(h).lastPostedLevel, "warn");
+    assert.equal(quotaView(h).lastPostedStep, 90);
   } finally {
     h.dispose();
   }
@@ -697,7 +699,7 @@ test("control: a daemon with Discord and no deliver posts to the room exactly as
         {
           chatId: CHANNEL,
           content:
-            "scribe quota near: weekly 90%, 5h 40%; weekly resets 2026-12-08T03:00Z (read 03:08Z)",
+            "scribe quota warn 90%: weekly 90%, 5h 40%; weekly resets 2026-12-08T03:00Z (read 03:08Z)",
         },
         {
           chatId: CHANNEL,

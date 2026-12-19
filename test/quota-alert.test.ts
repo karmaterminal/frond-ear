@@ -198,7 +198,7 @@ test("config: quotaAlert refuses a bad dir, a bad or unserved chat, unknown keys
 
 // ---- posting -----------------------------------------------------------------------------
 
-test("ok -> near -> exhausted -> ok posts exactly three lines, to the configured chat", async () => {
+test("ok -> warn 90 -> exhausted -> ok posts exactly three lines, to the configured chat", async () => {
   const api = new FakeUsage();
   const h = harness(config(on(seatDir())), {
     now: NOW,
@@ -220,7 +220,7 @@ test("ok -> near -> exhausted -> ok posts exactly three lines, to the configured
       {
         chatId: CHANNEL,
         content:
-          "scribe quota near: weekly 90%, 5h 40%; weekly resets 2026-12-08T03:00Z (read 03:08Z)",
+          "scribe quota warn 90%: weekly 90%, 5h 40%; weekly resets 2026-12-08T03:00Z (read 03:08Z)",
       },
       {
         chatId: CHANNEL,
@@ -428,6 +428,7 @@ test("a disabled or absent quotaAlert never reads; enabling and disabling take e
       level: null,
       lastReadAt: null,
       lastPostedLevel: null,
+      lastPostedStep: null,
       lastPostedAt: null,
     });
     h.daemon.reloadConfig(config(on(dir)));
@@ -513,6 +514,7 @@ test("ear_status shows quotaAlert; the token is only in the request, never in a 
       level: "unknown",
       lastReadAt: NOW + 3 * POLL + FAST,
       lastPostedLevel: "unknown",
+      lastPostedStep: null,
       lastPostedAt: NOW + 3 * POLL + FAST,
       problem: "HTTP 503",
     });

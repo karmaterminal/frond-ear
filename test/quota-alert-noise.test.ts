@@ -325,7 +325,7 @@ test("mentions come only from config, for their own level, and are the only user
     api.next = 500;
     for (let n = 0; n < 3; n += 1) await poll(h, POLL);
     assert.deepEqual(posts(h), [
-      `<@${PRINCIPAL}> scribe quota near: weekly 90%, 5h 40%; weekly resets 2026-12-08T03:00Z (read 03:08Z)`,
+      `<@${PRINCIPAL}> scribe quota warn 90%: weekly 90%, 5h 40%; weekly resets 2026-12-08T03:00Z (read 03:08Z)`,
       `<@${PEER_BOT}> <@${OTHER_BOT}> scribe quota exhausted: weekly 100%, 5h 100%; weekly resets 2026-12-08T03:00Z (read 03:10Z)`,
       "scribe quota back: weekly 3%, 5h 0%; weekly resets 2026-12-08T03:00Z (read 03:12Z)",
       "scribe quota can't be read: HTTP 500; 3 reads in a row since ok (read 03:42Z)",
@@ -357,7 +357,7 @@ test("no mentions configured: every line is byte-identical to before, and pings 
       await poll(h, FAST);
       // The lines the existing suite pins for this sequence (quota-alert.test.ts).
       assert.deepEqual(posts(h), [
-        "scribe quota near: weekly 90%, 5h 40%; weekly resets 2026-12-08T03:00Z (read 03:08Z)",
+        "scribe quota warn 90%: weekly 90%, 5h 40%; weekly resets 2026-12-08T03:00Z (read 03:08Z)",
         "scribe quota exhausted: weekly 100%, 5h 100%; weekly resets 2026-12-08T03:00Z (read 03:10Z)",
         "scribe quota back: weekly 3%, 5h 0%; weekly resets 2026-12-08T03:00Z (read 03:12Z)",
       ]);

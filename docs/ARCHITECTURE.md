@@ -303,11 +303,14 @@ session, because a push there starts a turn (`pressure.warnings: "none"`).
   daemon's, because an exhausted seat takes no turn to run a hook. `QuotaAlert`
   (`src/quota-alert.ts`) reads the seat's usage with the same `readQuota`, every 10 minutes (2
   while `near` or `exhausted`, one read in flight per ear), and posts one line to the configured
-  channel on a change to `near`, `exhausted`, back, or after 3 unknown reads that follow a known
-  level. It posts through the daemon's reply path (egress gate, send ledger), and keeps what the
+  channel on a change to `exhausted`, back, or after 3 unknown reads that follow a known
+  level. Below exhausted it posts a `warn` line each time the highest step of `warnPercents`
+  (default 85, 90, 95) reached by either window rises; `warnPercents: []` posts one `near` line
+  at 85 instead. The steps live in this module alone: `quota.ts`'s levels are unchanged, and the
+  step last posted is kept as `lastPostedStep` beside `lastPostedLevel`. It posts through the daemon's reply path (egress gate, send ledger), and keeps what the
   room last heard in `runtime_state`, so a restart doesn't repeat it (runbook, "Quota alerts to
   the room"). Optionally it makes noise: configured user ids are put in front of `near` and
-  `exhausted` lines and are the only users `allowed_mentions` lets ping (the reply's
+  `exhausted` lines (a warn line takes the `near` ids, its highest step the `exhausted` ids) and are the only users `allowed_mentions` lets ping (the reply's
   `RoomOutput.allowedUsers`, bound to its permit); `exhausted` is repeated every
   `repeatExhaustedMinutes`, at most 24 times an episode; and with `webhookUrlFile` the line goes
   by a Discord webhook (`src/quota-webhook.ts`, through the same egress gate) with the bot's send

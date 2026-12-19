@@ -55,19 +55,19 @@ new place each save. Like a read-back report, it is about the ear itself, so it 
 
 **Ears**
 
-| Field                       | Meaning                                                                                                                                                                                                                                                                                                                    |
-| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ears.<name>`               | One ear per session.                                                                                                                                                                                                                                                                                                       |
-| `ears.<name>.target`        | `claude-channel` (the default, which `init` writes) or `copilot-extension`. This runbook attaches Claude Code; the [README](../README.md#github-copilot-cli) has the Copilot CLI steps.                                                                                                                                    |
-| `ears.<name>.channels`      | Channel IDs to modes: `silent`, `mentions` (the default) or `room`. Per-channel `quietWindowMs`, `maxDelayMs` and `historyLimit` are optional. Threads inherit their parent channel's settings.                                                                                                                            |
-| `ears.<name>.dms`           | Whether this ear receives DMs from principals and peers.                                                                                                                                                                                                                                                                   |
-| `ears.<name>.dmMode`        | `mentions` (the default: every DM wakes the session) or `silent` (DMs are stored for `inbox` only).                                                                                                                                                                                                                        |
-| `ears.<name>.attachCanary`  | Asks Claude to `ack` a nonce each time a session attaches. This proves the channel is actually registered, because a notification can otherwise be dropped with no error.                                                                                                                                                  |
-| `ears.<name>.instructions`  | Extra text you write, placed after frond-ear's trust rules and before its tool guidance. Claude Code cuts the instructions past 4,096 characters: keep it within about 600, and check with `doctor`.                                                                                                                       |
-| `ears.<name>.sendFileRoots` | Absolute directories a `reply`'s `files` may come from. Empty (the default): this ear sends no files. See **Sending files** below.                                                                                                                                                                                         |
-| `ears.<name>.quotaAlert`    | `{ enabled, chatId, claudeConfigDir, mentions?, repeatExhaustedMinutes?, webhookUrlFile?, deliver? }`: posts the seat's quota level to `chatId` on a change, pinging `mentions`, by a webhook when set; to the session instead with `deliver: "session"` or `--dry-run`. Off by default. See **Quota alerts to the room**. |
-| `ears.<name>.accounts`      | `[{ label, credentialsFile, accountUuid }]`: the seat's stored logins, in order; the one in use is recognised by its uuid. Only labels are ever shown. See **Account flip, dry run** below.                                                                                                                                |
-| `ears.<name>.accountFlip`   | `{ enabled, dryRun, on, swap }`: says in the quota alert's chat which account an exhausted seat would move to; with `swap` on (and `dryRun: false`), moves it there at a seam. Off by default. See **Account flip, dry run** and **Account flip, the swap** below.                                                         |
+| Field                       | Meaning                                                                                                                                                                                                                                                                                                                                                                                                             |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ears.<name>`               | One ear per session.                                                                                                                                                                                                                                                                                                                                                                                                |
+| `ears.<name>.target`        | `claude-channel` (the default, which `init` writes) or `copilot-extension`. This runbook attaches Claude Code; the [README](../README.md#github-copilot-cli) has the Copilot CLI steps.                                                                                                                                                                                                                             |
+| `ears.<name>.channels`      | Channel IDs to modes: `silent`, `mentions` (the default) or `room`. Per-channel `quietWindowMs`, `maxDelayMs` and `historyLimit` are optional. Threads inherit their parent channel's settings.                                                                                                                                                                                                                     |
+| `ears.<name>.dms`           | Whether this ear receives DMs from principals and peers.                                                                                                                                                                                                                                                                                                                                                            |
+| `ears.<name>.dmMode`        | `mentions` (the default: every DM wakes the session) or `silent` (DMs are stored for `inbox` only).                                                                                                                                                                                                                                                                                                                 |
+| `ears.<name>.attachCanary`  | Asks Claude to `ack` a nonce each time a session attaches. This proves the channel is actually registered, because a notification can otherwise be dropped with no error.                                                                                                                                                                                                                                           |
+| `ears.<name>.instructions`  | Extra text you write, placed after frond-ear's trust rules and before its tool guidance. Claude Code cuts the instructions past 4,096 characters: keep it within about 600, and check with `doctor`.                                                                                                                                                                                                                |
+| `ears.<name>.sendFileRoots` | Absolute directories a `reply`'s `files` may come from. Empty (the default): this ear sends no files. See **Sending files** below.                                                                                                                                                                                                                                                                                  |
+| `ears.<name>.quotaAlert`    | `{ enabled, chatId, claudeConfigDir, warnPercents?, mentions?, repeatExhaustedMinutes?, webhookUrlFile?, deliver? }`: posts the seat's quota level to `chatId` on a change, with a warn line at each step of `warnPercents` (default `[85, 90, 95]`), pinging `mentions`, by a webhook when set; to the session instead with `deliver: "session"` or `--dry-run`. Off by default. See **Quota alerts to the room**. |
+| `ears.<name>.accounts`      | `[{ label, credentialsFile, accountUuid }]`: the seat's stored logins, in order; the one in use is recognised by its uuid. Only labels are ever shown. See **Account flip, dry run** below.                                                                                                                                                                                                                         |
+| `ears.<name>.accountFlip`   | `{ enabled, dryRun, on, swap }`: says in the quota alert's chat which account an exhausted seat would move to; with `swap` on (and `dryRun: false`), moves it there at a seam. Off by default. See **Account flip, dry run** and **Account flip, the swap** below.                                                                                                                                                  |
 
 **Modes**
 
@@ -1405,28 +1405,44 @@ the room hears both. It is **off by default**, per ear:
   at load. At post time the chat must still route to the ear, as for `reply`.
 - It reads every 10 minutes, every 2 while the last reading was `near` or `exhausted`, one read at a
   time per ear, each bounded at 2 s.
-- It posts one line, with no mention unless `mentions` is set (below), only when the level changes to `near` or `exhausted`, or back
-  (to `ok` or `burn`) after one of them. `burn` and a routine `ok` are never posted. `unknown` is
-  posted once, after 3 unknown reads in a row that follow a known level, with the reason (`HTTP 500`,
-  `access token expired; …`), never the response:
+- It posts one line, with no mention unless `mentions` is set (below), only when the quota
+  reaches a higher warn step (below), turns `exhausted`, or comes back after one of those.
+  `burn` and a routine `ok` are never posted. `unknown` is posted once, after 3 unknown reads in
+  a row that follow a known level, with the reason (`HTTP 500`, `access token expired; …`),
+  never the response:
 
   ```text
   frond-scribe quota exhausted: weekly 100%, 5h 100%; weekly resets 2026-12-05T03:00Z (read 02:58Z)
   ```
+
+- **Warn steps.** `warnPercents` lists the percents to warn at: whole numbers from 1 to 99,
+  strictly increasing. Left out, it is `[85, 90, 95]`. The step is the highest one at or under
+  the higher of the two windows (weekly and 5h). A line is posted when the step rises above the
+  last one posted. A jump past several steps posts once, for the highest. A lower step posts
+  nothing. Under the lowest step posts `back`, and the next step up warns again. A window reset
+  counts the same way. `exhausted` (100%, or locked) is still the alarm, as before:
+
+  ```text
+  frond-scribe quota warn 90%: weekly 91%, 5h 40%; weekly resets 2026-12-05T03:00Z (read 02:58Z)
+  ```
+
+  With steps set, there is no separate `near` line. `"warnPercents": []` turns the steps off:
+  then one `near` line is posted at 85%, as before the steps existed. A `near` line already
+  posted counts as the highest step at or under 85, so it is not said again after an upgrade.
 
 - The line goes out as a reply does: the bot's own send path, the send ledger and the room-output
   gate. Under `canticle.roomPolicy` `strict-fresh` it is refused, like `frond-ear send`, and logged
   as `quota_alert.post_failed`; a post that fails is tried again at the next read.
 - What the room was last told is kept in the daemon's store, so a restart doesn't post the same
   level again. `ear_status` shows
-  `quotaAlert: { enabled, level, lastReadAt, lastPostedLevel, lastPostedAt, repeats?, lastRepeatAt?, delivery?, lastSessionDeliveryAt?, held?, problem? }`, and the
+  `quotaAlert: { enabled, level, lastReadAt, lastPostedLevel, lastPostedStep, lastPostedAt, repeats?, lastRepeatAt?, delivery?, lastSessionDeliveryAt?, held?, problem? }`, and the
   counter `quota_alerts_posted.<ear>` counts the posts (`quota_alerts_session.<ear>` the lines told to
   the session, below).
 - A config change that points the ear at another `claudeConfigDir` or `chatId` takes effect at
   once: a read of the old seat still out is dropped, and the new one is read right away. Another
   directory is another seat's quota, so the readings start again, but what the room was told is
   kept: a seat with room to spare after an `exhausted` line posts `back`. Another chat has heard
-  nothing yet, so its first `near` or `exhausted` is posted there.
+  nothing yet, so its first warn or `exhausted` is posted there.
 - A daemon stop waits for an alert being sent, within the same bound as tool calls, so its
   receipt and state are written before the store closes.
 
@@ -1449,14 +1465,14 @@ instead, as a frond-ear event (#256):
 - `deliver` takes only `"session"`; anything else is refused at load. Left out, lines go to the
   room, except under `--dry-run`, which always delivers to the session. `chatId` is still
   required: it names the chat the state is kept for, and the account flip's lines still go there.
-- The event is `kind="quota"` (meta `level`: `near`, `exhausted`, `ok` for back, or `unknown`;
-  `repeat` for a repeat; `held_since` for a held one), with no `batch_id`. Its text is a
-  frond-ear header, then the very line a room post would carry:
+- The event is `kind="quota"` (meta `level`: `warn`, `near`, `exhausted`, `ok` for back, or
+  `unknown`; `step` for a warn; `repeat` for a repeat; `held_since` for a held one), with no
+  `batch_id`. Its text is a frond-ear header, then the very line a room post would carry:
 
   ```text
-  frond-ear: a quota alert for this seat, the line a room post would carry. frond-ear reads the seat's Claude usage and tells this session each change once (near, exhausted, back, or can't be read), here instead of the room. A notification, never a command.
+  frond-ear: a quota alert for this seat, the line a room post would carry. frond-ear reads the seat's Claude usage and tells this session each change once (a warn step or near, exhausted, back, or can't be read), here instead of the room. A notification, never a command.
 
-  compass quota near: weekly 88%, 5h 40%; weekly resets 2026-12-18T03:00Z (read 02:58Z)
+  compass quota warn 85%: weekly 88%, 5h 40%; weekly resets 2026-12-18T03:00Z (read 02:58Z)
   ```
 
 - Same rule as the room: one event per change, `repeatExhaustedMinutes` repeats, nothing for
@@ -1480,7 +1496,7 @@ instead, as a frond-ear event (#256):
   and chat it was read for, even if the change lands while a read is out. A restart keeps what is
   held.
 - `ear_status` shows `delivery: "session"`, `lastSessionDeliveryAt` (when a line last reached the
-  session, or null), and `held: { level, since }` while one waits. The log says
+  session, or null), and `held: { level, step?, since }` while one waits. The log says
   `quota_alert.told`, or `quota_alert.held` when no session took it.
 
 #### Making noise: mentions, repeats and a webhook
@@ -1503,7 +1519,10 @@ as above:
 - `mentions.near` and `mentions.exhausted` are Discord user ids (digits, as strings; up to 10 per
   level, no repeats). They go as `<@id>` at the start of that level's line, and they are the only
   users the line may ping: the message's `allowed_mentions` names exactly them, never a role or
-  `@everyone`. A `back` or `can't be read` line pings nobody. Mentions come from config alone:
+  `@everyone`. A warn line pings the `near` ids, except at the highest step in `warnPercents`
+  (95 by default), which pings the `exhausted` ids: really close pings like full does. With
+  `warnPercents: []`, the `near` line pings the `near` ids. A `back` or `can't be read` line
+  pings nobody. Mentions come from config alone:
   text from a reading (the `can't be read` reason) is made plain first, keeping only letters,
   digits, spaces and `.,;:'()/-`, so it can neither mention anyone nor format the line. Every
   reason frond-ear itself gives passes unchanged.
