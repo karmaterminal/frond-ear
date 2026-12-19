@@ -527,7 +527,7 @@ export function parsePromise(
     args.after_turn_seconds !== undefined && args.after_turn_seconds !== null;
   if (hasAfter && (hasAt || hasIn)) {
     throw new Error(
-      "after_turn_seconds is its own trigger, counted from when this turn ends: a promise takes exactly one of at, in_seconds or after_turn_seconds",
+      "after_turn_seconds is its own trigger, counted from the turn's end as frond-ear observes it: a promise takes exactly one of at, in_seconds or after_turn_seconds",
     );
   }
   if (!hasAfter && hasAt === hasIn) {

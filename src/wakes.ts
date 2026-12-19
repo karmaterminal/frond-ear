@@ -304,7 +304,7 @@ export function parseSchedule(
   ) {
     if (hasAt || hasEvery || hasIn) {
       throw new Error(
-        "after_turn_seconds is its own trigger, counted from when this turn ends: it takes no at, in_seconds or every",
+        "after_turn_seconds is its own trigger, counted from the turn's end as frond-ear observes it: it takes no at, in_seconds or every",
       );
     }
     const afterTurnMs = parseAfterTurn(args.after_turn_seconds);

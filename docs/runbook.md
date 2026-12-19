@@ -1139,9 +1139,23 @@ trims.
 
 **After this turn (`after_turn_seconds`, #263).** A time counted from when the tool is called
 lands mid-turn or overshoots, because the turn's length isn't known yet. `after_turn_seconds: N`
-(whole seconds, 0 to 604800) on `schedule` or `promise` counts from the end of the turn instead.
-`0` means the moment the turn ends ("remind me as soon as I let go"); the 60 s floor is
-`in_seconds`' alone. It refuses `at`, `in_seconds` and `every` beside it.
+(whole seconds, 0 to 604800) on `schedule` or `promise` counts from the turn's end, as
+frond-ear observes it, instead. `0` means that moment ("remind me as soon as I let go"); the 60 s
+floor is `in_seconds`' alone. It refuses `at`, `in_seconds` and `every` beside it.
+
+**The anchor, exactly:** N seconds after the last `Stop` frond-ear observed for this session
+that wasn't followed by that session's activity within the grace. It is **best-effort against
+`Stop` hooks frond-ear can't see**. What frond-ear guarantees: a wake is never armed by a `Stop`
+frond-ear knows was continued (its own pressure hook's block, or the session's observed
+activity), and across a daemon restart it is late rather than early.
+
+**Known limitation (a false `Stop`).** A foreign `Stop`-blocking hook (another plugin's) continues
+the turn, and the session shows no activity frond-ear observes within the grace: that `Stop`
+starts the after-turn timer early, though the turn hasn't ended. An offset-0 wake then lands
+mid-turn, and a later one counts from that false `Stop`. This is a gap, not intended behaviour.
+How such a delivery is presented is the ordinary one for any wake that comes due during an
+active turn: a normal notification in the current turn (figs: _"it should collapse if your in a
+timed delivery, messaging you in current turn"_).
 
 - The wake is stored **unarmed**, with no due time. The seat's `Stop` hook
   (`compact-seam --hook`, as for elective compaction) reports the turn's end; the first such
@@ -1161,7 +1175,7 @@ lands mid-turn or overshoots, because the turn's length isn't known yet. `after_
   continuation heard after the grace changes nothing: that `Stop` has already armed what it
   armed. So does one that never reaches the daemon (no daemon, the hook's report timing out).
   Logged as `wake.after_turn_held`. A continuation reported before its seam report and left
-  unmatched can make the next `Stop` inside its grace count as continued: late, never early.
+  unmatched can make the next `Stop` inside its grace count as continued: late, not early.
 - **Another plugin's continuation: the session's activity.** Another `Stop` hook can continue
   the turn without frond-ear's pressure hook knowing (ralph-loop's loop, security-guidance's
   blocking fallback). The daemon then learns it from the session's activity after the `Stop`
@@ -1178,13 +1192,14 @@ lands mid-turn or overshoots, because the turn's length isn't known yet. `after_
   seat without the pressure hook on `PostToolUse`, or an offset-0 wake that fired at the grace
   end before the continued turn's first tool use, can still be early; and what the latest
   `Stop` armed is kept in memory, so a daemon restart between that `Stop` and the activity
-  forgets it.: never early, at worst late.** A `Stop` waiting out its grace, and a
+  forgets it.
+- **Across a restart: late rather than early.** A `Stop` waiting out its grace, and a
   continuation that came before its seam report, are written to the store (`pending_stops`) the
   moment they arrive; a continuation that drops a kept `Stop` deletes it in the same write. A
   graceful shutdown arms nothing: kept `Stop`s stay kept. At start the daemon **discards every
   kept `Stop`**, whatever was left of its grace: the daemon was down for part of that grace, so
   the pressure hook's continuation may have been sent into the gap and lost, and whether the turn
-  ended is unknown. **A restart during a grace defers arming to the session's next `Stop`\*\*; the
+  ended is unknown. **A restart during a grace defers arming to the session's next `Stop`**; the
   wakes stay unarmed until then, or end `expired-unarmed` at 6 h. Logged as
   `wake.after_turn_stop_discarded` (warn, `reason` `restart-in-grace` or
   `grace-expired-while-down`). A continuation still within its grace is kept across the restart,

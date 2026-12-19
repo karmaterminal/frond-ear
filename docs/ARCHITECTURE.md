@@ -222,8 +222,12 @@ A session can ask for its own compaction with `request_compaction`, and direct i
 - On pushed targets, while its setter holds the ear, an owed wake is pushed again after an hour,
   then after twice as long each time, up to a day (`repushAt`, `src/wakes.ts:41-47`, `236-245`).
   Codex gets no wake push or re-push; `schedules` with `owed: true` reads what remains owed.
-- **After this turn (#263).** `after_turn_seconds` on `schedule` and `promise` stores the wake
-  unarmed (`after_turn_ms`, `armed_at` on `schedules` and `promises`). The holder's own `Stop`
+- **After this turn (#263).** The anchor: N seconds after the last `Stop` frond-ear observed for
+  the session that wasn't followed by that session's activity within the grace; best-effort
+  against `Stop` hooks frond-ear can't see. Known limitation: a foreign blocking hook with no
+  observed activity in the grace starts the timer early (a false `Stop`), so an offset-0 wake can
+  land mid-turn; a gap, not intended. `after_turn_seconds`
+  on `schedule` and `promise` stores the wake unarmed (`after_turn_ms`, `armed_at` on `schedules` and `promises`). The holder's own `Stop`
   report (`compact_seam`) arms it, due at the report's time plus N
   (`PromiseStore.armAfterTurn`, one transaction), whether or not compaction is enabled. Another
   session's report or a compaction never arms it. Unarmed after 6 h (`AFTER_TURN_LIMITS`), it
@@ -235,7 +239,8 @@ A session can ask for its own compaction with `request_compaction`, and direct i
   setter is the authority: its `Stop` arms its wakes before its shim re-attaches. Kept `Stop`s
   and early continuations are durable (`pending_stops`); shutdown arms none, and start discards
   every kept `Stop` (`resumePendingStops`): a restart during a grace defers arming to the
-  session's next `Stop`. Never early, at worst late. Another plugin's continuation shows as the
+  session's next `Stop`. Never armed by a `Stop` frond-ear knows was continued; late rather than
+  early across restarts. Another plugin's continuation shows as the
   session's activity before any `UserPromptSubmit` (a `PostToolUse` pressure report, a shim tool
   call; `sessionActive`): a waiting `Stop` is dropped and what the latest `Stop` armed and
   hasn't fired goes back to unarmed (`unarmAfterTurn`, at most `maxDeferrals` times per wake).

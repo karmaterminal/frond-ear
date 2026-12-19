@@ -4859,7 +4859,7 @@ export class Daemon {
    * continuation already heard within the grace drops this Stop at once, and one heard
    * during the grace drops it then (`stopContinued`). A continued turn's own later Stop
    * (stop_hook_active) is never continued again, and arms. Both are kept durably
-   * (`pending_stops`) the moment they arrive, so a restart never arms early: see
+   * (`pending_stops`) the moment they arrive, so a restart arms late, not early: see
    * `resumePendingStops`. Returns the hook's text.
    */
   private stopArms(ear: string, sessionId: string): string | undefined {
@@ -5021,8 +5021,8 @@ export class Daemon {
   }
 
   /**
-   * At start (#263 review): the Stops a previous daemon kept and never settled. Never
-   * early, at worst late. Every kept Stop is discarded, whatever was left of its grace:
+   * At start (#263 review): the Stops a previous daemon kept and never settled. Across a
+   * restart, late rather than early. Every kept Stop is discarded, whatever was left of its grace:
    * the daemon was down for part of that grace, so the pressure hook's continuation may
    * have been sent into the gap and lost, and whether the turn ended is unknown. Its wakes
    * stay unarmed for the session's next Stop (or expired-unarmed at 6 h), and the log says
@@ -6693,7 +6693,7 @@ export class Daemon {
   /** What an after-turn wake waits for (#263), as the tool's result says it. */
   private afterTurnText(ear: string, afterTurnMs: number, now: number): string {
     const lastStop = this.lastStopAt.get(ear);
-    return `unarmed: due ${afterTurnMs / 1_000} s after this session's next Stop report (the seat's Stop hook running frond-ear compact-seam --hook, which reports when this turn ends). A compaction doesn't arm it, and another session's Stop never does. If no Stop of this session arms it by ${iso(armDeadline(now))} (${AFTER_TURN_LIMITS.armWindowMs / 3_600_000} h), it ends expired-unarmed with a receipt and never fires${lastStop === undefined ? `. frond-ear has heard no Stop report on ear ${ear} since the daemon started: check the seat's Stop hook runs compact-seam` : ""}`;
+    return `unarmed: due ${afterTurnMs / 1_000} s after this session's next Stop report (the seat's Stop hook running frond-ear compact-seam --hook) not followed by this session's activity within the grace; best-effort against Stop hooks frond-ear can't see. A compaction doesn't arm it, and another session's Stop never does. If no Stop of this session arms it by ${iso(armDeadline(now))} (${AFTER_TURN_LIMITS.armWindowMs / 3_600_000} h), it ends expired-unarmed with a receipt and never fires${lastStop === undefined ? `. frond-ear has heard no Stop report on ear ${ear} since the daemon started: check the seat's Stop hook runs compact-seam` : ""}`;
   }
 
   private scheduleTool(client: Client, args: Record<string, unknown>): string {
