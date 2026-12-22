@@ -99,6 +99,18 @@ test("elective prose: the instructions say a turn you choose is provisional and 
   }
 });
 
+test("elective prose: a push ear's instructions say a named next step isn't armed by naming it, before any seat text; a pull ear's don't", () => {
+  const push = channelInstructions(testConfig(), "scribe");
+  const at = push.indexOf("Naming a next step doesn't arm it");
+  assert.ok(at >= 0, push);
+  assert.ok(
+    at < push.indexOf("Each event's attributes"),
+    "in the first paragraph",
+  );
+  const pull = channelInstructions(codexConfig(), "scribe");
+  assert.doesNotMatch(pull, /doesn't arm it/u);
+});
+
 test('elective prose: no elective description, on any target, says "you must" or "when work remains"', () => {
   for (const target of TARGETS) {
     for (const name of ELECTIVE) {
