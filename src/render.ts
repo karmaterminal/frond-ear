@@ -296,13 +296,16 @@ const PEOPLE_ROOM = 400;
 
 /**
  * The offer to choose a later turn (#237), in the first paragraph so a long seat text can't
- * push it out: provisional, revisable, and a quiet stop is fine. The push line names no
- * tool (tool guidance comes after the seat text) and is short because the worst case sits
- * just under the instructions budget. A pull target's session is never started by a wake,
- * so it is told a note waits until it next checks.
+ * push it out: provisional, revisable, and a quiet stop is fine. The push line also says a
+ * next step named in a reply isn't armed by being named (figs, 2026-12-22: seats ended turns
+ * on "next I'll…" and nothing woke them). It names no tool (tool guidance comes after the
+ * seat text) and is short because the worst case sits just under the instructions budget
+ * (it took the place of "Work can outlast an answer" to stay within it).
+ * A pull target's session is never started by a wake, so it is told a note waits until it
+ * next checks.
  */
 const PUSH_ELECTIVE =
-  "Work can outlast an answer: a next turn you choose is provisional and revisable; a quiet stop is fine.";
+  "Naming a next step doesn't arm it; a turn you choose is provisional and revisable; a quiet stop is fine.";
 const PULL_ELECTIVE =
   "You can leave yourself notes for later too: ending a reply need not end your work. Nothing here starts a turn, so a note waits until you next check schedules; it is provisional, yours to revise or drop, and a quiet stop is fine too.";
 
