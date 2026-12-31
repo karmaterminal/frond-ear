@@ -361,8 +361,8 @@ session, because a push there starts a turn (`pressure.warnings: "none"`).
   The webhook's write goes through `RoomPermit.deliver`, so its egress row is `sent` (with the
   message id), `error` (stopped by a check, or a 4xx/5xx), or `unconfirmed` (handed to fetch,
   no answer), like the bot's own unanswered writes. One of those ends as unconfirmed after 20 s
-  without a full answer (2 minutes with files; `src/rest.ts`), so the session can read the room and
-  retry. Under a dry-run daemon, or with
+  without a full answer, or after 45 s in all with the waits a rate limit asks for (with files: 2 and
+  4 minutes; `src/rest.ts`), so the session can read the room and retry. Under a dry-run daemon, or with
   `deliver: "session"` (#256), the same line goes instead to the ear's attached session as a
   `kind="quota"` notice (`tell`, through the daemon's `notify`/`pushNotice`, so a session's
   silence or a pull target keeps it for `inbox`). With no session attached `tell` returns false
