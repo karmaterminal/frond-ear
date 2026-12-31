@@ -421,7 +421,7 @@ the daemon the way `status` does: `FROND_EAR_SOCKET` (default
 only to chats an ear serves, and splits text longer than 2000 characters into several messages. A
 script is never the ear's session, so a send marks nothing seen. It exits 0 once Discord has
 confirmed every message; 1 when the daemon refused the send, Discord failed it or never confirmed
-it, or the daemon could not be reached or gave no answer within 30 seconds; and 2 for bad usage.
+it, or the daemon could not be reached or gave no answer within 50 seconds; and 2 for bad usage.
 The reason goes to stderr, and for a long text it names the parts already sent. After an
 unconfirmed send or a timeout the message may still post. Retrying the identical text within 5
 minutes of the first try at the unconfirmed message cannot post anything twice: the daemon skips
