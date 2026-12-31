@@ -111,12 +111,22 @@ function encodeEmoji(emoji: string): string {
   return encodeURIComponent(emoji.replace(/^<a?:/u, "").replace(/>$/u, ""));
 }
 
+/**
+ * How long one request may go unanswered. Without it Node's fetch waits five minutes for the
+ * response headers alone, so whoever called `reply` can't even begin to check the room.
+ */
+const REQUEST_TIMEOUT_MS = 20_000;
+/** An upload takes as long as its files do. */
+const UPLOAD_TIMEOUT_MS = 2 * 60 * 1_000;
+
 export interface HttpRestOptions {
   token: string;
   apiBase: string;
   fetch?: typeof globalThis.fetch;
   sleep?: (ms: number) => Promise<void>;
   maxRetries?: number;
+  /** For one try of a request without files, its answer's body included (default 20 s). */
+  timeoutMs?: number;
 }
 
 export class HttpDiscordRest implements DiscordRest {
@@ -140,6 +150,12 @@ export class HttpDiscordRest implements DiscordRest {
     for (let attempt = 0; ; attempt += 1) {
       const init: RequestInit = {
         method,
+        // A fresh one per attempt: a rate limit's wait is not the request's.
+        signal: AbortSignal.timeout(
+          form
+            ? UPLOAD_TIMEOUT_MS
+            : (this.options.timeoutMs ?? REQUEST_TIMEOUT_MS),
+        ),
         headers: {
           Authorization: `Bot ${this.options.token}`,
           "User-Agent":

@@ -739,6 +739,30 @@ test("unconfirmed, through the real shim and `frond-ear send` on a real socket: 
   }
 });
 
+test("unconfirmed, and the room can't be read either: the read is an error and not an empty room, and the identical retry still leaves one message", async () => {
+  const h = harness(testConfig());
+  try {
+    const shim = h.attach("scribe", { sessionId: SESSION });
+    const nonces = losingAnswers(h, { "seat down": 1 });
+    const args = { chat_id: CHANNEL, text: "seat down" };
+    assert.equal((await h.call(shim, "reply", args)).ok, false);
+
+    h.rest.fetchMessages = async () => {
+      throw new TypeError("fetch failed");
+    };
+    const read = await h.call(shim, "fetch_messages", { chat_id: CHANNEL });
+    assert.equal(read.ok, false);
+    assert.match(read.text, /fetch failed/u);
+
+    const retry = await h.call(shim, "reply", args);
+    assert.equal(retry.ok, true, retry.text);
+    assert.equal(nonces[1], nonces[0]);
+    assert.equal(writes(h).length, 1);
+  } finally {
+    h.dispose();
+  }
+});
+
 test("unconfirmed: a retry whose answer is lost too stays tied to the same nonce; when a later retry confirms it, every row waiting on it is reconciled, and the post stays the first row's", async () => {
   const h = harness(testConfig());
   try {
