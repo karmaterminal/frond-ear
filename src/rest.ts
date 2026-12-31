@@ -181,9 +181,15 @@ export class HttpDiscordRest implements DiscordRest {
         init.body = JSON.stringify(body);
       }
       const left = ends - performance.now();
-      if (limited && left <= 0) {
-        // The wait ran over (a busy or sleeping host): no try begins after the end.
-        throw limited;
+      if (left <= 0) {
+        // A busy or sleeping host: no try begins after the end, the first one included.
+        throw (
+          limited ??
+          new DOMException(
+            `Discord ${method} ${path.split("?")[0]}: out of time before it was sent`,
+            "TimeoutError",
+          )
+        );
       }
       init.signal = AbortSignal.timeout(
         Math.max(1, Math.ceil(Math.min(oneTry, left))),

@@ -349,6 +349,22 @@ test("a wait that fitted but woke too late: no try begins after the request's en
   assert.equal(requests.length, 1);
 });
 
+test("a request whose time is over before its first try is never sent", async () => {
+  const { fetch, requests } = fakeFetch([{ status: 200, body: { id: "1" } }]);
+  const rest = new HttpDiscordRest({
+    token: "fixture-token",
+    apiBase: "https://discord.example",
+    fetch,
+    totalMs: 0,
+  });
+  await assert.rejects(rest.sendMessage(CHANNEL, "hi"), (error: unknown) => {
+    assert.equal((error as Error).name, "TimeoutError");
+    assert.equal(definitive(error), false);
+    return true;
+  });
+  assert.equal(requests.length, 0);
+});
+
 test("all tries of a request together end at its whole time", async () => {
   let asked = 0;
   const server = createServer((request, response) => {
