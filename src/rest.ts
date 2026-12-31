@@ -161,13 +161,10 @@ export class HttpDiscordRest implements DiscordRest {
     const ends =
       performance.now() +
       (form ? UPLOAD_TOTAL_MS : (this.options.totalMs ?? REQUEST_TOTAL_MS));
+    let limited: RestError | undefined;
     for (let attempt = 0; ; attempt += 1) {
       const init: RequestInit = {
         method,
-        // A fresh one per attempt, and none past the end of the whole request.
-        signal: AbortSignal.timeout(
-          Math.max(1, Math.min(oneTry, Math.ceil(ends - performance.now()))),
-        ),
         headers: {
           Authorization: `Bot ${this.options.token}`,
           "User-Agent":
@@ -183,6 +180,14 @@ export class HttpDiscordRest implements DiscordRest {
       } else if (body !== undefined) {
         init.body = JSON.stringify(body);
       }
+      const left = ends - performance.now();
+      if (limited && left <= 0) {
+        // The wait ran over (a busy or sleeping host): no try begins after the end.
+        throw limited;
+      }
+      init.signal = AbortSignal.timeout(
+        Math.max(1, Math.ceil(Math.min(oneTry, left))),
+      );
       const response = await fetchImpl(`${this.options.apiBase}${path}`, init);
       if (response.status === 429 && attempt < maxRetries) {
         const payload = (await response.json().catch(() => ({}))) as {
@@ -197,12 +202,13 @@ export class HttpDiscordRest implements DiscordRest {
               ? header
               : 1;
         const wait = Math.ceil(seconds * 1_000);
+        limited = new RestError(
+          429,
+          payload.code,
+          `Discord ${method} ${path.split("?")[0]} failed: 429, and its wait of ${seconds} s doesn't fit into the time this request has`,
+        );
         if (performance.now() + wait >= ends) {
-          throw new RestError(
-            429,
-            payload.code,
-            `Discord ${method} ${path.split("?")[0]} failed: 429, and it asks for a wait of ${seconds} s, longer than this request has left`,
-          );
+          throw limited;
         }
         await sleep(wait);
         continue;

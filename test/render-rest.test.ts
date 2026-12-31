@@ -315,7 +315,7 @@ test("a rate limit's wait is waited out only inside the request's whole time; a 
     (error: unknown) => {
       assert.ok(error instanceof RestError);
       assert.equal(error.status, 429);
-      assert.match(error.message, /wait of 600 s, longer than/u);
+      assert.match(error.message, /wait of 600 s doesn't fit/u);
       assert.equal(definitive(error), false);
       return true;
     },
@@ -325,6 +325,28 @@ test("a rate limit's wait is waited out only inside the request's whole time; a 
   const short = rest([limited(20), { status: 200, body: { id: "1" } }]);
   assert.deepEqual(await short.rest.sendMessage(CHANNEL, "hi"), { id: "1" });
   assert.deepEqual(sleeps, [20_000]);
+});
+
+test("a wait that fitted but woke too late: no try begins after the request's end", async () => {
+  const { fetch, requests } = fakeFetch([
+    { status: 429, body: { retry_after: 0.01 } },
+    { status: 200, body: { id: "1" } },
+  ]);
+  const rest = new HttpDiscordRest({
+    token: "fixture-token",
+    apiBase: "https://discord.example",
+    fetch,
+    totalMs: 100,
+    // Asked for 10 ms, and back after 150.
+    sleep: () => new Promise((resolve) => setTimeout(resolve, 150)),
+  });
+  await assert.rejects(rest.sendMessage(CHANNEL, "hi"), (error: unknown) => {
+    assert.ok(error instanceof RestError);
+    assert.equal(error.status, 429);
+    assert.equal(definitive(error), false);
+    return true;
+  });
+  assert.equal(requests.length, 1);
 });
 
 test("all tries of a request together end at its whole time", async () => {
