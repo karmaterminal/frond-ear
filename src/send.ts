@@ -11,12 +11,12 @@ import type { Io } from "./onboard.ts";
 const USAGE =
   "usage: frond-ear send --chat <id> [--file <absolute path>]… [--] [text…]";
 /**
- * Long enough for Discord's rate-limit retries (the daemon's REST client retries a 429 up
- * to three times, each after Discord's retry_after); short enough that a wedged daemon fails
+ * Longer than one Discord request may take in all (45 s, its rate-limit waits included:
+ * REQUEST_TOTAL_MS in rest.ts); short enough that a wedged daemon fails
  * the send with a reason before a caller's own timeout kills it without one (seat-pulse
  * allows 60 s).
  */
-const SEND_TIMEOUT_MS = 30_000;
+const SEND_TIMEOUT_MS = 50_000;
 
 /**
  * Exit 0 once Discord has confirmed every message, 1 when the daemon refused or failed the

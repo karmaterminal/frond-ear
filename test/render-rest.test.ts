@@ -289,6 +289,117 @@ test("REST retries 429 with retry_after and sends a bot-authorised request", asy
   });
 });
 
+test("a rate limit's wait is waited out only inside the request's whole time; a longer one is told at once", async () => {
+  const limited = (retry_after: number) => ({
+    status: 429,
+    body: { retry_after, global: true },
+  });
+  const sleeps: number[] = [];
+  const rest = (replies: Parameters<typeof fakeFetch>[0]) => {
+    const { fetch, requests } = fakeFetch(replies);
+    return {
+      requests,
+      rest: new HttpDiscordRest({
+        token: "fixture-token",
+        apiBase: "https://discord.example",
+        fetch,
+        sleep: async (ms) => {
+          sleeps.push(ms);
+        },
+      }),
+    };
+  };
+  const long = rest([limited(600), { status: 200, body: { id: "1" } }]);
+  await assert.rejects(
+    long.rest.sendMessage(CHANNEL, "hi"),
+    (error: unknown) => {
+      assert.ok(error instanceof RestError);
+      assert.equal(error.status, 429);
+      assert.match(error.message, /wait of 600 s doesn't fit/u);
+      assert.equal(definitive(error), false);
+      return true;
+    },
+  );
+  assert.equal(long.requests.length, 1, "not tried again");
+  assert.deepEqual(sleeps, [], "and not waited for");
+  const short = rest([limited(20), { status: 200, body: { id: "1" } }]);
+  assert.deepEqual(await short.rest.sendMessage(CHANNEL, "hi"), { id: "1" });
+  assert.deepEqual(sleeps, [20_000]);
+});
+
+test("a wait that fitted but woke too late: no try begins after the request's end", async () => {
+  const { fetch, requests } = fakeFetch([
+    { status: 429, body: { retry_after: 0.01 } },
+    { status: 200, body: { id: "1" } },
+  ]);
+  const rest = new HttpDiscordRest({
+    token: "fixture-token",
+    apiBase: "https://discord.example",
+    fetch,
+    totalMs: 100,
+    // Asked for 10 ms, and back after 150.
+    sleep: () => new Promise((resolve) => setTimeout(resolve, 150)),
+  });
+  await assert.rejects(rest.sendMessage(CHANNEL, "hi"), (error: unknown) => {
+    assert.ok(error instanceof RestError);
+    assert.equal(error.status, 429);
+    assert.equal(definitive(error), false);
+    return true;
+  });
+  assert.equal(requests.length, 1);
+});
+
+test("a request whose time is over before its first try is never sent", async () => {
+  const { fetch, requests } = fakeFetch([{ status: 200, body: { id: "1" } }]);
+  const rest = new HttpDiscordRest({
+    token: "fixture-token",
+    apiBase: "https://discord.example",
+    fetch,
+    totalMs: 0,
+  });
+  await assert.rejects(rest.sendMessage(CHANNEL, "hi"), (error: unknown) => {
+    assert.equal((error as Error).name, "TimeoutError");
+    assert.equal(definitive(error), false);
+    return true;
+  });
+  assert.equal(requests.length, 0);
+});
+
+test("all tries of a request together end at its whole time", async () => {
+  let asked = 0;
+  const server = createServer((request, response) => {
+    asked += 1;
+    request.resume();
+    if (asked === 1) {
+      response.writeHead(429, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ retry_after: 0.2 }));
+    }
+  });
+  await new Promise<void>((resolve) =>
+    server.listen(0, "127.0.0.1", () => resolve()),
+  );
+  try {
+    const { port } = server.address() as AddressInfo;
+    const rest = new HttpDiscordRest({
+      token: "fixture-token",
+      apiBase: `http://127.0.0.1:${port}`,
+      timeoutMs: 60_000,
+      totalMs: 600,
+    });
+    const began = performance.now();
+    await assert.rejects(
+      rest.sendMessage(CHANNEL, "hi"),
+      (error: unknown) => (error as Error).name === "TimeoutError",
+    );
+    assert.equal(asked, 2);
+    const took = performance.now() - began;
+    assert.ok(took >= 500 && took < 10_000, `took ${took} ms`);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+});
+
 test("a request Discord never answers, or answers only in part, ends at the time limit, and says nothing about whether it was done", async () => {
   let asked = 0;
   const server = createServer((request, response) => {

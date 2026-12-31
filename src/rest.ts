@@ -118,6 +118,12 @@ function encodeEmoji(emoji: string): string {
 const REQUEST_TIMEOUT_MS = 20_000;
 /** An upload takes as long as its files do. */
 const UPLOAD_TIMEOUT_MS = 2 * 60 * 1_000;
+/**
+ * How long one request may take in all, its tries and the waits Discord asks for between them
+ * (429). A send, a read of the room and one more send then fit into three minutes.
+ */
+const REQUEST_TOTAL_MS = 45_000;
+const UPLOAD_TOTAL_MS = 4 * 60 * 1_000;
 
 export interface HttpRestOptions {
   token: string;
@@ -127,6 +133,8 @@ export interface HttpRestOptions {
   maxRetries?: number;
   /** For one try of a request without files, its answer's body included (default 20 s). */
   timeoutMs?: number;
+  /** For all tries of it and the waits between them (default 45 s). */
+  totalMs?: number;
 }
 
 export class HttpDiscordRest implements DiscordRest {
@@ -147,15 +155,16 @@ export class HttpDiscordRest implements DiscordRest {
       this.options.sleep ??
       ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
     const maxRetries = this.options.maxRetries ?? 3;
+    const oneTry = form
+      ? UPLOAD_TIMEOUT_MS
+      : (this.options.timeoutMs ?? REQUEST_TIMEOUT_MS);
+    const ends =
+      performance.now() +
+      (form ? UPLOAD_TOTAL_MS : (this.options.totalMs ?? REQUEST_TOTAL_MS));
+    let limited: RestError | undefined;
     for (let attempt = 0; ; attempt += 1) {
       const init: RequestInit = {
         method,
-        // A fresh one per attempt: a rate limit's wait is not the request's.
-        signal: AbortSignal.timeout(
-          form
-            ? UPLOAD_TIMEOUT_MS
-            : (this.options.timeoutMs ?? REQUEST_TIMEOUT_MS),
-        ),
         headers: {
           Authorization: `Bot ${this.options.token}`,
           "User-Agent":
@@ -171,9 +180,24 @@ export class HttpDiscordRest implements DiscordRest {
       } else if (body !== undefined) {
         init.body = JSON.stringify(body);
       }
+      const left = ends - performance.now();
+      if (left <= 0) {
+        // A busy or sleeping host: no try begins after the end, the first one included.
+        throw (
+          limited ??
+          new DOMException(
+            `Discord ${method} ${path.split("?")[0]}: out of time before it was sent`,
+            "TimeoutError",
+          )
+        );
+      }
+      init.signal = AbortSignal.timeout(
+        Math.max(1, Math.ceil(Math.min(oneTry, left))),
+      );
       const response = await fetchImpl(`${this.options.apiBase}${path}`, init);
       if (response.status === 429 && attempt < maxRetries) {
         const payload = (await response.json().catch(() => ({}))) as {
+          code?: number;
           retry_after?: number;
         };
         const header = Number(response.headers.get("retry-after"));
@@ -183,7 +207,16 @@ export class HttpDiscordRest implements DiscordRest {
             : Number.isFinite(header)
               ? header
               : 1;
-        await sleep(Math.ceil(seconds * 1_000));
+        const wait = Math.ceil(seconds * 1_000);
+        limited = new RestError(
+          429,
+          payload.code,
+          `Discord ${method} ${path.split("?")[0]} failed: 429, and its wait of ${seconds} s doesn't fit into the time this request has`,
+        );
+        if (performance.now() + wait >= ends) {
+          throw limited;
+        }
+        await sleep(wait);
         continue;
       }
       if (!response.ok) {
