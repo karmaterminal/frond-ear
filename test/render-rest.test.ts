@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import test from "node:test";
 
 import {
@@ -8,7 +10,7 @@ import {
   renderBatch,
   renderEvent,
 } from "../src/render.ts";
-import { HttpDiscordRest, RestError } from "../src/rest.ts";
+import { definitive, HttpDiscordRest, RestError } from "../src/rest.ts";
 import { TOOLS } from "../src/shim.ts";
 import type { StoredEvent } from "../src/types.ts";
 import {
@@ -285,6 +287,41 @@ test("REST retries 429 with retry_after and sends a bot-authorised request", asy
     parse: ["users"],
     replied_user: false,
   });
+});
+
+test("a request Discord never answers, or answers only in part, ends at the time limit, and says nothing about whether it was done", async () => {
+  let asked = 0;
+  const server = createServer((request, response) => {
+    asked += 1;
+    request.resume();
+    if (request.method === "GET") {
+      // Headers and half a body, then nothing.
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.write("[");
+    }
+  });
+  await new Promise<void>((resolve) =>
+    server.listen(0, "127.0.0.1", () => resolve()),
+  );
+  try {
+    const { port } = server.address() as AddressInfo;
+    const rest = new HttpDiscordRest({
+      token: "fixture-token",
+      apiBase: `http://127.0.0.1:${port}`,
+      timeoutMs: 200,
+    });
+    const timedOut = (error: unknown) => {
+      assert.equal((error as Error).name, "TimeoutError");
+      assert.equal(definitive(error), false, "it may have been done");
+      return true;
+    };
+    await assert.rejects(rest.sendMessage(CHANNEL, "hi"), timedOut);
+    await assert.rejects(rest.fetchMessages(CHANNEL, { limit: 1 }), timedOut);
+    assert.equal(asked, 2, "no try of its own after a time limit");
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
 });
 
 test("REST errors carry status and code but never the token", async () => {
